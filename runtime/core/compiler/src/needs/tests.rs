@@ -10,13 +10,13 @@ fn needs_of(press: &str, shown: &str) -> [Needs; 2] {
 import {type Default, handler, type InstanceRef, members, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; other?: InstanceRef<{ value: number }>; }
 interface State { items: Default<Item[], []>; address: Default<string, "">; }
-const press = handler<{ item: Item }, State>(({ item }, s) => { PRESS });
+const press = handler<{ item: Item; text: string }, State>(({ item, text }, s) => { PRESS });
 export const Entry = pattern((s: PatternState<State>) => {
   const run = press(s);
   return { [UI]: (
     <main>
       <p>{members().length}</p>
-      {s.items.map((item) => <button onClick={() => run({ item })}>{SHOWN}</button>)}
+      {s.items.map((item) => <button onClick={() => run({ item, text: "new" })}>{SHOWN}</button>)}
     </main>
   ) };
 });"#
@@ -49,12 +49,16 @@ export const Entry = pattern((s: PatternState<State>) => {
 fn a_handler_needs_what_its_list_calls_need() {
     let of = |press| needs_of(press, "item.title")[0];
     assert!(of("s.items.remove(item);").row);
+    assert!(of("s.address = item.title;").row);
+    assert!(of("item.done = true;").row);
+    assert!(of("s.items.push({ title: s.address });").row);
     let lookup = of("if (s.items.some((i) => i.title === item.title)) s.address = \"\";");
     assert!(lookup.lookup && !lookup.whole_list, "{lookup:?}");
     let whole = of("for (const i of s.items) i.done = true;");
     assert!(whole.whole_list && !whole.lookup, "{whole:?}");
     let field = of("s.address = \"here\";");
     assert_eq!(field, Needs::default());
+    assert_eq!(of("s.address = text;"), Needs::default());
 }
 
 #[test]

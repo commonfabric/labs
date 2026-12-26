@@ -3,7 +3,11 @@ import { dirname, join } from "@std/path";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { checkRowPatterns, rowImports } from "./check-row-patterns.ts";
+import {
+  checkRowPatterns,
+  planDirectory,
+  rowImports,
+} from "./check-row-patterns.ts";
 import {
   dependencyLayerOf,
   packageDirOf,
@@ -21,6 +25,13 @@ import { checkGroup, collectPathsByScope } from "./typecheck.ts";
 describe("check-row-patterns", () => {
   const lunch = "patterns/apps/lunch-poll/main.tsx";
   const home = "patterns/system/home/main.tsx";
+
+  it("keeps the requested directory and rejects misspelled options", () => {
+    expect(planDirectory([])).toBeUndefined();
+    expect(planDirectory(["--out", "."])).toBe(Deno.cwd());
+    expect(() => planDirectory(["--otu", "."])).toThrow("--otu");
+    expect(() => planDirectory(["--out"])).toThrow("--out needs a directory");
+  });
 
   describe("collectRowFiles()", () => {
     it("keeps the two compilers' source sets disjoint", async () => {

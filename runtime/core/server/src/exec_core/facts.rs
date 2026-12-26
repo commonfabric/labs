@@ -570,7 +570,7 @@ impl Facts<'_> {
             || read
                 .chain(written.relations())
                 .any(|relation| !self.is_own(relation));
-        if server || needs.server {
+        if server || needs.server || needs.elsewhere {
             Step::Server
         } else if needs.whole_list {
             Step::WholeList

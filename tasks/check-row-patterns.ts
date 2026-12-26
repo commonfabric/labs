@@ -203,9 +203,20 @@ export async function checkRowPatterns(
   }
 }
 
-if (import.meta.main) {
-  const { out } = parseArgs(Deno.args, { string: ["out"] });
+/** Where to keep the plans, if the caller asks to keep them. */
+export function planDirectory(args: string[]): string | undefined {
+  const { out, _ } = parseArgs(args, {
+    string: ["out"],
+    unknown(arg) {
+      throw new Error(`Unexpected argument ${arg}`);
+    },
+  });
+  if (_.length) throw new Error(`Unexpected argument ${_[0]}`);
   if (out === "") throw new Error("--out needs a directory");
-  const entries = await checkRowPatterns(REPO_ROOT, out && resolve(out));
+  return out && resolve(out);
+}
+
+if (import.meta.main) {
+  const entries = await checkRowPatterns(REPO_ROOT, planDirectory(Deno.args));
   console.log(`Checked ${entries.length} compiled-row entries.`);
 }

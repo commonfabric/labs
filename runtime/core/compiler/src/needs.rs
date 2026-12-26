@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use commonfabric_core_ir::plan::{ExecutablePlan, FunctionId, LibraryOpId, Operation};
+use commonfabric_core_ir::plan::{ExecutablePlan, FunctionId, LibraryOpId, Operation, TypeDef};
 use commonfabric_core_verify::BootstrapLibraryOp;
 
 /// What at least one of some functions does.
@@ -31,9 +31,22 @@ pub fn needs(plan: &ExecutablePlan, functions: impl IntoIterator<Item = Function
         if seen.insert(id) {
             let function = &plan.functions[id.0 as usize];
             pending.extend(&function.calls);
-            function
-                .body
-                .operations(&mut |operation| found.add(plan, operation));
+            let mut blocks = vec![&function.body];
+            while let Some(block) = blocks.pop() {
+                let mut types = block.parameters.clone();
+                for instruction in &block.instructions {
+                    let op = &instruction.operation;
+                    op.push_blocks(&mut blocks);
+                    // RowGet also extracts fields of a plain event record.
+                    if let Operation::RowGet { row, .. } = op {
+                        let ty = types[row.0 as usize];
+                        found.row |= matches!(plan.types[ty.0 as usize], TypeDef::Reference { .. });
+                    } else {
+                        found.add(plan, op);
+                    }
+                    types.extend(instruction.result);
+                }
+            }
         }
     }
     found
@@ -64,6 +77,11 @@ impl Needs {
                 self.whole_list |= !plan.queries[query].reads_presence();
             }
             Operation::CollectionPointRead { .. }
+            | Operation::RowExists { .. }
+            | Operation::RowCreate { .. }
+            | Operation::RowSet { .. }
+            | Operation::RowProbe { .. }
+            | Operation::RowMoveAfter { .. }
             | Operation::RowResolve { .. }
             | Operation::RowRemove { .. }
             | Operation::CollectionAppend { .. }

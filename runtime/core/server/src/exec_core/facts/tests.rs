@@ -17,6 +17,9 @@ interface State {
 const toggle = handler<{ item: Item }, State>(({ item }, s) => {
   if (s.items.includes(item)) item.done = !item.done;
 });
+const copy = handler<{ item: Item }, State>(({ item }, s) => {
+  s.address = `${item.counter?.value ?? 0}`;
+});
 const clear = handler<void, State>((_, s) => {
   for (const item of s.items.filter((item) => item.done)) s.items.remove(item);
 });
@@ -28,6 +31,7 @@ const attach = handler<{ files: { file: BlobRef; name: string }[] }, State>((_, 
 const draft = handler<{ value: string }, State>((e, s) => { s.draft = e.value; });
 export const Entry = pattern((s: PatternState<State>) => {
   const press = toggle(s);
+  const read = copy(s);
   const find = name(s);
   return { [UI]: <main>BODY</main> };
 });"#
@@ -141,29 +145,60 @@ fn the_members_of_the_own_space_need_no_other_instance() {
 
 #[test]
 fn a_control_belongs_to_the_step_that_its_handler_needs() {
-    let page = page_of(
-        r#"<input value={s.draft} onChange={draft(s)} />
-        <button onClick={clear(s)}>Clear</button>
-        <button onClick={stamp(s)}>Stamp</button>
-        <cf-file oncf-files={attach(s)} />
-        <button onClick={() => find({ title: "Milk" })}>Name</button>
-        {s.items.map((item) => <button onClick={() => press({ item })}>{`${item.done}`}</button>)}"#,
-    );
-    let mut found: Vec<_> = page
-        .controls
-        .iter()
-        .map(|control| (control.step, control.shown, control.tab))
-        .collect();
-    found.sort_unstable();
-    assert_eq!(
-        found,
-        [
-            (Step::Predicted, Shown::All, true),
-            (Step::Rows, Shown::All, false),
-            (Step::Time, Shown::Unread, false),
-            (Step::Lookup, Shown::Unread, false),
-            (Step::WholeList, Shown::All, false),
-            (Step::Server, Shown::Unread, false),
-        ]
-    );
+    for (control, step, shown, tab) in [
+        (
+            r#"<input value={s.draft} onChange={draft(s)} />"#,
+            Step::Predicted,
+            Shown::All,
+            true,
+        ),
+        (
+            "<button onClick={clear(s)}>Clear</button>",
+            Step::WholeList,
+            Shown::All,
+            false,
+        ),
+        (
+            "<button onClick={stamp(s)}>Stamp</button>",
+            Step::Time,
+            Shown::Unread,
+            false,
+        ),
+        (
+            "<cf-file oncf-files={attach(s)} />",
+            Step::Server,
+            Shown::Unread,
+            false,
+        ),
+        (
+            r#"<button onClick={() => find({ title: "Milk" })}>Name</button>"#,
+            Step::Lookup,
+            Shown::Unread,
+            false,
+        ),
+        (
+            "{s.items.map(item => <button onClick={() => press({ item })}>Tick</button>)}",
+            Step::Rows,
+            Shown::All,
+            false,
+        ),
+    ] {
+        let body = r#"<p>{s.draft}</p>{s.items.map(item => <p>{`${item.done}`}</p>)}"#;
+        let page = page_of(&format!("{body}{control}"));
+        let [found] = page.controls.as_slice() else {
+            panic!("{control}")
+        };
+        assert_eq!(
+            (found.step, found.shown, found.tab),
+            (step, shown, tab),
+            "{control}"
+        );
+    }
+}
+
+#[test]
+fn a_control_that_copies_an_export_needs_the_server() {
+    let page =
+        page_of("{s.items.map(item => <button onClick={() => read({ item })}>Copy</button>)}");
+    assert_eq!(page.controls[0].step, Step::Server);
 }
