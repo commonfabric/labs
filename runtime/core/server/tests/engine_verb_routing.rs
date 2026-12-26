@@ -13,6 +13,8 @@ mod fixture;
 mod installed;
 #[path = "support/mounted_export.rs"]
 mod mounted_export;
+#[path = "support/native_press.rs"]
+mod native_press;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;

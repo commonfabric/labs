@@ -41,6 +41,8 @@ mod guest;
 mod handle;
 mod journal;
 mod output;
+#[cfg(feature = "engine")]
+mod press;
 mod read;
 #[cfg(feature = "engine")]
 mod render_review;
