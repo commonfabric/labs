@@ -19,6 +19,9 @@ change 9).
 - Anyone with a link may join once, until the link expires (SHARE-4). If not,
   change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
 
+**Proposed, and not decided:** nobody is refused an invitation because of the
+label of a pattern. This would replace a part of the rulings of 2026-12-22. See
+[below](#proposal-no-check-at-an-invitation). Ask the owner before change 8.
 
 ## Today
 
@@ -109,6 +112,57 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    owner presses once for the whole space, on a list of its patterns that says
    that an agent may have written them. The patterns keep working for agents.
 
+### Proposal: no check at an invitation
+
+Items 3 and 5 compare each restricted revision with every reader of the space,
+at a save, a merge, a follow, a restore, an invitation and a new member. The
+case that they are for: Ada's agent reads Ada's diary and then writes a pattern
+in a space that only Ada reads. The source, and the rows that the pattern
+writes, can contain something of the diary. Then Ada invites Ben.
+
+Three things speak against the check:
+
+- Nobody receives a value at an invitation. Ben receives one when Ben's page
+  reads it, and there the kernel decides from the label.
+- [Plan 16](16-groups.md) lets Ben become a reader without any act in the space:
+  somebody adds Ben to Family, and the space is open to Family. A list in a
+  pattern can do the same. There is no place left for the check, and nobody who
+  could answer it.
+- It refuses the whole invitation because of one pattern (statement 3).
+
+In its place:
+
+1. `readable_revision` decides at each read. Whoever may not read a revision
+   sees "Not shown to you" in the place of that pattern. Everything else in the
+   space opens.
+2. What a restricted revision writes, computes or reports in a fault carries a
+   clause that names the revision. It is looked up when somebody reads, like
+   `Space(S)`: whoever may read the revision satisfies it. When the revision is
+   released, all its rows open and none is rewritten. A revision without a limit
+   of its own, which is nearly every one, adds no clause.
+3. Whoever may release the revision can do so at any time, with the control of
+   change 9: "Show Trip list to Family? Your agent read your calendar." The
+   control that invites somebody may offer the same release, and works without
+   it.
+
+What stays: a save that would give people who use a pattern a revision that they
+may not read is a draft (item 4), because the pattern would close for them. The
+readers at that moment decide it.
+
+What changes in the plan: item 3 keeps only its last sentence, and item 5 goes.
+Change 8 loses "the test of all readers" at a merge, a follow, an invitation, a
+new member and a restore, and gains the clause and its lookup. In change 10, the
+test "without the release nobody is added" becomes: Ben is added, sees "Not
+shown to you" for that pattern and reads the rest, and after the release Ben
+reads the pattern and its rows. The same test runs with Ben in a group. In item
+6, a space with other readers installs a release for members of another space,
+and those who may not read it see "Not shown to you". The CFC text of D states
+the clause.
+
+The design behind the rulings rejected a label on each row, because it would
+mark most rows and a release would rewrite them. A clause that names the
+revision does neither.
+
 ## Changes
 
 1. **Markers and the rule about them.** Move the decided requirements in
@@ -182,7 +236,11 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
 8. **Revisions have a label.** Items 1 to 3 and 7 of the target: the class in
    the admin log, branch log and release material; the test of all readers at a
    save, merge, follow, invitation, new member and restore; the join at
-   services, other spaces and senders; the owner's press. Then `bounded` goes
+   services, other spaces and senders; the owner's press. The server's log gets
+   no text of a restricted revision: today it contains names from the source of
+   a pattern (`report_trigger` in `event/issues.rs`, `connectors/http.rs`,
+   `fits` in `compose.rs`), and gets the hash of the plan and the identifier in
+   their place. Then `bounded` goes
    from `source_request`, `permits_save` and `save_recorded`. Until change 9 an
    agent without a limit saves as `Unknown`, and a shared space refuses a
    narrower save with the reason `label`. _Tests:_ `source.rs`: an agent limited
@@ -190,7 +248,8 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    private space, and an agent with a public limit gets nothing; a second save
    of equal text keeps the label; two worlds that differ in one word of
    restricted text give equal bytes to Ben in source, plan, description, rows,
-   compiler message, receipt, history, search and the result of a call. _A
+   compiler message, receipt, history, search and the result of a call, and
+   equal lines in the server's log. _A
    person notices:_ an agent repairs a pattern without a press. +1,300 −250.
 9. **Drafts and "Update for Family".** The branch of one author
    (`directory/branch.rs`) and the control, a declared release (plan 3, change

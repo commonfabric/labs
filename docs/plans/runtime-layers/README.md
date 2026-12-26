@@ -114,13 +114,16 @@ only a part of the change needs it.
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
+| 4.7 | One's own words can be edited |  |  |  |
+| 14.5 | A link to a page on another server can be pressed |  |  |  |
+| 15.8 | Remove the second engine for rules |  |  | Check first that only one test uses it |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 16.1, 16.2 | A label lets nobody into a space; servers read group entries |  | G |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
 1.5, then 12.2. `event.rs`: 6.1, then 11.3. `state.rs`:
-1.5, then 4.6, then 13.1.
+1.5, then 4.6, then 13.1, then 4.7.
 
 ### Step 2
 
@@ -151,6 +154,8 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 15.3 | Requirements that contradict the guide | 15.1 |  |  |
 | 8.11 | Each part of a tool's result has its own label | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | Tools that state no parts have one label, as today |
 | 8.6 | No setting names who may give a command | 8.5 | specs#169 | Fields that it removes stop a harness from starting, with their names |
+| 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
+| 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.
@@ -163,7 +168,11 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 12.3 | The page opens parts | 12.1, 12.2 |  | Another server reads "not supported yet" until 12.6 |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
+| 1.11 | Files and the shell say what happened | 1.2 |  |  |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
+| 3.11 | A cursor reaches whoever may read it | 3.1, 2.2 |  |  |
+| 5.12 | A reader can upload to their own draft | 5.1 |  | Decide the limit for each person first |
+| 8.12 | An agent finds what its person has | 8.2 |  |  |
 | 5.3 | Events that depend on earlier events | 5.2 |  |  |
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
 | 6.2b | The role follows from where the answer is written | 6.2a, 5.1 | specs#166 |  |
@@ -180,7 +189,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from |
+| 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from. Until 3.8, a stored value that a handler passes to another space reads "Not shown to you" there for whoever is not in both |
 | 2.5 | A write keeps the label of its value | 2.3a, 2.5a, 2.5b, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
@@ -188,6 +197,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 5.6 | Cost of the directory's path | 5.4a, 5.5 |  |  |
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.1, 10.2, 5.4a; 9.2 for another space | B |  |
+| 1.9 | An input, a role and a row opened by its address withhold only themselves | 1.5, 1.6 |  |  |
 | 12.4 | Home uses a reference | 12.3 |  |  |
 | 13.3 | One word leaves rows out | 13.1, 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
@@ -211,7 +221,8 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 5.7 | Remove the queue's implementation | 5.2 to 5.6 with 5.4b, within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
 | 9.3b | Calls that no open page makes | 9.2, 9.3a |  |  |
 | 9.4 | References and vectors as arguments | 9.2 |  |  |
-| 9.5 | Files | 9.2, 3.4 | specs#158 |  |
+| 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
+| 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
 | 13.5 | `cf test` looks as a second person | 13.2, 1.5, 1.6, 5.1 | E | Read the notes of all patterns before it lands |
 | 13.7 | The documents | 13.1, 13.3, 13.8 | A |  |
@@ -224,6 +235,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
+| 3.8 | A release through a call | 3.4, 3.6, 5.4a | specs#158 |  |
+| 9.5 | Files | 9.2, 3.8 | specs#158 |  |
 | 5.8 | One function for the inputs | 5.7, [labs#11056](https://github.com/commonfabric/labs/pull/11056) |  |  |
 | 5.9 | Parts of pages, files and branches | 5.8 |  | Not beside 12.5 |
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran |
@@ -233,7 +246,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 8.8 | Standing instructions | 8.6, 8.7, 7.2 | specs#169 |  |
 | 8.10 | `agent()` checks that the words ask for the act | 8.6, 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
-| 11.10 | Adding people, publishing, following | 11.9, 10.2 | D, B | An invitation that would show a narrower revision is refused unless the control names it |
+| 11.10 | Adding people, publishing, following | 11.9, 10.2 | D, B | An invitation that would show a narrower revision is refused unless the control names it. [Plan 11](11-settings-and-source.md#proposal-no-check-at-an-invitation) proposes to drop this |
 | 10.4 | The sidebar shows Home | 10.3, 9.2, 12.1, 12.3 | B | Deploy it when no Home records an unfinished join or leave |
 | 15.6 | The repeated check becomes a test | 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
 | 4.4, 4.5 | One read; close the old way | 4.2, 4.3 | specs#50 | No refusal and no leak depends on them |
@@ -256,7 +269,6 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | Needed when |
 | --- | --- |
 | 1.8 A branch with a version that the server cannot read | A new server no longer reads a stored plan |
-| 3.8 A release through a call | A pattern has a composer in another instance, or 10.6 is built |
 | 3.10 A sudden change does not take over a press | Before patterns of people outside of the team are pressed, or somebody confirms a value that changed under the pointer |
 | 5.10 The front page is an instance | No older server has to open a space any more. It rewrites the record of every Home |
 | 5.11 `cf test` uses the server | The trial of step 0 succeeds, and `cf test patterns/` takes at most 20% longer |
@@ -268,7 +280,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Plan 9: a list of uses | A person asks what happened with their sign-in |
 | Plan 9: servers that do not know each other | A person follows a link to such a server |
 | Plan 12: first parts sent with the page | The measurement of 12.3 shows the second round trip |
-| 10.6 An answer to an offer | Somebody who sent an offer wants to hear that it was declined |
+| 10.6 An answer to an offer | Somebody who sent an offer wants to hear that it was declined. After 3.8 |
 | 13.4 A total over the rows that each person can read | CFC §8.17.1 is ruled |
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |
@@ -291,6 +303,9 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | How long a server may act for a person who signed in there | 30 days after they last opened a page. Then rules that read another server stop until they sign in | No end at the server that holds their Home, until they end it there. A rule then also reaches a space that is new to it | 9 |
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
 | Something is computed from a certified text of a stored row | The result is not certified, because the existence of the row has no certificate | Existence adds readers only, and the result stays certified if all its values are | 4 |
+| Somebody is invited to a space with a pattern whose source they may not read | The ruling of 2026-12-22: the invitation is refused unless the same press releases the source | Proposed: they get in, and see "Not shown to you" in the place of that pattern. Ask before 11.8 | 11 |
+| Deleting a row that has a field for a trusted action (`TrustedActionWrite`) | It needs the press that the field declares, as today, and the compiler says so (13.2) | Deleting is an ordinary write | 13 |
+| The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.7 and 8.8 have landed | They go with 8.7, and the kernel and standing instructions decide | 8 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
 ## Check these when building

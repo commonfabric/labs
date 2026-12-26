@@ -120,6 +120,10 @@ that CFC already forbids needs neither a ruling nor a marker.
    | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
+   | 5.12 | T-EFFECT-20 | A reader can upload a file, and the commit that stores the reference decides |
+   | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4 and 7 | As plan 8 says under Specification |
+   | 8.11 | TOOL-17 and 18 | Each outcome of a call has a label, also a refusal |
+   | 8.12 | TOOL-20, TOOL-48 to 50 | An agent lists what its person sees. A skill belongs to the person |
    | 9.5 | EFFECT-58 | The receipt also holds in another space, which gets the bytes |
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
@@ -155,6 +159,12 @@ that CFC already forbids needs neither a ruling nor a marker.
    protects. Without either it is Blocking. A changed rule has a test with two
    people: one for whom the act works, and one who may not see the value."
    Depends on nothing.
+
+8. **Remove the second engine for rules.** `Engine` in
+   `exec/src/rules/scheduler.rs` runs rules on its own terms, and a search finds
+   only `runtime/core/tests/across_spaces/native.rs` as its user. Check that,
+   move what the test covers to `live_multi_space.rs`, and delete it with
+   `trigger.rs`. The conformance statement names both. Depends on nothing.
 
 ## Stored data and running clients
 

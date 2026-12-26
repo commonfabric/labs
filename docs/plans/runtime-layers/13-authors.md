@@ -306,6 +306,20 @@ An ordinary pattern needs only these declarations:
       waits for 2. Fields stored before with their default keep it, and others
       see "Not shown to you" there.
 
+11. **A handler leaves rows out too.** Change 3 does it for a page. A handler
+    that goes through a collection with `AllowListingSkip` is refused if one row
+    is private to somebody else (`relation_existence` in
+    `exec/src/runtime/machine/state.rs`), and says "not found". So "Mark all as
+    read" works until another member adds a private row. The same operations as
+    in change 3 skip the row in a handler. What the handler then writes depends
+    on what this person could see, and the answer has to say which label that
+    has: decide it in the specification first, with LABEL-85, which keeps the
+    refusal for a collection without the permission. The reason there is
+    `label`, as for a page. _Tests:_ `exec/tests/execution/row_labels.rs` and
+    the four places: Ana marks all rows and Ben's private row stays as it is;
+    two worlds that differ in Ben's row give Ana equal bytes. _Person:_ a button
+    for the whole list works. +200 −30. After change 3.
+
 ## Stored data and running clients
 
 Rows stored before change 1 keep their labels, since nothing tells who typed

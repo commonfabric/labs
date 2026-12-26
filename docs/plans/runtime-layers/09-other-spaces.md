@@ -163,7 +163,7 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
-| 5. Files | 2, the release of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
+| 5. Files | 2, changes 4 and 8 of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
@@ -179,7 +179,10 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
    ends a circle. Receipts stay for two days, because the clocks of two servers
    differ. Changes to the tab still wait for the answers (`Edits`,
-   `calls.rs:71`), so a refused text is not lost.
+   `calls.rs:71`), so a refused text is not lost. A stored value that the
+   handler passes to another space keeps the limits of its own space until
+   change 8 of plan 3, so people over there who are not in both read "Not shown
+   to you" in its place. Typed text arrives as before.
 3. _3a._ An event that waits in its own space runs without a connection: an
    `agent` run, the event of a `once` for one person, the answer of a connector.
    What makes the event due and the person that it runs as stay as they are: a
@@ -239,7 +242,17 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    `hosts`: a space that no server is known to have is "not found", any other
    waits.
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
-   a record states each failed field, and `Watch` accepts arguments. An image
+   a record states each failed field, and `Watch` accepts arguments. Three more
+   things that open on one server are missing from another. An output that the
+   source calls `Separate`, because a watch of its own reads it, is shown as
+   refused, since the page's server never sends that watch (`declaring` in
+   `application/exports.rs`, `received` in `peer_protocol/consumer/link.rs`). A
+   page that reads the members of an instance's space gets nothing of the
+   instance, because an image has no members (`members: None` in
+   `directory/remote.rs`). An instance whose existence has a limit is missing
+   for every reader (`visible` in `exports.rs`, `existence_label` in
+   `peer_protocol/stream.rs`). The image carries the label, the members where
+   the reader may see them, and the consumer sends the second watch. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
    refused goes at once. `load_home` delays only what needs a Home on another
    server. labs#11186 did this for a Home on the same server that cannot open: a

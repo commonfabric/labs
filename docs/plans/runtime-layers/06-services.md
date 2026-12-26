@@ -203,7 +203,7 @@ summary; the two-person test of plan 7, change 2. _A person notices:_ an agent
 can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
 2, change 2, and plan 3, change 5, which puts the limit on what is stored.
 
-**7. The agent queue is the outbox.** Three steps:
+**7. The agent queue is the outbox.** Five steps:
 
 - The view (`exec/src/space_instance/mod.rs`), the verbs
   (`store/src/schema/admin.rs`), a table `outbox_leases`
@@ -213,6 +213,12 @@ can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
   `claim-request` go through `restore::mirror`, as attempts do.
 - The worker and `cf agent` use them. The worker follows one list for each
   server and records a run in Home by an ordinary verb.
+- `cf agent` accepts a session that acts for a person, as EFFECT-85 allows
+  (`cf/src/agent.rs`, `docs/development/cf.md` and `skills/cf/SKILL.md` refuse
+  it today).
+- A run that fails or is canceled records why, with the label of the request.
+  Today it says "Agent request failed", and a request without a type records
+  nothing (`harness/cf-harness/src/worker.rs`).
 - The connector stops writing pattern rows. `progress_marker` and `finish_agent`
   in `event/issues.rs` read the outbox. _Removed:_ `Harness`,
   `register_harness`, `open_request`, `announce`, `stage_notice`,

@@ -217,6 +217,28 @@ four functions for nested values.
    field counts as typed, as today. *A person notices:* bookmarks open in a
    private space. Depends on `may_follow` alone, which is in the kernel.
 
+7. **One's own words can be edited.** `attest` in
+   `exec/src/runtime/machine/state.rs` refuses three things that no label
+   requires.
+   - A field that only says `AuthoredByCurrentUser`, `RepresentsCurrentUser` or
+     `AuthoredForCurrentUser` can be filled once and never edited, because it
+     "names no writer". `Task.text` in module 02 is such a field. An edit names
+     whoever makes it. A pattern in which only the first author may edit
+     declares the writers. `exec/tests/execution/authorship.rs` expects the
+     refusal today.
+   - `RepresentsCurrentUser` in an optional field is always refused, because
+     `attest` does not look into `Some`. `passed_claims` does.
+     `patterns/showcase/oven-2-is-lying` has a workaround, which goes.
+   - An input of an instance cannot be set to a value that records its author
+     (`binding` in `server/src/directory/admin.rs`). It can, and keeps the
+     author.
+
+   Tests: Ada corrects a task; Ben edits the same task, which then names Ben,
+   and not if the field declares Ada as its writer; the optional field, empty
+   and filled; an input that is bound to a signed text. *A person notices:* a
+   typing mistake can be corrected. About +120, −60. Depends on nothing. It
+   edits `state.rs` after change 1 of plan 13.
+
 ## Open question: does the existence of a row take away a certificate?
 
 A new value keeps `PolicyCertified` only if every input has it. Reading a stored

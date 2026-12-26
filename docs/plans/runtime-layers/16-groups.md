@@ -450,6 +450,7 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 | How a page moves into a space of its own (decision 5). No plan has it. Photos with the label "is in Cabin" have to be released to the new space by the press that moves them. Who wrote them, the history, the old address and what Cabin shows in the old place are not designed | It gets a plan of its own | |
 | Who reads a field that names a person in the same row, such as `author` | The person is stored when the row is added, if the field cannot change | The label points to the field and is looked up, which an assignee who changes would need |
 | How an author writes "the members of Family with at least the role `writer`" as a limit, or as a release to them (plan 2, Target) | One form for both, `MembersOf<"family", "writer">` | Two forms |
+| A space is open to Family, and a pattern in it has a source that Ben may not read. Plan 11 compares the readers at an invitation, and Ben joins Family without one | The [proposal in plan 11](11-settings-and-source.md#proposal-no-check-at-an-invitation): Ben gets in, and sees "Not shown to you" in the place of that pattern | Joining Family is refused, or the pattern stops for everybody |
 
 ## Stored data and running clients
 
