@@ -3,6 +3,7 @@
 use super::{Change, Datum, Row, RowKey, Staged, Value, World, value::ScalarKey};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A range includes misses. A change can cross either end of the range.
@@ -86,13 +87,61 @@ pub(super) struct Updates(PlanTable<(RelationId, SearchIndexId), Delta>);
 #[derive(Default)]
 struct Delta {
     cursor: usize,
-    rows: BTreeMap<Key, BTreeSet<RowKey>>,
-    previous: BTreeMap<RowKey, (Key, Vec<TimedLabel>)>,
-    departures: BTreeMap<Key, usize>,
-    changed: BTreeSet<RowKey>,
+    groups: Groups<Members>,
+    previous: super::RowTable<(Key, Vec<TimedLabel>)>,
+    changed: super::RowTable<()>,
     moved: bool,
-    created: BTreeMap<RowKey, usize>,
+    created: super::RowTable<usize>,
     labels: LabelCounts,
+}
+
+/// A seek counts departures from the original image even when no new row
+/// matches that key.
+#[derive(Default)]
+struct Members {
+    rows: super::RowTable<()>,
+    departures: usize,
+}
+
+/// Keys can arrive in any order. The browser shares one grow-only index
+/// across the two payload types. A group's slot is private to this index.
+#[derive(Default)]
+struct Groups<T> {
+    #[cfg(target_arch = "wasm32")]
+    slots: commonfabric_core_kernel::index::Index<Key, usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    slots: BTreeMap<Key, usize>,
+    values: Vec<T>,
+}
+
+impl<T: Default> Groups<T> {
+    fn get(&self, key: &Key) -> Option<&T> {
+        self.slots.get(key).map(|&slot| &self.values[slot])
+    }
+
+    fn group(&mut self, key: Key) -> &mut T {
+        let slot = match self.slots.get(&key) {
+            Some(&slot) => slot,
+            None => {
+                let slot = self.values.len();
+                self.values.push(T::default());
+                self.slots.insert(key, slot);
+                slot
+            }
+        };
+        &mut self.values[slot]
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Groups<Vec<Position>> {
+    /// A browser image supplies each row exactly once. Order each group
+    /// before taking any prefix, including the row key tie break.
+    fn order_positions(&mut self) {
+        for positions in &mut self.values {
+            stable_sort_by(positions, Ord::cmp);
+        }
+    }
 }
 
 impl Updates {
@@ -126,28 +175,24 @@ impl Updates {
             if row.relation != range.relation {
                 continue;
             }
-            if delta.changed.insert(row.clone())
+            if delta.changed.insert(row.clone(), ()).is_none()
                 && let Some(old) = world
                     .rows
                     .get(row)
                     .or_else(|| fetched.get(row))
                     .and_then(|v| row_key(&range.fields, v))
             {
-                *delta.departures.entry(old).or_default() += 1;
+                delta.groups.group(old).departures += 1;
             }
             if let Some((old, labels)) = delta.previous.remove(row) {
-                delta.rows.get_mut(&old).unwrap().remove(row);
+                delta.groups.group(old).rows.remove(row);
                 delta.labels.remove(labels);
             }
             if let Some(Some(value)) = rows.get(row)
                 && let Some(new) = row_key(&range.fields, value)
             {
                 let labels = delta.labels.insert(contributors(value, &range.fields));
-                delta
-                    .rows
-                    .entry(new.clone())
-                    .or_default()
-                    .insert(row.clone());
+                delta.groups.group(new.clone()).rows.insert(row.clone(), ());
                 delta.previous.insert(row.clone(), (new, labels));
             }
         }
@@ -155,7 +200,7 @@ impl Updates {
         if delta.moved {
             world.rows.len()
         } else {
-            delta.departures.get(key).copied().unwrap_or(0)
+            delta.groups.get(key).map_or(0, |group| group.departures)
         }
     }
 
@@ -168,9 +213,14 @@ impl Updates {
         mut found: Vec<Position>,
     ) -> (Vec<RowKey>, Vec<TimedLabel>, bool) {
         let delta = &self.0[&(range.relation, range.index)];
-        found.retain(|(_, _, k)| !delta.changed.contains(k));
+        found.retain(|(_, _, k)| !delta.changed.contains_key(k));
         let mut appended = vec![];
-        for k in delta.rows.get(key).into_iter().flatten() {
+        for k in delta
+            .groups
+            .get(key)
+            .into_iter()
+            .flat_map(|g| g.rows.keys())
+        {
             if let Some(i) = delta.created.get(k) {
                 appended.push((*i, k.clone()));
             } else {
@@ -182,8 +232,8 @@ impl Updates {
                 found.push((order.is_none(), order.unwrap_or_default(), k.clone()));
             }
         }
-        found.sort();
-        appended.sort();
+        stable_sort_by(&mut found, Ord::cmp);
+        stable_sort_by(&mut appended, Ord::cmp);
         let mut ordered: Vec<_> = found
             .into_iter()
             .map(|(_, _, k)| k)
@@ -200,7 +250,7 @@ impl Updates {
                     entry.change.reorder(&mut order);
                 }
             }
-            let members: BTreeSet<_> = ordered.into_iter().collect();
+            let members: PlanKeys<_> = ordered.into_iter().collect();
             order.retain(|k| members.contains(k));
             ordered = order;
         }
@@ -258,6 +308,9 @@ pub(crate) struct Indexes(PlanTable<(RelationId, Vec<FieldId>), Index>);
 
 #[derive(Default)]
 struct Index {
+    #[cfg(target_arch = "wasm32")]
+    entries: Groups<Vec<Position>>,
+    #[cfg(not(target_arch = "wasm32"))]
     entries: BTreeMap<Key, BTreeSet<Position>>,
     // Only the server patches a retained index. A browser snapshot has no
     // dirty rows and never needs the inverse mapping used to remove them.
@@ -336,6 +389,8 @@ impl Indexes {
                     index.insert(world, fields, key, row);
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            index.entries.order_positions();
             index.ready = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -417,7 +472,7 @@ impl Index {
             for label in contributors {
                 self.labels.add(label);
             }
-            self.entries.entry(value).or_default().insert(position);
+            self.entries.group(value).push(position);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -539,6 +594,54 @@ impl ProviderIndexes {
         }
         Some((rows, (argument + range.width) as u64))
     }
+}
+
+#[test]
+fn a_browser_prefix_orders_ties_by_row_and_missing_positions_last() {
+    use commonfabric_core_ir::identity::Id;
+
+    let row = |n| RowKey {
+        relation: RelationId(1),
+        id: Id::from_bytes([n; 32]),
+    };
+    let key = vec![ScalarKey::Int(1)];
+    let mut groups = Groups::default();
+    let positions: &mut Vec<Position> = groups.group(key.clone());
+    positions.extend([
+        (true, 0, row(1)),
+        (false, 9, row(2)),
+        (false, 3, row(4)),
+        (false, 3, row(3)),
+    ]);
+    groups.order_positions();
+    let ordered = groups.get(&key).unwrap();
+    assert_eq!(&ordered[..2], &[(false, 3, row(3)), (false, 3, row(4))]);
+    assert_eq!(&ordered[2..], &[(false, 9, row(2)), (true, 0, row(1))]);
+}
+
+#[test]
+fn a_second_visit_to_a_group_keeps_its_rows_and_departures() {
+    use commonfabric_core_ir::identity::Id;
+
+    let mut groups = Groups::<Members>::default();
+    let key = |n| vec![ScalarKey::Int(n)];
+    let row = |n| RowKey {
+        relation: RelationId(1),
+        id: Id::from_bytes([n; 32]),
+    };
+    for n in (0..=255u8).rev() {
+        let group = groups.group(key(n.into()));
+        group.rows.insert(row(n), ());
+        group.departures = n.into();
+    }
+    for n in 0..=255u8 {
+        let group = groups.group(key(n.into()));
+        assert!(group.rows.contains_key(&row(n)));
+        assert_eq!(group.departures, usize::from(n));
+        group.rows.remove(&row(n));
+    }
+    assert!(groups.get(&key(256)).is_none());
+    assert_eq!(groups.get(&key(255)).unwrap().departures, 255);
 }
 
 #[test]

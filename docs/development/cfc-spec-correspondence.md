@@ -305,7 +305,9 @@ For the harness, follow the
 and the [compiled runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
 The loop checks observations in `runtime/core/harness/loop/src/labels.rs`.
 The browsing and web providers live in `runtime/core/harness/browsing/` and
-`runtime/core/harness/web/`. Check changes to those boundaries against
+`runtime/core/harness/web/`. The web provider and the server's download of a
+picture share the request in `runtime/core/fetch/`, which decides which
+addresses it may reach. Check changes to those boundaries against
 §13.13.19 and §13.14 respectively, including the label of each result
 released to the model. Changes to prompt authority also require §14.2.2.
 

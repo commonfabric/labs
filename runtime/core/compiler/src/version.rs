@@ -7,6 +7,9 @@
 ///
 /// No line is ever removed or changed. Stored plans name these versions, and a
 /// lower count would give a version out a second time.
+///
+/// A server compiles the source of a refused plan again only if its compiler has
+/// a higher version than the one that made the plan (LIFE-99).
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",

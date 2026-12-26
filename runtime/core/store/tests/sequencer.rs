@@ -1632,7 +1632,9 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
     // The bytes match their hash, and this build does not know their form.
     let mut bytes = encode_executable(&original)?;
     bytes.push(0);
-    let both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
+    let undecodable = PlanHash(content_hash(&bytes));
+    let mut both = [(hash, lineage), (undecodable, lineage)];
+    both.sort();
     let other = LineageId([9; 32]);
     for names_its_lineage in [true, false] {
         if !names_its_lineage {
@@ -1644,6 +1646,11 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
         )?;
         let store = Store::open(&path)?;
         assert_eq!(store.retained_lineages()?, both);
+        for plans in [[hash, undecodable], [undecodable, hash]] {
+            assert_eq!(store.first_decodable(&plans)?, Some(hash));
+        }
+        let none = store.first_decodable(&[undecodable])?;
+        assert_eq!(none, Some(undecodable));
         let declared = store.retained_declarations()?;
         assert!(!declared.complete(lineage));
         assert_eq!(declared.complete(other), names_its_lineage);
@@ -1714,7 +1721,7 @@ fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     ));
     drop(destination);
     let mut destination = Store::open(&path)?;
-    assert!(destination.retained_lineages().is_err());
+    assert!(destination.retained_plans().is_err());
     assert_eq!(destination.read(|s| s.plan_bytes(hash))?, Some(conflict));
     assert!(rows(&destination)[&RELATION].is_empty());
     assert!(
@@ -2973,7 +2980,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         .unwrap();
     drop(legacy);
     let mut store = Store::open(&path).unwrap();
-    assert!(store.space_identity().unwrap().verifies(&cause, &identity));
+    assert_eq!(mint(&store.space_identity().unwrap(), &cause), identity);
     let migrated = record(&store, 0, 2);
     assert_eq!(migrated.header.partition_positions[&7], 2);
     assert_eq!(migrated, deletion);
@@ -3035,9 +3042,21 @@ fn save_source_fixture(
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     provenance: Option<commonfabric_core_store::space::Provenance>,
 ) -> (Store, Result<BatchReport>) {
+    let saver = PrincipalId(SPACE_PRINCIPAL);
+    save_source_as(saver, store, declarations, text, signer, provenance)
+}
+
+fn save_source_as(
+    saver: PrincipalId,
+    store: Store,
+    declarations: &[(&ExecutablePlan, &str)],
+    text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    provenance: Option<commonfabric_core_store::space::Provenance>,
+) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
-        events::{Admission, EventAdmission, EventTarget, PrincipalId},
+        events::{Admission, EventAdmission, EventTarget},
     };
     let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
     let target = EventTarget {
@@ -3045,10 +3064,7 @@ fn save_source_fixture(
         handler: 0,
         owning_row: None,
     };
-    let Admission::New(entry) = queue
-        .admit(PrincipalId(SPACE_PRINCIPAL), target, None, 10, 10)
-        .unwrap()
-    else {
+    let Admission::New(entry) = queue.admit(saver, target, None, 10, 10).unwrap() else {
         panic!()
     };
     let mut store = queue.into_store();
@@ -3083,6 +3099,43 @@ fn save_source_fixture(
         provenance,
     );
     (store, result)
+}
+
+#[test]
+fn only_the_host_saves_a_lineage_that_the_space_follows() {
+    use commonfabric_core_store::{
+        history::HOST,
+        space::follow::{Mode, Origin, Settings, Target},
+    };
+    let owner = PrincipalId(SPACE_PRINCIPAL);
+    let root = plan();
+    let mut store = Store::open_in_memory().unwrap();
+    let origin = Origin {
+        owner,
+        position: 1,
+        recorded_at_ms: 1,
+        delegate: None,
+    };
+    let target = Target {
+        lineage: root.header.lineage.0,
+        source_space: [8; 32],
+        publisher: PrincipalId([9; 32]),
+    };
+    let settings = Settings {
+        mode: Mode::Auto,
+        hold_ms: 0,
+        keeps_source: true,
+    };
+    store
+        .write(|w| w.record_follow(origin, target, settings))
+        .unwrap();
+    let plans = [(&root, "Entry")];
+    let (store, saved) = save_source_as(owner, store, &plans, "one", None, None);
+    let refused = Error::Format("Cannot save a followed lineage").to_string();
+    assert_eq!(saved.unwrap_err().to_string(), refused);
+    let (store, saved) = save_source_as(HOST, store, &plans, "one", None, None);
+    saved.unwrap();
+    assert!(store.is_lineage_followed(root.header.lineage.0).unwrap());
 }
 
 #[test]

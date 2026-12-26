@@ -6,13 +6,14 @@ use super::*;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
+    protocol::Choice,
 };
 use commonfabric_core_exec::{
     Datum,
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
-use commonfabric_core_kernel::Clearance;
+use commonfabric_core_kernel::{Clearance, Label};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -25,6 +26,8 @@ pub(super) struct Windows {
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub places: mounts::Places,
+    /// Whether the server draws the sub-patterns of the page.
+    pub draws_parts: bool,
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
@@ -73,7 +76,7 @@ impl Windows {
         image: &views::Image,
         labels: &mut LabelDictionary,
         roster: &mounts::Roster,
-    ) -> Option<()> {
+    ) -> Option<views::PartAddresses> {
         let mut host = DirectoryWindows {
             live,
             peer,
@@ -139,6 +142,28 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn opens_parts(&self) -> bool {
+        self.peer.verified.parts
+    }
+
+    fn draws_applications(&self) -> bool {
+        self.windows.draws_parts
+    }
+
+    fn choice(&self, subscription: u32) -> Choice {
+        self.peer.verified.choice(subscription)
+    }
+
+    fn part(&mut self, id: Id) -> Option<String> {
+        self.live.part_address(self.peer, id)
+    }
+
+    fn watchers(&mut self, id: Id) -> Option<Label> {
+        self.windows.reads_membership = true;
+        self.live
+            .part_watchers(self.peer, id, &mut self.windows.dependencies)
+    }
+
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>> {
         self.windows.assets(self.live, hash)
     }
@@ -204,6 +229,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let actor = peer.session.principal;
@@ -260,7 +286,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &Trail::outside(),
+            &trail.apart(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
@@ -342,7 +368,7 @@ fn review_roots(plan: &ExecutablePlan, delivered: Option<ViewId>) -> impl Iterat
 }
 
 /// Returns the unique window and all views that can select its template.
-fn review_path(
+pub(crate) fn review_path(
     plan: &ExecutablePlan,
     root: ViewId,
     target: TemplateId,
@@ -615,16 +641,11 @@ impl Live {
             projection.historical.as_deref_mut(),
             &mut projection.dependencies,
         )?;
-        let mut scoped;
-        if let Some(bindings::Members::Configured(provider)) = &members
-            && !provider.deferred.is_empty()
-        {
-            scoped = eval.world.clone();
-            scoped.deferred.extend_from_slice(&provider.deferred);
-            eval.world = &scoped;
-        }
-        if let Some(members) = &members {
-            eval.query_bindings = Some(members.bindings());
+        let scoped;
+        if let Some(provider) = &members {
+            scoped = provider.scope(eval.world);
+            eval.world = scoped.as_ref().unwrap_or(eval.world);
+            eval.query_bindings = Some(provider);
         }
         let image = projection
             .mounted
@@ -639,15 +660,15 @@ impl Live {
             )?
             .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
-        let mut selected = owners.iter().filter(|(tid, row)| {
-            *tid == id
+        let mut selected = owners.iter().filter(|owner| {
+            owner.template == id
                 && (if template.view == request.view {
                     &instance
                 } else {
-                    row.id.as_bytes()
+                    owner.row.id.as_bytes()
                 }) == &action.owning_row
         });
-        let (_, row) = selected.next()?;
+        let row = &selected.next()?.row;
         if selected.next().is_some() {
             return None;
         }

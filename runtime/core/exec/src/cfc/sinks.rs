@@ -131,20 +131,6 @@ pub(crate) fn sink_at(
             labels.public()
         }
         SinkClass::ComponentProperty { property }
-            if !native
-                && (property.index_key().eq_ignore_ascii_case(b"url")
-                    || property.index_key().eq_ignore_ascii_case(b"avatar")) =>
-        {
-            if !absent
-                && !string
-                    .as_deref()
-                    .is_some_and(commonfabric_core_verify::safe_preview_url)
-            {
-                return Ok(false);
-            }
-            labels.public()
-        }
-        SinkClass::ComponentProperty { property }
             if !native && property.index_key() == b"profile" =>
         {
             labels.public()
@@ -153,12 +139,7 @@ pub(crate) fn sink_at(
             if commonfabric_core_verify::safe_property(property)
                 && (!native || native_property_value(&datum.value)) =>
         {
-            // Markdown image syntax can fetch a resource without a gesture.
-            // Include reference images whose destination is defined elsewhere.
-            if local
-                && (property.index_key() != b"content"
-                    || string.as_deref().is_some_and(|text| !text.contains("![")))
-            {
+            if local {
                 return Ok(true);
             }
             labels.public()
@@ -233,13 +214,7 @@ mod tests {
             ("DATA-UI-ACTION", "CreateProfile", false),
             ("data-ui-pattern", "Profile", false),
             ("data-ui-event-integrity", "Profile", false),
-            ("url", "https://example.org/", true),
-            ("url", "javascript:alert(1)", false),
-            ("url", "//example.org", false),
             ("author", "alice", true),
-            ("avatar", "https://example.org/alice", true),
-            ("avatar", "javascript:alert(1)", false),
-            ("avatar", "//example.org", false),
             ("cfcLabel", "verified", false),
             ("authorshipState", "verified", false),
             ("textIntegrityState", "ok", false),
@@ -271,6 +246,36 @@ mod tests {
         }
     }
 
+    /// The page draws a picture in Markdown as its `alt` text, so nothing leaves.
+    #[test]
+    fn private_markdown_with_a_picture_reaches_its_reader() {
+        let mut labels = LabelDictionary::new();
+        let reader = Atom::User("reader".into());
+        let clearance = |atom| {
+            let principal = make_principal(0, std::slice::from_ref(&atom));
+            Clearance::new(&principal, &[], MemoPosition::default())
+        };
+        let displays = [
+            (clearance(reader.clone()), true),
+            (clearance(Atom::User("other".into())), false),
+        ];
+        let secret = Label {
+            confidentiality: vec![vec![reader]],
+            ..Default::default()
+        };
+        let secret = labels.intern(secret).unwrap();
+        let content = Value::Text("![map](https://example.org/a.png)".into());
+        let content = Datum::new(content, secret);
+        let sink = SinkClass::ComponentProperty {
+            property: "content".into(),
+        };
+        let world = World::default();
+        for (display, shown) in displays {
+            let allowed = sink_at(&sink, false, true, &content, &world, &display, &mut labels);
+            assert_eq!(allowed.unwrap(), shown);
+        }
+    }
+
     #[test]
     fn a_failed_value_needs_no_valid_text_but_keeps_to_the_ceiling() {
         use commonfabric_core_ir::plan::UnavailableReason;
@@ -295,8 +300,7 @@ mod tests {
             (SinkClass::Style, true, true),
             (SinkClass::BlobSource, true, true),
             (SinkClass::Url, true, false),
-            (property("url"), true, false),
-            (property("avatar"), true, false),
+            (property("message"), true, false),
             // Without its claim the component could show any author's text.
             (property("requiredTextIntegrity"), false, false),
             (property("data-ui-action"), false, false),

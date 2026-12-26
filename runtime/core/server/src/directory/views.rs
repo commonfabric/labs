@@ -1211,6 +1211,11 @@ impl Demand {
         self.application.as_ref()?.limit
     }
 
+    /// The space that the last refused release needed and could not read.
+    pub fn unread(&self) -> Option<super::SpaceId> {
+        self.application.as_ref()?.unread.get()
+    }
+
     /// Checks the live relation before computing even an empty delta.
     pub fn release(
         &mut self,
@@ -1541,12 +1546,7 @@ impl Demand {
             }
             8 => {
                 for v in live.core.lineages(actor).ok()? {
-                    let mut succession = vec![];
-                    for s in v.succession {
-                        succession.extend(s.predecessor.0);
-                        succession.extend(s.successor.0);
-                        succession.push(s.same_bundle.into());
-                    }
+                    let succession = v.succession.iter().flat_map(|s| s.encode()).collect();
                     let mut fields = vec![
                         bytes(v.lineage.0),
                         bytes(v.plan_hash.0),

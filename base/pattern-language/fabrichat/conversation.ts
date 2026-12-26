@@ -40,7 +40,7 @@ export const rows: {
 ];
 
 /** Attachment kinds, titles and preview text in display order. */
-export const cards = [
+const cards = [
   ["file", "Plan.pdf", "PDF · 248 KB"],
   ["invite", "Garden club", "Greenhouse"],
   ["link", "Reference", "https://example.org/"],
@@ -49,7 +49,7 @@ export const cards = [
 ];
 
 /** Provider exports keyed by attachment kind. */
-export const implementations = new Map([["note", "Note"], ["poll", "Poll"], [
+const implementations = new Map([["note", "Note"], ["poll", "Poll"], [
   "link",
   "LinkCard",
 ]]);
@@ -70,7 +70,7 @@ for (const [kind, title, value] of cards) {
 }
 
 /** Quoted message outside the initial window. */
-export const first = "Remember to bring the samples.";
+const first = "Remember to bring the samples.";
 
 for (let i = 0; i < 32; i++) {
   const text = i === 0

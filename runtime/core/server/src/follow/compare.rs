@@ -17,8 +17,8 @@ use tokio::sync::OnceCell;
 const ATTEMPTS: u32 = 3;
 const RETRY: Duration = Duration::from_secs(30);
 
-/// The compiler that releases are compared with. The server owns it, and
-/// where it has none, releases are not compared.
+/// The compiler that compiles stored bundles again. The server owns it, and
+/// where it has none, no bundle is compiled again.
 pub(super) struct Compiler {
     pool: Weak<CompilePool>,
     /// Held during a compile, which leaves the pool's other workers to users.
@@ -31,6 +31,16 @@ impl Compiler {
             pool,
             turn: Semaphore::new(1),
         }
+    }
+
+    pub(super) fn pool(&self) -> Option<Arc<CompilePool>> {
+        self.pool.upgrade()
+    }
+
+    pub(super) async fn turn(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        self.turn.acquire().await
     }
 }
 
@@ -82,7 +92,7 @@ pub(super) fn start(dir: &Arc<Shared>, live: &mut Live) {
 /// Returns true if the bundle may have been written on another server. A
 /// compile in this process needs an operator who trusts it (SERVER-50). A
 /// follow that has ended counts too, because its release can still run.
-fn from_peer(rt: &Runtime, live: &Live, lineage: LineageId) -> HostResult<bool> {
+pub(super) fn from_peer(rt: &Runtime, live: &Live, lineage: LineageId) -> HostResult<bool> {
     let follows = live.core.store().list_follows()?;
     Ok(follows
         .iter()
@@ -196,4 +206,4 @@ async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> O
 
 #[cfg(test)]
 #[path = "compare/tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -54,8 +54,8 @@ server's own, and refuses a session that acts for somebody. `review_action`
 arguments that come from rows have to equal the server's `captures`, which then
 replace them. What the person entered is checked against its signed digest.
 A press on "Post" with a private draft is therefore refused today: the evidence
-is valid, and nothing releases. Nothing checks that the person could see the
-control.
+is valid, and nothing releases. The browser counts a press only if the person
+could see the control and what it discloses (CLIENT-65).
 
 **Four rules compensate:**
 
@@ -157,12 +157,12 @@ it in between. Otherwise composers store posts that nobody else can read.
 | --- | --- | --- | --- | --- | --- |
 | 1. Carry provenance | nothing | +900, −50 | nothing | Round trips in `server/tests/protocol.rs`. A debug assertion that a reviewed event's provenance equals `captures`, if both have the same delivery number | nothing |
 | 2. The kernel's release | specs#157, specs#158, change 1 of plan 2 | +250 | nothing | The cases of both, beside `release.rs` | nothing |
-| 3. A press counts only if the person could see it | nothing | +550, −20 | nothing | In the browser (`client/integration/trusted.browser.test.ts`): an overlay, one with `pointer-events: none`, one over a part of `cf-access` only, zero opacity, a clipped parent, a control half out of view; a value or row order that changes 100 ms and 600 ms before the press; a list with ten updates a second; "👍" pressed twice in 200 ms; "Next" replaced by "Share" between two presses; typing followed by Enter; each also with the keyboard, and a click without a pointer; the description in the accessibility tree | A covered button says why it does nothing |
 | 4. Declare and use the release | 2 and 3. The tests in another space follow change 2 of plan 2, the embedded ones change 1 of plan 12 | +1,300, −250 | The setting `release_by_gesture`: `server/src/directory/create.rs`, `server/src/launch.rs`, `workloads/chat-extensions/tests.rs`, `client/test/chat-extensions/` | `server/tests/gesture_delivery.rs`, `compiler/tests/lowering.rs`: each row under [Risks](#risks), with `push`, with evidence, and with the control and its list in the same space, in another space and on another server. In the last two, the page embeds the control of the other pattern | "Post" publishes a private draft with one press |
-| 5. Use provenance, and remove rules 1 and 2 | 1, 4, change 2 of plan 14, and in this order changes 1 and 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
+| 5. Use provenance, and remove rules 1 and 2 | 1, 4, and in this order changes 1 and 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
 | 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
 | 8. A release through a call | Later. 4, 6, change 4a of plan 5 | +300, −20 | The refusal of a reviewed call into another space (`plain` in `outgoing`) | As 4, with a verb of another instance | "Post" works from a separate composer |
+| 10. A sudden change does not take over a press | Later. Nothing | +200 | nothing | In the browser: a disclosed value that stood for a second changes 100 ms before the press, and the press does not count; a page, a row and a value that have just appeared take a press at once; so does text that the person typed | nothing |
 
 Change 5 comes late in the whole sequence. Before change 5 of plan 2, which
 needs plan 1 and changes 1 and 2 of plan 4, one private argument refuses the
@@ -186,46 +186,12 @@ plan 5 lands first, `exec_core.rs` drops out.
    yet.
 2. **The kernel's release.** `release` and `may_lift`, with the rule of
    specs#157 for several alternatives. No caller.
-3. **A press counts only if the person could see it.**
-   `client/src/render/review-press.ts` tests every trusted control at pointer
-   down, at key down, and at a click without either, which is how a screen
-   reader presses. `ReviewPresses.bind` gets the test from the renderer. A
-   failed test gives no evidence, and the page says why.
-   - _Inside the pressed control_ all drawn text, each disclosed value and each
-     component that names an act (`cf-access` of plan 10) is in the viewport,
-     not clipped, not transparent, at least 8 pixels high and not covered. If it
-     is only scrolled away, the page scrolls it into view and asks for another
-     press. For a form, the pressed control is its button or the field in which
-     Enter was pressed. Of text taller than the viewport, the part that fits is
-     enough. Undisclosed text may end in an ellipsis.
-   - _A disclosed value outside of the control_ has a size, is not transparent
-     and not covered. It may be scrolled out of view.
-   - _Covered_ is decided with `elementsFromPoint` on a grid over each text. It
-     skips elements with `pointer-events: none`, which patterns cannot set but
-     library components do, so the test makes them count. All parts of a page
-     are in one document, so an outer pattern's element over a part's control is
-     found. The evidence names the subscription of that part (plan 12, change
-     1).
-   - _Unchanged for 500 ms:_ the control did not appear, no disclosed value and
-     no component that names an act changed, no transition of opacity or size
-     that a template set ended around them, and a pointer press meets the
-     control that was at this point before, unless the person scrolled. A person
-     needs about 250 ms to react to a change, and longer to read it. 500 ms is
-     also the usual limit of a double press, so its second half cannot confirm
-     what its first half brought up. Otherwise: "The page changed while you
-     pressed. Look again and press once more." This replaces the text of
-     `changedReview`. The second half of a double press is dropped without a
-     message.
-   - _What still works:_ other rows may change at any time. Undisclosed text in
-     the control may change too, such as the count in "👍 3": it is the pattern's
-     word, and a hostile pattern could have written it from the start. So a fast
-     second press on "👍" counts. Text that this person typed (it has the mark)
-     may change up to the press, so Enter works right after the last letter.
-   - _Screen reader:_ the renderer adds the disclosed values and act components
-     inside the control to its description (`aria-describedby`), because an
-     `aria-label` of the pattern would hide them.
-   - _Not found:_ text in the color of its background. `cf-access` has fixed
-     colors.
+3. **A press names an act that the person could see.** The browser tests the
+   control and the values that it discloses (`client/src/render/visible.ts`,
+   CLIENT-65). Change 1 of plan 10 adds each component that names an act
+   (`cf-access`) to that test, and to the description for a screen reader.
+   Undisclosed text may change up to the press, because a hostile pattern could
+   have written it from the start.
 4. **Declare and use the release.** _Compiler:_ the type,
    `InterfaceDef::releases`, and an error if a released argument is not a
    displayed value or typed input, which the verifier checks too. _Evidence:_
@@ -267,8 +233,9 @@ plan 5 lands first, `exec_core.rs` drops out.
    only stores the argument stores the reason. One that computes with it fails
    as change 5 of plan 2 says, on every branch alike. Typed text above its share
    is refused with `limit` before it is sent, because the person who typed it
-   may know its size. The server applies the same shares. Change 2 of plan 14
-   lands first, so avatars, link previews and pictures in Markdown need no rule.
+   may know its size. The server applies the same shares. Avatars and pictures
+   in Markdown need no rule: an avatar is an initial or a stored picture, and a
+   picture in Markdown is drawn as its `alt` text.
    Keep the public-only rule for two properties, each until the change that
    replaces it: the `href` of an outside link (plan 14, change 3), and the
    position and markers of `cf-map` (plan 14, change 4).
@@ -299,6 +266,16 @@ plan 5 lands first, `exec_core.rs` drops out.
    to get around it from a guest before it lands. If that works, the alternative
    is a guest that runs in a worker with an `OffscreenCanvas` and has no
    document.
+10. **Later: a sudden change does not take over a press.** A person needs about
+    250 ms to react to a change. A control that stood on the page can change its
+    disclosed value, or move away from under the pointer, just before the press.
+    Then the person confirms something else than what they saw. The page
+    compares what is shown at the press with what stood there before, and
+    ignores a press that meets such a change. This applies only to a control or
+    a value that had been there for some time. A page, a row or a value that has
+    just appeared takes a press at once, and so does text that the person typed.
+    To decide: how long "some time" is, and what happens to the second half of a
+    double press on a button that the first half brought up.
 
 ## Stored data and running clients
 
@@ -326,7 +303,8 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
-| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
+| The draft or the audience changes during the press | The page cancels the press and sends nothing. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
+| The draft or the audience changes on the server before the page shows it | The digest differs, and the server refuses the event |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |

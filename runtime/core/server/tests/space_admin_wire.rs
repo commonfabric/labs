@@ -1718,6 +1718,14 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../../patterns/system/fabrichat/profile-view.ts"),
         ),
         (
+            "fabrichat/catalog.tsx",
+            include_str!("../../../../patterns/system/fabrichat/catalog.tsx"),
+        ),
+        (
+            "fabrichat/note.tsx",
+            include_str!("../../../../patterns/system/fabrichat/note.tsx"),
+        ),
+        (
             "fabrichat/pieces.tsx",
             include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
         ),
@@ -4649,7 +4657,11 @@ async fn t_conn_13_one_form() {
         .parse()
         .unwrap();
     let health = socket::get(addr, "/health").await;
-    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(health.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&health.1).unwrap(),
+        serde_json::json!({"status": "ready", "spaces": {"waiting": 0, "damaged": 0}})
+    );
     assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
     let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
         panic!()
@@ -5526,7 +5538,16 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
         .encode()
         .unwrap()
     };
-    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    // The first question makes the server trim, which happens after the answer. Until
+    // then the server still finds the old outcome.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let old = loop {
+        let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+        if !matches!(old.state, SettledState::Found(_)) {
+            break old;
+        }
+        assert!(std::time::Instant::now() < limit, "The server did not trim");
+    };
     assert!(
         matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
         "{old:?}"
@@ -6627,6 +6648,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/given_records.rs"]
+mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 #[path = "support/older_fields.rs"]
@@ -6635,6 +6658,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/page_limits.rs"]
 mod page_limits;
+#[path = "support/pages_of_others.rs"]
+mod pages_of_others;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6643,6 +6668,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/recompiled_plans.rs"]
+mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
@@ -6653,10 +6680,16 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/shared_text_edits.rs"]
+mod shared_text_edits;
+#[path = "support/typed_fields.rs"]
+mod typed_fields;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
+#[path = "support/work_of_a_press.rs"]
+mod work_of_a_press;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
@@ -7603,3 +7636,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
     server.stop().await;
 }
+
+#[path = "support/referenced_rows.rs"]
+mod referenced_rows;

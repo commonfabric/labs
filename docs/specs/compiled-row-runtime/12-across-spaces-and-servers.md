@@ -121,8 +121,17 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. A reference or a wish that closes a
-  cycle inside one space is unavailable to its reader in the same way.
+  once, without recursion or waiting. The same number limits how many
+  instances and sub-patterns one read has open inside each other, below its
+  page or below an instance that its event names. Each of them counts as one,
+  whether the read draws it or takes a value from it, and whether it is in the
+  same space, in another space or on another server. A sub-pattern that the
+  browser draws from the rows of its page opens no read. The limit protects the
+  stack of the thread that evaluates, because every level uses part of it. A
+  reference, a wish or a part that closes a cycle or goes past the limit is
+  unavailable to its reader in the same way, and what surrounds it stays. Where
+  an instance takes some of its fields from another one that the limit leaves
+  out, only these fields are unavailable.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -315,10 +324,12 @@ over authenticated peer connections as follows:
   that space wait behind it and keep their order. When an answer arrives,
   the event is admitted again and runs from the start under the same event
   identifier. An event asks at most three times and waits at most five
-  seconds in all. A session has at most eight such events in a space, and a
-  space has at most sixty-four. Past any of these bounds, or when the peer
-  cannot be reached, the event is refused as unavailable with nothing
-  recorded, and the client can send the same event again. A refusal by the
+  seconds in all. Past these bounds, or when the peer cannot be reached, the
+  event is refused as unavailable with nothing recorded, and the client can
+  send the same event again. Both bounds begin again after a wait for the log
+  (STORE-94), because a copy can expire meanwhile. A session has at most eight
+  events that wait in a space, and a space has at most sixty-four. The next one
+  is answered `busy` (SERVER-21). A refusal by the
   other server reads as `NotFound` (XSPACE-56). A handler can store, pass,
   and compare a reference to the instance. It is refused as unavailable,
   again with nothing recorded, when it reads a value of the instance,

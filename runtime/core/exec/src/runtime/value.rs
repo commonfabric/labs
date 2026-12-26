@@ -2,7 +2,6 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     fmt,
     rc::{Rc, Weak},
 };
@@ -471,7 +470,7 @@ pub(crate) fn join_nested_labels<'a>(
 ) -> Result<TimedLabel, KernelFault> {
     let mut pending = Vec::from_iter(values);
     // A list can hold one value many times. What that holds is read once.
-    let mut shared = BTreeSet::new();
+    let mut shared = super::Seen::default();
     while let Some(value) = pending.pop() {
         label = labels.join_ids(&label, &value.label)?;
         if Rc::strong_count(&value.value) == 1 || shared.insert(Rc::as_ptr(&value.value)) {

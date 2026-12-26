@@ -521,12 +521,17 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
         open.onerror = () => reject(open.error);
         open.onsuccess = () => {
           const db = open.result;
-          const read = db.transaction("records").objectStore("records").get(
-            "cf.row.device.v1",
+          const store = db.transaction("records").objectStore("records");
+          // A device with a seed, and one whose key the browser holds.
+          const [seed, held] = ["cf.row.device.v1", "cf.row.device.v2"].map(
+            (key) => store.get(key),
           );
           db.close();
-          read.onerror = () => reject(read.error);
-          read.onsuccess = () => resolve(read.result?.principal ?? null);
+          held.onerror = () => reject(held.error);
+          held.onsuccess = () =>
+            resolve(
+              (seed.result?.held ? held : seed).result?.principal ?? null,
+            );
         };
       });
     }, { args: [server.origin] });

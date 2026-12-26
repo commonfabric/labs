@@ -260,7 +260,7 @@ CREATE TABLE upstream_watermarks (
 | `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, next expiry or date-bucket bound, and transitive authority positions (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
-| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
+| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82). The index `plans_header` holds the start of each executable with its lineage. If building the index exceeds the bulk commit limit, the store records `plans_header_too_large` in `meta` and reads the headers from the table on each open. | [03](03-compiler-and-plan.md) |
 | `text_ops` | The committed edits of each text field: the row, the field, the version, the changes, and the position | [05](05-data-model.md) |
 | `anchors` | Each stored anchor by the text field it names, with its offset and side | [05](05-data-model.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
@@ -448,9 +448,9 @@ keeps.
   rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
   read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
-  with their recorded times and seeds, on a core with the data versions they
-  ran with (CORE-113), reproduces the rows and labels of the
-  head. Only inputs are logged: a value that can be recomputed from earlier
+  with their recorded times and seeds, reproduces the rows and labels of the
+  head when the core uses the same data versions (CORE-113) and identity
+  recipe (DATA-20). Only inputs are logged: a value recomputed from earlier
   records is not in a record. The log does not record data versions, and a
   core with later ones may compute other rows from the same events. So
   nothing that restores stored state depends on replay: undo, a rehearsal
@@ -748,6 +748,27 @@ A _position_ is a point in a space's order of commits.
   a commit that started before the store knew of the error can keep it. Other
   errors of a copy, such as a full disk, lose nothing and refuse nothing: the log
   keeps its pages, and commits go on until it is full (STORE-52).
+- **STORE-94.** A transaction starts while the log has less than 24,576 pages.
+  A transaction that finds at least that many pages waits in its turn for
+  the copy. At 12,288 pages or more, a queued event larger than 32 KiB, such
+  as a batch of an import, waits outside the space's turn for a copy of the
+  log, so that the events of other sessions go on. Later events of
+  its own session wait behind it and keep their order, within the bounds that
+  [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
+  event waits until a copy has left almost nothing, and for three copies at
+  most: one that was already running, one of the rest, and one of what others
+  wrote meanwhile. Then it copies what is left in its turn. If a read keeps it
+  from emptying the log for as long as a commit waits for reads, the event starts
+  with the log as it is, subject to the 24,576-page limit. While a copy
+  runs, the space's maintenance waits too if
+  the log is full, because merges of the text index would take the room from the
+  small events, or if few reserved admissions are left, because a reservation
+  waits for the copy. The queue counts the bytes of the arguments, paired
+  data, session values, evidence, dependency identifiers, client event
+  identifier and signature, plus 512 bytes. The log never has more than
+  36,864 pages, because the largest commit of STORE-83 adds 12,288. This holds
+  for the events in a space's queue. Rules, merges and events on a branch have
+  room up to the 24,576-page limit.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -892,9 +913,9 @@ Every table that only grows has a rule that shortens it.
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor by age on SERVER-16's clock
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
-  needed under STORE-31 by an open session's still-valid `render_seq`
-  delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime, and never past
+  needed under STORE-31 by an open session's `render_seq` delivery no older
+  than `render_validity_ms`, CLIENT-68, so another principal's private writes
+  cannot take away the state that the record of a refusal holds, and never past
   the oldest batch that sent a request which has not expired and whose answer
   is not applied, since the answer runs in the plan that this batch records)
   and removes,
@@ -904,7 +925,12 @@ Every table that only grows has a rule that shortens it.
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does. The expiry of a request bounds how long it holds the floor,
+  content does. No event and no query waits for a trim that it caused. A trim
+  starts after the turn that finds old history, when nobody has used the space
+  for a second. A space that is always in use gets one short trim each second.
+  A trim that cannot go on comes again a minute later, also if nobody uses the
+  space.
+  The expiry of a request bounds how long it holds the floor,
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an
   expired request, so its view can ask again.
@@ -912,12 +938,12 @@ Every table that only grows has a rule that shortens it.
   removed row, an earlier value of a field and the rows of a removed instance
   leave the space's file when the window has passed. An open branch keeps the
   history that it began from, and the owner's list of branches says so.
-- **STORE-65.** Both the retry window and the reviewed-render validity
-  window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
+- **STORE-65.** Both the retry window and `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
-  STORE-17 lets its event arrive and the historical render state needed by
-  CLIENT-72 is kept throughout `render_validity_ms` independent of private
-  activity in other partitions.
+  STORE-17 lets its event arrive, and the state that a delivery showed is kept
+  for the record of a refusal (CLIENT-72) throughout `render_validity_ms`,
+  independent of private activity in other partitions.
 - **STORE-66.** An integrity record is removed from the dictionary when no
   stored row and no retained log record refers to it. Confidentiality
   classes are kept.
@@ -936,6 +962,7 @@ Every table that only grows has a rule that shortens it.
 | A commit called durable syncs without flushing the drive's cache, and two stores are compared with different sync calls | STORE-50, STORE-51, TGT-10 | T-STORE-7 | C-108, A-014, A-067 |
 | The write-ahead log is never checkpointed and grows to hundreds of megabytes, and no busy timeout is set | STORE-52, STORE-53 | T-STORE-8 | C-109 |
 | One space imports, the disk gets a thousand page writes at once, and a commit in another space waits behind them | STORE-92 | T-STORE-32 | |
+| A person saves into a space while a batch of an import waits there for the log to be copied, and waits as long as the batch | STORE-94 | T-STORE-34 | |
 | The disk loses a page of the database file, a later copy hears of it, and the log is discarded because the copy after that one succeeds | STORE-93 | T-STORE-33 | |
 | One row write touches five tables and stores the row's bytes several times, in a history table, in each index, and in a postings table | STORE-7, STORE-26, STORE-33 | T-STORE-2 | C-110, A-026 |
 | History, postings, and log tables grow without bound | STORE-64 to STORE-68 | T-STORE-15 | C-111 |
@@ -1167,6 +1194,13 @@ after the database is closed and reopened.
   succeeds. After one more copy the database file alone holds all rows. A copy in
   the background that ends with an error of the disk refuses the next write, and
   one that finds the disk full does not.
+- **T-STORE-34. A copy of the log beside saves.** While the log is full and its
+  copy is held, a small transaction commits. One session sends a large event
+  and a small one, and another session sends a small one. The other session's
+  event commits, and maintenance waits. A copy that was already running does
+  not count as one that left almost nothing. A large event that follows one its
+  session has to repeat is answered `busy` at once. After the copy has gone on,
+  the first session's events commit in their order, and the log has room again.
 
 ## Interfaces to other modules
 
