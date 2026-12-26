@@ -523,6 +523,20 @@ impl Harness {
         note_reader: Option<u8>,
         policy: Option<commonfabric_core_server::directory::CreationPolicy>,
     ) -> Self {
+        let providers = Self::seed_members(dir.path(), &plan, signers, note_reader);
+        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
+        app.providers = providers;
+        app
+    }
+
+    /// Stores what `members` installs, and returns the instance and the page of
+    /// each root in the collection.
+    pub(super) fn seed_members(
+        path: &std::path::Path,
+        plan: &CompiledPlan,
+        signers: &[u8],
+        note_reader: Option<u8>,
+    ) -> BTreeMap<String, ([u8; 32], u32)> {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
             plan::*,
@@ -536,12 +550,11 @@ impl Harness {
             instances::{InterfaceCell, InterfaceRow, Labeled},
             schema::{Value as Stored, key::Kind},
         };
-        let path = dir.path();
         let reader = decode_executable(&plan.plan_bytes).unwrap();
         let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
         let title = contract.outputs.first_key_value().unwrap().0.0;
         let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
-        let mut inputs = stored_inputs(&plan, &reader);
+        let mut inputs = stored_inputs(plan, &reader);
         let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (relation, field));
         installed::create(path, SPACE, &key(signers[0]), &reader);
@@ -655,9 +668,7 @@ impl Harness {
                 .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
                 .unwrap();
         }
-        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
-        app.providers = providers;
-        app
+        providers
     }
 
     /// Saves an edit of the pattern, and opens each page again with its plan.

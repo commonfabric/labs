@@ -2202,6 +2202,67 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
+/// DATA-61. A merge checks each event against what the merging session may send.
+/// It reports a verb that the session may not send, so a session that may not
+/// read the space merges nothing.
+#[tokio::test]
+async fn a_merge_sends_only_what_the_merging_session_may_send() {
+    use commonfabric_core_exec::space_instance::SPACE_LINEAGE;
+    use commonfabric_core_identity::Covered;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"added"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s),items:s.items.map(({title})=>({title}))
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let branch = fork_now(&mut owner, target, 3).await;
+    let call = unit_event(&mut owner, app, "add", 4).await;
+    let call = ClientMessage::Event(call).encode_scoped(Some(branch));
+    let reply = exchange(&mut owner, call.unwrap()).await;
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    assert_eq!(result(&frame), &Value::Unit);
+
+    let merge = |n, branch: u64| {
+        let branch = one(branch.to_le_bytes());
+        event(target, n, SpaceVerbId::Merge, branch, None)
+    };
+    let scoped = async |scope: Scope| {
+        let scope = Some(scope.encode().unwrap());
+        let (session, control) = server.scoped(1, vec![], scope).await;
+        assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+        session
+    };
+    let mut blind = scoped(Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    })
+    .await;
+    // The answer does not tell whether the space has the branch.
+    for (n, branch) in [(5, branch), (6, branch + 1)] {
+        let frame = invoke(&mut blind, merge(n, branch)).await;
+        let class = refused(&frame.replies[0].kind);
+        assert_eq!(class, Some(ReasonClass::NotFound));
+    }
+
+    let mut narrow = scoped(Scope {
+        verbs: Covered::Only(vec![(SPACE_LINEAGE.0, "merge".into())]),
+        ..Scope::ALL
+    })
+    .await;
+    let merged = invoke(&mut narrow, merge(7, branch)).await;
+    assert_merge(result(&merged), &[Some(ReasonClass::SCOPE)]);
+    let items = page.views.active["entry#Page.items"];
+    assert!(ids(&rows(&mut owner, app, items, None).await).is_empty());
+    server.stop().await;
+}
+
 const SPACE_WISH: &str = r#"
 import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{name?:Wish<string,"space","title">}>)=>({

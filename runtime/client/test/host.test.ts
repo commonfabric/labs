@@ -2952,7 +2952,7 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([...events, ...events]);
     });
 
-    it("preserves replay order across spaces without shortening an active busy delay", () => {
+    it("sends the events of all spaces again as soon as it reconnects", () => {
       const f = fixture();
       f.show();
       f.open(2, "other space");
@@ -2967,9 +2967,6 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([slow, other]);
       f.transport.setConnected(false);
       f.transport.setConnected(true);
-      f.scheduler.advance(9);
-      expect(f.transport.events()).toEqual([slow, other]);
-      f.scheduler.advance(1);
       expect(f.transport.events()).toEqual([slow, other, slow, other]);
     });
 
@@ -3123,7 +3120,7 @@ describe("host", () => {
       expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
     });
 
-    it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
+    it("opens a view whose window was busy again as soon as it reconnects", () => {
       const f = fixture();
       f.show();
       const newWindow = { cursor: Uint8Array.of(7), count: 5 };
@@ -3142,11 +3139,9 @@ describe("host", () => {
       });
       f.transport.setConnected(false);
       f.scheduler.advance(10);
-      f.transport.setConnected(true);
-      f.scheduler.advance(19);
       expect(f.transport.subscriptions()).toHaveLength(1);
       expect(f.text()).toBe("confirmed");
-      f.scheduler.advance(1);
+      f.transport.setConnected(true);
       expect(f.transport.subscriptions()[1]?.window).toEqual(newWindow);
     });
 
