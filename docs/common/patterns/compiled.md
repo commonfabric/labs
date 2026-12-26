@@ -2178,11 +2178,10 @@ value in `discloses`. The page ignores a press on something covered,
 transparent or cut off, or on text less than 8 pixels high, and says so. If the
 control is scrolled out of view, the page scrolls to it and asks for another
 press. A disclosed value outside of the control may be scrolled away. A change
-of a disclosed value cancels a press that has begun, and a new press counts half
-a second later. Text that the person has just typed needs no such wait. Do not disclose a value
-that changes all the time, and do not place a sticky header or a badge over a
-disclosed value. Text that is not disclosed, such as a count of votes, can change
-at any time.
+of a disclosed value cancels a press that has begun, and a new press counts at
+once. Do not disclose a value that changes all the time, and do not place a
+sticky header or a badge over a disclosed value. Text that is not disclosed,
+such as a count of votes, can change at any time.
 
 A disclosed value that ends in an ellipsis is cut off, so no press on its
 control counts. `cf-chip` shortens a label over 200 pixels, `cf-list-item`

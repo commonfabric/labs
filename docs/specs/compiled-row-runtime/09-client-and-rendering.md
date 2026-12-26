@@ -1231,20 +1231,16 @@ collaboration were compared against the real-time targets:
   as `transform` draws it, so a turned or scaled page is no obstacle. The pulse of a control that waits for the server does
   not count as a loss of color. The control has to be in the window. If it is
   only scrolled away, the page scrolls to it and asks for another press. A
-  disclosed value outside of the control may be scrolled away. Neither the
-  control nor a disclosed value may have appeared, changed or disappeared in
-  the last 500 ms, which is the usual limit of a double press, and no
-  transition of the template may have moved or faded them in that time. A
-  pointer has to meet the control that was at that place before, unless the
-  person scrolled. A disclosed text that the person typed or chose in the last
-  five seconds counts as seen. If a value from the core replaces what the
-  person entered into a disclosed field, that is a change too. A value that
-  waits (CLIENT-11) is a change once the field shows it. Other text and other
-  rows may change at any time. The message says which of these happened,
-  except for the second half of a double press, which has no message. Text in
-  the color of its background is not recognized. If the pattern's label of a
-  control leaves out a disclosed value that the control shows, the renderer
-  adds the value to the accessible description.
+  disclosed value outside of the control may be scrolled away. A change of a
+  disclosed value while the pointer or the key is down cancels the press. If a
+  value from the core replaces what the person entered into a disclosed field,
+  that is a change too. A value that waits (CLIENT-11) is a change once the
+  field shows it. Other text and other rows may change at any time. The message
+  says which of these happened. A control or a value that has just appeared or
+  changed needs no wait before a press. Text in the color of its background is
+  not recognized. If the pattern's label of a control leaves out a disclosed
+  value that the control shows, the renderer adds the value to the accessible
+  description.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -2198,11 +2194,12 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds once the page has stayed the same for 500 ms. A press on a control
-  that is covered, transparent, cut off or out of view, or that confirms such a
-  value, signs nothing and names the value, by pointer, by key and by a click
-  without either. This holds too for a key that submits the text of a field. A press right after typing, before the server has answered,
-  commits the text that stood on the page at the press, and a letter typed
+  succeeds at once. A press on a control that is covered, transparent, cut off
+  or out of view, or that confirms such a value, signs nothing and names the
+  value, by pointer, by key and by a click without either. This holds too for a
+  key that submits the text of a field. A press right after typing, before the
+  server has answered, commits the text that stood on the page at the press, and
+  a letter typed
   after it stays in its field. Until then the page shows nothing of what the
   press does. This holds for a field whose edits the page predicts and for
   one whose edits it does not. A second press before the first one's answer is
