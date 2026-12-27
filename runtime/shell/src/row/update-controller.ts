@@ -50,6 +50,8 @@ export interface Runtime {
   /** What the page shows, when its URL does not name it. */
   location?: RowLocation;
 
+  /** The ID that `keepTab()` returned. */
+  tab: string;
   device: DeviceIdentity;
   deployment: Deployment;
   peer: Omit<RecoveryPeer, "warn">;
@@ -80,8 +82,7 @@ export async function bootRowShell(
   const current = runtime.location ?? readLocation(new URL(location.href));
   const session = await startSession(runtime, current);
   runtime.display(current);
-  const { host, device } = runtime;
-  const tab = history.state.cfTab;
+  const { host, device, tab } = runtime;
 
   if (current.embed && host) {
     const detach = attachHost(host.origin, {
@@ -107,8 +108,7 @@ export async function bootRowShell(
  * Without `current`, the page's URL keeps its path.
  */
 export async function startSession(runtime: Runtime, current?: RowLocation) {
-  const { peer, deployment, device } = runtime;
-  const tab = history.state?.cfTab ?? crypto.randomUUID();
+  const { peer, deployment, device, tab } = runtime;
   let written = false;
   /** Writes once, because the page can move to another address afterwards. */
   function writeLocation() {
@@ -136,17 +136,11 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     warn: showUnconfirmed,
   });
   const stop = runtime.listen(session);
-  // Another fragment opens a history entry without the tab's ID, and the same
-  // address opened again takes the ID from its entry. This event comes before
-  // `hashchange`, whose listener can load the page again.
-  const keepTab = () => showLocation(tab);
-  globalThis.addEventListener("popstate", keepTab);
   let closed = false;
   function close() {
     if (closed) return;
     closed = true;
     globalThis.removeEventListener("pagehide", close);
-    globalThis.removeEventListener("popstate", keepTab);
     // A page can be reloaded before the write at the end of the start.
     writeLocation();
     session.close(runtime.views?.());

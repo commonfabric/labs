@@ -46,6 +46,7 @@ import { hasPendingInvitation } from "./join-link.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   isPersonal,
+  keepTab,
   openExternalUrl,
   pageParameters,
   readLocation,
@@ -329,6 +330,7 @@ function showInterruption() {
  * goes away during the sign-in on a page that has a `route`.
  */
 async function browserRuntime(
+  tab: string,
   server: Deployment,
   login: ReturnType<typeof deviceLogin>,
   route?: ReturnType<typeof readLocation> | "personal",
@@ -799,6 +801,7 @@ async function browserRuntime(
   )?.content;
   const runtime: Runtime = {
     location: current,
+    tab,
     device,
     deployment: server,
     host: current?.embed && origin
@@ -1147,6 +1150,7 @@ export async function startRowShell(
     | Promise<SignedDescription | undefined>,
   sockets?: EarlyStart["sockets"],
 ) {
+  const tab = keepTab();
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
   installTheme();
@@ -1157,7 +1161,7 @@ export async function startRowShell(
     const did = localSpace(address);
 
     const starting = joining ??= deployment().then((server) =>
-      browserRuntime(server, login)
+      browserRuntime(tab, server, login)
     ).then(
       async (app) => {
         await startSession(app.runtime);
@@ -1183,7 +1187,7 @@ export async function startRowShell(
         fetch,
         "startup",
       );
-      history.replaceState({ cfTab: history.state.cfTab }, "");
+      history.replaceState({ cfTab: tab }, "");
       login.dispose();
       const next = await importMainModule(build, import.meta.url);
       const start = next ? next.startRowShell : startRowShell;
@@ -1250,6 +1254,7 @@ export async function startRowShell(
       while (true) {
         try {
           const app = await browserRuntime(
+            tab,
             server,
             login,
             state,

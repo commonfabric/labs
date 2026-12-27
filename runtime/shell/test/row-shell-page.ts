@@ -24,7 +24,7 @@ import {
 } from "../../client/src/host/transport.ts";
 import { receive } from "../../client/conformance/matrix.ts";
 import { parseDid, SigningKey } from "../../client/src/identity/mod.ts";
-import { bootRowShell, readLocation } from "../src/row/mod.ts";
+import { bootRowShell, keepTab, readLocation } from "../src/row/mod.ts";
 import { connect, open, redeem, resolveRoot } from "./row-shell-wire.ts";
 
 declare global {
@@ -67,6 +67,7 @@ async function runtime() {
     throw new Error("Unexpected session replacement");
   }
   return Promise.resolve({
+    tab,
     device,
     deployment: { identity, base: new URL(location.origin) },
     listen(current: RowSession) {
@@ -158,6 +159,7 @@ async function runtime() {
   });
 }
 
+const tab = keepTab();
 const boot = bootRowShell({
   preview() {
     throw new Error("Unexpected preview");

@@ -79,6 +79,20 @@ export function readLocation(url: URL): RowLocation {
 }
 
 /**
+ * Returns the tab's ID, and keeps it in the page's history entry from now on.
+ * The tab's stored actions are found by it. Another fragment opens an entry
+ * without the ID, and the same address opened again takes it from its entry.
+ * This event comes before `hashchange`, whose listener can load the page again.
+ *
+ * Call this before anything awaits.
+ */
+export function keepTab(): string {
+  const tab: string = history.state?.cfTab ?? crypto.randomUUID();
+  globalThis.addEventListener("popstate", () => showLocation(tab));
+  return tab;
+}
+
+/**
  * Records the tab's ID, so that it survives a reload, and gives the page's URL
  * the path `rowLocation()` writes, so that a link copied from the address bar is
  * the short one. Except for the URL `/`, the query and the fragment stay as the

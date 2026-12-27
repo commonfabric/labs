@@ -57,7 +57,7 @@ import {
   hasPendingInvitation,
   invitationClaims,
 } from "../src/row/join-link.ts";
-import { openExternalUrl } from "../src/row/location.ts";
+import { keepTab, openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
   consumeRowJoin,
@@ -1183,6 +1183,7 @@ describe("startSession()", () => {
       const stage = (name: string) =>
         name === failure ? Promise.reject(new Error(name)) : Promise.resolve();
       const boot = startSession({
+        tab: "tab",
         device,
         deployment: { base: page.location, identity: space },
         listen: () => () => {
@@ -1212,6 +1213,7 @@ describe("startSession()", () => {
     const errors: unknown[] = [];
     const lost = new Error("Connection lost");
     const session = await startSession({
+      tab: "tab",
       device,
       deployment: { base: page.location, identity: space },
       listen: () => () => {
@@ -1244,6 +1246,7 @@ describe("startSession()", () => {
     );
     let written: number | undefined;
     await startSession({
+      tab: "tab",
       device,
       deployment: { base: page.location, identity: space },
       listen: () => () => {},
@@ -1261,7 +1264,7 @@ describe("startSession()", () => {
     }, { address, embed: false });
     expect(written).toBe(0);
     expect(page.writes).toEqual([
-      { cfTab: expect.any(String) },
+      { cfTab: "tab" },
       `https://server.invalid/${space}/~space`,
     ]);
     globalThis.dispatchEvent(new Event("pagehide"));
@@ -1274,6 +1277,7 @@ describe("startSession()", () => {
       "https://server.invalid/" + encodeURIComponent(address),
     );
     await startSession({
+      tab: "tab",
       device,
       deployment: { base: page.location, identity: space },
       listen: () => () => {},
@@ -1291,26 +1295,12 @@ describe("startSession()", () => {
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(page.location.href).toBe(next);
   });
+});
 
-  it("gives the history entry of another fragment the tab's ID until the page ends", async () => {
-    const { device } = await linked();
-    const address = `cf://server.invalid/${space}/~space`;
+describe("keepTab()", () => {
+  it("gives the history entry of another fragment the tab's ID", () => {
     using page = browser(`https://server.invalid/${space}/~space`);
-    await startSession({
-      device,
-      deployment: { base: page.location, identity: space },
-      listen: () => () => {},
-      peer: {
-        connect: () => Promise.resolve(),
-        subscribeFresh: () => Promise.resolve(),
-        discard() {},
-        replace() {},
-        send: () => false,
-      },
-      display() {},
-    }, { address, embed: false });
-    const { state } = history;
-    expect(state).toEqual({ cfTab: expect.any(String) });
+    const state = { cfTab: keepTab() };
     const open = (hash: string) => {
       history.replaceState(null, "", page.location.href.split("#")[0] + hash);
       globalThis.dispatchEvent(new Event("popstate"));
@@ -1318,14 +1308,13 @@ describe("startSession()", () => {
     open("#topic=1");
     expect(history.state).toEqual(state);
     expect(page.location.hash).toBe("#topic=1");
+    // The next page of the tab reads the same ID.
+    expect(keepTab()).toBe(state.cfTab);
     // Taking a device link out of the address leaves the ID.
     open("#k=secret");
     expect(consumeDeviceLinkFragment().kind).not.toBe("absent");
     expect(page.location.hash).toBe("");
     expect(history.state).toEqual(state);
-    globalThis.dispatchEvent(new Event("pagehide"));
-    open("#topic=2");
-    expect(history.state).toBe(null);
   });
 });
 

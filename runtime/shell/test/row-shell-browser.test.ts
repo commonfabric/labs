@@ -1727,6 +1727,51 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  for (const hash of ["#topic=2", "#topic=1"]) {
+    it(`commits a kept action once when ${hash} is opened while the page of #topic=1 starts`, async () => {
+      await exerciseInstance(
+        new URL("./session-list.fixture.tsx", import.meta.url),
+        async (page) => {
+          const input = page.locator("cf-input input");
+          await input.waitFor();
+          const questions = browserQuestions(page);
+          const lose = await loseAction(page);
+          await page.evaluate(() => {
+            location.hash = "#topic=1";
+          });
+          await page.reload();
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+          await settled(page);
+          const { end } = await lose(() =>
+            page.getByRole("button", { name: "Add item" }).click()
+          );
+          end({ kind: "closing", reason: "authority" });
+          await page.getByText("1 change is kept on this page").waitFor();
+
+          // The next page waits for the server's description.
+          const asked = Promise.withResolvers<void>();
+          const answer = Promise.withResolvers<void>();
+          await page.route("**/.well-known/cf-server*", async (route) => {
+            asked.resolve();
+            await answer.promise;
+            await route.continue();
+          });
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          await asked.promise;
+          await page.waitForLoadState("domcontentloaded");
+          await page.goto(page.url().split("#")[0] + hash);
+          answer.resolve();
+
+          const item = page.locator('p:text-is("Milk")');
+          await item.waitFor();
+          await settled(page);
+          expect(await item.count()).toBe(1);
+          expect(questions.asked).toEqual([]);
+        },
+      );
+    });
+  }
   it("commits a kept action once when the person goes back from the ended page to another fragment", async () => {
     await exerciseInstance(
       new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
