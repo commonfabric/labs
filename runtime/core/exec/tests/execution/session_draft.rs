@@ -313,7 +313,96 @@ fn a_loop_in_a_local_handler_ends_or_uses_up_the_fuel() {
         let submission = core.submit_with(click(instance), 2., Ok);
         match draft {
             Some(draft) => assert_draft(submission.unwrap(), draft),
-            None => assert_eq!(submission.err(), Some(Refusal::Refused)),
+            None => assert_limit(submission.unwrap(), "fuel", 1_048_576),
+        }
+    }
+}
+
+/// A handler at its limit ends just the gesture. The page remains usable.
+fn assert_limit(submission: Submission, name: &str, value: u64) {
+    assert!(submission.event.is_none());
+    let message = format!("The handler reached the {name} limit ({value}).");
+    let text = message.as_str().into();
+    assert_eq!(submission.render.changes, [Change::Threw { text }]);
+}
+
+/// Runs the handler before sending the event to the server.
+fn predict(plan: &mut ExecutablePlan) {
+    for template in plan.templates.values_mut() {
+        if let TemplateNode::Element { events, .. } = &mut template.root {
+            for binding in events.values_mut() {
+                binding.prediction = Prediction::Predict { holes: [].into() };
+            }
+        }
+    }
+}
+
+/// CORE-111. Each occurrence in an event pays for its first store.
+#[test]
+fn an_event_that_carries_one_text_several_times_pays_for_every_copy() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "TEXT">>;
+        kept: PerSession<Default<string[], []>>;
+    };
+    const keep = handler<{ texts: string[] }, List>(({ texts }, s) => { s.kept = texts; });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const save = keep(s);
+        return { [UI]: <button onClick={() => save({ texts: [COPIES] })}>Save</button> };
+    });
+    "#;
+    let length = 50_000;
+    let source = source.replace("TEXT", &"x".repeat(length));
+    // The bytes of 24 copies exceed the fuel of a handler, and those of 680
+    // copies exceed what any event can carry.
+    for (copies, accepted) in [(1, true), (24, true), (680, false)] {
+        let source = source.replace("COPIES", &vec!["s.draft"; copies].join(", "));
+        let (mut core, instance) = mount_draft(&source, predict);
+        let submission = core.submit_with(click(instance), 2., Ok);
+        if !accepted {
+            assert_limit(submission.unwrap(), "value-bytes", 32 * 1024 * 1024);
+            continue;
+        }
+        let event = submission.unwrap().event.unwrap();
+        let [texts] = event.arguments.values().collect::<Vec<_>>()[..] else {
+            panic!("expected one argument")
+        };
+        assert_eq!(texts.children().count(), copies);
+    }
+}
+
+/// A second write of the same event field costs the handler its own fuel.
+#[test]
+fn predicted_writes_share_the_servers_base_fuel_limit() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "TEXT">>;
+        first: PerSession<Default<string[], []>>;
+        second: PerSession<Default<string[], []>>;
+    };
+    const keep = handler<{ text: string[] }, List>(({ text }, s) => {
+        s.first = text;
+        s.second = text;
+    });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const save = keep(s);
+        return { [UI]: <button onClick={() => save({ text: [COPIES] })}>Save</button> };
+    });
+    "#;
+    for (length, fits) in [(49_000, true), (51_000, false)] {
+        let source = source
+            .replace("TEXT", &"x".repeat(length))
+            .replace("COPIES", &["s.draft"; 20].join(", "));
+        let (mut core, instance) = mount_draft(&source, predict);
+        let submission = core.submit_with(click(instance), 2., Ok);
+        if fits {
+            assert!(submission.unwrap().event.is_some());
+        } else {
+            assert_limit(submission.unwrap(), "fuel", 1_000_000);
         }
     }
 }

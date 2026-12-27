@@ -2080,6 +2080,7 @@ impl SpaceSlot {
                 .resume_cut(cut, None)?;
         }
         live.application.plans = SpacePlans::new(directory.plans.clone());
+        live.application.plans.unfixed = super::follow::recompile::unfixed(&live);
         directory.prepare_live(id, &mut live, self.home(id))?;
         // The rules can read other spaces, so the space needs the directory
         // first.

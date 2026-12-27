@@ -61,10 +61,11 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Row, Store},
     instances::{Binding, Source},
     labels::LabelStore,
     schema::RelationKey,
+    sequencer::{EventOverlay, RowKey},
 };
 use commonfabric_core_verify::VerifiedPlan;
 pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
@@ -187,9 +188,13 @@ pub(super) struct Worker {
 #[derive(Default)]
 struct Sequencing {
     pub(super) state: Option<commonfabric_core_store::sequencer::SequencerState>,
-    /// The first free position among the rows one owner holds in a relation.
-    /// A commit that does anything but append to the relation drops it.
+    /// The first free position after the rows that one owner holds in a
+    /// relation. Finding it reads a list from end to end, so it is kept between
+    /// commits. It is the same as `append_position()` gives, so a run that
+    /// loads the list writes the same rows (STORE-32).
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
+    /// The last batch of the store for which `positions` are right.
+    positions_at: (u64, u64),
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
     /// The plans of the instances that the space could not hold. The log
@@ -224,12 +229,162 @@ impl Drop for Dependencies<'_> {
     }
 }
 
+/// The owner of a row, and its position if it has one.
+type Place = ([u8; 32], Option<u64>);
+
+/// What a commit does with the place of a row.
+enum RowWrite {
+    Placed(Place),
+    Removed,
+}
+
+/// The rows that a commit writes.
+#[derive(Default)]
+struct Written {
+    rows: BTreeMap<RowKey, RowWrite>,
+    /// The former places of the rows that are removed or moved.
+    left: BTreeMap<RowKey, Place>,
+}
+
+impl Written {
+    fn add(&mut self, overlay: &EventOverlay) {
+        let rows = overlay.upserts.iter().map(|(key, row)| {
+            // A list with expiring rows needs the live rows at read time.
+            let at = if row.expiry.is_none() {
+                position(row)
+            } else {
+                None
+            };
+            let place = (row.owner, at);
+            ((*key, row.id), RowWrite::Placed(place))
+        });
+        self.rows.extend(rows);
+        let gone = overlay.deletes.iter();
+        self.rows.extend(gone.map(|&row| (row, RowWrite::Removed)));
+    }
+}
+
+/// The stored position of a row in its owner's list.
+fn position(row: &Row) -> Option<u64> {
+    let bytes = row.occurrence.as_deref()?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
 impl Sequencing {
-    /// The position an earlier commit left, if the store is as it left it.
+    /// How many positions are kept. One takes about 100 bytes.
+    const POSITIONS: usize = 4096;
+
+    /// Claims an epoch of the store unless the last claim still holds, and
+    /// forgets the positions if somebody else has written since.
+    fn claim(
+        &mut self,
+        store: &mut Store,
+        limits: commonfabric_core_store::sequencer::BatchLimits,
+    ) -> commonfabric_core_store::binding::Result<
+        &mut commonfabric_core_store::sequencer::SequencerState,
+    > {
+        use commonfabric_core_store::sequencer::SequencerState;
+        let state = match self.state.take() {
+            Some(state) if state.holds(store)? => state,
+            _ => SequencerState::open(store, limits)?,
+        };
+        if state.last_batch() != self.positions_at {
+            self.positions.clear();
+        }
+        Ok(self.state.insert(state))
+    }
+
+    /// A retry can commit a shorter prefix of the prepared writes. Only the
+    /// original batch has the places collected from the overlays.
+    fn finish_positions(
+        &mut self,
+        report: &commonfabric_core_store::binding::Result<
+            commonfabric_core_store::sequencer::BatchReport,
+        >,
+        written: &Written,
+        appended: &[((RelationKey, [u8; 32]), u64)],
+    ) {
+        match report {
+            Ok(batch) if !batch.wal_retried => {
+                self.keep_positions(&batch.changed, written, appended)
+            }
+            _ => self.positions.clear(),
+        }
+    }
+
+    /// Keeps the positions that `append_position()` would still give after a
+    /// commit. `changed` are the rows that it changed, and `appended` the
+    /// positions after the rows that it appended.
+    fn keep_positions(
+        &mut self,
+        changed: &[RowKey],
+        written: &Written,
+        appended: &[((RelationKey, [u8; 32]), u64)],
+    ) {
+        if let Some(state) = &self.state {
+            self.positions_at = state.last_batch();
+        }
+        let mut unknown = std::collections::BTreeSet::new();
+        let mut unpositioned = std::collections::BTreeSet::new();
+        for row in changed {
+            match written.rows.get(row) {
+                Some(&RowWrite::Placed((owner, position))) => {
+                    let list = (row.0, owner);
+                    let Some(next) = position.and_then(|at| at.checked_add(1)) else {
+                        // An append in this batch cannot establish the end of a
+                        // list that also received a row without a lasting position.
+                        self.positions.remove(&list);
+                        if !appended.is_empty() {
+                            unpositioned.insert(list);
+                        }
+                        continue;
+                    };
+                    if let Some(kept) = self.positions.get_mut(&list) {
+                        *kept = next.max(*kept);
+                    }
+                }
+                Some(RowWrite::Removed) if written.left.contains_key(row) => {}
+                // The commit changed a row that the event did not write, or
+                // one whose former place is not known.
+                _ => {
+                    unknown.insert(row.0);
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            self.positions
+                .retain(|(list, _), _| !unknown.contains(list));
+        }
+        if !written.left.is_empty() {
+            let changed: std::collections::BTreeSet<_> = changed.iter().collect();
+            for (row, &(owner, position)) in &written.left {
+                let list = (row.0, owner);
+                let kept = self.positions.get(&list).copied();
+                // The last row left. Only the list tells which is the last now.
+                let after = position.and_then(|position| position.checked_add(1));
+                if after.is_some() && kept == after && changed.contains(row) {
+                    self.positions.remove(&list);
+                }
+            }
+        }
+        for &(list, next) in appended {
+            if !unknown.contains(&list.0)
+                && !unpositioned.contains(&list)
+                && changed.iter().any(|row| row.0 == list.0)
+            {
+                if self.positions.len() >= Self::POSITIONS && !self.positions.contains_key(&list) {
+                    self.positions.clear();
+                }
+                self.positions.insert(list, next);
+            }
+        }
+    }
+
+    /// The position that an earlier commit left, if nobody has written since.
     fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
         let position = *self.positions.get(&(relation, owner))?;
-        let held = self.state.as_ref()?.holds(store).unwrap_or(false);
-        held.then_some(position)
+        let last = commonfabric_core_store::sequencer::last_batch(store).ok()?;
+        (last == self.positions_at).then_some(position)
     }
 
     /// The time of an event that is admitted now. It counts whole seconds, and
@@ -313,9 +468,8 @@ impl Worker {
             // still owns the latest ingress block.
             if let Some(queue) = queue
                 && queue.paused().sequencing().holds(store)?
-                && state.take_newer_epoch(queue.paused().sequencing())
             {
-                self.sequencing.positions.clear();
+                state.take_newer_epoch(queue.paused().sequencing());
             }
             if !state.holds(store)? {
                 return Ok(None);
@@ -2608,11 +2762,7 @@ pub(crate) fn input_columns(
 /// Labels each required field without a value that has its value `elsewhere`,
 /// and removes the label of the others. The store takes a row without a
 /// required value only if it has a label for it (STORE-23).
-pub(crate) fn label_absent(
-    def: &RelationDef,
-    row: &mut commonfabric_core_store::binding::Row,
-    elsewhere: impl Fn(FieldId) -> bool,
-) {
+pub(crate) fn label_absent(def: &RelationDef, row: &mut Row, elsewhere: impl Fn(FieldId) -> bool) {
     for (field, column) in &def.fields {
         if column.ty.optional || row.fields.contains_key(&field.0) {
             continue;
@@ -2829,6 +2979,174 @@ fn admission(store: &mut Store) -> HostResult<ReadAdmission> {
     let (config, mut reservations) = reservations(store)?;
     let block = reservations.take_block(store)?;
     Ok(ReadAdmission::open(store, config, block)?)
+}
+
+#[cfg(test)]
+#[test]
+fn a_kept_position_is_the_first_free_one_after_the_list() {
+    use commonfabric_core_ir::plan::LineageId;
+    let list = |n| RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(n),
+    };
+    let row = |n: u8| (list(1), [n; 32]);
+    let (ann, ben) = ((list(1), [1; 32]), (list(1), [2; 32]));
+    // Rows with their new and their former places.
+    type Rows<'a> = &'a [(u8, [u8; 32], Option<u64>)];
+    let written = |rows: Rows, left: Rows| {
+        let mut written = Written::default();
+        for &(n, owner, at) in left {
+            written.left.insert(row(n), (owner, at));
+            written.rows.insert(row(n), RowWrite::Removed);
+        }
+        for &(n, owner, at) in rows {
+            written.rows.insert(row(n), RowWrite::Placed((owner, at)));
+        }
+        written
+    };
+    let mut kept = Sequencing::default();
+    let mut commit = |written: Written, extra: &[RowKey], appended: &[_]| {
+        let changed: Vec<_> = written.rows.keys().chain(extra).copied().collect();
+        kept.keep_positions(&changed, &written, appended);
+        (
+            kept.positions.get(&ann).copied(),
+            kept.positions.get(&ben).copied(),
+        )
+    };
+    // Two people append to lists of their own.
+    let first = written(&[(1, ann.1, Some(6)), (2, ben.1, Some(3))], &[]);
+    let both = [(ann, 7), (ben, 4)];
+    assert_eq!(commit(first, &[], &both), (Some(7), Some(4)));
+    // An edit leaves the position, and so does a removal before the last row.
+    let edit = written(&[(1, ann.1, Some(6))], &[]);
+    assert_eq!(commit(edit, &[], &[]), (Some(7), Some(4)));
+    let middle = written(&[], &[(3, ann.1, Some(2))]);
+    assert_eq!(commit(middle, &[], &[]), (Some(7), Some(4)));
+    // A row that moves after the others takes the last place.
+    let last = written(&[(3, ann.1, Some(9))], &[(3, ann.1, Some(2))]);
+    assert_eq!(commit(last, &[], &[]), (Some(10), Some(4)));
+    // Once the last row is removed or moves up, the list is read again.
+    let up = written(&[(3, ann.1, Some(1))], &[(3, ann.1, Some(9))]);
+    assert_eq!(commit(up, &[], &[]), (None, Some(4)));
+    assert_eq!(
+        commit(written(&[], &[(2, ben.1, Some(3))]), &[], &[]),
+        (None, None)
+    );
+    let first = written(&[(1, ann.1, Some(6)), (2, ben.1, Some(3))], &[]);
+    assert_eq!(commit(first, &[], &both), (Some(7), Some(4)));
+    // A new row in the event that removes the last one is the last row then.
+    let swap = written(&[(4, ben.1, Some(4))], &[(2, ben.1, Some(3))]);
+    assert_eq!(commit(swap, &[], &[]), (Some(7), Some(5)));
+    // A commit in another list changes neither.
+    let other = [(list(2), [9; 32])];
+    assert_eq!(commit(Written::default(), &other, &[]), (Some(7), Some(5)));
+    // It is also read again after a row without a position, one whose former
+    // place is not known, or one that the event did not write.
+    let bare = written(&[(4, ben.1, None)], &[]);
+    assert_eq!(commit(bare, &[], &[]), (Some(7), None));
+    let placed = written(&[(4, ben.1, Some(4))], &[]);
+    assert_eq!(commit(placed, &[], &[(ben, 5)]), (Some(7), Some(5)));
+    let bare = written(&[(4, ben.1, None)], &[]);
+    assert_eq!(commit(bare, &[], &[(ben, 6)]), (Some(7), None));
+    // A first append cannot establish the position either. The other
+    // owner's list in the same relation still has a known end.
+    let mixed = written(&[(4, ben.1, None), (5, ben.1, Some(5))], &[]);
+    assert_eq!(commit(mixed, &[], &[(ben, 6)]), (Some(7), None));
+    let mut gone = Written::default();
+    gone.rows.insert(row(1), RowWrite::Removed);
+    assert_eq!(commit(gone, &[], &[(ann, 8)]), (None, None));
+    let first = written(&[(1, ann.1, Some(6))], &[]);
+    assert_eq!(commit(first, &[row(5)], &[(ann, 7)]), (None, None));
+    // What an event would have appended counts only if it was stored.
+    assert_eq!(commit(Written::default(), &[], &[(ann, 7)]), (None, None));
+}
+
+/// A page of the same space claims the store and gives its claim back. That
+/// changes no row, so the positions stay. A batch of the page can change rows.
+#[cfg(test)]
+#[test]
+fn a_kept_position_is_used_until_somebody_else_writes() {
+    use commonfabric_core_ir::plan::LineageId;
+    use commonfabric_core_store::{
+        log::EventOutcome,
+        sequencer::{BatchLimits, BatchOptions, OverlayView, QueuedEvent, Sequencer},
+    };
+    let list = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(1),
+    };
+    let owner = [1; 32];
+    let mut store = Store::open_in_memory().unwrap();
+    let mut kept = Sequencing::default();
+    let append = |kept: &mut Sequencing, store: &mut Store| {
+        kept.claim(store, BatchLimits::default()).unwrap();
+        let known = kept.positions.len();
+        let mut written = Written::default();
+        let row = (list, [7; 32]);
+        written.rows.insert(row, RowWrite::Placed((owner, Some(4))));
+        kept.keep_positions(&[row], &written, &[((list, owner), 5)]);
+        known
+    };
+    assert_eq!(append(&mut kept, &mut store), 0);
+    assert_eq!(kept.position(&store, list, owner), Some(5));
+    for (ingress, writes) in [(1, false), (2, true)] {
+        let mut page = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        if writes {
+            let event = QueuedEvent {
+                ingress,
+                principal: owner,
+                target: vec![],
+                retry_key: None,
+                plan_hash: [0; 32],
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 0,
+                random_seed: [0; 32],
+            };
+            let mut handler = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            };
+            page.submit(vec![event], &mut handler, BatchOptions::default())
+                .unwrap();
+        }
+        let expected = (!writes).then_some(5);
+        assert_eq!(kept.position(&store, list, owner), expected);
+        assert_eq!(append(&mut kept, &mut store), usize::from(!writes));
+    }
+    // A restored store can have the same batch number in another generation.
+    kept.positions_at.0 += 1;
+    assert_eq!(kept.position(&store, list, owner), None);
+    assert_eq!(append(&mut kept, &mut store), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_known_list_keeps_its_position_when_no_more_fit() {
+    use commonfabric_core_ir::plan::LineageId;
+    let relation = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(1),
+    };
+    let owner = |n: usize| {
+        let mut owner = [0; 32];
+        owner[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        owner
+    };
+    let mut kept = Sequencing::default();
+    let mut append = |n: usize, at: u64| {
+        let mut written = Written::default();
+        let row = (relation, [7; 32]);
+        written
+            .rows
+            .insert(row, RowWrite::Placed((owner(n), Some(at))));
+        kept.keep_positions(&[row], &written, &[((relation, owner(n)), at + 1)]);
+        kept.positions.len()
+    };
+    for n in 0..Sequencing::POSITIONS {
+        assert_eq!(append(n, 0), n + 1);
+    }
+    assert_eq!(append(0, 1), Sequencing::POSITIONS);
+    assert_eq!(append(Sequencing::POSITIONS, 0), 1);
 }
 
 #[cfg(test)]
