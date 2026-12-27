@@ -658,12 +658,12 @@ impl Live {
         }
         let (mut store, resume) = self.core.pause_rows()?;
         let sequencing = &mut self.application.sequencing;
-        let state = match sequencing.state.take() {
-            Some(state) if state.holds(&store)? => state,
-            _ => SequencerState::open(&mut store, BatchLimits::default())?,
-        };
-        sequencing.positions.clear();
-        let mut seq = Sequencer::resume(&mut store, sequencing.state.insert(state));
+        let state = sequencing.claim(&mut store, BatchLimits::default())?;
+        let mut written = super::Written::default();
+        for overlay in &overlays {
+            written.add(overlay);
+        }
+        let mut seq = Sequencer::resume(&mut store, state);
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         if calls[..events.len()]
             .iter()
@@ -695,6 +695,7 @@ impl Live {
                 |_, _| Ok((overlays.next().expect("prepared event"), vec![])),
                 |seq, events, handler, options| engine.submit_verbs(seq, events, handler, options),
             );
+            sequencing.finish_positions(&report, &written, &[]);
             match report {
                 Err(binding::Error::WalBudgetExceeded) => {
                     for entry in entries {
@@ -1528,18 +1529,14 @@ impl Live {
                         // Opening a browser can advance the writer epoch
                         // after the setter warmed its directory session.
                         // Reuse that claim for one atomic edit and review.
-                        if native
-                            && let Some(queue) = &mut self.engine
-                            && self
-                                .application
+                        if native && let Some(queue) = &mut self.engine {
+                            self.application
                                 .sequencing
                                 .state
                                 .get_or_insert_with(|| {
                                     SequencerState::unclaimed(BatchLimits::default())
                                 })
-                                .take_newer_epoch(queue.paused().sequencing())
-                        {
-                            self.application.sequencing.positions.clear();
+                                .take_newer_epoch(queue.paused().sequencing());
                         }
                         let mut engine = if native {
                             Some(
@@ -4210,7 +4207,7 @@ impl Execution<'_> {
             )
             .map_err(|_| ReasonClass::Policy)?;
         }
-        for &relation in world.append_positions.keys() {
+        for (&relation, &start) in &world.append_positions {
             if seeks.keys().any(|(r, _)| *r == relation) {
                 continue;
             }
@@ -4218,6 +4215,8 @@ impl Execution<'_> {
                 .iter()
                 .filter(|key| key.relation == relation)
                 .filter_map(|key| world.row_order.get(key).map(|position| position.0))
+                // An event can edit an earlier row and skip its conditional append.
+                .filter(|&position| position >= start)
                 .max()
                 .and_then(|last| last.checked_add(1));
             if let Some(next) = next {
@@ -4368,8 +4367,12 @@ impl Execution<'_> {
             }) {
                 return Err(ReasonClass::NotFound);
             }
+            let former = previous
+                .as_ref()
+                .map(|row| (row.owner, super::position(row)));
             let Some(row) = world.rows.get(&k) else {
-                if previous.is_some() {
+                if let Some(former) = former {
+                    effects.left.insert((relation, id), former);
                     if def.scope == Scope::PerSpace
                         && plan.interface.field_scopes.iter().any(|(column, scope)| {
                             column.relation == k.relation && *scope == Scope::PerUser
@@ -4406,6 +4409,11 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
+            if let Some(former) = former
+                && former.1 != super::position(&stored)
+            {
+                effects.left.insert((relation, id), former);
+            }
             // The store takes a row without a required value only if it has a
             // label for it. The value then comes from a wish or from a field of
             // another instance, or it came from there when the row was written.
@@ -5836,15 +5844,15 @@ fn commit_batch(
     // The writer claims an epoch when it first commits to the space and
     // again once another sequencer has written to it. In between it resumes
     // the claim, which every transaction still verifies (STORE-27).
-    let state = match sequencing.state.take() {
-        Some(state) if state.holds(store)? => state,
-        _ => {
-            sequencing.positions.clear();
-            SequencerState::open(store, limits)?
-        }
-    };
-    let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
+    let state = sequencing.claim(store, limits)?;
+    let mut sequencer = Sequencer::resume(store, state);
     let time = time.max(sequencer.coarse_time_ms());
+    let mut written = super::Written::default();
+    if let Some((_, edit)) = &paired {
+        written.add(edit);
+    }
+    written.add(&overlay);
+    written.left.extend(&effects.left);
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
@@ -5985,19 +5993,7 @@ fn commit_batch(
     {
         reviews.remove(&crate::auth::hex(&id));
     }
-    match &report {
-        Ok(batch) => {
-            let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
-            sequencing
-                .positions
-                .retain(|&(relation, _), _| !changed(relation));
-            let appended = effects.positions.iter().copied();
-            sequencing
-                .positions
-                .extend(appended.filter(|((relation, _), _)| changed(*relation)));
-        }
-        Err(_) => sequencing.positions.clear(),
-    }
+    sequencing.finish_positions(&report, &written, &effects.positions);
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.
     if matches!(report, Err(binding::Error::WalBudgetExceeded)) {

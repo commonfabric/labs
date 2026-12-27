@@ -25,13 +25,14 @@ const POLL: &str = r#"
 import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type State = {
     topic?:InstanceRef<{title:string}>; votes:Default<{text:string}[],[]>;
-    mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string}[],[]>>;
+    mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string; rank:number}[],[]>>;
 };
 const vote = handler<void,State>((_,s)=>{s.votes.push({text:"yes"});});
 const count = handler<void,State>((_,s)=>{s.mine += 1;});
-const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept"});});
+const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept",rank:s.own.length});});
 const both = handler<void,State>((_,s)=>{s.mine += 1; s.votes.push({text:"no"});});
 export const Page = pattern((s:PatternState<State>)=>({
+    latest:s.own.toSorted((a,b)=>b.rank-a.rank).slice(0,2),
     vote:vote(s), count:count(s), keep:keep(s), both:both(s), shown:`mine ${s.mine}`,
     [UI]:<main><p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
         <i>{`own ${s.own.length}`}</i></main>
@@ -263,11 +264,41 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
     let mut other = server.connect(3).await;
     invoke_unit(&mut other, app, "count", 51).await;
     tabs[2].shows("mine 1").await;
+    // The list has an order index as well as its owner index. Changes must
+    // reach both tabs of its owner even with only one entry per added row.
+    for (event, count) in [(52, 1), (53, 2)] {
+        invoke_unit(&mut other, app, "keep", event).await;
+        tabs[2].shows(&format!("own {count}")).await;
+    }
+    invoke_unit(&mut owner, app, "keep", 54).await;
+    for tab in &mut tabs[..2] {
+        tab.shows("own 4").await;
+    }
     Tab::open(&server, 1, app, &lock)
         .await
         .shows("mine 4")
         .await;
     server.stop().await;
+    let path = sharded_path(&dir.path().join("directory/data"), app.0).join("space.sqlite");
+    let store = commonfabric_core_store::binding::Store::open(&path).unwrap();
+    let head = store
+        .read(|s| s.instance(commonfabric_core_ir::identity::Id::from_bytes(app.1)))
+        .unwrap()
+        .unwrap();
+    let relation = lock.relations.active["entry#Page.own"];
+    let key = commonfabric_core_store::schema::RelationKey {
+        lineage: head.lineage,
+        relation: commonfabric_core_ir::plan::RelationId(relation),
+    };
+    assert!(store.indexes(key).unwrap().len() > 1);
+    drop(store);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let changes: (u32, u32) = db.query_row(
+        "SELECT count(*), count(DISTINCT id) FROM change_index WHERE relation = ? AND part <> 0",
+        [relation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(changes, (6, 6));
 }
 
 /// The first answer can hold the server's drawing of the page. Changes that come
