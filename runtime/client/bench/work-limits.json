@@ -110,25 +110,25 @@
   "fabrichat, 100 messages: open after a restart": {
     "rowsRead": 325,
     "rowsDecoded": 206,
-    "steps": 9262,
+    "steps": 9266,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
     "bytes": 243093
   },
   "fabrichat, 100 messages: open": {
-    "rowsRead": 53,
+    "rowsRead": 50,
     "rowsDecoded": 0,
-    "steps": 620,
+    "steps": 668,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
     "bytes": 242251
   },
   "fabrichat, 100 messages: send a message": {
-    "rowsRead": 261,
+    "rowsRead": 228,
     "rowsDecoded": 0,
-    "steps": 14721,
+    "steps": 14768,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
@@ -137,25 +137,25 @@
   "fabrichat, 1000 messages: open after a restart": {
     "rowsRead": 2127,
     "rowsDecoded": 2006,
-    "steps": 77748,
+    "steps": 77752,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
     "bytes": 243213
   },
   "fabrichat, 1000 messages: open": {
-    "rowsRead": 53,
+    "rowsRead": 50,
     "rowsDecoded": 0,
-    "steps": 620,
+    "steps": 668,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
     "bytes": 242371
   },
   "fabrichat, 1000 messages: send a message": {
-    "rowsRead": 261,
+    "rowsRead": 228,
     "rowsDecoded": 0,
-    "steps": 14721,
+    "steps": 14768,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
