@@ -44,6 +44,24 @@ impl Selection {
         self.directory.is_some() || !self.excluded.is_empty()
     }
 
+    /// The sole owner whose rows the selection can include. A configured
+    /// collection can contain shared rows from many owners.
+    pub(super) fn owner(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> Option<[u8; 32]> {
+        if let Some(inputs) = &self.directory {
+            let instance = inputs.collection_instance(relation);
+            Some(crate::directory::application::owner(
+                instance, actor.0, scope,
+            ))
+        } else {
+            (scope == Scope::PerUser).then_some(actor.0)
+        }
+    }
+
     pub fn visible(
         &self,
         relation: RelationId,
@@ -52,8 +70,7 @@ impl Selection {
         owner: [u8; 32],
         actor: PrincipalId,
     ) -> bool {
-        if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
+        if self.directory.is_some() {
             scope != Scope::PerSession
                 && part
                     == if scope == Scope::PerSpace {
@@ -61,7 +78,7 @@ impl Selection {
                     } else {
                         partition(actor)
                     }
-                && owner == crate::directory::application::owner(instance, actor.0, scope)
+                && Some(owner) == self.owner(relation, scope, actor)
         } else {
             !self.excluded.contains(&owner) && visible_to(scope, part, owner, actor)
         }
@@ -93,6 +110,18 @@ impl DirectoryInputs {
             references: Some(Default::default()),
             roles: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_inputs(&mut self) {
+        self.references = None;
+    }
+
+    /// Whether a singleton can be reconstructed from stored values and
+    /// plan defaults alone. A supplied or linked input needs the server.
+    pub(super) fn unbound_fields(&self) -> bool {
+        self.bindings.as_ref().is_some_and(BTreeMap::is_empty)
+            && self.references.as_ref().is_some_and(|refs| refs.is_empty())
     }
 
     /// A borrowed collection belongs to the supplying instance.
@@ -146,28 +175,82 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether a session may read the inputs. `person` is the one it reads for
-    /// (IDENT-24), whose access also counts for a linked value.
+    /// Whether the reader can use these inputs. A wish checks each linked
+    /// field later, with the session that reads the export.
     pub fn readable(
         &self,
-        principal: PrincipalId,
-        person: Option<PrincipalId>,
+        reader: &str,
+        admits: impl Fn(&FactoredLabel) -> bool,
         labels: &LabelStore,
         time: u64,
+        root_read: bool,
     ) -> bool {
-        let clearance = crate::describe::clearance_at(principal, labels, time);
-        let granted = person.map(|p| crate::describe::clearance_at(p, labels, time));
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
-        let reader = subject(principal);
         bindings.iter().all(|(id, b)| match &b.source {
-            Source::Reference(_) => references.get(id).is_some_and(|r| {
-                let mut access = std::iter::once(&clearance).chain(&granted);
-                access.any(|c| r.readable(&reader, c, time))
-            }),
-            _ => inputs::readable(b, labels, &clearance).is_some(),
+            Source::Reference(_) => references
+                .get(id)
+                .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
+            _ => inputs::readable(b, labels, &admits).is_some(),
         })
+    }
+
+    /// A wish reads one export. Keep the other exports when a linked value
+    /// is withheld. An expired role cannot authorize any read through it.
+    pub(super) fn for_wishes(
+        &self,
+        plan: &ExecutablePlan,
+        reader: PrincipalId,
+        time: u64,
+        admits: impl Fn(&FactoredLabel) -> bool,
+    ) -> HostResult<std::borrow::Cow<'_, Self>> {
+        let references = self
+            .references
+            .as_ref()
+            .ok_or("Instance input unavailable")?;
+        if references.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let policies = plan.policies.values().collect::<Vec<_>>();
+        if !inputs::current(&policies, references, time) {
+            return Err("Expired role input".into());
+        }
+        let reader = subject(reader);
+        let mut selected = std::borrow::Cow::Borrowed(self);
+        for (input, reference) in references {
+            if !reference.readable(&reader, &admits, time) {
+                let link = selected
+                    .to_mut()
+                    .references
+                    .as_mut()
+                    .and_then(|links| links.get_mut(input))
+                    .ok_or("Missing reference input")?;
+                link.withhold().ok_or("Invalid reference label")?;
+                // The replacement carries no readable value and remains withheld.
+                link.expiry = None;
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn reference_expiry(&self, time: u64) -> ProviderExpiry {
+        self.references
+            .as_ref()
+            .map_or_else(ProviderExpiry::default, |links| {
+                inputs::reference_expiry(links, time)
+            })
+    }
+
+    /// The last second at which a linked value became unavailable.
+    pub(super) fn reference_clock(&self, time: u64) -> u64 {
+        self.references
+            .iter()
+            .flat_map(|links| links.values())
+            .filter_map(|link| u64::try_from(link.expiry?).ok())
+            .filter(|end| *end < time)
+            .max()
+            .map_or(0, |end| end + 1)
     }
 
     fn resolve(
@@ -276,6 +359,8 @@ impl DirectoryInputs {
 
 pub(super) struct State {
     pub lineage: LineageId,
+    /// Who made the instance, if the space lists it.
+    pub creator: Option<PrincipalId>,
     pub selection: Arc<Selection>,
     pub members: BTreeMap<u32, MemberInput>,
     pub owner: [u8; 32],
@@ -435,9 +520,72 @@ fn holds_rows(
     })?)
 }
 
-/// Finds the inputs that a root binds to a private member collection. The
-/// relation that declares the input identifies the collection, so a relation
-/// has one. Of several, only one that is `known` is bound.
+/// Why a root cannot have a collection of instances.
+enum Unsupported {
+    /// The space does not share the field.
+    Scope,
+
+    /// The state that declares the field declares another collection too.
+    Several,
+}
+
+/// Checks the collection of instances that an input names. The relation that
+/// declares the input identifies the collection, so a relation has one.
+/// Returns `None` for an input of another type.
+fn unsupported_collection(
+    plan: &ExecutablePlan,
+    inputs: &BTreeMap<InputId, FieldUse>,
+    id: InputId,
+) -> Option<Unsupported> {
+    member_interface(plan, id)?;
+    let relation = inputs[&id].relation;
+    if plan.relations[&relation].scope != Scope::PerSpace {
+        return Some(Unsupported::Scope);
+    }
+    inputs
+        .iter()
+        .any(|(&other, field)| {
+            other != id && field.relation == relation && member_interface(plan, other).is_some()
+        })
+        .then_some(Unsupported::Several)
+}
+
+/// The interface of the instances that an input collects.
+fn member_interface(plan: &ExecutablePlan, id: InputId) -> Option<InterfaceId> {
+    match plan.types[plan.inputs[&id].ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
+/// Says why the root of a new home cannot have one of the collections of
+/// instances in `plan`, and names the field. Returns `None` if it can have
+/// them all. `cf home setup` asks before it makes the home, because the server
+/// answers with a reason class alone. A root with a directory collection does
+/// not come here (`Inputs::directory_members`).
+pub fn collection_refusal(plan: &ExecutablePlan, lock: &PlanLock) -> Option<String> {
+    let inputs = crate::directory::application::input_columns(plan, lock, &Default::default())?;
+    inputs.keys().find_map(|&id| {
+        let reason = match unsupported_collection(plan, &inputs, id)? {
+            Unsupported::Scope => "the space does not share it, and a root's collection is shared",
+            Unsupported::Several => {
+                "the same state has another collection of instances, and a root can have one"
+            }
+        };
+        let name =
+            lock.exports.active.iter().find_map(|(path, &number)| {
+                path.strip_prefix("input:").filter(|_| number == id.0)
+            })?;
+        Some(format!(
+            "The root cannot have the collection of instances {name}: {reason}."
+        ))
+    })
+}
+
+/// Finds the inputs that a root binds to a private member collection. Of
+/// several in one relation, only one that is `known` is bound.
 fn member_collections(
     plan: &ExecutablePlan,
     inputs: &BTreeMap<InputId, FieldUse>,
@@ -445,24 +593,15 @@ fn member_collections(
     owner: Id,
     known: &BTreeMap<u32, MemberInput>,
 ) -> HostResult<BTreeMap<u32, MemberInput>> {
-    let interface = |id: InputId| match plan.types[plan.inputs[&id].ty.0 as usize] {
-        TypeDef::Reference {
-            kind: RefKind::Members { interface },
-        } => Some(interface),
-        _ => None,
-    };
     let mut members = BTreeMap::new();
     for (&id, field) in inputs {
-        let Some(required) = interface(id) else {
+        let Some(required) = member_interface(plan, id) else {
             continue;
         };
-        let sole = !inputs.iter().any(|(&other, f)| {
-            other != id && f.relation == field.relation && interface(other).is_some()
-        });
-        if plan.relations[&field.relation].scope != Scope::PerSpace
-            || !sole && !known.contains_key(&id.0)
-        {
-            continue;
+        match unsupported_collection(plan, inputs, id) {
+            None => {}
+            Some(Unsupported::Several) if known.contains_key(&id.0) => {}
+            Some(_) => continue,
         }
         let contract = plan
             .interface
@@ -578,6 +717,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.creator = space.instance_creator(owner);
             state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
@@ -671,6 +811,7 @@ impl BrowserBindings {
                 owner,
                 State {
                     lineage,
+                    creator: Some(view.created_by),
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
@@ -1038,6 +1179,7 @@ impl BrowserBindings {
                     owner,
                     State {
                         lineage,
+                        creator: None,
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,
@@ -1259,6 +1401,9 @@ pub(crate) fn initial_state(
         .verified()
         .executable();
     let lock = PlanLock::parse(std::str::from_utf8(lock)?).map_err(|_| "Invalid installed lock")?;
+    if let Some(reason) = collection_refusal(plan, &lock) {
+        return Err(reason.into());
+    }
     let policy = resolve_inputs(&lock, plan, instance, bindings)?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
@@ -1269,18 +1414,6 @@ pub(crate) fn initial_state(
         instance.id,
         &Default::default(),
     )?;
-    if policy.inputs.iter().any(|(id, field)| {
-        matches!(
-            plan.types[plan.inputs[id].ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Members { .. }
-            }
-        ) && (!seed.members.contains_key(&id.0)
-            || plan.relations[&field.relation].fields.len() != 1
-            || bindings.contains_key(id))
-    }) {
-        return Err("Expected a private member collection".into());
-    }
     seed.inputs = columns(&policy.inputs, &seed.members).collect();
     let name = subject(actor);
     let mut scalar_rows: BTreeMap<u32, (bool, BTreeMap<u32, serde_json::Value>)> = BTreeMap::new();

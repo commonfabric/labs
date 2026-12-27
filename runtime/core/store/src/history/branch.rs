@@ -613,7 +613,7 @@ impl Branch {
                 || !overlay.rule_firings.is_empty()
                 || !overlay.version_guards.is_empty()
             {
-                return Err(Error::InvalidBranch);
+                return Err(Error::UnsupportedOverlay);
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(

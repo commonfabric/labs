@@ -111,11 +111,15 @@ export default pattern((s:PatternState<State>)=>({
 
 const EDITOR: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">};
+type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">;
+ notes:Default<{key:string;at:{day:number}}[],[]>;found:Default<string,"">};
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const find=handler<{value:string},Pick<State,"notes"|"found">>(({value},s)=>{
+ s.found=s.notes.find(n=>n.key===value)===undefined?"nothing":value;
+});
 export const Board=pattern((s:PatternState<State>)=>({
- send:send(s),saved:s.saved,edit:edit(s),title:s.title,
+ send:send(s),saved:s.saved,edit:edit(s),title:s.title,find:find(s),
  [UI]:<div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}</div>
 }));
 "#;
@@ -599,16 +603,26 @@ async fn scale(
     );
     assert_eq!((journal_rows, space_rows), (6, 4));
     assert!(w.journal_reads < 128);
-    let measured = (w.all_space_rows, w.materialized);
-    assert!(w.all_space_rows + journal_rows <= 1340, "{w:?}");
-    eprintln!("all space rows and materialized {measured:?}");
+    // The independent check reads and materializes each item once. Subtract
+    // that scan so the same limits and scaling checks apply in both modes.
+    let scan = if std::env::var_os("CF_CHECK_LOADS").is_some() {
+        size
+    } else {
+        0
+    };
+    let measured = (
+        w.all_space_rows.checked_sub(scan as usize).unwrap(),
+        w.materialized.checked_sub(scan as usize).unwrap(),
+    );
+    assert!(measured.0 + journal_rows <= 1340, "{w:?}");
+    eprintln!("space rows and materialized rows excluding the check scan {measured:?}");
     eprintln!(
         "reviewed in one message, {} rows materialized",
         w.materialized
     );
     assert_eq!(w.messages, [41]);
     assert_eq!(w.verifies, 1);
-    assert!(w.materialized > 0 && w.materialized < 150);
+    assert!(measured.1 > 0 && measured.1 < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
     let mut peer = server.connect(2).await;
@@ -650,7 +664,11 @@ async fn scale(
     eprintln!("{size} rows {event}, reviewed and leave each 1 space + 1 restore sync");
     assert_eq!(event["writer"]["syncs"], 1);
     let reads = (
-        event["rows_read"].as_u64().unwrap(),
+        event["rows_read"]
+            .as_u64()
+            .unwrap()
+            .checked_sub(scan)
+            .unwrap(),
         event["writer"]["rows_read"].as_u64().unwrap(),
     );
     let total = reads.0 + reads.1 + (journal_rows + space_rows) as u64;
@@ -1249,7 +1267,11 @@ async fn exercise_burst(
                         created_at_ms: now(),
                         branch: None,
                         action: wire::Action::Event(Box::new(wire::Event {
-                            target: target.clone(),
+                            // It looks up a row through an index.
+                            target: wire::Target {
+                                handler: lock.exports.active["verb:entry#Board.find"],
+                                ..target.clone()
+                            },
                             plan_hash: hash,
                             arguments: args("Ordinary"),
                             authority: wire::Authority::Ordinary,
@@ -1820,9 +1842,11 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
         w.parked_reads,
         w.parked_bytes
     );
+    // Checked loads evaluate the top of the diamond once more from scratch.
+    let checks = usize::from(std::env::var_os("CF_CHECK_LOADS").is_some());
     assert_eq!(
         (evaluated, w.wakes.len(), w.parked_reads, w.parked_bytes),
-        (1, 0, 0, 0)
+        (1 + checks, 0, 0, 0)
     );
     let (instance, view) = shelf_view.unwrap();
     for n in [0, 499, 999] {

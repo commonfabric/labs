@@ -76,10 +76,15 @@ describe("report", () => {
         "Lost the cake in space#0123456789ab",
         "Lost the cake in space#ba9876543210",
         "Rule did not run for one principal in space#0123456789ab",
+        "Plan 0123456789ab: replaced by ba9876543210",
+        "Plan 0123456789ab: stays as it is: This compiler gives the same plan",
+        "Plan 0123456789ab: stays as it is: The source is too large to compile",
       );
       expect(compare(before, after).failures).toEqual([
         "The server logs what the previous one does not: " +
         "Lost the cake in space#0123456789ab",
+        "The server logs what the previous one does not: " +
+        "Plan 0123456789ab: stays as it is: The source is too large to compile",
       ]);
     });
   });

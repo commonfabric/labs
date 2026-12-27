@@ -15,12 +15,18 @@ mod socket;
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/collection_reads.rs"]
+mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/own_rows.rs"]
+mod own_rows;
+#[path = "gesture_delivery/private_conditions.rs"]
+mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -92,6 +98,50 @@ async fn check_counter(source: &str, public: bool) {
 #[tokio::test]
 async fn exported_click_commits_broadcasts_and_survives_reload() {
     check_counter(COUNTER, true).await;
+}
+
+/// CORE-111. After the first write, eight more cost 990,400 units.
+/// Losing either credit would put this press over the fuel limit.
+#[tokio::test]
+async fn a_press_that_sends_the_same_text_twice_predicts_and_commits_both_copies() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { kept: Default<string[], []> };
+const save = handler<{ texts: string[]; writes: number }, State>(({ texts, writes }, s) => {
+  for (let i = 0; i < writes; i++) s.kept = texts;
+});
+export default pattern((s: PatternState<State>) => {
+  const keep = save(s);
+  const part = "TEXT";
+  return { [UI]: <div>
+    <button onClick={() => keep({ texts: [part, part], writes: 10 })}>Too many</button>
+    <button onClick={() => keep({ texts: [part, part], writes: 9 })}>Save</button>
+    <span>{s.kept.length}</span>
+  </div> };
+});
+"#
+    .replace("TEXT", &"x".repeat(61_900));
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    let stopped = app.fire(0, click("Too many")).await;
+    assert!(stopped.submission.predicted.refused);
+    assert!(stopped.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "0");
+    let result = app.fire(0, click("Save")).await;
+    assert_eq!(result.submission.predicted.one("span").text, "2");
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "2");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_readable_text_property_allows_the_count_to_change_before_the_reply() {
+    let source = COUNTER.replace("<span>", r#"<input value={`Count ${s.count}`} /><span>"#);
+    check_counter(&source, true).await;
 }
 
 #[tokio::test]
@@ -457,6 +507,86 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+/// A nested part calls verbs with no arguments, a text or the input event.
+#[tokio::test]
+async fn a_button_in_a_part_calls_a_verb_without_a_record() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI, type Verb } from "@commonfabric/pattern-language";
+type State = { pages: Default<number, 0>; name: Default<string, "nobody"> };
+type Verbs = { page: Verb<void>; call: Verb<string>; typed: Verb<{detail:{value:string}}> };
+const typed = handler<{detail:{value:string}}, State>(({detail}, s) => { s.name = detail.value; });
+const page = handler<void, State>((_, s) => { s.pages = s.pages + 1; });
+const call = handler<string, State>((name, s) => { s.name = name; });
+const Inner = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <cf-input oncf-input={s.typed}/>
+  <button onClick={() => s.page()}>Inner page</button>
+  <button onClick={() => s.call("Bea")}>Bea</button>
+</div> }));
+const Outer = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <button onClick={s.page}>Page</button>
+  <button onClick={() => s.call("Ada")}>Ada</button>
+  <Inner page={s.page} call={s.call} typed={s.typed} />
+</div> }));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Outer page={page(s)} call={call(s)} typed={typed(s)} /><p>{s.pages}</p><p>{s.name}</p></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for (button, shown) in [
+        ("Page", ["1", "nobody"]),
+        ("Inner page", ["2", "nobody"]),
+        ("Ada", ["2", "Ada"]),
+        ("Bea", ["2", "Bea"]),
+    ] {
+        let outcome = app.fire(0, click(button)).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{button}: {outcome:?}"
+        );
+        assert_eq!(texts(app.view(0), "p"), shown, "{button}");
+    }
+    app.fire(0, edit("Mia")).await;
+    assert_eq!(texts(app.view(0), "p"), ["2", "Mia"]);
+    app.shutdown().await;
+}
+
+/// A handler takes the selection of an editor whole, or single fields of it.
+#[tokio::test]
+async fn a_handler_bound_without_an_arrow_gets_the_selection() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type Text, UI,
+} from "@commonfabric/pattern-language";
+type Selection = {
+  detail: { from: number; to: number; version: number; hasUnconfirmedBefore: boolean };
+};
+type Note = { body: Default<Text, "abc">; shown: Default<string, "nothing"> };
+const select = handler<Selection, Pick<Note, "shown">>(({ detail }, s) => {
+  const { from, to, version, hasUnconfirmedBefore } = detail;
+  s.shown = `${from} to ${to} of ${version}, ${hasUnconfirmedBefore}`;
+});
+const end = handler<{ to: number }, Pick<Note, "shown">>(({ to }, s) => {
+  s.shown = `up to ${to}`;
+});
+export default pattern((s: PatternState<Note>) => ({
+  [UI]: <div>
+    <cf-code-editor $value={s.body} oncf-selection-change={select(s)}/>
+    <cf-code-editor
+      $value={s.body}
+      oncf-selection-change={(e) => end(s)({ to: e.detail.to })}
+    />
+    <h4>{s.shown}</h4>
+  </div>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let detail = json!({"from": 1, "to": 3, "version": 7, "hasUnconfirmedBefore": true});
+    for (editor, shown) in ["1 to 3 of 7, true", "up to 3"].into_iter().enumerate() {
+        let select = on("cf-code-editor", "cf-selection-change", detail.clone());
+        app.fire(0, select.nth(editor)).await;
+        assert_eq!(app.view(0).one("h4").text, shown);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"
@@ -625,6 +755,35 @@ export const Board = pattern((s: PatternState<State>) => ({
     check(&app, "3", "1");
     app.reload(1).await;
     check(&app, "3", "1");
+    app.shutdown().await;
+}
+
+/// The child's handler gets the object with the event, since no field stores it.
+#[tokio::test]
+async fn a_child_handles_an_object_that_its_page_writes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Both = { title: string; price: string };
+interface State { title: Default<string, "Pear"> }
+interface Part { both: Both; presses: PerSession<Default<number, 0>> }
+const use = handler<{ both: Both }, Pick<Part, "presses">>(({ both }, s) => {
+  if (both.title === "Pear" && both.price === "x") s.presses += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: <div>
+    <button onClick={() => use(s)({ both: s.both })}>Use</button>
+    <h4>{`${s.both.title} ${s.both.price} ${s.presses}`}</h4>
+  </div>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Pair both={{ title: s.title, price: "x" }} /></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 0");
+    app.fire(0, click("Use")).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 1");
     app.shutdown().await;
 }
 
@@ -1449,6 +1608,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let [_, source] = draft_pages();
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, edit("Bread")).await;
+    assert!(has_text(&app.resumed_values(0).unwrap(), "Bread"));
     let save = app.submit(0, click("Save draft"));
     app.lose_reply(&save).await;
     assert_eq!(app.view(0).one("span").text, "");
@@ -1456,7 +1616,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
-    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
+    assert!(!has_text(&kept, "Bread"), "{kept:?}");
     app.shutdown().await;
 }
 
@@ -2902,7 +3062,7 @@ export default pattern((s: PatternState<Chat>) => {
 "#;
     let mut app = Harness::install(compile(source), &[1]).await;
     assert_eq!(app.view(0).one("p").text, "idle");
-    for (question, status) in [("Hello", "MissingPayer"), ("", "idle")] {
+    for (question, status) in [("Hello", "MissingService"), ("", "idle")] {
         let delivery = app.fire(0, publish(question)).await;
         assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
         assert_eq!(app.view(0).one("p").text, status);
@@ -2997,9 +3157,9 @@ export default pattern((s: PatternState<Chat>) => {
     for question in ["Hello", "Again"] {
         let delivery = app.fire(0, publish(question)).await;
         assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
-        assert_eq!(app.view(0).one("p").text, "MissingPayer");
+        assert_eq!(app.view(0).one("p").text, "MissingService");
     }
-    assert_eq!(app.view(1).one("p").text, "MissingPayer");
+    assert_eq!(app.view(1).one("p").text, "MissingService");
     assert_eq!(app.view(1).all("span").count(), 0);
     let view = app.view(0);
     let history: Vec<_> = view.all("span").map(|item| item.text.as_str()).collect();
@@ -3020,10 +3180,9 @@ async fn serve_demand(
     source: &str,
     compiled: &CompiledPlan,
     name: &str,
-    connector: serde_json::Value,
 ) -> DemandServer {
     install_source(root, source, compiled);
-    serve_requests(root, compiled, name, connector).await
+    serve_requests(root, compiled, name).await
 }
 
 /// Installs a pattern together with the source that it was compiled from.
@@ -3058,37 +3217,16 @@ async fn serve_requests(
     root: &std::path::Path,
     compiled: &CompiledPlan,
     name: &str,
-    connector: serde_json::Value,
-) -> DemandServer {
-    serve_ceiling(root, compiled, name, connector, vec![]).await
-}
-
-/// Like `serve_requests`, for a listener that may receive what the readers in
-/// `ceiling` may read.
-async fn serve_ceiling(
-    root: &std::path::Path,
-    compiled: &CompiledPlan,
-    name: &str,
-    connector: serde_json::Value,
-    ceiling: commonfabric_core_kernel::Confidentiality,
 ) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_ir::plan::PlanHash;
-    use commonfabric_core_kernel::Atom;
     use commonfabric_core_server::launch;
-    use commonfabric_core_store::{
-        binding::Store,
-        labels::{Grant, LabelStore},
-    };
+    use commonfabric_core_store::binding::Store;
     use commonfabric_core_verify::InstalledPlan;
-    use socket::{hex, key};
     use tokio::net::TcpListener;
 
-    let sink = [7; 32];
-    // A test can serve several versions of a pattern after each other.
-    let grant = compiled.plan_hash;
     std::fs::create_dir_all(root.join("public")).unwrap();
-    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    let store = Store::open(installed::path(root, 7)).unwrap();
     let lineage = decode_executable(&compiled.plan_bytes)
         .unwrap()
         .header
@@ -3103,7 +3241,7 @@ async fn serve_ceiling(
         let plan = InstalledPlan::install_with_imports(bytes, PlanHash(hash), &imports);
         plans.push(plan.unwrap());
     }
-    let (mut sites, mut bindings) = (vec![], vec![]);
+    let mut sites = vec![];
     for plan in &plans {
         let verified = plan.verified();
         let mut rules = verified.executable().rules.iter();
@@ -3112,46 +3250,22 @@ async fn serve_ceiling(
         else {
             continue;
         };
-        let site = Site::from_plan(&verified, instance, rule, name).unwrap();
-        bindings.push(json!({
-            "plan_hash":hex(&verified.hash().0), "effect":rule.0, "name":name,
-            "site":hex(&site.call_site.0), "grant":hex(&grant), "lifetime_ms":60000,
-            "demand_installer":key(1).did().to_string()
-        }));
-        sites.push(site);
+        sites.push(Site::from_plan(&verified, instance, rule, name).unwrap());
     }
-    LabelStore::open(&store)
-        .unwrap()
-        .write(&mut store, |tx| {
-            tx.intern_class(Default::default())?;
-            tx.intern_class(commonfabric_core_kernel::Label {
-                confidentiality: ceiling.clone(),
-                ..Default::default()
-            })?;
-            tx.record_grant(Grant {
-                id: grant,
-                resource: sink,
-                kind: "send".into(),
-                grantee: Atom::User(key(1).did().to_string()),
-                deadline: None,
-            })?;
-            Ok(())
-        })
-        .unwrap();
     store.park().unwrap();
     let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = json!([{
-        "space":key(7).did().as_str(), "credential_file":"http.json",
-        "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
-        "connector":connector, "timeout_ms":60000, "max_response_bytes":4096,
-        "idempotent":true, "repeatable":true, "bindings":bindings, "ceiling":ceiling
-    }]);
-    connectors::credential(
-        root,
-        "http.json",
-        &format!("http://{}", service.local_addr().unwrap()),
-        "test-token",
-    );
+    let origin = format!("http://{}", service.local_addr().unwrap());
+    let mut config = match name {
+        "model" => json!({"kind":"model", "models":["small"]}),
+        _ => json!({
+            "kind":"http", "recipient":"deployment", "response_headers":["Link","Retry-After"]
+        }),
+    };
+    config["address"] = json!(format!("{origin}/"));
+    config["credential_file"] = json!("http.json");
+    config["limits"] = json!({"max_response_bytes":4096});
+    connectors::credential(root, "http.json", &origin, "test-token");
+    let config = json!({(name):config});
     let options = connectors::deployment(root, config);
     let (ready, started) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(launch::serve(
@@ -3278,8 +3392,7 @@ async fn a_plan_that_reads_a_response_through_an_input_shows_its_page() {
     let page = compiled.updated_lock.views.active["entry#default.[UI]"];
 
     let dir = tempfile::tempdir().unwrap();
-    let connector = json!({"http":{"methods":["GET"]}});
-    let served = serve_demand(dir.path(), source, &compiled, "http", connector).await;
+    let served = serve_demand(dir.path(), source, &compiled, "http").await;
     let (_browser, first) =
         socket::connect_view(served.ready.address, 7, hash, 1, false, page).await;
     for text in ["/api/example", "waiting", "no error"] {
@@ -3308,14 +3421,7 @@ async fn exercise_generation(source: &str) {
         service,
         site,
         ..
-    } = serve_demand(
-        dir.path(),
-        source,
-        &compiled,
-        "model",
-        json!({"model":{"default":"small","allowed":["small"]}}),
-    )
-    .await;
+    } = serve_demand(dir.path(), source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3395,19 +3501,13 @@ async fn exercise_generation(source: &str) {
 
         let (mut stream, _) = service.accept().await.unwrap();
         let mut request = vec![];
-        while !request.ends_with(b"}") {
+        let question = connectors::question("hello");
+        while !request.ends_with(&question) {
             assert!(request.len() < 4096);
             assert!(stream.read_buf(&mut request).await.unwrap() > 0);
         }
         assert!(request.starts_with(b"POST / HTTP/1.1"));
-        assert!(request.ends_with(br#"{"model":"small","prompt":"hello"}"#));
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
-              Connection: close\r\n\r\n{\"text\":\"done\"}",
-            )
-            .await
-            .unwrap();
+        stream.write_all(&connectors::answer("done")).await.unwrap();
         drop(stream);
         loop {
             let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
@@ -3469,29 +3569,26 @@ async fn answer_prompts(
         let release = release.clone();
         calls.spawn(async move {
             let mut request = vec![];
-            while !request.ends_with(b"}") {
+            let question = loop {
                 assert!(request.len() < 4096);
                 assert!(stream.read_buf(&mut request).await.unwrap() > 0);
-            }
-            let start = request.iter().position(|&b| b == b'{').unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
-            let prompt = body["prompt"].as_str().unwrap().to_owned();
+                let body = request.iter().position(|&b| b == b'{');
+                let body = body.map(|start| serde_json::from_slice(&request[start..]));
+                if let Some(Ok::<serde_json::Value, _>(body)) = body {
+                    break body;
+                }
+            };
+            let prompt = question["messages"][0]["content"].as_str().unwrap();
+            let prompt = prompt.to_owned();
             prompts.lock().unwrap().push(prompt.clone());
             if prompt == "slow" {
                 release.notified().await;
             }
-            let status = if prompt == "fails" {
-                "500 Error"
-            } else {
-                "200 OK"
+            let answer = match prompt.as_str() {
+                "fails" => b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                _ => connectors::answer(&format!("<{prompt}>")),
             };
-            let answer = json!({"text": format!("<{prompt}>")}).to_string();
-            let length = answer.len();
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-                 Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
-            );
-            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.write_all(&answer).await.unwrap();
         });
     }
 }
@@ -3518,10 +3615,6 @@ const classify = handler<{{review: Review; topic: string}}, State>(({{review, to
 export default pattern((s: PatternState<State>) => {{ {body} }});
 "#
     )
-}
-
-fn model() -> serde_json::Value {
-    json!({"model":{"default":"small","allowed":["small"]}})
 }
 
 /// Returns the size of each commit that sent requests, in commit order.
@@ -3598,8 +3691,7 @@ export default pattern((s: PatternState<State>) => {
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
     installed::writer(dir.path(), 7, 2);
-    let models = json!({"model":{"default":"small","allowed":["small"]}});
-    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    let server = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = Default::default();
     let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
     let hash = PlanHash(compiled.plan_hash);
@@ -3688,14 +3780,7 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
         service,
         site,
         ..
-    } = serve_demand(
-        dir.path(),
-        &source,
-        &compiled,
-        "model",
-        json!({"model":{"default":"small","allowed":["small"]}}),
-    )
-    .await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3744,6 +3829,127 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
     assert_eq!(prompts.last().unwrap(), "one more");
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), count + 1);
     request_commits(dir.path(), &site)
+}
+
+/// Each control character of the long text takes six bytes in the request. The
+/// request has 1,020,000 bytes, which a page can compute and its rule cannot store.
+const LONG_REQUEST: &str = r#"import { type Default, generateText, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { asks: Default<{ text: string }[], []> };
+const fill = handler<void, State>((_, s) => {
+  for (const text of ["one", "\u0001".repeat(170000), "two"]) s.asks.push({ text });
+});
+const shorten = handler<void, State>((_, s) => {
+  const long = s.asks.find(ask => ask.text.length > 10);
+  if (long !== undefined) long.text = "short";
+});
+export default pattern((s: PatternState<State>) => ({
+  fill: fill(s),
+  shorten: shorten(s),
+  [UI]: <div>
+    <button onClick={fill(s)}>Fill</button>
+    <button onClick={shorten(s)}>Shorten</button>
+    {s.asks.map(ask => {
+      const answer = generateText({ prompt: ask.text, maxRequests: 2 });
+      return <p>{answer.pending ? "waiting" : answer.error ?? answer.result}</p>;
+    })}
+  </div>,
+}));"#;
+
+/// The page reads an error, and not "pending" for good. It asks again when the
+/// text changes. The other rows get their answers.
+#[tokio::test]
+async fn a_request_that_its_rule_cannot_store_reads_as_an_error() {
+    exercise_long_request(LONG_REQUEST, &compile(LONG_REQUEST)).await;
+}
+
+/// A small request can cost the rule too much to compute. The page with an
+/// editor gets the error through the queue when the rule reports the failure.
+#[tokio::test]
+async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
+    use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+
+    let mut source = LONG_REQUEST.to_owned();
+    for (from, to) in [
+        (r#""\u0001".repeat(170000)"#, r#""very long text""#),
+        (
+            "prompt: ask.text, maxRequests: 2",
+            "prompt: ask.text.length > 10 ? ask.text.repeat(2000).slice(0, 1) : ask.text, maxRequests: 3",
+        ),
+        ("import { ", "import { type Text, "),
+        (
+            "type State = { ",
+            r#"type State = { body: Default<Text, "abc">; "#,
+        ),
+        ("<div>", "<div><cf-code-editor $value={s.body}/>"),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    // Repeating the text costs 28,000 units, but the prompt has one byte.
+    let mut compiled = compile(&source);
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let rule = plan
+        .rules
+        .values_mut()
+        .find(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
+        .unwrap();
+    rule.budget.fuel = 10_000;
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    exercise_long_request(&source, &compiled).await;
+}
+
+async fn exercise_long_request(source: &str, compiled: &CompiledPlan) {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        ..
+    } = serve_demand(dir.path(), source, compiled, "model").await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let (mut browser, _) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+    for (click, name, mut texts) in [
+        (1, "fill", vec!["<one>", "Unsent", "<two>"]),
+        (2, "shorten", vec!["<short>"]),
+    ] {
+        let mut event = socket::browser_event(&browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        while !texts.is_empty() {
+            let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                panic!("Expected an update with {texts:?}")
+            };
+            // The long request must leave room for both short ones.
+            if click == 1 {
+                assert!(!frame.deltas.iter().any(|d| has_text(&d.delta, "Budget")));
+            }
+            texts.retain(|text| !frame.deltas.iter().any(|d| has_text(&d.delta, text)));
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    let mut prompts = prompts.lock().unwrap().clone();
+    prompts.sort();
+    assert_eq!(prompts, ["one", "short", "two"]);
 }
 
 /// Runs a verb from a connection that has ended its only subscription.
@@ -3853,7 +4059,7 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
         service,
         site,
         ..
-    } = serve_demand(dir.path(), &source, &compiled, "model", model()).await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3895,7 +4101,7 @@ async fn a_rule_stores_a_failure_and_drops_the_answer_of_an_edited_row() {
         task,
         service,
         ..
-    } = serve_demand(dir.path(), &source, &compiled, "model", model()).await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3970,7 +4176,7 @@ export default pattern((s: PatternState<State>) => ({{
         task,
         service,
         ..
-    } = serve_requests(dir.path(), &compiled, "model", model()).await;
+    } = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
     let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
     let server = (ready.address, ready.stop, task);
@@ -4013,7 +4219,6 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     subscribed_answer(
         dir.path(),
         source,
-        json!({"http":{"methods":["GET"]}}),
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
         "hello",
     )
@@ -4035,7 +4240,6 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     subscribed_answer(
         dir.path(),
         source,
-        json!({"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}),
         b"HTTP/1.1 404 Not Found\r\nLink: </next>\r\nRetry-After: unasked\r\nX-Other: unlisted\r\nSet-Cookie: private\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
         "404 hello </next>",
     )
@@ -4072,14 +4276,13 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
 }
 
 /// A rename in the lock lets a request continue the table of a removed one
-/// (PLAN-12). A person who could read the old answers there still cannot read an
-/// answer to a private prompt.
+/// (PLAN-12). No service receives a private prompt, and a person who could read
+/// the old answers there does not read what the private request shows.
 #[tokio::test]
-async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_request() {
+async fn a_private_request_stays_private_in_the_table_of_an_earlier_public_one() {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
-    use commonfabric_core_kernel::Atom;
 
     let source = |request: &str| {
         format!(
@@ -4127,10 +4330,9 @@ export default pattern((s:PatternState<State>)=>{{
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), &public, &first);
     installed::writer(dir.path(), 7, 2);
-    let owner = vec![vec![Atom::User(socket::key(1).did().to_string())]];
     let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
 
-    let server = serve_ceiling(dir.path(), &first, "model", model(), owner.clone()).await;
+    let server = serve_requests(dir.path(), &first, "model").await;
     answer_prompt(&server, view, "public", "an open answer").await;
     let (_reader, before) = read_answer(&server, view, 2).await;
     assert!(shows(&before, "an open answer"), "{before:?}");
@@ -4139,12 +4341,15 @@ export default pattern((s:PatternState<State>)=>{{
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 
-    let server = serve_ceiling(dir.path(), &second, "model", model(), owner).await;
+    let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
-    answer_prompt(&server, view, "private", "a hidden answer").await;
+    let (mut owner, message) = read_answer(&server, view, 1).await;
+    wait_for_answer(&mut owner, message, "Denied").await;
+    let sent = tokio::time::timeout(std::time::Duration::ZERO, server.service.accept()).await;
+    assert!(sent.is_err(), "the service received a private prompt");
     let (_reader, after) = read_answer(&server, view, 2).await;
     assert!(shows(&after, "Denied"), "{after:?}");
-    assert!(!shows(&after, "a hidden answer"), "{after:?}");
+    assert!(!shows(&after, "an open answer"), "{after:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 }
@@ -4203,7 +4408,7 @@ async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &st
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut ws, mut message) = read_answer(server, view, 1).await;
+    let (mut ws, message) = read_answer(server, view, 1).await;
     let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
     let Ok(Ok((mut stream, _))) = accepted else {
         let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
@@ -4215,16 +4420,20 @@ async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &st
     }
     let start = request.iter().position(|&b| b == b'{').unwrap();
     let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
-    assert_eq!(body["prompt"], prompt);
-    let reply = json!({ "text": text }).to_string();
-    let length = reply.len();
-    let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-         Content-Length: {length}\r\nConnection: close\r\n\r\n{reply}"
-    );
-    stream.write_all(reply.as_bytes()).await.unwrap();
+    assert_eq!(body["messages"][0]["content"], prompt);
+    stream.write_all(&connectors::answer(text)).await.unwrap();
+    wait_for_answer(&mut ws, message, text).await;
+}
+
+/// Waits until a person sees `text`. `message` is the first one that they got.
+async fn wait_for_answer(
+    ws: &mut socket::Socket,
+    mut message: commonfabric_core_server::protocol::ServerMessage,
+    text: &str,
+) {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
     while !shows(&message, text) {
-        let next = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
+        let next = tokio::time::timeout(LIMIT, socket::receive(ws)).await;
         message = next.unwrap_or_else(|_| panic!("the last message was {message:?}"));
     }
 }
@@ -4232,7 +4441,6 @@ async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &st
 async fn subscribed_answer(
     root: &std::path::Path,
     source: &str,
-    connector: serde_json::Value,
     peer_response: &[u8],
     expected: &str,
 ) {
@@ -4249,7 +4457,7 @@ async fn subscribed_answer(
         service,
         instance,
         ..
-    } = serve_demand(root, source, &compiled, "http", connector).await;
+    } = serve_demand(root, source, &compiled, "http").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -4373,15 +4581,13 @@ async fn lost_answer(label: &str, refused: bool) {
     async fn asked(service: &TcpListener) -> TcpStream {
         let (mut stream, _) = timeout(LIMIT, service.accept()).await.unwrap().unwrap();
         let mut request = vec![];
-        while !request.ends_with(b"}") {
+        while !request.ends_with(br#""model":"small"}"#) {
             assert!(stream.read_buf(&mut request).await.unwrap() > 0);
         }
         stream
     }
     async fn answer(mut stream: TcpStream) {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
-              Connection: close\r\n\r\n{\"text\":\"done\"}";
-        stream.write_all(reply).await.unwrap();
+        stream.write_all(&connectors::answer("done")).await.unwrap();
     }
     async fn shows(browser: &mut socket::Socket, text: &str) {
         let update = async {
@@ -4417,14 +4623,7 @@ async fn lost_answer(label: &str, refused: bool) {
         task,
         service,
         ..
-    } = serve_demand(
-        dir.path(),
-        &source,
-        &compiled,
-        "model",
-        json!({"model":{"default":"small","allowed":["small"]}}),
-    )
-    .await;
+    } = serve_demand(dir.path(), &source, &compiled, "model").await;
     let hash = PlanHash(compiled.plan_hash);
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
@@ -4989,26 +5188,20 @@ async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
     app.shutdown().await;
 }
 
-// An instance whose text nobody may read cannot be created. The event is
-// refused, and the space stays open.
+// A letter whose text nobody may read yet can be written. The page lists it.
 #[tokio::test]
-async fn a_creation_that_names_no_reader_is_refused() {
+async fn a_new_instance_can_have_a_role_without_people() {
     let source = LETTERS.replace("readers: [person]", "readers: []");
     assert_ne!(source, LETTERS);
     let mut app = letters(&source).await;
-    for _ in 0..2 {
-        let written = app.fire(1, click("Write")).await;
-        assert!(
-            matches!(&written.outcome, Some(Outcome::Refused { reason })
-                if reason.class() == ReasonClass::Invalid),
-            "{:?}",
-            written.outcome
-        );
-    }
-    let joined = app.fire(1, click("Join")).await;
-    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
     app.reload(1).await;
-    assert_eq!(app.view(1).one("i").text, "0");
+    assert_eq!(app.view(1).one("i").text, "1");
     app.shutdown().await;
 }
 
