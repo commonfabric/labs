@@ -3237,16 +3237,14 @@ export const Page = pattern((s: PatternState<State>) => ({
         Value::text(&"waiting, no title, no title".into()),
     );
 
-    if rooted {
-        // Someone who may not read the space may not learn what its root offers.
-        let grant = SpaceVerb::Grant(person(2), Role::Sender);
-        commit(&mut owner, target, 11, grant).await;
-        let mut sender = server.connect(2).await;
-        invoke_unit(&mut sender, app, "reset", 12).await;
-        let call = unit_event(&mut sender, app, "note", 13).await;
-        let reply = invoke(&mut sender, call).await;
-        assert_wish_refused(&reply, "missing");
-    }
+    // Someone who may not read the space may not learn what its root offers.
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 11, grant).await;
+    let mut sender = server.connect(2).await;
+    invoke_unit(&mut sender, app, "reset", 12).await;
+    let call = unit_event(&mut sender, app, "note", 13).await;
+    let reply = invoke(&mut sender, call).await;
+    assert_wish_refused(&reply, "missing");
     server.stop().await;
 }
 

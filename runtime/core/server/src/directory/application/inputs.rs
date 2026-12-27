@@ -1283,6 +1283,15 @@ pub(crate) struct Reference {
     pub expiry: Option<i64>,
 }
 
+/// The first linked row whose expiry can change the result of a read.
+pub(crate) fn reference_expiry(references: &References, time: u64) -> ProviderExpiry {
+    let mut expiry = ProviderExpiry::default();
+    for reference in references.values() {
+        expiry.include(ProviderExpiry::row(reference.expiry, time));
+    }
+    expiry
+}
+
 impl Reference {
     /// The label that the value has for one reader, because a rule can name the
     /// person who reads (LABEL-72). Gives nothing if the value lacks evidence that
@@ -1302,14 +1311,26 @@ impl Reference {
         label.try_into().ok()
     }
 
+    /// Withholds the value from every reader of this snapshot, under a label that
+    /// nobody satisfies.
+    pub fn withhold(&mut self) -> Option<()> {
+        self.stored = nobody().try_into().ok()?;
+        self.rules.clear();
+        self.required = None;
+        Some(())
+    }
+
+    pub fn expired(&self, time: u64) -> bool {
+        self.expiry.is_some_and(|t| t < time as i64)
+    }
+
     pub fn readable(
         &self,
         reader: &str,
         admits: impl Fn(&FactoredLabel) -> bool,
         time: u64,
     ) -> bool {
-        self.expiry.is_none_or(|t| t >= time as i64)
-            && self.label(reader).is_some_and(|l| admits(&l))
+        !self.expired(time) && self.label(reader).is_some_and(|l| admits(&l))
     }
 
     fn has_evidence(&self, reader: &str) -> bool {
@@ -2049,6 +2070,10 @@ export const Page = pattern((s: PatternState<State>) => ({drop: drop(s), [UI]: <
             expiry: Some(100),
         };
         let references = References::from([(role, ends)]);
+        let expiry = reference_expiry(&references, 100);
+        assert!(!expiry.passed(100));
+        assert!(expiry.passed(101));
+        assert_eq!(reference_expiry(&references, 101).0, None);
         for (input, time, expected) in [(role, 100, true), (role, 101, false), (other, 101, true)] {
             assert_eq!(current(&[&uses(input)], &references, time), expected);
         }

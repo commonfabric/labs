@@ -945,3 +945,70 @@ async fn a_branch_follows_the_live_members_of_a_role_that_protects_its_rows() {
     }
     server.stop().await;
 }
+
+/// A root publishes a wish even for people with no page open at the edit.
+/// The second policy gives each such reader a different label. Ben stays
+/// connected to a wish whose value and role are in different relations.
+#[tokio::test]
+async fn a_wish_follows_the_role_of_its_root_while_readers_are_away() {
+    use super::instance_bindings::{designate, save_as, space_for_root};
+
+    let source = r#"
+import {handler, pattern, UI, type AnyOf, type Confidential, type CurrentPrincipal,
+    type Default, type JSX, type PatternState, type Principal, type UserRole,
+    type Verb} from "@commonfabric/pattern-language";
+type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Bakers = readonly [UserRole<"bakers">];
+type State = {
+    bakers: Principal[];
+    titles: Default<{text: Confidential<string, Bakers>}[], []>;
+    notes: Default<{text: Confidential<string, readonly [AnyOf<readonly [Me, UserRole<"bakers">]>]>}[], []>;
+};
+const write = handler<{}, State>((_, s) => { s.titles.push({text: "written"}); });
+const alone = handler<{}, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
+export const Page = pattern((s: PatternState<State>): {
+    title: Confidential<string, Bakers>; write: Verb<{}>; alone: Verb<{}>; [UI]: JSX.Element
+} => ({
+    title: s.titles.map(item => item.text).join(" "), write: write(s), alone: alone(s), [UI]: <p>{s.notes.length}</p>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut ana = server.connect(ANA).await;
+    let space = space_for_root(&mut ana).await;
+    for who in [BEN, CARL] {
+        let grant = SpaceVerb::Grant(person(who), Role::Reader);
+        commit(&mut ana, space, 30 + who, grant).await;
+    }
+    let card = save_as(&mut ana, space, source, 1, true).await;
+    let given = [("bakers", people(&[ANA, BEN, CARL]))];
+    let root = instance(&mut ana, space, &card, 2, &given).await;
+    designate(&mut ana, root).await;
+    invoke_unit(&mut ana, root, "write", 3).await;
+    let consumer = r#"
+import {isUnavailable, pattern, type PatternState, type Wish, UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{name?: Wish<string, "space", "title">}>) => ({
+    [UI]: <p>{isUnavailable(s.name) ? "withheld" : s.name ?? "missing"}</p>
+}));
+"#;
+    let page = pattern(&mut ana, space, consumer, 4).await;
+    let app = instance(&mut ana, space, &page, 5, &[]).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let mut ben = socket::authenticate_url(format!("ws://{}/ws", server.addr), BEN).await;
+    let before = open_view(&mut ben, subscription(app.0, app.1, view)).await;
+    assert!(
+        matches!(&before, ServerMessage::First(first) if holds(&first.rows, "written")),
+        "{before:?}"
+    );
+    invoke_unit(&mut ana, root, "alone", 6).await;
+    assert!(gets_words(&mut ben, "withheld").await);
+    for who in [ANA, BEN, CARL] {
+        let answer = open(&server, who, app, &page).await;
+        let ServerMessage::First(first) = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(holds(&first.rows, "written"), who == ANA, "person {who}");
+        assert_eq!(holds(&first.rows, "withheld"), who != ANA, "person {who}");
+    }
+    server.stop().await;
+}

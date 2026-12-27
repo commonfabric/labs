@@ -201,6 +201,7 @@ impl Window {
         plan: &ExecutablePlan,
         names: Option<cursor::Named>,
         compute: impl Fn(Option<cursor::Named>) -> Evaluation,
+        comparable: impl Fn(&BTreeSet<[u8; 32]>) -> bool,
     ) -> Evaluation {
         let narrowed = names.is_some();
         let search = names.as_ref().is_some_and(|n| n.searching());
@@ -220,7 +221,8 @@ impl Window {
             && result
                 .1
                 .is_some_and(|(error, visible)| visible && error.bound.is_some());
-        if narrowed && (check_loads() || disclose) {
+        let compare = || check_loads() && comparable(&result.2);
+        if narrowed && (compare() || disclose) {
             let full = compute(None);
             if check_loads() {
                 // A full scan can exhaust the evaluator budget even
@@ -228,6 +230,7 @@ impl Window {
                 // index operations for comparison only. Disclosure
                 // depends on the visibility of the full scan.
                 let checked = if let Some(reference) = reference
+                    && compare()
                     && full.1.is_some_and(|(error, _)| {
                         matches!(
                             error.bound,
@@ -241,6 +244,9 @@ impl Window {
                 } else {
                     None
                 };
+                if !compare() {
+                    return if disclose { full } else { result };
+                }
                 let checked = checked.as_ref().unwrap_or(&full);
                 assert_eq!(
                     result.1.map(|f| f.0),
