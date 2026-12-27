@@ -30,6 +30,7 @@ pub(super) struct Demand {
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
+    pub holds: holds::Holds,
     pub prediction: BTreeSet<RelationId>,
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
@@ -93,7 +94,7 @@ impl ProjectedEditor {
     }
 }
 
-fn checked_destinations(plan: &ExecutablePlan) -> bool {
+pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|t| t.holes.values())
@@ -172,6 +173,53 @@ pub(crate) fn passes_collection<'a>(
     passes
 }
 
+/// Why the server computes every view of a page, so that the browser gets
+/// finished views and not the rows that they read.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Finished {
+    /// A reviewed control needs confirmed view labels and provenance for its
+    /// disclosure set, even on a locally editable root.
+    ReviewedWriter,
+    /// The page opens instances or the server composes its embedded patterns.
+    Parts,
+    /// The instance was not created as the root of its space.
+    NotRoot,
+    /// A field has a scope of its own within a shared row, or a value that each
+    /// person has declares its readers.
+    Private,
+    /// The page has a link, a title or an image, and the kernel checks where
+    /// its address leads.
+    Destination,
+    /// The page requires or provides text that several people edit.
+    TextContract,
+}
+
+/// Lists the reasons that apply to a page of `plan`. Each is examined only when
+/// the caller asks for it.
+pub(super) fn finished(
+    plan: &ExecutablePlan,
+    project_children: bool,
+    directory: bool,
+) -> impl Iterator<Item = Finished> {
+    let applies = move |reason: &Finished| match reason {
+        Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
+        Finished::Parts => project_children,
+        Finished::NotRoot => directory,
+        Finished::Private => columns::private(plan),
+        Finished::Destination => checked_destinations(plan),
+        Finished::TextContract => !plan.interface.text_contracts.is_empty(),
+    };
+    let reasons = [
+        Finished::ReviewedWriter,
+        Finished::Parts,
+        Finished::NotRoot,
+        Finished::Private,
+        Finished::Destination,
+        Finished::TextContract,
+    ];
+    reasons.into_iter().filter(applies)
+}
+
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
@@ -194,6 +242,7 @@ impl Demand {
         self.prediction
             .iter()
             .copied()
+            .chain(self.holds.relations())
             .chain(editors.map(|editor| editor.field.relation))
     }
 
@@ -385,8 +434,8 @@ impl Demand {
             }
             let template = &plan.templates[&id];
 
-            // An ordinary property can refuse text that the viewer may read.
-            // Send a checked projection so a local query cannot refill the hole.
+            // The server checks a text property against the display. A view
+            // can replace it locally only with fully admitted inputs.
             for (&hole_id, hole) in &template.holes {
                 if matches!(
                     hole.sink,
@@ -579,6 +628,7 @@ impl Demand {
                 })
             })
             .collect();
+        // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
@@ -639,16 +689,10 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        // A reviewed control needs confirmed view labels and provenance
-        // for its disclosure set, even on a locally editable root.
         let opens_parts = opens_parts && shows_members;
-        let projected_only = !plan.interface.reviewed_writers.is_empty()
-            || opens_parts
-            || project_children
-            || directory
-            || columns::private(plan)
-            || checked_destinations(plan)
-            || !plan.interface.text_contracts.is_empty();
+        let projected_only = finished(plan, opens_parts || project_children, directory)
+            .next()
+            .is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -686,7 +730,8 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
-        Ok(Self {
+        let mut demand = Self {
+            holds: Default::default(),
             join_responses,
             missing_requests: vec![],
             wishes,
@@ -746,7 +791,9 @@ impl Demand {
             } else {
                 relations
             },
-        })
+        };
+        demand.holds = holds::Holds::new(&verified, policy, &demand);
+        Ok(demand)
     }
 }
 

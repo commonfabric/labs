@@ -825,6 +825,18 @@ export class Renderer {
     for (const path of blueprint.transitions) {
       styleChanged(atPath(fragment, path) as DomElement);
     }
+    const live = (node: DomNode) =>
+      !this.#disposed && !this.#applying && this.#root.contains(node);
+    const open = this.#options.onOpenAddress;
+    if (open) {
+      for (const path of blueprint.cellLinks) {
+        const node = atPath(fragment, path);
+        Reflect.set(node, "openAddress", (address: string, newTab: boolean) => {
+          if (live(node)) open(address, newTab);
+        });
+        cleanups.push(() => Reflect.set(node, "openAddress", undefined));
+      }
+    }
     const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
@@ -934,9 +946,7 @@ export class Renderer {
                 sink.kind,
                 this.#options,
                 prepareLinks,
-                () =>
-                  !this.#disposed && !this.#applying &&
-                  this.#root.contains(node),
+                () => live(node),
               )
               : sink.kind === "BlobSource"
               ? fileWriter(
