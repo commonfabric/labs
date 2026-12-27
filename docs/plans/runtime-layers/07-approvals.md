@@ -48,7 +48,7 @@ it is embedded. Plan 12, change 1 repairs this.
 | `event.rs` (three places), `directory/engine.rs`: `supplied.contains`, `harness_target` | both | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
 | `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | both | hash | delete (4) |
 | `server/src/connectors/harness.rs`; `stage_notice`, `progress_marker`, `finish_agent` in `event/issues.rs` | agent queue | hash, field and verb names of `HarnessRequests` | plan 6, the change of the queue |
-| `announce` in `event/issues.rs`; `announced` and `home` in `harness/cf-harness/src/worker.rs` | Home, agent queue | hash, `announceAgent`, `agentNotices` | plan 6, the change of the queue |
+| `announce` in `event/issues.rs`; `announced`, `home` and `is_request_pattern` in `harness/cf-harness/src/worker.rs` | Home, agent queue | the root of a requester's home, `announceAgent`, `agentNotices`; the plan that the server signs as its request pattern | plan 6, the change of the queue |
 | `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |

@@ -76,6 +76,8 @@ const properties = new Set([
   "text-overflow",
   "text-transform",
   "top",
+  "transform",
+  "transform-origin",
   "transition",
   "user-select",
   "vertical-align",
@@ -113,6 +115,73 @@ function fontStack(value: string) {
 function arithmetic(expression: string) {
   const terms = expression.trim().split(/\s+[+-]\s+|\s*[*\/]\s*/);
   return terms.every((term) => length.test(term));
+}
+
+/** Accepts a finite number with one of the units. Zero needs no unit. */
+function quantity(value: string, units: RegExp) {
+  const [, amount, unit] =
+    /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)$/i.exec(value) ??
+      [];
+  return amount !== undefined && Number.isFinite(Number(amount)) &&
+    (unit ? units.test(unit) : Number(amount) === 0 || units.test(""));
+}
+
+const place = (value: string) =>
+  quantity(value, /^(?:%|px|em|rem|ch|ex|vw|vh|vmin|vmax|dvh|dvw|pt)$/i);
+
+/** Accepts a length or a calculation of one. */
+const distance = (value: string) =>
+  place(value) ||
+  value.startsWith("calc(") && reduceCalls(value, false, () => false) === "1";
+const factor = (value: string) => quantity(value, /^$/);
+const angle = (value: string) => quantity(value, /^(?:deg|turn|rad)$/i);
+
+/** The check of each argument, and how many a call can have. */
+const transforms: ReadonlyMap<string, [(value: string) => boolean, number]> =
+  new Map([
+    ["translate", [distance, 2]],
+    ["translateX", [distance, 1]],
+    ["translateY", [distance, 1]],
+    ["scale", [factor, 2]],
+    ["scaleX", [factor, 1]],
+    ["scaleY", [factor, 1]],
+    ["rotate", [angle, 1]],
+  ]);
+
+/** Accepts up to eight calls in the plane. */
+function transform(value: string) {
+  if (value === "none") return true;
+  // An argument can be a calculation, which has groups of its own.
+  let nesting = 0;
+  let start = 0;
+  const calls: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === "(") nesting++;
+    else if (value[i] === ")" && --nesting === 0) {
+      calls.push(value.slice(start, i).trim());
+      start = i + 1;
+    }
+    if (nesting < 0) return false;
+  }
+  return nesting === 0 && !value.slice(start).trim() &&
+    calls.length > 0 && calls.length <= 8 && calls.every((call) => {
+      const open = call.indexOf("(");
+      const [accepts, most] = transforms.get(call.slice(0, open)) ?? [];
+      const values = call.slice(open + 1).split(",").map((part) => part.trim());
+      return accepts !== undefined && values.length <= most! &&
+        values.every(accepts);
+    });
+}
+
+/** Accepts one or two places. A keyword names the axis it belongs to. */
+function transformOrigin(value: string) {
+  const across = (word: string) => /^(?:left|center|right)$/.test(word);
+  const down = (word: string) => /^(?:top|center|bottom)$/.test(word);
+  const [a, b, more] = value.split(/\s+/);
+  if (b === undefined) return across(a) || down(a) || place(a);
+  return more === undefined &&
+    ((across(a) || place(a)) && (down(b) || place(b)) ||
+      down(a) && across(b));
 }
 
 /** Restricts animation to named visual properties and finite time literals. */
@@ -173,7 +242,7 @@ export function observeTransitions(document: DomHost) {
   };
 }
 
-/** Reduces only complete, recognized function calls to inert tokens. */
+/** Checks one value. A reference to a custom property has to be `defined`. */
 function safeValue(
   property: string,
   value: string,
@@ -198,6 +267,8 @@ function safeValue(
     return /^-?\d+$/.test(value) && Math.abs(Number(value)) <= 1000;
   }
   if (property === "transition") return transition(value);
+  if (property === "transform") return transform(value);
+  if (property === "transform-origin") return transformOrigin(value);
   if (property === "cursor") {
     return /^(auto|default|pointer|text|move|grab|grabbing|help|wait|not-allowed|crosshair|progress|zoom-in|zoom-out|[ewns]+-resize)$/
       .test(value);
@@ -214,6 +285,29 @@ function safeValue(
   }
   const grid = property === "grid-template-columns" ||
     property === "grid-template-rows";
+  const reduced = reduceCalls(value, grid, defined);
+  if (reduced === undefined) return false;
+  value = reduced;
+  if (property === "opacity") return number.test(value) && Number(value) <= 1;
+  if (property === "aspect-ratio") {
+    return /^(?:auto|\d+(?:\.\d+)?(?: *\/ *\d+(?:\.\d+)?)?)$/.test(value);
+  }
+  if (property === "grid-column" || property === "grid-row") {
+    return /^(?:auto|(?:span +)?-?\d+)(?: *\/ *(?:auto|(?:span +)?-?\d+))?$/
+      .test(value);
+  }
+  return /^[a-z0-9_ #.,%+\t\r\n-]+$/i.test(value);
+}
+
+/**
+ * Replaces each complete, recognized call by an inert token. Returns
+ * `undefined` where a call is not recognized.
+ */
+function reduceCalls(
+  value: string,
+  grid: boolean,
+  defined: (name: string) => boolean,
+): string | undefined {
   for (let depth = 0; depth < 8 && value.includes("("); depth++) {
     // Grouped arithmetic is valid after the opening parenthesis of calc
     // or a binary operator. Leave every named function to its own grammar.
@@ -240,18 +334,10 @@ function safeValue(
         return call;
       },
     );
-    if (next === value) return false;
+    if (next === value) return undefined;
     value = next;
   }
-  if (property === "opacity") return number.test(value) && Number(value) <= 1;
-  if (property === "aspect-ratio") {
-    return /^(?:auto|\d+(?:\.\d+)?(?: *\/ *\d+(?:\.\d+)?)?)$/.test(value);
-  }
-  if (property === "grid-column" || property === "grid-row") {
-    return /^(?:auto|(?:span +)?-?\d+)(?: *\/ *(?:auto|(?:span +)?-?\d+))?$/
-      .test(value);
-  }
-  return /^[a-z0-9_ #.,%+\t\r\n-]+$/i.test(value);
+  return value;
 }
 
 function propertyName(name: string) {

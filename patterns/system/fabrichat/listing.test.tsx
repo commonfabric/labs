@@ -32,18 +32,18 @@ export const editing =
       ],
     });
     return [
-      ada.sends(editor.open, { index: 0, draft: "First edit" }),
-      tab.sends(editor.open, { index: 1, draft: "Second edit" }),
+      ada.sends(editor.open, { index: 0, text: "First edit" }),
+      tab.sends(editor.open, { index: 1, text: "Second edit" }),
       ada.sees(editor.editing, "One"),
       ada.sends(editor.complete, { index: 1 }),
       ada.sees(editor.rows, [{ edited: false }, { edited: true }]),
       ada.sees(editor.editing, "One"),
-      ada.sees(editor.draft, "First edit"),
+      ada.sees(editor.revision, "First edit"),
       tab.sees(editor.editing, "Two"),
       ada.sends(editor.complete, { index: 0 }),
       ada.sees(editor.editing, undefined),
-      ada.sees(editor.draft, ""),
-      tab.sees(editor.draft, "Second edit"),
+      ada.sees(editor.revision, undefined),
+      tab.sees(editor.revision, "Second edit"),
     ];
   });
 

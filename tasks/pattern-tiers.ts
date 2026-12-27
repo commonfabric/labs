@@ -50,6 +50,7 @@ export const TIER_MARKERS: Readonly<Record<MarkedTier, string>> = {
  * cannot spill into a sibling whose name merely starts the same way.
  */
 export const TIER_DIRECTORIES: Readonly<Record<string, MarkedTier>> = {
+  "dev/benchmark/": "fixture",
   "dev/gideon-tests/": "fixture",
   "dev/test/": "fixture",
   "dev/regression/": "fixture",

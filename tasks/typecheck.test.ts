@@ -150,12 +150,21 @@ describe("typecheck", () => {
       ]);
       expect(checked.has("patterns")).toBe(false);
       expect(tests.filter((file) => checked.has(file))).toEqual([]);
-      expect(sources.filter((file) => checked.has(file))).toEqual(
+      // The compiler checks a pattern's modules. The browser's checker reads
+      // the contract of a guest, and the plain modules that a unit test imports.
+      const tested = localImporters(
+        REPO_ROOT,
+        paths.filter((file) => file.endsWith(".test.mts")),
+      );
+      const read = sources.filter((file) => checked.has(file));
+      expect(read).toEqual(
         sources.filter((file) =>
+          tested.has(file) ||
           file.endsWith("/contract.ts") &&
-          paths.includes(join(dirname(file), "guest.js"))
+            paths.includes(join(dirname(file), "guest.js"))
         ),
       );
+      expect(read.filter((file) => file.endsWith(".tsx"))).toEqual([]);
       expect(scopes.has("patterns-legacy")).toBe(false);
       for (const tree of ["patterns", "patterns-legacy"]) {
         expect(await collectPatternFiles(join(REPO_ROOT, tree))).toEqual([]);
@@ -242,6 +251,39 @@ describe("typecheck", () => {
           ]),
         );
         expect(reach(new Set())).toEqual(new Map());
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("returns what reads a changed file, and the modules importing that", async () => {
+      const root = await tree({
+        "runtime/a/table.json": "{}\n",
+        "runtime/a/table.ts": "export const table = 1;\n",
+        "runtime/a/a.test.ts": 'import "./table.ts";\n',
+        "runtime/apart/apart.test.ts": "export const apart = 1;\n",
+      });
+      try {
+        const asked: string[] = [];
+        const reach = await changeReach(
+          root,
+          () => ["runtime/a/a.test.ts", "runtime/apart/apart.test.ts"],
+          (file, modules) => {
+            asked.push(file);
+            return [...modules].filter((module) =>
+              module === "runtime/a/table.ts"
+            );
+          },
+        );
+        expect(reach(new Set(["runtime/a/table.json"]))).toEqual(
+          new Map([
+            ["runtime/a/table.json", 0],
+            ["runtime/a/table.ts", 1],
+            ["runtime/a/a.test.ts", 2],
+          ]),
+        );
+        // What a module reads is asked of the change alone.
+        expect(asked).toEqual(["runtime/a/table.json"]);
       } finally {
         await Deno.remove(root, { recursive: true });
       }
