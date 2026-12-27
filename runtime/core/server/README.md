@@ -537,10 +537,12 @@ The router splits one client session into a stream for each space, so the server
 keeps those identifiers for the client session: an event on one stream can carry
 a reference the server sent on another. Streams belong to the same session when
 the router's certificate and the header's session identifier, principal, binding
-and delegation are all equal. The identifiers are dropped when the session's
-last stream closes. A router must draw the session identifier at random for each
-client session it authenticates and never take it from the client. A stream
-whose session identifier is zero shares with no other.
+and delegation are all equal. A stream leaves its session when it ends or when
+the router stops reading it. A stream that opens after the last one has left
+starts with no identifiers. An event that the server had accepted by then keeps
+the identifiers its session had. A router must draw the session identifier at
+random for each client session it authenticates and never take it from the
+client. A stream whose session identifier is zero shares with no other.
 
 The server logs `Refused event` with the reason class of an event it refuses, a
 pseudonym for the space that lasts until the process exits, and the router if

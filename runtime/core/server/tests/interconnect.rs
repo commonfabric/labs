@@ -557,6 +557,16 @@ impl Route {
         Some(HostMsg::decode(&frame).unwrap())
     }
 
+    /// Finishes the stream, and waits until the host has finished it too.
+    async fn end(mut self) {
+        self.send.finish().unwrap();
+        timeout(socket::LIMIT, async {
+            while self.next().await.is_some() {}
+        })
+        .await
+        .unwrap();
+    }
+
     async fn crab(&mut self) -> Vec<u8> {
         match self.next().await {
             Some(HostMsg::Crab(message)) => message,
@@ -4781,9 +4791,11 @@ export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>(
         for n in [10, 11] {
             host.gate.open(space(n).as_str(), 1);
         }
-        let (_, _, home) = installed(router, 10, Self::HOME).await;
+        let (route, _, home) = installed(router, 10, Self::HOME).await;
+        route.end().await;
         let (mut route, space, profile) = installed(router, 11, Self::PROFILE).await;
         commit(&mut route, space, 3, grant(2)).await;
+        route.end().await;
         Self {
             host,
             home,
@@ -4814,6 +4826,12 @@ export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>(
 
     /// Sends Home the profile's reference on `route` as client event `n`.
     async fn add_profile(&self, route: &mut Route, n: u8) -> Outcome {
+        let event = self.profile_event(route, n).await;
+        invoke(route, &event).await.outcomes.remove(0).kind
+    }
+
+    /// Client event `n`, which gives Home the profile's reference.
+    async fn profile_event(&self, route: &mut Route, n: u8) -> EventMessage {
         use commonfabric_core_protocol::{
             argument::{Argument, encode_arguments},
             describe::Type,
@@ -4836,7 +4854,7 @@ export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>(
             space: self.profile.0,
             instance: self.profile.1,
         };
-        let event = EventMessage {
+        EventMessage {
             space: self.home.0.to_vec(),
             instance: self.home.1.to_vec(),
             handler: verb.id,
@@ -4849,8 +4867,7 @@ export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>(
             owning_row: None,
             dependencies: vec![],
             statement: vec![],
-        };
-        invoke(route, &event).await.outcomes.remove(0).kind
+        }
     }
 }
 
@@ -4949,9 +4966,6 @@ async fn a_reference_crosses_only_between_streams_of_one_routed_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_routed_sessions_references_end_with_its_last_stream() {
     let host = Host::start().await;
-    // Streams then hold receivers of the gate's `silent` channel, which
-    // closes once the host has dropped every session.
-    host.gate.muted.store(true, Ordering::SeqCst);
     let (_endpoint, router) = host.router().await;
     let spaces = ProfileSpaces::install(host, &router).await;
     let client = ClientSession {
@@ -4963,18 +4977,111 @@ async fn a_routed_sessions_references_end_with_its_last_stream() {
     let mut home = client.open(spaces.home).await;
     let mut profile = client.open(spaces.profile).await;
     spaces.look_up(&mut profile).await;
-    drop(profile);
+    profile.end().await;
     let added = spaces.add_profile(&mut home, 1).await;
     assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
 
-    drop(home);
-    timeout(socket::LIMIT, spaces.host.gate.silent.closed())
-        .await
-        .unwrap();
+    home.end().await;
     let mut home = client.open(spaces.home).await;
     assert_not_found(
         &spaces.add_profile(&mut home, 2).await,
         "a reused session identifier",
     );
+    spaces.host.stop().await;
+}
+
+/// An event that waits when its session's last stream ends still runs with the
+/// session's references, and shares none of them with a later session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_event_does_not_keep_its_routed_session_open() {
+    let host = Host::start().await;
+    let (_endpoint, router) = host.router().await;
+    let spaces = ProfileSpaces::install(host, &router).await;
+    let host = &spaces.host;
+    host.gate.open(space(12).as_str(), 1);
+    let mut setup = Route::open(&router, 1, 12, 1).await;
+    let other = (id(12), created(&mut setup, 12).await);
+
+    // More frames than the host queues for a stream.
+    const BACKLOG: usize = 40;
+    for (n, reset, backlog) in [
+        (1, true, 0),
+        (3, false, 0),
+        (5, true, BACKLOG),
+        (7, false, BACKLOG),
+    ] {
+        let client = ClientSession {
+            router: &router,
+            session_id: [70 + n; 16],
+            principal: 1,
+        };
+        let mut home = client.open(spaces.home).await;
+        let mut profile = client.open(spaces.profile).await;
+        spaces.look_up(&mut profile).await;
+        profile.end().await;
+
+        // Another connection holds the database's write lock, so the admitted
+        // event waits.
+        let event = spaces.profile_event(&mut home, n).await;
+        let lock = rusqlite::Connection::open(host.database(10)).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut admitted = host.gate.admitted.subscribe();
+        let before = *admitted.borrow_and_update();
+        home.send(ClientMessage::Event(event.clone()).encode().unwrap())
+            .await;
+        timeout(socket::LIMIT, admitted.wait_for(|n| *n > before))
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..backlog {
+            home.send(ClientMessage::Event(event.clone()).encode().unwrap())
+                .await;
+        }
+        // The host reads the backlog during this round trip.
+        commit(&mut setup, other, n, grant(n + 20)).await;
+
+        // The client resets the stream, or finishes it and stops reading. The
+        // host answers either with a reset.
+        let resets = || router.stats().frame_rx.reset_stream;
+        let before = resets();
+        if reset {
+            home.send.reset(quinn::VarInt::from_u32(1)).unwrap();
+        } else {
+            drop(home);
+        }
+        timeout(socket::LIMIT, async {
+            while resets() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // A later session opens while the event waits.
+        let mut later = client.open(other).await;
+        commit(&mut later, other, n + 1, grant(n + 21)).await;
+        lock.execute_batch("ROLLBACK").unwrap();
+        drop(lock);
+        let mut home = client.open(spaces.home).await;
+        assert_not_found(
+            &spaces.add_profile(&mut home, n + 1).await,
+            "a session that opened while an event waited",
+        );
+        let settled = timeout(socket::LIMIT, settled(&mut home, spaces.home, &event))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                settled,
+                SettledState::Found(call::Outcome {
+                    disposition: Disposition::Committed { .. },
+                    ..
+                })
+            ),
+            "{settled:?}"
+        );
+        later.end().await;
+        home.end().await;
+    }
     spaces.host.stop().await;
 }
