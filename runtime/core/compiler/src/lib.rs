@@ -118,7 +118,8 @@ impl Diagnostic {
         `PerSpace` belongs to the space. Neither scope sets confidentiality.";
 
     fn at(file: &str, source: &str, start: usize, rule: &str, message: impl Into<String>) -> Self {
-        let position = lines::Lines::new(source).position(source, start);
+        let read = &source[..source.floor_char_boundary(start.min(source.len()))];
+        let position = lines::Lines::new(read).position(read, read.len());
         Self::positioned(file, position, rule, message)
     }
 
