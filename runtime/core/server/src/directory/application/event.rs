@@ -2491,6 +2491,14 @@ impl Execution<'_> {
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
             let selected = prepare(false);
+            // A live verb blocked by a source leaves nothing to commit.
+            // The source can reopen before the second load.
+            if matches!(input, Input::Verb(_, _, _, Origin::Live(_)))
+                && matches!(selected, Err(ReasonClass::Unavailable))
+                && !self.application.busy_sources.borrow().is_empty()
+            {
+                return selected;
+            }
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
             let whole = prepare(true);
             if let Some((edits, proposed)) = edits.zip(proposed) {

@@ -617,12 +617,8 @@ impl Read<'_> {
         if let Some((before, expected)) = expected {
             // A Home can publish a new snapshot between loads. That publication
             // asks for another projection with the new offers.
-            let now = self.roots.home_offers(self.actor);
-            let replaced = before.iter().zip(&now).any(|(before, now)| {
-                before.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr)
-            });
             assert!(
-                replaced
+                self.roots.offers_changed(self.actor, &before)
                     || actual.as_ref().map_err(ToString::to_string)
                         == expected.as_ref().map_err(ToString::to_string),
                 "Incremental projection disagrees with fresh hydration"
