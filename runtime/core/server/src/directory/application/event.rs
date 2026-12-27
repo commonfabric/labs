@@ -2492,22 +2492,46 @@ impl Execution<'_> {
     ) -> Result<Prepared, ReasonClass> {
         let time = event.admitted_at_seconds();
         binding::Reader::with_snapshot(self.reader, time, || {
-            let prepare = |full| {
-                self.prepare(
+            let prepare = |execution: &Self, full| {
+                execution.prepare(
                     input, installed, instance, handler, event, registry, full, None,
                 )
             };
             if !super::cursor::check_loads() {
-                return prepare(false);
+                return prepare(self, false);
             }
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
-            let selected = prepare(false);
+            let worker = self.application;
+            // Earlier rules in the turn can have asked for other spaces.
+            let earlier = worker.remote_dependencies.take();
+            let selected = prepare(self, false);
+            let mut asked = worker.remote_dependencies.borrow().clone();
+            worker.remote_dependencies.borrow_mut().extend(earlier);
+            asked.extend(&*worker.busy_sources.borrow());
+            if !worker.comparable(&asked) {
+                return selected;
+            }
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
-            let whole = prepare(true);
+            // Only the selected read supplies the gesture evidence and the
+            // label of a rule's refusal, even when we cannot compare the two.
+            let reference = Self {
+                render_slice: Default::default(),
+                used: Default::default(),
+                request: self.request.clone(),
+                capture: self.capture.clone(),
+                ..*self
+            };
+            let whole = prepare(&reference, true);
+            let comparable = worker.comparable(&asked);
             if let Some((edits, proposed)) = edits.zip(proposed) {
-                assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
-                edits.replace(proposed);
+                let complete = edits.replace(proposed);
+                if comparable {
+                    assert_eq!(*edits.borrow(), complete, "CF_CHECK_LOADS: session edits");
+                }
+            }
+            if !comparable {
+                return selected;
             }
             match (&selected, &whole) {
                 (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
@@ -2676,7 +2700,9 @@ impl Execution<'_> {
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
                     .collect();
-                live.projection_of(peer, instance, installed, share, named, &windows, None)
+                live.projection_of(
+                    peer, instance, installed, share, named, &windows, None, false,
+                )
             }
             None => {
                 let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
@@ -2770,16 +2796,12 @@ impl Execution<'_> {
                 .bind(&mut world, &mut labels)
                 .ok_or(ReasonClass::Policy)?;
         }
-        if let Some(peer) = peer {
-            let changed = prefix.is_some_and(|rows| !rows.is_empty());
-            self.attach_root(
-                peer,
-                (instance, installed),
-                handler,
-                changed,
-                &mut world,
-                &mut labels,
-            )?;
+        // No read finds the rows that earlier events of this batch wrote.
+        let written = prefix
+            .is_some_and(|rows| !rows.is_empty())
+            .then_some(instance);
+        if let (Some(live), Some(peer)) = (self.live, peer) {
+            live.attach_root(peer, installed, handler, written, &mut world, &mut labels)?;
         }
         let binding = |id: EffectId| {
             registry
@@ -3728,7 +3750,14 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
+                .composed(
+                    peer,
+                    forwarded,
+                    false,
+                    &mut labels,
+                    &Trail::new(id),
+                    written,
+                )
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if let Input::Call(call) = input {
@@ -6528,12 +6557,14 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
         } else {
             EventOutcome::Refused(RefusalReason::class(ReasonClass::Evidence))
         });
+        assert!(peer.registered());
         assert!(peer.active());
         if n == 1 {
             let sig = key
                 .try_sign_cose(&crate::lifecycle::renew_bytes(&renewal_nonce))
                 .unwrap();
             lease.renew(&sig, 0).unwrap();
+            assert!(!peer.registered());
             assert!(!peer.active());
         }
         let report = commit_batch(

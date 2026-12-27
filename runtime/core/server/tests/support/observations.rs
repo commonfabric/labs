@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-fn agent_credentials() -> (Delegation, Scope) {
+pub(super) fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
@@ -1214,11 +1214,21 @@ pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
     read_grant_for(&[space], restricted)
 }
 
+/// Lets the second person read `spaces` for the first.
 pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
+    read_grant_to(2, spaces, restricted.then(Vec::new))
+}
+
+/// Lets `reader` read `spaces` for the first person.
+pub(super) fn read_grant_to(
+    reader: u8,
+    spaces: &[u8],
+    reads: Option<Vec<commonfabric_core_identity::MlDsa65Did>>,
+) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
-        key(2).did().clone(),
+        key(reader).did().clone(),
         Some(key(99).did().clone()),
         ReadsFor,
         Scope {
@@ -1226,7 +1236,7 @@ pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
             role: Ceiling::Reader,
             further: false,
             verbs: Covered::Only(vec![]),
-            reads: restricted.then(Vec::new),
+            reads,
         },
         now() - 1000,
         Some(now() + 60000),

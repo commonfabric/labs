@@ -42,6 +42,58 @@ struct Client {
     presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
+/// A retired queue cannot resume its mounts. Until the write permit finishes,
+/// the sockets still own their subscription IDs and have received no ends.
+#[derive(Default)]
+pub(super) struct BrowserEnds(Vec<BrowserEnd>);
+
+struct BrowserEnd {
+    peer: Arc<Peer>,
+    requests: Vec<(u32, u32)>,
+}
+
+impl BrowserEnds {
+    fn take(&mut self, engine: &mut Engine) {
+        let core = engine.core.borrow();
+        for client in std::mem::take(&mut engine.clients).into_values() {
+            if let Some(peer) = client.peer.upgrade() {
+                let requests = core.subscription_requests(client.session.acting.id);
+                self.0.push(BrowserEnd { peer, requests });
+            }
+        }
+    }
+
+    pub(super) fn release(mut self, live: &Live) {
+        for BrowserEnd { peer, requests } in self.0.drain(..) {
+            peer.update_presence(live.core.space_id(), |reads| reads.engine.clear());
+            // Queue the end before another space can reuse the same ID.
+            let mut subs = peer.subs.lock().unwrap();
+            forget_mounts(&peer, &mut subs, &requests);
+            live.end_subscriptions(&peer, &requests);
+        }
+    }
+}
+
+impl Drop for BrowserEnds {
+    fn drop(&mut self) {
+        // As in Engine::drop, reconnect clients whose mounts the server lost.
+        // No frame from a refused write may reach them.
+        for end in &self.0 {
+            if !end.requests.is_empty() {
+                end.peer.closed.cancel();
+            }
+        }
+    }
+}
+
+fn forget_mounts(peer: &Peer, subs: &mut BTreeMap<u32, Vec<u8>>, ended: &[(u32, u32)]) {
+    let mut rooms = peer.rooms.lock().unwrap();
+    for &(sub, _) in ended {
+        subs.remove(&sub);
+        rooms.retain(|e| e.sub_id != sub);
+    }
+}
+
 // A projection contains Rc values. Keep it on one worker even when the
 // next directory turn arrives on a different thread. The space turn bounds
 // each engine to one outstanding job and stays held through publication.
@@ -236,7 +288,7 @@ pub(super) struct Engine {
     upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
-    membership_reply: Option<(SpaceId, FrameDelivery)>,
+    administrative_reply: Option<(SpaceId, FrameDelivery)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -1726,14 +1778,7 @@ impl Live {
                 .core
                 .borrow()
                 .subscription_requests(client.session.acting.id);
-            {
-                let mut subs = peer.subs.lock().unwrap();
-                let mut rooms = peer.rooms.lock().unwrap();
-                for &(sub, _) in ended.iter() {
-                    subs.remove(&sub);
-                    rooms.retain(|e| e.sub_id != sub);
-                }
-            }
+            forget_mounts(peer, &mut peer.subs.lock().unwrap(), ended);
         }
     }
 
@@ -1755,6 +1800,41 @@ impl Live {
         }
     }
 
+    /// Designation binds the space's open wishes to this instance. As with
+    /// a membership change, keep the caller's deltas for its receipt.
+    pub(super) fn root_designated(
+        mut self,
+        policy: &CreationPolicy,
+        author: &Peer,
+        frames: &mut BrowserFrames,
+        ended: &mut BrowserEnds,
+    ) -> HostResult<Self> {
+        let Some(engine) = &mut self.engine else {
+            return self.advance_image(policy);
+        };
+        let root = self.core.store().read(|s| s.root_instance())?;
+        if !root.is_some_and(|root| engine.writer().can_publish_root(root.plan)) {
+            // A plan installed only as a library needs a new set of assets.
+            // Keep the old mounts until the permit confirms the change.
+            ended.take(engine);
+            self.retire_engine()?;
+            return self.advance_image(policy);
+        }
+        engine.administrative_reply = Some((author.id, Default::default()));
+        self = self.bindings_changed(policy)?;
+        self.take_administrative_reply(author.id, frames);
+        Ok(self)
+    }
+
+    fn take_administrative_reply(&mut self, author: SpaceId, frames: &mut BrowserFrames) {
+        if let Some(engine) = &mut self.engine
+            && let Some((_, pending)) = engine.administrative_reply.take()
+            && !pending.deltas.is_empty()
+        {
+            frames.insert(author, pending);
+        }
+    }
+
     pub(super) fn membership_changed(
         mut self,
         policy: &CreationPolicy,
@@ -1762,7 +1842,7 @@ impl Live {
         frames: &mut BrowserFrames,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
-            engine.membership_reply = Some((author, Default::default()));
+            engine.administrative_reply = Some((author, Default::default()));
         }
         let store = self.core.store();
         let change = store
@@ -1806,12 +1886,7 @@ impl Live {
             let (store, resume) = self.core.pause_rows()?;
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         }
-        if let Some(engine) = &mut self.engine
-            && let Some((_, pending)) = engine.membership_reply.take()
-            && !pending.deltas.is_empty()
-        {
-            frames.insert(author, pending);
-        }
+        self.take_administrative_reply(author, frames);
         Ok(self)
     }
 
@@ -2060,7 +2135,7 @@ impl Engine {
         Ok((
             Engine {
                 journal_gap_gen: 0,
-                membership_reply: None,
+                administrative_reply: None,
                 id,
                 landing: root,
                 queue,
@@ -2316,9 +2391,9 @@ impl Engine {
                     if let Some(packet) = client.session.next_write(Some(wake)) {
                         let mut bytes = packet.bytes;
                         let mut message = ServerMessage::decode(&bytes);
-                        // Join the author's checked roster delta to the
+                        // Join the author's checked queue delta to the
                         // directory receipt before advancing its visible IDs.
-                        if let Some((author, pending)) = &mut self.membership_reply
+                        if let Some((author, pending)) = &mut self.administrative_reply
                             && *author == peer.id
                             && packet.baseline.is_none()
                             && let Ok(ServerMessage::Frame(frame)) = &mut message
@@ -2891,7 +2966,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let pool = WorldPool::new(1)?;
     let mut engine = Engine {
         journal_gap_gen: 0,
-        membership_reply: None,
+        administrative_reply: None,
         id: [1; 32],
         landing: Some(Instance {
             id,
@@ -3009,7 +3084,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
     );
     let mut engine = Engine {
         journal_gap_gen: 0,
-        membership_reply: None,
+        administrative_reply: None,
         id: space_id,
         landing: Some(Instance {
             id: instance_id,

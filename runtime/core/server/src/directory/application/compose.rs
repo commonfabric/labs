@@ -293,6 +293,14 @@ impl Worker {
         Display(self)
     }
 
+    /// A selected and a complete read share a local snapshot. A space the
+    /// first read used can be busy or closed for just one of them. A space
+    /// that only the complete read asks for cannot prevent comparison.
+    pub(super) fn comparable(&self, asked: &std::collections::BTreeSet<Space>) -> bool {
+        asked.is_disjoint(&self.busy_sources.borrow())
+            && asked.is_disjoint(&self.remote.borrow().closed)
+    }
+
     /// Whether the current event cannot settle before an image arrives, or
     /// needs one from a host that cannot be reached.
     pub(super) fn awaits_image(&self) -> bool {
@@ -1406,7 +1414,7 @@ impl Live {
                 let trail = trail.apart();
                 let mut execution = self.execution();
                 execution.capture = Some(Capture::Member);
-                nested = execution.composed(peer, &installed, true, labels, &trail)?;
+                nested = execution.composed(peer, &installed, true, labels, &trail, None)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1667,7 +1675,7 @@ impl Live {
             let labels = &mut LabelDictionary::new();
             let mut execution = live.execution();
             execution.capture = Some(Capture::Member);
-            execution.composed(peer, &target, true, labels, &trail.apart())?
+            execution.composed(peer, &target, true, labels, &trail.apart(), None)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2009,6 +2017,8 @@ pub(crate) struct Trail {
     /// instance refers to are not composed for it. What it looks up and the
     /// instances of other spaces are.
     alone: bool,
+    /// What the instances of this space have read of its root.
+    pub(super) root: root::Readings,
     used: std::rc::Rc<Used>,
     /// Compositions whose labels are in the dictionary of this read.
     kept: std::rc::Rc<Results<std::rc::Rc<ComposedInstance>>>,
@@ -2038,6 +2048,7 @@ impl Trail {
             above: 0,
             crossed: false,
             alone: false,
+            root: Default::default(),
             used: Default::default(),
             kept: std::rc::Rc::new(Results::new(Default::default())),
             reaches: Default::default(),
@@ -2048,6 +2059,7 @@ impl Trail {
     pub fn detached(&self) -> Self {
         Self {
             above: self.total(),
+            root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
@@ -2075,6 +2087,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             above: self.above + self.depth(),
+            root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
@@ -2224,6 +2237,7 @@ impl Trail {
         self.fits().then(|| Self {
             levels: vec![instance],
             crossed: true,
+            root: Default::default(),
             ..self.detached()
         })
     }
@@ -2326,7 +2340,7 @@ impl Execution<'_> {
             })
         };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
-            let mut current = self.composed(peer, installed, true, labels, &below)?;
+            let mut current = self.composed(peer, installed, true, labels, &below, None)?;
             let mut frame = current.frame(installed.hash);
             *labels = current.labels;
             let bytes = frame.as_mut().map(|frame| frame.world.projection_bytes());
@@ -2348,6 +2362,7 @@ impl Execution<'_> {
         skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
+        written: Option<[u8; 32]>,
     ) -> Option<Projection> {
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2360,9 +2375,9 @@ impl Execution<'_> {
             labels,
             None,
         )?;
-        let composed = self
-            .live?
-            .compose_handles(peer, installed, skip, &mut current, trail);
+        let live = self.live?;
+        live.attach_exports(peer, installed, written, &mut current, &trail.root);
+        let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
             self.application.failed(current.dependencies);
@@ -3024,6 +3039,8 @@ impl Live {
         }
     }
 
+    /// Reads what `current` takes from the root of the space and from the
+    /// instances it refers to.
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -3032,6 +3049,7 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
+        self.attach_exports(peer, installed, None, &mut current, &trail.root);
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
@@ -3039,7 +3057,7 @@ impl Live {
     /// Reads the values that `current` takes from the instances it refers to.
     /// An instance that has no projection is unavailable to it (VIEW-80). So is
     /// the reference that closes a cycle (XSPACE-59).
-    fn compose_handles(
+    pub(super) fn compose_handles(
         &self,
         peer: &Peer,
         installed: &InstancePlan,
@@ -3521,7 +3539,9 @@ impl Live {
                     if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
                         for &export in &fields.fields {
                             let required = &contract.outputs[&export];
-                            if !d.plan.gives_field(required, &declaration.plan) {
+                            let shape = d.plan.field_result(required, &declaration.plan);
+                            if shape.is_none() && !d.plan.copies_field(required, &declaration.plan)
+                            {
                                 continue;
                             }
                             let name = &required.name;
@@ -3535,9 +3555,6 @@ impl Live {
                                 continue;
                             };
                             let key = String::from_utf16(&output.name.current.to_utf16())?;
-                            let shape = d
-                                .plan
-                                .field_result(&contract.outputs[&export], &declaration.plan);
                             if let Ok(mut value) = owner_frame.export_member(
                                 &declaration,
                                 &self.application.identity,
@@ -4475,6 +4492,9 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
             .borrow()
             .contains(&provider)
     );
+    let worker = &live.application;
+    assert!(!worker.comparable(&[provider].into()));
+    assert!(worker.comparable(&[target].into()));
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());

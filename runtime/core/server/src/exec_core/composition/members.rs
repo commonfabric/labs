@@ -463,7 +463,10 @@ impl Frame {
             }
             let slot = (handle, interface, Some(field));
             let fits = reader.gives_field(required, provider);
-            if fits && sourced && reader.window_only(interface, field) {
+            if sourced
+                && reader.window_only(interface, field)
+                && reader.array_result(required, provider).is_some()
+            {
                 windows.push(slot);
                 continue;
             }
