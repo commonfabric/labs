@@ -18,6 +18,8 @@ struct Links {
     private: [TimedLabel; 3],
     /// Who may know of the task.
     task: u32,
+    /// An additional restriction from the version that owns the tasks.
+    owner: Option<TimedLabel>,
 }
 
 /// The class of what only Alice may read, and of what Bob may read because he
@@ -87,6 +89,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
             labels,
             private,
             task: ALICES,
+            owner: None,
         }
     }
 
@@ -187,13 +190,20 @@ export const Links = pattern((s: PatternState<State>) => ({{
             Loaded::Unknown => MissingTarget::Unknown,
             Loaded::Exact => MissingTarget::Refused,
         };
-        materialize_with(
+        materialize_restricted(
             &policy,
             &self.plan,
             rows,
             &mut self.labels,
             &classes,
             missing,
+            |world, labels| {
+                if let Some(owner) = &self.owner {
+                    let bound = labels.join_ids(world.existence.get(&tasks)?, owner).ok()?;
+                    world.existence.insert(tasks, bound);
+                }
+                Some(())
+            },
         )
     }
 
@@ -304,6 +314,26 @@ fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
         .unwrap();
     let also = links.row("also", "alice", &world).unwrap();
     assert_eq!(also, [text("note"), text("Alice's")]);
+}
+
+/// The reading plan lets Bob see his own tasks. The owner now reserves
+/// the list for Alice, so Bob's reference cannot reveal a removal.
+#[test]
+fn a_restriction_from_the_owner_applies_before_references_settle() {
+    let mut links = Links::new(OWN);
+    links.task = 0;
+    links.owner = Some(links.private[0].clone());
+    let relation = links.relation("links");
+    let also = FieldId(links.field(relation, "also"));
+    for present in [true, false] {
+        let world = links
+            .world("bob", present, Reference::Bobs, Loaded::All)
+            .unwrap();
+        let mut rows = world.rows.iter();
+        let (_, row) = rows.find(|(key, _)| key.relation == relation).unwrap();
+        assert_ne!(*row.fields[&also].value, Value::Undefined);
+        assert_eq!(links.row("notes", "bob", &world).unwrap(), [text("note")]);
+    }
 }
 
 /// A search reads the whole list, and the rule for that is another one: the

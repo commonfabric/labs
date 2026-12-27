@@ -2503,28 +2503,38 @@ impl Execution<'_> {
                 loaded: &|r| complete.contains(&r),
                 reader: caller.clearance(),
             };
-            let mut world =
-                client::materialize_with(&policy, plan, rows, labels, &classes, missing).ok()?;
+            let mut world = client::materialize_restricted(
+                &policy,
+                plan,
+                rows,
+                labels,
+                &classes,
+                missing,
+                |world, labels| {
+                    for (&relation, readers) in &restricted {
+                        readers.restrict(relation, world, labels)?;
+                    }
+                    for (relation, id) in grouped_labels {
+                        let value = labels
+                            .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
+                            .ok()?;
+                        let joined = labels
+                            .join_ids(world.existence.get(&relation)?, &value)
+                            .ok()?;
+                        world.existence.insert(relation, joined);
+                    }
+                    for (relation, class) in withheld_membership {
+                        let label = labels
+                            .join_ids(world.existence.get(&relation)?, &classes[&class])
+                            .ok()?;
+                        world.existence.insert(relation, label);
+                    }
+                    Some(())
+                },
+            )
+            .ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
-            for (&relation, readers) in &restricted {
-                readers.restrict(relation, &mut world, labels)?;
-            }
             world.issue_instance = Some(Id::from_bytes(instance));
-            for (relation, id) in grouped_labels {
-                let value = labels
-                    .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
-                    .ok()?;
-                let joined = labels
-                    .join_ids(world.existence.get(&relation)?, &value)
-                    .ok()?;
-                world.existence.insert(relation, joined);
-            }
-            for (relation, class) in withheld_membership {
-                let label = labels
-                    .join_ids(world.existence.get(&relation)?, &classes[&class])
-                    .ok()?;
-                world.existence.insert(relation, label);
-            }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = pattern::Origins::default();

@@ -37,9 +37,9 @@ mod session;
 pub use image::settle_tab_values;
 pub use image::{
     ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, Unsettled,
-    decode_field, decode_rows, encode_field, encode_result, materialize, materialize_with,
-    optional_field_targets, optional_targets, session_key, settle_rows, storage_columns,
-    update_rows, valid_input,
+    decode_field, decode_rows, encode_field, encode_result, materialize, materialize_restricted,
+    materialize_with, optional_field_targets, optional_targets, session_key, settle_rows,
+    storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 pub use tab_lists::{TabLists, TabValues};

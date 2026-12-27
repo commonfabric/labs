@@ -712,9 +712,26 @@ pub fn materialize_with(
     classes: &PlanTable<u32, TimedLabel>,
     missing: MissingTarget,
 ) -> Result<World, Refusal> {
+    materialize_restricted(policy, plan, rows, dictionary, classes, missing, |_, _| {
+        Some(())
+    })
+}
+
+/// Applies the owner's rules before deciding whether a reference can reveal
+/// the absence of a row. The plan that reads a collection can predate its rules.
+pub fn materialize_restricted(
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: impl IntoIterator<Item = ConfirmedRow>,
+    dictionary: &mut LabelDictionary,
+    classes: &PlanTable<u32, TimedLabel>,
+    missing: MissingTarget,
+    restrict: impl FnOnce(&mut World, &mut LabelDictionary) -> Option<()>,
+) -> Result<World, Refusal> {
     let mut world = World::default();
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
+    restrict(&mut world, dictionary).ok_or(Refusal::Refused)?;
     let rows: Vec<_> = rows.into_iter().collect();
     let held = &reference_map(&rows)?;
     let targets = Targets { held, missing };

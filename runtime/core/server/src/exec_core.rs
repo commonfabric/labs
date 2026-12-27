@@ -1876,17 +1876,14 @@ impl BrowserBindings {
             .map(|(field, value)| (field, (batch, value)));
         demand.controls.extend(resumed);
         if let Some(peer) = self.peers.get(&actor.id) {
-            for other in peer
-                .demand
-                .values()
-                .filter(|d| d.subscription.instance == subscription.instance)
-            {
-                // A sibling subscription can hold a newer value.
+            for other in peer.demand.values().filter(|d| {
+                d.subscription.instance == subscription.instance
+                    && d.subscription.plan == subscription.plan
+            }) {
+                // Sibling subscriptions share field identifiers within a plan.
                 demand.controls.extend(other.controls.clone());
                 demand.carried.extend(other.carried.clone());
-                if other.subscription.plan == demand.subscription.plan {
-                    demand.waiting.clone_from(&other.waiting);
-                }
+                demand.waiting.clone_from(&other.waiting);
             }
         }
         let session = browser(&self.connections, actor);
@@ -3707,11 +3704,10 @@ impl BrowserBindings {
                         .collect();
                     let edits = session_edits.remove(&ingress);
                     let named = session_named.remove(&ingress);
-                    for demand in peer
-                        .demand
-                        .values_mut()
-                        .filter(|d| d.subscription.instance == request.target.instance)
-                    {
+                    for demand in peer.demand.values_mut().filter(|d| {
+                        d.subscription.instance == request.target.instance
+                            && d.subscription.plan == version
+                    }) {
                         if let Some(edits) = &edits {
                             demand.commit_controls(report.durable.batch, edits, None);
                         }
