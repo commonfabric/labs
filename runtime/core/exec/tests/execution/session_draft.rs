@@ -882,16 +882,6 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             .unwrap()
             .value
     };
-    let delta = |session| ConfirmedDelta {
-        session,
-        window: None,
-        subscription: 1,
-        space_position: 2,
-        user_position: None,
-        request_id: None,
-        policy: None,
-        edits: vec![],
-    };
     let labels = LabelDictionary::new();
     let text = |text: &str| Datum::new(Value::Text(text.into()), labels.public());
 
@@ -906,13 +896,9 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             field: *field,
         };
         let left = views::Field::pack(&plan, ty, &text("Saved"), &labels).unwrap();
-        let result = SessionResult {
-            event: event.id.clone(),
-            plan: event.plan,
-            values: vec![(slot, left)],
-        };
+        let change = session_change(2, &event, slot, left);
         let mut frame = settled(2, event.id, Outcome::Committed);
-        frame.deltas.push(delta(vec![result]));
+        frame.deltas.push(change);
 
         if typed_before_the_outcome {
             core.submit(typed(instance, "Eggs"), 4.).unwrap();
@@ -927,13 +913,43 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
                 sequence: 3,
                 plans: vec![],
                 settlements: vec![],
-                deltas: vec![delta(vec![])],
+                deltas: vec![session_delta(2, vec![])],
             })
             .unwrap();
             core.tick(8.).unwrap();
         }
         let next = press(&mut core, instance, 9.);
         assert_eq!(sent(next), text("Eggs").value);
+    }
+}
+
+/// A reply that leaves one value in the tab of the press.
+pub(super) fn session_change(
+    sequence: u64,
+    event: &Event,
+    slot: FieldUse,
+    left: views::Field,
+) -> ConfirmedDelta {
+    session_delta(
+        sequence,
+        vec![SessionResult {
+            event: event.id.clone(),
+            plan: event.plan,
+            values: vec![(slot, left)],
+        }],
+    )
+}
+
+fn session_delta(sequence: u64, session: Vec<SessionResult>) -> ConfirmedDelta {
+    ConfirmedDelta {
+        session,
+        window: None,
+        subscription: 1,
+        space_position: sequence,
+        user_position: None,
+        request_id: None,
+        policy: None,
+        edits: vec![],
     }
 }
 
