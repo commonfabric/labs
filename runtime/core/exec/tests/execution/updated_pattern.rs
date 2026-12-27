@@ -43,7 +43,7 @@ fn with(source: &str, old: &str, new: &str) -> String {
 }
 
 fn next_version(of: &CompiledPlan, source: &str) -> Box<CompiledPlan> {
-    let next = compile_version(source, Some(of.updated_lock.clone()));
+    let next = compile_version(source, Some(of.updated_lock.clone())).unwrap();
     assert_ne!(next.plan_hash, of.plan_hash);
     next
 }

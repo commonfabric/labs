@@ -15,12 +15,18 @@ mod socket;
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/collection_reads.rs"]
+mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/own_rows.rs"]
+mod own_rows;
+#[path = "gesture_delivery/private_conditions.rs"]
+mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -94,6 +100,50 @@ async fn check_counter(source: &str, public: bool) {
 #[tokio::test]
 async fn exported_click_commits_broadcasts_and_survives_reload() {
     check_counter(COUNTER, true).await;
+}
+
+/// CORE-111. After the first write, eight more cost 990,400 units.
+/// Losing either credit would put this press over the fuel limit.
+#[tokio::test]
+async fn a_press_that_sends_the_same_text_twice_predicts_and_commits_both_copies() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { kept: Default<string[], []> };
+const save = handler<{ texts: string[]; writes: number }, State>(({ texts, writes }, s) => {
+  for (let i = 0; i < writes; i++) s.kept = texts;
+});
+export default pattern((s: PatternState<State>) => {
+  const keep = save(s);
+  const part = "TEXT";
+  return { [UI]: <div>
+    <button onClick={() => keep({ texts: [part, part], writes: 10 })}>Too many</button>
+    <button onClick={() => keep({ texts: [part, part], writes: 9 })}>Save</button>
+    <span>{s.kept.length}</span>
+  </div> };
+});
+"#
+    .replace("TEXT", &"x".repeat(61_900));
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    let stopped = app.fire(0, click("Too many")).await;
+    assert!(stopped.submission.predicted.refused);
+    assert!(stopped.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "0");
+    let result = app.fire(0, click("Save")).await;
+    assert_eq!(result.submission.predicted.one("span").text, "2");
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "2");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_readable_text_property_allows_the_count_to_change_before_the_reply() {
+    let source = COUNTER.replace("<span>", r#"<input value={`Count ${s.count}`} /><span>"#);
+    check_counter(&source, true).await;
 }
 
 #[tokio::test]
@@ -459,6 +509,86 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+/// A nested part calls verbs with no arguments, a text or the input event.
+#[tokio::test]
+async fn a_button_in_a_part_calls_a_verb_without_a_record() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI, type Verb } from "@commonfabric/pattern-language";
+type State = { pages: Default<number, 0>; name: Default<string, "nobody"> };
+type Verbs = { page: Verb<void>; call: Verb<string>; typed: Verb<{detail:{value:string}}> };
+const typed = handler<{detail:{value:string}}, State>(({detail}, s) => { s.name = detail.value; });
+const page = handler<void, State>((_, s) => { s.pages = s.pages + 1; });
+const call = handler<string, State>((name, s) => { s.name = name; });
+const Inner = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <cf-input oncf-input={s.typed}/>
+  <button onClick={() => s.page()}>Inner page</button>
+  <button onClick={() => s.call("Bea")}>Bea</button>
+</div> }));
+const Outer = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <button onClick={s.page}>Page</button>
+  <button onClick={() => s.call("Ada")}>Ada</button>
+  <Inner page={s.page} call={s.call} typed={s.typed} />
+</div> }));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Outer page={page(s)} call={call(s)} typed={typed(s)} /><p>{s.pages}</p><p>{s.name}</p></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for (button, shown) in [
+        ("Page", ["1", "nobody"]),
+        ("Inner page", ["2", "nobody"]),
+        ("Ada", ["2", "Ada"]),
+        ("Bea", ["2", "Bea"]),
+    ] {
+        let outcome = app.fire(0, click(button)).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{button}: {outcome:?}"
+        );
+        assert_eq!(texts(app.view(0), "p"), shown, "{button}");
+    }
+    app.fire(0, edit("Mia")).await;
+    assert_eq!(texts(app.view(0), "p"), ["2", "Mia"]);
+    app.shutdown().await;
+}
+
+/// A handler takes the selection of an editor whole, or single fields of it.
+#[tokio::test]
+async fn a_handler_bound_without_an_arrow_gets_the_selection() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type Text, UI,
+} from "@commonfabric/pattern-language";
+type Selection = {
+  detail: { from: number; to: number; version: number; hasUnconfirmedBefore: boolean };
+};
+type Note = { body: Default<Text, "abc">; shown: Default<string, "nothing"> };
+const select = handler<Selection, Pick<Note, "shown">>(({ detail }, s) => {
+  const { from, to, version, hasUnconfirmedBefore } = detail;
+  s.shown = `${from} to ${to} of ${version}, ${hasUnconfirmedBefore}`;
+});
+const end = handler<{ to: number }, Pick<Note, "shown">>(({ to }, s) => {
+  s.shown = `up to ${to}`;
+});
+export default pattern((s: PatternState<Note>) => ({
+  [UI]: <div>
+    <cf-code-editor $value={s.body} oncf-selection-change={select(s)}/>
+    <cf-code-editor
+      $value={s.body}
+      oncf-selection-change={(e) => end(s)({ to: e.detail.to })}
+    />
+    <h4>{s.shown}</h4>
+  </div>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let detail = json!({"from": 1, "to": 3, "version": 7, "hasUnconfirmedBefore": true});
+    for (editor, shown) in ["1 to 3 of 7, true", "up to 3"].into_iter().enumerate() {
+        let select = on("cf-code-editor", "cf-selection-change", detail.clone());
+        app.fire(0, select.nth(editor)).await;
+        assert_eq!(app.view(0).one("h4").text, shown);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"
@@ -627,6 +757,35 @@ export const Board = pattern((s: PatternState<State>) => ({
     check(&app, "3", "1");
     app.reload(1).await;
     check(&app, "3", "1");
+    app.shutdown().await;
+}
+
+/// The child's handler gets the object with the event, since no field stores it.
+#[tokio::test]
+async fn a_child_handles_an_object_that_its_page_writes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Both = { title: string; price: string };
+interface State { title: Default<string, "Pear"> }
+interface Part { both: Both; presses: PerSession<Default<number, 0>> }
+const use = handler<{ both: Both }, Pick<Part, "presses">>(({ both }, s) => {
+  if (both.title === "Pear" && both.price === "x") s.presses += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: <div>
+    <button onClick={() => use(s)({ both: s.both })}>Use</button>
+    <h4>{`${s.both.title} ${s.both.price} ${s.presses}`}</h4>
+  </div>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Pair both={{ title: s.title, price: "x" }} /></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 0");
+    app.fire(0, click("Use")).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 1");
     app.shutdown().await;
 }
 
@@ -1451,6 +1610,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let [_, source] = draft_pages();
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, edit("Bread")).await;
+    assert!(has_text(&app.resumed_values(0).unwrap(), "Bread"));
     let save = app.submit(0, click("Save draft"));
     app.lose_reply(&save).await;
     assert_eq!(app.view(0).one("span").text, "");
@@ -1458,7 +1618,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
-    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
+    assert!(!has_text(&kept, "Bread"), "{kept:?}");
     app.shutdown().await;
 }
 
@@ -4980,26 +5140,20 @@ async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
     app.shutdown().await;
 }
 
-// An instance whose text nobody may read cannot be created. The event is
-// refused, and the space stays open.
+// A letter whose text nobody may read yet can be written. The page lists it.
 #[tokio::test]
-async fn a_creation_that_names_no_reader_is_refused() {
+async fn a_new_instance_can_have_a_role_without_people() {
     let source = LETTERS.replace("readers: [person]", "readers: []");
     assert_ne!(source, LETTERS);
     let mut app = letters(&source).await;
-    for _ in 0..2 {
-        let written = app.fire(1, click("Write")).await;
-        assert!(
-            matches!(&written.outcome, Some(Outcome::Refused { reason })
-                if reason.class() == ReasonClass::Invalid),
-            "{:?}",
-            written.outcome
-        );
-    }
-    let joined = app.fire(1, click("Join")).await;
-    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
     app.reload(1).await;
-    assert_eq!(app.view(1).one("i").text, "0");
+    assert_eq!(app.view(1).one("i").text, "1");
     app.shutdown().await;
 }
 

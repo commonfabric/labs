@@ -101,6 +101,10 @@ impl Core {
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
+                            output.len(result.independent_of.len())?;
+                            for id in &result.independent_of {
+                                blob_out(&mut output, id)?;
+                            }
                         }
                         Ok(output)
                     })
@@ -749,7 +753,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)

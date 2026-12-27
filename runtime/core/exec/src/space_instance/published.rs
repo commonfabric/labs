@@ -104,3 +104,13 @@ impl PublishedRoles {
         (self.everyone, visited)
     }
 }
+
+impl crate::roles::SpaceMembers for PublishedRoles {
+    fn role_of(&self, principal: PrincipalId) -> Option<Role> {
+        self.role(principal)
+    }
+
+    fn everyone_reads(&self) -> bool {
+        self.everyone.is_some_and(Role::can_read)
+    }
+}

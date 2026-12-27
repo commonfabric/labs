@@ -77,7 +77,7 @@ pub fn include_inputs(label: &mut Label, inputs: &Label) {
 /// states, on top of the confidentiality the configuration gives the
 /// provider. RULING-PENDING(LABEL-102) covers the kernel's function. `None`
 /// where the kernel accepts no such ingest (TOOL-8).
-pub(crate) fn ingest(stated: &StatedOrigin, default: Option<&Label>) -> Option<Label> {
+pub fn ingest(stated: &StatedOrigin, default: Option<&Label>) -> Option<Label> {
     let stamp = kernel::IngestStamp {
         authenticated_origin: stated.authenticated.clone().map(Into::into),
         received_at: stated.received_at.clone(),

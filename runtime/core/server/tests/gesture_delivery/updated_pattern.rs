@@ -59,6 +59,20 @@ async fn a_typed_text_stays_in_the_next_version() {
     }
 }
 
+/// A view that moves to the server needs the draft on its first paint.
+#[tokio::test]
+async fn a_local_draft_reaches_a_view_that_the_server_now_computes() {
+    let [local, remote] = draft_pages();
+    for connected in [true, false] {
+        let (mut app, lock, revision) = open_saved(&local, &[1]).await;
+        app.fire(0, edit("Bread")).await;
+        shows(&app, "Bread");
+        app.update(&remote, lock, revision, connected).await;
+        shows(&app, "Bread");
+        app.shutdown().await;
+    }
+}
+
 /// The server does not run a press of the older version any more. The text is
 /// still there for the next press. While the page subscribed to the new version,
 /// it did not know yet whether the press had emptied the field, so it did not
@@ -102,27 +116,29 @@ async fn a_text_that_was_saved_before_the_update_does_not_come_back() {
 /// reaches neither the server nor another person.
 #[tokio::test]
 async fn a_private_text_stays_in_the_page_of_its_author() {
-    let (mut app, lock, revision) = open_saved(POLL, &[1, 2]).await;
-    app.fire(0, edit("Noodles")).await;
-    let next = with(
-        POLL,
-        "return { [UI]: <div>",
-        r#"return { [UI]: <div title="Next">"#,
-    );
-    let brought = app.update(&next, lock, revision, true).await;
-    assert_eq!(app.view(0).one("cf-input").value, "Noodles");
-    assert_eq!(app.view(1).one("cf-input").value, "");
-    let text: Vec<_> = "Noodles"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    for values in brought {
-        assert!(!values.windows(text.len()).any(|part| part == text));
+    for connected in [true, false] {
+        let (mut app, lock, revision) = open_saved(POLL, &[1, 2]).await;
+        app.fire(0, edit("Noodles")).await;
+        let next = with(
+            POLL,
+            "return { [UI]: <div>",
+            r#"return { [UI]: <div title="Next">"#,
+        );
+        let brought = app.update(&next, lock, revision, connected).await;
+        assert_eq!(app.view(0).one("cf-input").value, "Noodles");
+        assert_eq!(app.view(1).one("cf-input").value, "");
+        let text: Vec<_> = "Noodles"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for values in brought {
+            assert!(!values.windows(text.len()).any(|part| part == text));
+        }
+        for signer in [1, 2] {
+            assert!(!app.receives(signer, "Noodles").await);
+        }
+        app.shutdown().await;
     }
-    for signer in [1, 2] {
-        assert!(!app.receives(signer, "Noodles").await);
-    }
-    app.shutdown().await;
 }
 
 /// Encodes a list of values as a `subscribe` states them. Each one has its row,
