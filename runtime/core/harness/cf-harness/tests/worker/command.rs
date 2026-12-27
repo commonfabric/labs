@@ -7,10 +7,10 @@ use super::{
     stock::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
     },
-    stock::{fields, instantiate, scoped_for, work_for},
+    stock::{asked_by, fields, instantiate, scoped_for, work_for},
     support::{LIMIT, World, calls, held, says},
 };
-use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
+use commonfabric_core_client::{Address, Client, Entity, Read, TypedEdit, at, parse_lenient};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
@@ -389,17 +389,28 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
         LIMIT + wait,
     )
     .await;
-    let commands = timeout(wait, async {
+    let queued = timeout(wait, async {
+        // The queue appends requests in admission order. Read all the prompts
+        // once, after the last request arrives, even if it is in the baseline.
+        let mut stream = worker
+            .follow_handle(&bench.requests, Read::default())
+            .await
+            .unwrap();
         loop {
-            let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-            let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
-            if commands.len() == ROWS {
-                return commands;
+            let delivery = stream.next().await.unwrap();
+            let mut edits = delivery.changes.into_values().flatten();
+            if edits
+                .any(|edit| matches!(edit, TypedEdit::Place { at, .. } if at as usize == ROWS - 1))
+            {
+                break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        drop(stream);
+        worker.read(&bench.requests, Read::default()).await.unwrap()
     });
-    let commands = commands.await.expect("every request is queued");
+    let queued = queued.await.expect("every request is queued");
+    let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
+    assert_eq!(commands.len(), ROWS);
     assert!(commands.iter().all(|command| *command == commands[0]));
     let command = commands[0].as_ref().expect("the press gives a command");
     assert_eq!(command.subject, key(1).did().as_str());
@@ -621,14 +632,14 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
     let (wishes, wishes_lineage) = install_pattern(root, n, "Wishes", WISHES);
-    let (shop, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
+    let (_, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
     everyone_reads(root, 10);
     if n != 10 {
         everyone_reads(root, n);
     }
     let queue = install_queue(root);
     home(root);
-    let serving = serve_work(root, &shop, queue, &[], CreationPolicy::default()).await;
+    let serving = serve_work(root, queue, &[], CreationPolicy::default()).await;
     let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
     make_home(&mut owner).await;
 
@@ -764,7 +775,7 @@ impl Bench {
         }
         let queue = install_queue(root);
         home(root);
-        let serving = serve_work(root, &plan, queue, &[], CreationPolicy::default()).await;
+        let serving = serve_work(root, queue, &[], CreationPolicy::default()).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -786,7 +797,7 @@ impl Bench {
         self.serving.task.await.unwrap().unwrap();
         let root = self.dir.path();
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, &self.plan, self.queue, &[], policy).await;
+        let serving = serve_work(root, self.queue, &[], policy).await;
         let owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, self.queue, "requests");
         Self {
@@ -879,7 +890,10 @@ async fn run(case: Case) -> Ran {
     };
     let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
     let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-    let (text, label) = prompts(&queued)[0][1].clone();
+    // A press by someone else can put that person's request in the same queue.
+    let parts = asked_by(&queued, 1)["9"].as_str().unwrap();
+    let parts: Vec<(String, Label)> = serde_json::from_str(parts).unwrap();
+    let (text, label) = parts[1].clone();
     let command = command(&label);
 
     let steps = [
