@@ -426,7 +426,7 @@ impl<'a> Library<'a> {
         request: &'a Subscription,
         evaluator: &Evaluator<'a>,
         snapshot: &super::Snapshot,
-        references: crate::runtime::RowTable<Row>,
+        references: &crate::runtime::RowTable<Row>,
     ) -> Result<Self, Refusal> {
         let image = &snapshot.views;
         let mut bases = PlanTable::new();
@@ -482,11 +482,15 @@ impl<'a> Library<'a> {
             );
         }
         let parent = evaluator.plan();
+        let mut support = views::restore_support(parent, image, request, labels)?;
         // `references` has the rows that this page's rows refer to. The page
         // itself does not see them, so that they extend no list.
-        let mut support = references;
-        for (key, row) in views::restore_support(parent, image, request, labels)? {
-            support.insert(key, row);
+        for (key, row) in references {
+            // The server's copy has the declared labels. It is never older, because
+            // the tab changes only rows that the server never sends as references.
+            if !support.contains_key(key) {
+                support.insert(key.clone(), row.clone());
+            }
         }
         for (key, row) in &evaluator.world.rows {
             if !evaluator.in_scope(key) {

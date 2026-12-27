@@ -2689,7 +2689,7 @@ impl BrowserCore {
                         &sub,
                         &evaluator,
                         snapshot,
-                        references,
+                        &references,
                     )
                     .and_then(|library| {
                         trees.refresh(
