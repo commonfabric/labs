@@ -4,7 +4,8 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, remove_windows,
+        transfer_export,
     },
     http::PlanAssets,
 };
@@ -2765,11 +2766,7 @@ pub(crate) fn unavailable_member(
 ) {
     world.member_values.remove(&slot);
     world.plain_members.remove(&slot);
-    if let Some(field) = slot.2
-        && let Some(sources) = world.member_queries.get_mut(&(slot.0, slot.1))
-    {
-        sources.remove(&commonfabric_core_exec::eval::member::Member::Window(field));
-    }
+    remove_windows(world, (slot.0, slot.1), slot.2);
     world.member_unavailable.insert(slot, absent(label, reason));
 }
 
