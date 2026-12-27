@@ -1583,7 +1583,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           end();
           await page.getByText("Session ended (authority).").waitFor();
           // The kept action goes with the tab.
-          await page.getByText("1 change is kept in this tab").waitFor();
+          await page.getByText("1 change is kept on this page").waitFor();
           await questions.close();
           // The server still refuses this client.
           await page.getByRole("button", { name: "Reconnect" }).click();
@@ -1659,7 +1659,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         await open(2);
         await asked;
         end({ kind: "refused", reason: "authentication", features: [] });
-        await page.getByText(/kept in this tab/).waitFor();
+        await page.getByText(/kept on this page/).waitFor();
         await open(1);
         const topic = page.getByRole("button", { name: "#1 Lunch · " });
         await topic.waitFor();
@@ -1677,6 +1677,44 @@ describe("directory instances", { ignore: unavailable }, () => {
           expect(await tab()).toBe(kept);
           expect(await topic.count()).toBe(1);
         }
+      },
+      false,
+      ["audit.ts", "board.ts"],
+    );
+  });
+  it("commits a kept action once when the person goes back from the ended page to another fragment", async () => {
+    await exerciseInstance(
+      new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
+      async (page) => {
+        const questions = browserQuestions(page);
+        const lose = await loseAction(page);
+        await page.getByText("New Topic", { exact: true }).waitFor();
+        await page.reload();
+        await page.getByText("New Topic", { exact: true }).click();
+        await page.getByLabel("Title").locator("input").fill("Lunch");
+        await page.getByLabel("Body").locator("input").fill("Text");
+        await settled(page);
+        const { cut } = await lose(() =>
+          page.getByRole("button", { name: "File Topic", exact: true }).click()
+        );
+        const end = await cut();
+        for (const fragment of ["#topic=1", "#topic=2"]) {
+          const asked = page.waitForEvent("dialog");
+          await page.evaluate((hash) => {
+            location.hash = hash;
+          }, fragment);
+          await asked;
+        }
+        end({ kind: "refused", reason: "authentication", features: [] });
+        await page.getByText("1 change is kept on this page").waitFor();
+        await page.goBack();
+        const topic = page.getByRole("button", { name: "#1 Lunch · " });
+        await topic.waitFor();
+        await settled(page);
+        expect(new URL(page.url()).hash).toBe("#topic=1");
+        expect(await topic.count()).toBe(1);
+        await page.getByText("1 filed", { exact: true }).waitFor();
+        expect(questions.asked).toEqual(["beforeunload", "beforeunload"]);
       },
       false,
       ["audit.ts", "board.ts"],
@@ -1902,7 +1940,7 @@ describe("directory instances", { ignore: unavailable }, () => {
             0,
           );
           expect(await why.count()).toBe(1);
-          expect(await page.getByText("1 change is kept in this tab").count())
+          expect(await page.getByText("1 change is kept on this page").count())
             .toBe(stored ? 1 : 0);
           await page.getByRole("button", { name: "Reconnect" }).click();
           const milk = page.locator('p:text-is("Milk")');
@@ -1964,7 +2002,7 @@ describe("directory instances", { ignore: unavailable }, () => {
               (route) => route.fulfill({ status: 200, body: "{}" }),
             );
             end();
-            const kept = page.getByText("kept in this tab");
+            const kept = page.getByText("kept on this page");
             const again = page.getByRole("button", { name: "Reconnect" });
             if (!stored) {
               await page.getByRole("button", {

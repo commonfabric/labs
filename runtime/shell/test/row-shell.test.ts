@@ -1392,7 +1392,7 @@ describe("showEnd()", () => {
       showEnd("Ended.", 1, reconnect);
       expect(shown()).toEqual([
         "Ended.",
-        "1 change is kept in this tab. Keep it open and reconnect.",
+        "1 change is kept on this page. Stay on it and reconnect.",
         "Reconnect",
       ]);
       const button = body.children[2];
@@ -1403,7 +1403,7 @@ describe("showEnd()", () => {
       showEnd("Ended.", 2, undefined);
       expect(shown()).toEqual([
         "Ended.",
-        "2 changes are kept in this tab. Keep it open and reconnect.",
+        "2 changes are kept on this page. Stay on it and reconnect.",
         reopen,
       ]);
     } finally {

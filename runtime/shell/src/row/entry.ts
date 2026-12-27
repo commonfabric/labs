@@ -235,7 +235,7 @@ export function showEnd(
       element(
         "p",
         (kept === 1 ? "1 change is" : kept + " changes are") +
-          " kept in this tab. Keep it open and reconnect.",
+          " kept on this page. Stay on it and reconnect.",
       ),
     );
   }
