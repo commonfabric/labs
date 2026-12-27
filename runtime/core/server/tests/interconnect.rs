@@ -4990,6 +4990,40 @@ async fn a_routed_sessions_references_end_with_its_last_stream() {
     spaces.host.stop().await;
 }
 
+/// A session ends with its last stream when the host ends that stream. A
+/// session with another stream open keeps its references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_session_ends_when_the_host_ends_its_last_stream() {
+    let host = Host::start().await;
+    let (_endpoint, router) = host.router().await;
+    let spaces = ProfileSpaces::install(host, &router).await;
+    let [open, ended] = [80, 81].map(|n| ClientSession {
+        router: &router,
+        session_id: [n; 16],
+        principal: 1,
+    });
+
+    let mut open_home = open.open(spaces.home).await;
+    let mut open_profile = open.open(spaces.profile).await;
+    spaces.look_up(&mut open_profile).await;
+    let mut ended_profile = ended.open(spaces.profile).await;
+    spaces.look_up(&mut ended_profile).await;
+    spaces.host.gate.seal(space(11).as_str());
+    open_profile.refused().await;
+    ended_profile.refused().await;
+    // Both sessions can reach the profile's space again.
+    spaces.host.gate.open(space(11).as_str(), 2);
+
+    let added = spaces.add_profile(&mut open_home, 1).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    let mut ended_home = ended.open(spaces.home).await;
+    assert_not_found(
+        &spaces.add_profile(&mut ended_home, 2).await,
+        "a session whose last stream the host ended",
+    );
+    spaces.host.stop().await;
+}
+
 /// An event that waits when its session's last stream ends still runs with the
 /// session's references, and shares none of them with a later session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5002,7 +5036,9 @@ async fn a_waiting_event_does_not_keep_its_routed_session_open() {
     let mut setup = Route::open(&router, 1, 12, 1).await;
     let other = (id(12), created(&mut setup, 12).await);
 
-    // More frames than the host queues for a stream.
+    // More frames than the host queues for a stream while an event waits. The
+    // cases with a backlog come last, because the host admits their events
+    // after the case has ended.
     const BACKLOG: usize = 40;
     for (n, reset, backlog) in [
         (1, true, 0),
@@ -5037,7 +5073,8 @@ async fn a_waiting_event_does_not_keep_its_routed_session_open() {
             home.send(ClientMessage::Event(event.clone()).encode().unwrap())
                 .await;
         }
-        // The host reads the backlog during this round trip.
+        // This round trip on another stream gives the host time to read the
+        // backlog.
         commit(&mut setup, other, n, grant(n + 20)).await;
 
         // The client resets the stream, or finishes it and stops reading. The

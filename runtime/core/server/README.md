@@ -540,9 +540,10 @@ the router's certificate and the header's session identifier, principal, binding
 and delegation are all equal. A stream leaves its session when it ends or when
 the router stops reading it. A stream that opens after the last one has left
 starts with no identifiers. An event that the server had accepted by then keeps
-the identifiers its session had. A router must draw the session identifier at
-random for each client session it authenticates and never take it from the
-client. A stream whose session identifier is zero shares with no other.
+the identifiers its session had. The router knows that a stream has left once it
+sees the server finish or reset that stream. A router must draw the session
+identifier at random for each client session it authenticates and never take it
+from the client. A stream whose session identifier is zero shares with no other.
 
 The server logs `Refused event` with the reason class of an event it refuses, a
 pseudonym for the space that lasts until the process exits, and the router if

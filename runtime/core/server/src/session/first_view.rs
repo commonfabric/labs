@@ -92,7 +92,8 @@ impl Sender {
 
     pub(super) async fn send(&self, message: Bytes) -> Result<(), mpsc::error::SendError<()>> {
         // A routed stream can wait for a slot behind the very read that
-        // this frame ends. It has one sender and stops on a failed send.
+        // this frame ends. It has one sender and stops on a failed send. A
+        // caller that drops this call partway must drop the sender too.
         self.notice(&message);
         self.tx
             .send(message)

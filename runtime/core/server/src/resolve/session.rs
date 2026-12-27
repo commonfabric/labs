@@ -85,8 +85,9 @@ type OpenSessions = HashMap<RoutedSession, Weak<OpenSession>>;
 pub(crate) struct RoutedSessions(Arc<Mutex<OpenSessions>>);
 
 /// A routed session that has a stream open. Each of its streams holds one
-/// reference. Work that a stream started can keep the table for longer, but
-/// no stream joins the table once the last of these references drops.
+/// reference until it leaves the session. Work that a stream started can keep
+/// the table for longer, but no stream joins the table once the last of these
+/// references drops.
 pub(crate) struct OpenSession {
     session: RoutedSession,
     table: Arc<Mutex<Delivered>>,
@@ -95,7 +96,7 @@ pub(crate) struct OpenSession {
 
 impl RoutedSessions {
     /// Joins a new stream to the other streams of `session`. The stream holds
-    /// the [`OpenSession`] until it ends.
+    /// the [`OpenSession`] until it leaves the session.
     pub(crate) fn join(&self, session: RoutedSession) -> (Arc<OpenSession>, SessionIds) {
         let mut sessions = self.0.lock().expect("routed sessions");
         let open = match sessions.get(&session).and_then(Weak::upgrade) {
