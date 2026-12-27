@@ -117,11 +117,17 @@ export function consumeDeviceLinkFragment(): DeviceLinkFragment {
   // which the call refuses as cross-origin, and a refusal caught below leaves
   // the secret in the address bar. An absolute URL derived from the current one
   // carries the document's own origin however the path is written, so the path
-  // and the query survive and the fragment is the only thing that goes.
+  // and the query survive and the fragment is the only thing that goes. The
+  // state of the entry holds no part of the link. It stays, because it names the
+  // tab's stored actions.
   try {
     const scrubbed = new URL(location.href);
     scrubbed.hash = "";
-    globalThis.history?.replaceState(null, "", scrubbed.href);
+    globalThis.history?.replaceState(
+      globalThis.history.state,
+      "",
+      scrubbed.href,
+    );
   } catch {
     // A sandboxed/unsupported history is not a reason to abandon the login;
     // the secret is merely more exposed than we'd like.

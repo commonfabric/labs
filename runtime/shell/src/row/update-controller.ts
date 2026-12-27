@@ -136,16 +136,17 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     warn: showUnconfirmed,
   });
   const stop = runtime.listen(session);
-  // Another fragment opens a history entry without the tab's ID. The entry gets
-  // it before a later listener can load the page again.
+  // Another fragment opens a history entry without the tab's ID, and the same
+  // address opened again takes the ID from its entry. This event comes before
+  // `hashchange`, whose listener can load the page again.
   const keepTab = () => showLocation(tab);
-  globalThis.addEventListener("hashchange", keepTab, { capture: true });
+  globalThis.addEventListener("popstate", keepTab);
   let closed = false;
   function close() {
     if (closed) return;
     closed = true;
     globalThis.removeEventListener("pagehide", close);
-    globalThis.removeEventListener("hashchange", keepTab, { capture: true });
+    globalThis.removeEventListener("popstate", keepTab);
     // A page can be reloaded before the write at the end of the start.
     writeLocation();
     session.close(runtime.views?.());

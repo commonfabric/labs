@@ -82,6 +82,7 @@ import { previewExport } from "../src/row/pattern-history.ts";
 import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
+import { consumeDeviceLinkFragment } from "../src/lib/device-link.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
@@ -1312,11 +1313,16 @@ describe("startSession()", () => {
     expect(state).toEqual({ cfTab: expect.any(String) });
     const open = (hash: string) => {
       history.replaceState(null, "", page.location.href.split("#")[0] + hash);
-      globalThis.dispatchEvent(new Event("hashchange"));
+      globalThis.dispatchEvent(new Event("popstate"));
     };
     open("#topic=1");
     expect(history.state).toEqual(state);
     expect(page.location.hash).toBe("#topic=1");
+    // Taking a device link out of the address leaves the ID.
+    open("#k=secret");
+    expect(consumeDeviceLinkFragment().kind).not.toBe("absent");
+    expect(page.location.hash).toBe("");
+    expect(history.state).toEqual(state);
     globalThis.dispatchEvent(new Event("pagehide"));
     open("#topic=2");
     expect(history.state).toBe(null);

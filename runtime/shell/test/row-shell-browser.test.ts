@@ -1682,6 +1682,51 @@ describe("directory instances", { ignore: unavailable }, () => {
       ["audit.ts", "board.ts"],
     );
   });
+  for (
+    const [when, reason] of [
+      ["after the session has ended", "authority"],
+      ["before an update", "features"],
+    ] as const
+  ) {
+    it(`commits an unanswered action once when the same address is opened again ${when}`, async () => {
+      await exerciseInstance(
+        new URL("./session-list.fixture.tsx", import.meta.url),
+        async (page) => {
+          const input = page.locator("cf-input input");
+          await input.waitFor();
+          const questions = browserQuestions(page);
+          const lose = await loseAction(page);
+          await page.reload();
+          await input.waitFor();
+          await page.evaluate(() => {
+            location.hash = "#topic=1";
+          });
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+          await settled(page);
+          // The page stays, since it is at this address already.
+          const openAgain = () => page.goto(page.url());
+          if (reason === "features") await openAgain();
+          const { end } = await lose(() =>
+            page.getByRole("button", { name: "Add item" }).click()
+          );
+          end({ kind: "closing", reason });
+          if (reason === "authority") {
+            const kept = page.getByText("1 change is kept on this page");
+            await kept.waitFor();
+            await openAgain();
+            expect(await kept.count()).toBe(1);
+            await page.getByRole("button", { name: "Reconnect" }).click();
+          }
+          const item = page.locator('p:text-is("Milk")');
+          await item.waitFor();
+          await settled(page);
+          expect(await item.count()).toBe(1);
+          expect(questions.asked).toEqual([]);
+        },
+      );
+    });
+  }
   it("commits a kept action once when the person goes back from the ended page to another fragment", async () => {
     await exerciseInstance(
       new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),

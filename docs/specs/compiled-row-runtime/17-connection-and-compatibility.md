@@ -523,12 +523,12 @@ struct Welcome {
   replaces itself it writes its unsettled events to storage that the new
   build reads, or, where it cannot, it tells the person which actions
   were not confirmed and waits for the person. It leaves out an action that
-  an earlier write stored, because the new build reads it. It does the same
-  when the server ends its session in any other way, and when it cannot
-  connect again. The next session of the same tab, or of the same embedded view, for
-  the same principal reads those events. It asks for the outcome of each
-  before it sends one again, because the server may have received it. For a
-  page that the person closes or loads again,
+  an earlier write stored, because the next session reads it. It does the
+  same when the server ends its session in any other way, and when it cannot
+  connect again. The next session of the same tab, or of the same embedded
+  view, for the same principal reads those events. It asks for the outcome of
+  each before it sends one again, because the server may have received it. For
+  a page that the person closes or loads again,
   [CLIENT-136](09-client-and-rendering.md#the-protocol) applies. An engine
   client whose core cannot read a plan the server sends loads the newest
   build in the same way, if that build has another core. Each page does so
