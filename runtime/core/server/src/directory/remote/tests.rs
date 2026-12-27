@@ -1044,20 +1044,25 @@ async fn t_store_36_a_save_ends_a_long_read_that_keeps_the_log_full() -> HostRes
         Ok(live)
     })?;
     let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
-    drop(turn);
     reader.let_commits_end(true);
+    // A regression that lets the save pass without ending the read must
+    // fail the assertion below, even if the reader could run forever.
+    let (saving, settled) = tokio::sync::oneshot::channel::<()>();
     let (started, ready) = tokio::sync::oneshot::channel();
     let read = std::thread::spawn(move || {
         reader.read(|snapshot| {
             snapshot.image_positions()?;
             started.send(()).unwrap();
-            while snapshot.image_positions().is_ok() {}
+            while !saving.is_closed() && snapshot.image_positions().is_ok() {}
             Ok(())
         })
     });
+    // Keep the turn until the reader pins the full log.
     ready.await?;
+    drop(turn);
 
     committed(host.settle(&mut writer, host.sign("save", 1)).await?);
+    drop(settled);
     let ended = read.join().unwrap();
     assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
     Ok(())
