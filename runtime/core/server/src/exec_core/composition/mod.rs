@@ -388,6 +388,7 @@ impl State {
         let mut world = checked(client::materialize(&policy, plan, [], labels, &classes))?;
         world.inputs = self.base.inputs.clone();
         world.rows = self.base.rows.clone();
+        world.patterns = self.base.patterns.clone();
         world.row_order = self.base.row_order.clone();
         // A confidentiality floor on a certified singleton is part of that field's
         // label. Joining with an unrelated, uncertified value would discard its evidence.
@@ -586,6 +587,7 @@ impl State {
 
         self.revision += 1;
         self.base.rows = world.rows;
+        self.base.patterns = world.patterns;
         self.base.row_order = world.row_order;
         self.base.text = world.text;
         self.base.positions = world.positions;

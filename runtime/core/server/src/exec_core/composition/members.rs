@@ -595,6 +595,15 @@ impl Frame {
                 Some(crate::http::web_view(provider).is_some()),
             );
         }
+        // A selected export can have a window from an earlier projection.
+        // Only a window that fits the current provider may supply a later read.
+        if let Some(sources) = world.member_queries.get_mut(&(handle, interface)) {
+            for (slot, _, _) in &projected {
+                if let Some(field) = slot.2 {
+                    sources.remove(&Member::Window(field));
+                }
+            }
+        }
         for slot in windows {
             world.member_values.remove(&slot);
             world.member_unavailable.remove(&slot);

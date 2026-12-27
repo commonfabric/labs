@@ -8,6 +8,7 @@ pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
 pub(crate) use compose::{
     Program, Trail, passed_on, unavailable_instance, unavailable_member, unavailable_members,
+    unavailable_query,
 };
 pub use inputs::attach;
 mod context;

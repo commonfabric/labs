@@ -1345,12 +1345,19 @@ impl Live {
             ) {
                 continue;
             }
-            // A missing entry refuses only the calls to this query.
             let passed = self
                 .member_owner(peer, &person, instance, &required.name)
                 .ok()?;
             wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
+                let known = passed_on(labels, &site.audience, passed.label).ok()?;
+                unavailable_query(
+                    world,
+                    (site.handle, site.interface),
+                    query,
+                    &known,
+                    UnavailableReason::Refused,
+                );
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
@@ -2758,6 +2765,11 @@ pub(crate) fn unavailable_member(
 ) {
     world.member_values.remove(&slot);
     world.plain_members.remove(&slot);
+    if let Some(field) = slot.2
+        && let Some(sources) = world.member_queries.get_mut(&(slot.0, slot.1))
+    {
+        sources.remove(&commonfabric_core_exec::eval::member::Member::Window(field));
+    }
     world.member_unavailable.insert(slot, absent(label, reason));
 }
 
@@ -2773,14 +2785,23 @@ pub(crate) fn unavailable_members(
     for &field in &selected.fields {
         unavailable_member(world, (id, interface, Some(field)), label.clone(), reason);
     }
-    if selected.queries.is_empty() {
-        return;
-    }
-    let sources = world.member_queries.entry((id, interface)).or_default();
     for &query in &selected.queries {
-        let member = commonfabric_core_exec::eval::member::Member::Method(query);
-        sources.insert(member, Err(absent(label.clone(), reason)));
+        unavailable_query(world, (id, interface), query, label, reason);
     }
+}
+
+/// Records a query that the reader cannot call, so a part that shares this
+/// projection can tell it apart from a query that no one has asked for yet.
+pub(crate) fn unavailable_query(
+    world: &mut World,
+    key: (Id, InterfaceId),
+    query: commonfabric_core_ir::plan::ExportQueryId,
+    label: &commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    let sources = world.member_queries.entry(key).or_default();
+    let member = commonfabric_core_exec::eval::member::Member::Method(query);
+    sources.insert(member, Err(absent(label.clone(), reason)));
 }
 
 /// Adds the label of the inputs that led to an instance to the label that its
@@ -2804,14 +2825,17 @@ pub(crate) fn unavailable_instance(
 ) {
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, ..) if (*handle, *contract) == (id,interface)));
-    for export in std::iter::once(None).chain(
-        plan.interface.requires[&interface]
-            .outputs
-            .keys()
-            .copied()
-            .map(Some),
-    ) {
+    let contract = &plan.interface.requires[&interface];
+    for export in std::iter::once(None).chain(contract.outputs.keys().copied().map(Some)) {
         unavailable_member(world, (id, interface, export), audience.clone(), reason);
+    }
+    for (&query, required) in &contract.queries {
+        if !matches!(
+            plan.types[required.row_type.0 as usize],
+            TypeDef::Row { .. }
+        ) {
+            unavailable_query(world, (id, interface), query, &audience, reason);
+        }
     }
 }
 
@@ -3473,6 +3497,15 @@ impl Live {
                             .2
                             .queries
                             .insert(query);
+                    } else {
+                        let known = passed_on(&mut current.labels, existence, passed.label)?;
+                        unavailable_query(
+                            &mut host.world,
+                            (id, interface),
+                            query,
+                            &known,
+                            UnavailableReason::Refused,
+                        );
                     }
                 }
                 for (&export, required) in &contract.outputs {
@@ -4339,6 +4372,10 @@ pub(super) fn capture(
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
+        let v = match &*v.value {
+            Value::Some(inner) => inner,
+            _ => v,
+        };
         let Value::Reference(Reference::Handle(id)) = *v.value else {
             continue;
         };
