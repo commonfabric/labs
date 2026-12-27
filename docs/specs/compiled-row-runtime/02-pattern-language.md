@@ -1048,9 +1048,11 @@ ends.
 - **LANG-114.** A wished input is read as an input from another space is.
   An expression that uses no guard waits or propagates, and a guard tells
   apart a value that is pending, refused, or in error (LANG-92). An offer
-  that is empty reads as `undefined` where `T` includes it. That is not
-  the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. While the server
+  that is empty reads as `undefined` where `T` includes it. In a view or
+  query an offer below the wish's integrity requirement also reads as
+  `undefined` then (DATA-93). A view can use `undefined` to offer to make a
+  missing profile if its wish has no integrity requirement. An offer the
+  person may not read is unavailable in the view. While the server
   cannot open the home, the input reads as syncing, and an event whose
   handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
   the view does not need the wish and is shown. An event whose handler uses
@@ -1271,10 +1273,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
-  keyed by it keeps a row's state while the entry's role changes. A
-  view, a derived value, a handler, and a rule read it as they read any
-  collection, each as its reader: the viewer in a view, and the acting
-  principal in a handler and in a rule. A commit that changes the member
+  keyed by it keeps a row's state while the entry's role changes. The
+  rows have a stable order: no change of a role moves a row, so a view of
+  them can be read in pages (READ-21). The order means nothing to a person,
+  and a pattern that shows members sorts them itself. A view, a derived
+  value, a handler, and a rule read it as they read any collection, each
+  as its reader: the viewer in a view, and the acting principal in a
+  handler and in a rule. A commit that changes the member
   relation is a change to it for every view, derived value, and rule
   that reads it. For a reader whose role in that space is below `reader`
   it is unavailable as `refused` (XSPACE-56), and a handler that reads

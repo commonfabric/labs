@@ -3041,8 +3041,13 @@ export const Page = pattern((s: PatternState<State>) => {
         let mut reader = server.connect(1).await;
         let rows = rows(&mut reader, app, view, scope).await;
         // No payer is configured for the model.
-        assert_value(&rows, Value::Text("MissingPayer".into()));
+        assert_value(&rows, Value::Text("MissingService".into()));
     }
+    server.stop().await;
+    // From its next start on, the space opens with this instance as its root.
+    let server = Server::start(dir.path(), 99).await;
+    let rows = rows(&mut server.connect(1).await, app, view, None).await;
+    assert_value(&rows, Value::Text("MissingService".into()));
     server.stop().await;
 }
 
@@ -3237,16 +3242,14 @@ export const Page = pattern((s: PatternState<State>) => ({
         Value::text(&"waiting, no title, no title".into()),
     );
 
-    if rooted {
-        // Someone who may not read the space may not learn what its root offers.
-        let grant = SpaceVerb::Grant(person(2), Role::Sender);
-        commit(&mut owner, target, 11, grant).await;
-        let mut sender = server.connect(2).await;
-        invoke_unit(&mut sender, app, "reset", 12).await;
-        let call = unit_event(&mut sender, app, "note", 13).await;
-        let reply = invoke(&mut sender, call).await;
-        assert_wish_refused(&reply, "missing");
-    }
+    // Someone who may not read the space may not learn what its root offers.
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 11, grant).await;
+    let mut sender = server.connect(2).await;
+    invoke_unit(&mut sender, app, "reset", 12).await;
+    let call = unit_event(&mut sender, app, "note", 13).await;
+    let reply = invoke(&mut sender, call).await;
+    assert_wish_refused(&reply, "missing");
     server.stop().await;
 }
 
@@ -6654,8 +6657,12 @@ mod given_records;
 mod instance_bindings;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
+#[path = "support/list_orders.rs"]
+mod list_orders;
 #[path = "support/list_positions.rs"]
 mod list_positions;
+#[path = "support/named_readers.rs"]
+mod named_readers;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
@@ -6680,6 +6687,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/removed_patterns.rs"]
 mod removed_patterns;
+#[path = "support/roles.rs"]
+mod roles;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/saved_types.rs"]

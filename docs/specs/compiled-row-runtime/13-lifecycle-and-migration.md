@@ -434,8 +434,8 @@ source with the plan.
   for good:
 
   - A setting of the operator names plans by their hashes: `reviewed_actions`
-    or `require_plan_endorsement` (CLIENT-70), or a connector binding for the
-    space. The server then replaces no plan that such a setting could name.
+    or `require_plan_endorsement` (CLIENT-70). The server then replaces no plan
+    that such a setting could name.
   - The plan is a release of the Proposals pattern, to which the server applies
     rules of its own (EFFECT-54).
 
@@ -447,7 +447,7 @@ source with the plan.
   pattern can be used for a room again once its publisher releases the
   version that the server made.
 
-  The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
+  The first two cases end with changes 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
   the rules. One loss is left. The replacement map of a deprecated lineage
   names the release's plan (FOLLOW-57), so a space whose plan the server has
@@ -650,6 +650,9 @@ anything in this section.
   overlay. Its effects are recorded and do not send. A page on a branch
   receives only the fields its version of the plan declares, even when a row
   at the base position has other fields.
+  If a branch cannot take what an event wrote, the branch records the event as
+  refused, and the space goes on. A merge runs it again, as it does every event
+  of the branch (LIFE-23).
 - **LIFE-22.** A branch consults the live grants and revocations. A change
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
@@ -1352,14 +1355,13 @@ an outcome, a retry key, and a place in the batch log
   after its plan is replaced, and an owner who goes back to the old plan
   keeps it. A server whose settings name plans by their hashes replaces none,
   and the next server without them does. A server also keeps a plan of the
-  Proposals pattern, every plan of a space with a connector binding, and an
-  outdated or unfixed plan of which the space offers a release. A plan from
-  before a fix for installed patterns is compiled once when a page uses it,
-  and runs until then. If the result is the same plan, or one that the space
-  refuses, the plan goes on running, and a later compiler without another fix
-  does not compile it. The plan of a followed release stays. A plan of an
-  older compiler that is of none of the three kinds is not compiled, and the
-  space records nothing for it.
+  Proposals pattern and an outdated or unfixed plan of which the space
+  offers a release. A plan from before a fix for installed patterns is
+  compiled once when a page uses it, and runs until then. If the result is
+  the same plan, or one that the space refuses, the plan goes on running,
+  and a later compiler without another fix does not compile it. The plan of
+  a followed release stays. A plan of an older compiler that is of none of
+  the three kinds is not compiled, and the space records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

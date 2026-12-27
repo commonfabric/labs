@@ -369,6 +369,8 @@ pub mod measurement {
         ),
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
+        /// A page computed by the queue for this principal after a change.
+        QueuedProjection([u8; 32]),
         Checkpoint(usize),
         JournalAppend(bool),
         JournalMaintenance(bool),
