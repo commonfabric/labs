@@ -8,6 +8,7 @@ import {
   type Default,
   handler,
   type InstanceRef,
+  isUnavailable,
   type Members,
   pattern,
   type PatternState,
@@ -24,7 +25,7 @@ import {
 
 import type { Entry } from "../fabrifile/main.tsx";
 import { isSingleEmoji } from "./logic.ts";
-import type { Attachment } from "./pieces.tsx";
+import type { Attachment, RoomNote } from "./pieces.tsx";
 import {
   displayName,
   type ProfileView,
@@ -44,6 +45,7 @@ type Posted<T> = AuthoredByCurrentUser<
 /** One piece in the shared attachment picker. */
 export interface Card {
   item?: InstanceRef<Attachment>;
+  note?: InstanceRef<RoomNote>;
   pinChanges: number;
   room: string;
   title: string;
@@ -68,7 +70,11 @@ interface Body {
 export interface Message {
   room: string;
   body?: Body;
+
+  /** Not shown. Earlier versions stored the text "Just now" here. */
   stamp: string;
+
+  /** When it was sent, in seconds since 1970. */
   sent: number;
   replies: number;
   edited: boolean;
@@ -120,7 +126,15 @@ interface Invitation {
 
 /** Room membership, invitations and the shared timeline. */
 export interface Conversation extends Chat {
+  /** The binding of installed rooms, empty on creation. */
   attachments: Members<Attachment>;
+
+  /** The live piece the viewer chose in Home. */
+  library?: Wish<
+    InstanceRef<Attachment>,
+    "home",
+    "shareablePiece"
+  >;
   invitations: Default<Invitation[], []>;
   departed: PerUser<Default<boolean, false>>;
   deleted: Default<boolean, false>;
@@ -158,6 +172,9 @@ export interface Chat {
   quote?: PerUser<Message>;
   picked?: PerUser<Card>;
   editing?: PerSession<Message>;
+
+  /** Changed text of the message in `editing`. Absent until it is changed. */
+  revision?: PerSession<string>;
   pending?: PerUser<Message>;
   strip: PerUser<Default<boolean, false>>;
   replyDraft: PerSession<Default<string, "">>;
@@ -172,6 +189,7 @@ type Selection = Pick<
   | "pending"
   | "strip"
   | "editing"
+  | "revision"
   | "picked"
   | "quote"
 >;
@@ -200,6 +218,7 @@ export const select = handler<
       if (target.body === undefined || target.body.author !== issuer) {
         throw new Error("Only the author can edit.");
       }
+      if (s.editing !== target) s.revision = undefined;
       s.editing = target;
       s.picked = undefined;
       s.quote = undefined;
@@ -233,13 +252,30 @@ export interface Change {
   detail: { value: string };
 }
 
-/** Shows the room catalog content below the independently mounted provider. */
+/** Reads a shared title with the viewer’s access to its provider. */
+export function pieceTitle(card: Card): string {
+  const item = card.item;
+  return item === undefined || isUnavailable(item.title)
+    ? card.title
+    : item.title;
+}
+
+/** Mounts local notes and shows the accessible title of remote pieces. */
 export const Preview = pattern((s: PatternState<{ card: Card }>) => {
   const c = s.card;
   return {
     [UI]: (
       <div style="padding:10px;box-shadow:0 2px 6px #dbe1ed;margin-top:6px;background-color:#ffffff;border-radius:9px;border-color:#dce4ef;border-width:1px;border-style:solid">
-        <strong>{s.card.title}</strong>
+        {c.kind !== "reference" && c.item !== undefined && (
+          <span>{c.item}</span>
+        )}
+        {c.note !== undefined && (
+          <span>
+            {c.note}
+            <small>Pin changes · {c.pinChanges}</small>
+          </span>
+        )}
+        <strong>{pieceTitle(c)}</strong>
         {c.kind === "note" && <cf-markdown content={c.value} />}
         {c.kind === "poll" && <p>{c.value}</p>}
         {c.kind === "file" && <p>📎 {c.value}</p>}
@@ -266,6 +302,13 @@ type Bubble = {
   quoted: string;
 };
 
+/** Day and time of a message. A pattern does not learn its reader's time zone. */
+export function sentAt(m: Message): string {
+  return `${
+    new Date(m.sent * 1000).toISOString().slice(0, 16).replace("T", " ")
+  } UTC`;
+}
+
 /** The text shown for a quoted message, which can be deleted later. */
 export function quotedText(m: Message): string {
   return m.status === "live" ? m.body?.text ?? "" : "Message deleted";
@@ -275,7 +318,7 @@ export function quotedText(m: Message): string {
 export function bubble(m: Message, viewer: Principal): Bubble {
   return {
     name: m.body?.name ?? "",
-    stamp: m.stamp,
+    stamp: sentAt(m),
     own: m.body?.author === viewer,
     edited: m.edited,
     live: m.status === "live",
@@ -349,7 +392,7 @@ type Submission = Pick<
 
 /** Closes only the editor for the committed message. */
 export function finishEdit(
-  s: PatternState<Pick<Chat, "editing" | "draft">>,
+  s: PatternState<Pick<Chat, "editing" | "revision">>,
   target: Message,
 ) {
   target.edited = true;
@@ -357,13 +400,13 @@ export function finishEdit(
   // reference is absent from the event. Preserve a different open editor.
   if (s.editing === undefined || s.editing === target) {
     s.editing = undefined;
-    s.draft = "";
+    s.revision = undefined;
   }
 }
 
 type EditState = Pick<
   Chat,
-  "editing" | "draft" | "messages" | "current" | "profile" | "pending"
+  "editing" | "revision" | "messages" | "current" | "profile" | "pending"
 >;
 
 /** Binds the signed save to the displayed row even if the selection changes. */
@@ -382,11 +425,12 @@ export const saveEdit: (s: EditState) => Verb<{ message: Message }> = handler<
       !s.messages.includes(message) || message.room !== s.current ||
       message.status !== "live"
     ) throw new Error("Only the author can edit.");
+    const text = s.revision ?? body.text;
     if (
-      s.draft.trim() === "" && message.card === undefined &&
+      text.trim() === "" && message.card === undefined &&
       message.file === undefined
     ) throw new Error("Empty message.");
-    body.text = s.draft;
+    body.text = text;
     finishEdit(s, message);
   },
 );
@@ -434,7 +478,7 @@ export const submit: (state: Submission) => Verb<Write> = handler<
     }
     const root = inThread ? s.thread : undefined;
     const quote = inThread ? undefined : s.quote;
-    const card = inThread ? undefined : s.picked;
+    const card = inThread ? undefined : selection(s.picked);
     const upload = inThread ? undefined : s.uploads.at(0);
     if (text.trim() === "" && card === undefined && upload === undefined) {
       throw new Error("Empty message.");
@@ -468,7 +512,7 @@ export const submit: (state: Submission) => Verb<Write> = handler<
       room: key,
       body,
       sent: time,
-      stamp: "Just now",
+      stamp: "",
       edited: false,
       status: "live",
       root,
@@ -597,3 +641,37 @@ export const retitleThread: (s: ThreadTitleState) => Verb<Change> = handler<
   if (name === "") throw new Error("Enter a thread title.");
   root.threadTitle = name;
 });
+
+/** Closes the selected message action without changing the draft. */
+export function cancelAction(
+  s: PatternState<Pick<Chat, "quote" | "editing" | "revision" | "pending">>,
+) {
+  s.quote = undefined;
+  s.editing = undefined;
+  s.revision = undefined;
+  s.pending = undefined;
+}
+
+/** A piece another member withdrew stops being a pending attachment. */
+export function selection(card: Card | undefined): Card | undefined {
+  return card?.kind === "removed" ? undefined : card;
+}
+
+/** Opens a thread in the current room or closes the selected one. */
+export function focusThread(
+  s: PatternState<Pick<Chat, "current" | "messages" | "thread">>,
+  target: Message,
+  close: boolean,
+) {
+  if (close) {
+    s.thread = undefined;
+    return;
+  }
+  if (
+    !s.messages.includes(target) || target.root !== undefined ||
+    target.room !== s.current
+  ) {
+    throw new Error("Invalid root.");
+  }
+  s.thread = target;
+}

@@ -297,9 +297,15 @@ interface ServerDrawing {
 
   /** Compares each press on this screen with the delivery that it shows. */
   readonly checks: (() => void)[];
+}
 
-  /** Resolves with the core's first frame. */
-  readonly ended: PromiseWithResolvers<void>;
+/** The turn of a press that a trusted surface has yet to confirm. */
+interface Turn {
+  /** Resolves once the core has taken every earlier gesture. */
+  readonly came: Promise<void>;
+
+  /** Enters the confirmed gesture, if any, before every later one. */
+  readonly end: (gesture?: Gesture) => void;
 }
 
 interface PreparedReview {
@@ -309,6 +315,7 @@ interface PreparedReview {
   readonly time: number;
   readonly bytes: Bytes;
   readonly event: EventMessage;
+  readonly independentOf?: readonly string[];
 }
 
 interface Job {
@@ -478,6 +485,14 @@ export class RowClientHost {
         this.#connectionChanged(connected, reason),
       receive: (bytes) => this.#receive(bytes),
       fail: (error) => this.#fail(error),
+      busy: (request, retryAfterMs) => {
+        if (request.kind === "save") {
+          this.#delaySource(request.requestId, retryAfterMs);
+          return;
+        }
+        const { clientEventId } = request;
+        this.#recovered({ kind: "busy", clientEventId, retryAfterMs });
+      },
     });
     if (this.#closing) this.#removeTransportListener();
   }
@@ -764,15 +779,18 @@ export class RowClientHost {
         ["click", "cf-submit", "cf-send"].includes(event.eventType) ||
         (event.eventType === "submit" && !target.form));
       const time = this.#clock.now();
+      const texts = this.#renderer.sentTexts;
       if (
         activate && (
           !mounted?.() || globalThis.top !== globalThis.window ||
           !globalThis.navigator.userActivation.isActive
         )
-      ) return;
+      ) return texts.failed(event);
+      let submitted = false;
       // A person who left the view needs no message about its button.
       const left = () =>
         this.#closing || !this.#subscriptions.has(sub.view.subId);
+      let turn: Turn | undefined;
       void reply.promise.then(async (challenge) => {
         const replaced = () =>
           epoch !== this.#recoveryEpoch ||
@@ -823,6 +841,7 @@ export class RowClientHost {
           const waits = () =>
             (this.#drawing !== undefined || this.#pending.pending) &&
             disclosure() === "unconfirmed";
+          submitted = true;
           this.#submit(
             event,
             { target, waits, sign },
@@ -835,7 +854,9 @@ export class RowClientHost {
         }
         if (!confirm) return;
         if (drawing) {
-          await drawing.ended.promise;
+          // The core takes what the person typed later after this press.
+          turn = this.#takeTurn(replaced);
+          await turn.came;
           if (left()) return;
           if (replaced()) return this.#refuseChanged();
           if (typeof disclosure() === "string") {
@@ -881,6 +902,7 @@ export class RowClientHost {
         const evidence = render
           ? templateEvidence(render, sub.view, positions, proof.payload)
           : encodeSignedGestureEvidence(proof);
+        submitted = true;
         this.#submit(
           event,
           evidence,
@@ -888,6 +910,8 @@ export class RowClientHost {
           undefined,
           prepared,
           baselines,
+          undefined,
+          turn,
         );
       }).catch(() => {
         if (left()) return;
@@ -896,7 +920,39 @@ export class RowClientHost {
           event: undefined,
           reason: { class: "evidence" },
         });
+      }).finally(() => {
+        turn?.end();
+        if (!submitted && !left()) texts.failed(event);
       });
+    };
+  }
+
+  /** Keeps later gestures waiting until the turn ends or is `lost`. */
+  #takeTurn(lost: () => boolean): Turn {
+    const { promise: came, resolve } = Promise.withResolvers<void>();
+    let open = true;
+    let confirmed: Gesture | undefined;
+    const place: Gesture = {
+      waits: () => {
+        if (this.#drawing) return true;
+        resolve();
+        return open && !lost();
+      },
+      run: () => this.#line.keep(place) ? undefined : confirmed?.run(),
+    };
+    this.#enqueue(place.run);
+    return {
+      came,
+      end: (gesture) => {
+        if (!open) return;
+        open = false;
+        confirmed = gesture;
+        // The gesture enters in this job, the first after a prepared preview,
+        // which another job would make invalid.
+        this.#enqueue(() => {
+          if (this.#takeWaiting()) return this.#queue.shift()!.run();
+        });
+      },
     };
   }
 
@@ -954,7 +1010,8 @@ export class RowClientHost {
         (payload) => {
           const result = codec.decodeSubmit(payload);
           if (result.event && result.subId === sub.view.subId) {
-            ready({ sub, positions, turn, time, bytes, event: result.event });
+            const { event, independentOf } = result;
+            ready({ sub, positions, turn, time, bytes, event, independentOf });
           }
         },
         "preview",
@@ -1002,7 +1059,8 @@ export class RowClientHost {
   /**
    * `proof` is the evidence of a reviewed gesture, or the press that signs it.
    * `baselines` is the page's count when the person made the gesture. An event
-   * for which `current` is false when its turn comes is dropped.
+   * for which `current` is false when its turn comes is dropped. A gesture
+   * with a `turn` enters there, and any other one behind the earlier gestures.
    */
   #submit(
     event: RenderEvent,
@@ -1012,11 +1070,17 @@ export class RowClientHost {
     prepared?: PreparedReview,
     baselines = this.#baselines,
     current?: () => boolean,
+    turn?: Turn,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
     const epoch = this.#recoveryEpoch;
     const edits = this.#renderer.pendingEdits;
+    const texts = this.#renderer.sentTexts;
+    const giveBack = () => {
+      // A view that has ended has no field for the text.
+      if (this.#subscriptions.size) texts.failed(event);
+    };
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
     const earlier = this.#pressed;
@@ -1038,6 +1102,7 @@ export class RowClientHost {
     edits.start(event);
     // A press that waits in the line also shows nothing of what it does.
     const signs = this.#renderer.pendingSigns;
+    const displays = this.#renderer.pendingDisplays;
     signs.start(
       event,
       (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
@@ -1055,6 +1120,7 @@ export class RowClientHost {
         const again = first?.id !== undefined && !this.#awaits(first);
         if (!evidence || (again && !mounted?.())) {
           edits.finish(event);
+          giveBack();
           if (again && first?.told) {
             first.last = order;
             return;
@@ -1080,10 +1146,15 @@ export class RowClientHost {
           }],
         });
         edits.finish(event);
+        giveBack();
         return;
       }
       const now = this.#clock.now();
-      const register = (subId: number, invocation: EventMessage) => {
+      const register = (
+        subId: number,
+        invocation: EventMessage,
+        independentOf?: readonly string[],
+      ) => {
         const sub = this.#subscriptions.get(subId);
         if (!sub) return;
         if (mounted && epoch === this.#recoveryEpoch && mounted()) {
@@ -1096,13 +1167,13 @@ export class RowClientHost {
           evidence ? { ...invocation, evidence } : invocation,
           undefined,
           sub.positions?.generation ?? 0n,
+          independentOf,
         );
         signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
-          this.#renderer.pendingDisplays.start(
-            event,
-            invocation.clientEventId,
-          );
+          if (displays.start(event, invocation.clientEventId)) {
+            signs.finish(invocation.clientEventId);
+          }
         }
       };
       // The same published cut, clock second and gesture yield the same
@@ -1121,7 +1192,8 @@ export class RowClientHost {
       let dispatched = false;
       // During a recovery the reply still contains what is not painted.
       const unpainted = this.#dirty;
-      const displays = this.#renderer.pendingDisplays;
+      // A press that was confirmed in a dialog keeps its first values.
+      if (!(proof instanceof Uint8Array)) displays.renew(event);
       const reply = this.#enter(
         "submit",
         () => core.submit(bytes, now, undefined, () => dispatched = true),
@@ -1135,7 +1207,7 @@ export class RowClientHost {
               throw new Error("Reviewed invocation changed during commit");
             }
           } else if (result.event && this.#subscriptions.has(result.subId)) {
-            register(result.subId, result.event);
+            register(result.subId, result.event, result.independentOf);
           } else {
             displays.discard(event);
             if (result.event) {
@@ -1146,9 +1218,17 @@ export class RowClientHost {
           submitted?.(result);
           if (result.event) {
             edits.sent(event, result.event.clientEventId);
+            texts.sent(event, result.event.clientEventId, result.subId);
             if (result.changes.length) {
               signs.finish(result.event.clientEventId);
             }
+          } else if (
+            // A refusal with an ID is the late result of an earlier event.
+            result.changes.some((change) =>
+              change.kind === "Refused" && change.event === undefined
+            )
+          ) {
+            giveBack();
           }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
@@ -1157,14 +1237,14 @@ export class RowClientHost {
       );
       if (preview && dispatched) {
         // A confirmed review already identifies the exact invocation.
-        register(preview.subId, preview.event);
+        register(preview.subId, preview.event, prepared?.independentOf);
         this.#flushEvents();
       } else if (
         dispatched && reply && this.#connected &&
         epoch === this.#recoveryEpoch && (!mounted || mounted())
       ) {
         // Show only the captured display until the worker creates an event.
-        displays.start(event);
+        if (displays.start(event)) signs.finish(event);
       }
       return reply;
     };
@@ -1189,7 +1269,8 @@ export class RowClientHost {
         signs.finish(event);
       },
     };
-    this.#enqueue(gesture.run);
+    if (turn) turn.end(gesture);
+    else this.#enqueue(gesture.run);
   }
 
   /** Whether the event of an earlier press still needs its answer. */
@@ -1210,6 +1291,7 @@ export class RowClientHost {
       if (a.subId === subId) this.#activations.delete(id);
     }
     this.#pending.retire(subId);
+    this.#renderer.sentTexts.retire(subId);
     this.#clearInactiveDisplays();
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
@@ -1431,7 +1513,8 @@ export class RowClientHost {
       if (recovering) {
         this.#recoveringSubs.set(sub.view.subId, sub.view.space);
       }
-      this.#cancelRequest(sub, true);
+      // The delay that a server stated ends with its connection.
+      this.#cancelRequest(sub, connected);
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {
@@ -1999,7 +2082,6 @@ export class RowClientHost {
       this.#drawing = {
         replaced: false,
         checks: [],
-        ended: Promise.withResolvers(),
       };
     }
     const accept = (payload: Bytes) => {
@@ -2245,8 +2327,12 @@ export class RowClientHost {
         }
         this.#deliveringOutcomes = [];
         for (const outcome of message.outcomes) {
+          if (outcome.kind === "undisclosed") {
+            this.#renderer.sentTexts.forget(outcome.clientEventId);
+          }
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
+          this.#renderer.sentTexts.forget(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
@@ -2514,6 +2600,7 @@ export class RowClientHost {
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
+        this.#renderer.sentTexts.retire(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
       }
@@ -2612,7 +2699,8 @@ export class RowClientHost {
     const retryAt = this.#pending.flush(
       now,
       this.#reloadingSpaces,
-      (bytes) => this.#options.transport.send(bytes),
+      (bytes, independentOf) =>
+        this.#options.transport.send(bytes, undefined, independentOf),
       { limit },
     );
     if (retryAt !== undefined) {
@@ -2675,7 +2763,6 @@ export class RowClientHost {
       this.#apply({ ...batch, changes: batch.changes.slice(1) });
       this.#options.onRedrawn?.();
     } else this.#apply(batch);
-    drawing?.ended.resolve();
     this.#options.onTick?.(batch.changes.length);
   }
 
@@ -2708,6 +2795,7 @@ export class RowClientHost {
     this.#activations.delete(id);
     this.#pending.cancel(id);
     this.#renderer.pendingEdits.failed(id);
+    this.#renderer.sentTexts.failed(id);
     this.#clearInactiveDisplays();
     if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
       this.#guestCalls.get(id)?.({ kind: "fault" });
@@ -2795,14 +2883,18 @@ export class RowClientHost {
     this.#checkSettlement();
   }
 
-  /** Takes the gestures that waited, before those that came after them. */
-  #takeWaiting(): void {
+  /**
+   * Takes the gestures that waited, before those that came after them. Returns
+   * whether there were any.
+   */
+  #takeWaiting(): boolean {
     const ready = this.#line.release().map(({ run }) => ({
       run,
       connectionScoped: false,
       deliveryBytes: 0,
     }));
     if (ready.length) this.#queue = [...ready, ...this.#queue];
+    return ready.length > 0;
   }
 
   /**

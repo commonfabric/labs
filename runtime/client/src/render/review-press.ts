@@ -1,6 +1,7 @@
 /** Binds a direct browser activation to the reviewed control at press time. */
 
 import type { DomContainer, DomElement } from "./dom.ts";
+import { type Unseen, unseen } from "./visible.ts";
 
 const spaceRoles =
   "[role=button], [role=checkbox], [role=radio], [role=switch]";
@@ -30,25 +31,68 @@ export function ownsActivationPath(
 
 type Capture = () => (() => boolean) | undefined;
 
+/** Why a press on a reviewed control does not count. */
+export interface PressRefusal {
+  readonly reason: "changed" | Unseen["reason"];
+
+  /** The text of the value that the person could not see. */
+  readonly value?: string;
+}
+
+const CHANGED: PressRefusal = { reason: "changed" };
+
+/** What the template of a control shows of the values that it discloses. */
+export interface Disclosed {
+  /** For each value, the nodes that show it. */
+  readonly nodes: readonly (readonly Node[])[];
+
+  /** The text of each value. */
+  readonly texts: readonly string[];
+}
+
+interface Control {
+  readonly element: Element;
+  readonly eventType: string;
+  readonly capture: Capture;
+  readonly disclosed: () => Disclosed;
+}
+
+/** Whether a key in the text field of a control sends or submits the text. */
+function sendsText({ element, eventType }: Control, event: KeyboardEvent) {
+  if (event.key !== "Enter") return false;
+  if (eventType === "cf-send") return !event.shiftKey;
+  // In a text of several lines, Enter alone begins a new line.
+  return eventType === "cf-submit" &&
+    (element.localName === "cf-input" || event.ctrlKey || event.metaKey);
+}
+
 interface Press {
-  control?: Capture;
+  control?: Control;
   unchanged: () => boolean;
   stale: boolean;
+
+  /** Why the press did not count from the start. */
+  readonly problem?: PressRefusal;
 }
 
 const events = ["pointerdown", "pointercancel", "click", "keydown", "keyup"];
+
+/** The parts of a component that a person presses, or types into. */
+const PRESSED =
+  "button, cf-button, [role=button], input, textarea, [contenteditable]";
 
 /**
  * A click or a Space release can follow a remote paint. Check in capture
  * phase so a component can keep its draft when the gesture is refused.
  */
 export class ReviewPresses {
-  readonly #controls = new WeakMap<
-    EventTarget,
-    { capture: Capture; eventType: string }
-  >();
+  readonly #controls = new Map<EventTarget, Control>();
   readonly #root: DomContainer;
-  readonly #refuse: () => void;
+  readonly #refuse: (refusal: PressRefusal) => void;
+
+  /** Whether the document has a layout, as every document of a browser has. */
+  readonly #hasLayout: boolean;
+
   // Each input device type has at most one primary pointer.
   readonly #pointers = new Map<string, { id: number; press: Press }>();
   #keyboard?: Press;
@@ -62,19 +106,26 @@ export class ReviewPresses {
     }
   }
 
-  constructor(root: DomContainer, refuse: () => void) {
+  constructor(root: DomContainer, refuse: (refusal: PressRefusal) => void) {
     this.#root = root;
     this.#refuse = refuse;
+    this.#hasLayout = "elementsFromPoint" in document;
     for (const type of events) root.addEventListener(type, this.#handle, true);
   }
 
   /** Registers the binding for one lifetime of a mounted control. */
-  bind(element: Element, eventType: string, capture: Capture) {
-    this.#controls.set(element, { capture, eventType });
+  bind(
+    element: Element,
+    eventType: string,
+    capture: Capture,
+    disclosed: () => Disclosed,
+  ) {
+    const control = { element, eventType, capture, disclosed };
+    this.#controls.set(element, control);
     return () => {
       this.#controls.delete(element);
       for (const press of this.#pending()) {
-        if (press.control === capture) {
+        if (press.control === control) {
           if (press === this.#keyboard) this.#spaceDown = undefined;
           this.#invalidate(press);
         }
@@ -113,6 +164,29 @@ export class ReviewPresses {
     this.#keyboard = undefined;
   }
 
+  /** The button or the field in the control that takes the press. */
+  #target({ element, eventType }: Control, event: Event) {
+    if (eventType === "click") return element;
+    for (const at of event.composedPath()) {
+      if (at === element) break;
+      if (at instanceof Element && at.matches(PRESSED)) return at;
+    }
+    return element;
+  }
+
+  #problem(control: Control, event: Event): PressRefusal | undefined {
+    const { nodes, texts } = control.disclosed();
+    const hidden = unseen({
+      control: control.element,
+      pressed: this.#target(control, event),
+      values: nodes,
+      texts,
+    });
+    if (!hidden) return;
+    const { reason, value } = hidden;
+    return { reason, value: value === undefined ? undefined : texts[value] };
+  }
+
   #control(event: Event) {
     for (const target of event.composedPath()) {
       const binding = this.#controls.get(target);
@@ -120,23 +194,24 @@ export class ReviewPresses {
         // A component's semantic send can cross several internal shadow
         // roots. A click binding must own the original pointer path.
         if (binding.eventType === "click") {
-          return ownsActivationPath(target, event)
-            ? binding.capture
-            : undefined;
+          return ownsActivationPath(target, event) ? binding : undefined;
         }
-        // The message input also sends directly from its text field.
-        if (
-          binding.eventType === "cf-send" && event instanceof KeyboardEvent &&
-          event.key === "Enter" && !event.shiftKey
-        ) return binding.capture;
         const root = target.shadowRoot;
+        const inside = root
+          ? event.composedPath().filter((node): node is Element =>
+            node instanceof Element && node.getRootNode() === root
+          )
+          : [];
+        // A component marks its own controls that send nothing.
+        if (inside.some((node) => node.hasAttribute("data-local"))) return;
+        if (event instanceof KeyboardEvent && sendsText(binding, event)) {
+          return binding;
+        }
         if (
-          root &&
-          event.composedPath().some((node) =>
-            node instanceof Element && node.getRootNode() === root &&
+          inside.some((node) =>
             node.matches("button, cf-button, [role=button], input[type=submit]")
           )
-        ) return binding.capture;
+        ) return binding;
         return;
       }
     }
@@ -144,25 +219,34 @@ export class ReviewPresses {
 
   #begin(event: Event): Press | undefined {
     const control = this.#control(event);
-    const unchanged = control?.();
-    if (control && unchanged) return { control, unchanged, stale: false };
+    const unchanged = control?.capture();
+    if (!control || !unchanged) return;
+    if (!this.#hasLayout) return { control, unchanged, stale: false };
+    const problem = this.#problem(control, event);
+    return { control, unchanged, stale: false, problem };
   }
 
   #finish(event: Event, press: Press | undefined) {
     if (!press) return;
     const control = this.#control(event);
-    if (
-      !control ||
-      (control === press.control && !press.stale && press.unchanged())
-    ) return;
-    if (!press.control && !control()) return;
-    this.#reject(event);
+    if (!control) return;
+    const same = control === press.control && !press.stale && press.unchanged();
+    if (same && !press.problem) return;
+    if (!press.control && !control.capture()) return;
+    this.#reject(event, control, same ? press.problem! : CHANGED);
   }
 
-  #reject(event: Event) {
+  #reject(event: Event, control: Control, why: PressRefusal) {
     event.preventDefault();
     event.stopImmediatePropagation();
-    this.#refuse();
+    if (why.reason === "away") {
+      // At its edge, a list can fade out or have a header over it.
+      this.#target(control, event).scrollIntoView({ block: "center" });
+      // The page can scroll only so far. Then the rest is cut off.
+      const left = this.#problem(control, event);
+      if (left?.reason === "away") why = { ...left, reason: "covered" };
+    }
+    this.#refuse(why);
   }
 
   readonly #handle = (event: Event) => {
@@ -184,9 +268,12 @@ export class ReviewPresses {
           // Some components forward the keydown and clear their input
           // before a keyup, even during a connection reset.
           const press = enter || button ? this.#begin(event) : undefined;
-          if (press && !press.unchanged()) {
-            this.#reject(event);
-            return;
+          if (press) {
+            const problem = press.unchanged() ? press.problem : CHANGED;
+            if (problem) {
+              this.#reject(event, press.control!, problem);
+              return;
+            }
           }
           if (enter) return;
           this.#keyboard = press;
