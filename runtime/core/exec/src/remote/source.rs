@@ -4,7 +4,7 @@ use commonfabric_core_store::{
     binding::Work,
     labels::LabelStore,
     schema::{Index, RelationKey},
-    sequencer::{ChangeWindow, change_floor, read_change_range},
+    sequencer::{ChangeWindow, index_change_floor, read_change_range},
     two_commit::Space,
 };
 
@@ -288,7 +288,7 @@ impl Stage<'_> {
             .reader()
             .and_then(|mut connection| {
                 connection.read(|snapshot| {
-                    if after < change_floor(snapshot, 0)? {
+                    if after < index_change_floor(snapshot, self.relation, self.index, 0)? {
                         return Ok(None);
                     }
                     let mut ids = BTreeSet::new();

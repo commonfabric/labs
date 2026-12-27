@@ -1,22 +1,22 @@
 {
   "counter": {
     "load": {
-      "bytes": 68557,
+      "bytes": 68479,
       "rows": 134,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "+ Increment": {
-        "local": false,
-        "bytes": 5818,
+        "local": true,
+        "bytes": 5790,
         "rows": 13,
         "syncs": 1,
         "transactions": 1
       },
       "- Decrement": {
-        "local": false,
-        "bytes": 5818,
+        "local": true,
+        "bytes": 5790,
         "rows": 13,
         "syncs": 1,
         "transactions": 1
@@ -33,7 +33,7 @@
     "presses": {
       "Toggle Read": {
         "local": false,
-        "bytes": 6258,
+        "bytes": 5920,
         "rows": 14,
         "syncs": 1,
         "transactions": 1
@@ -296,14 +296,14 @@
       "Mark 1.3, 10 visitors": {
         "local": false,
         "bytes": 5861,
-        "rows": 263,
+        "rows": 694,
         "syncs": 1,
         "transactions": 1
       },
       "Count for me, 10 visitors": {
         "local": false,
         "bytes": 5796,
-        "rows": 31,
+        "rows": 49,
         "syncs": 1,
         "transactions": 1
       }

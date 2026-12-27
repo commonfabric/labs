@@ -294,7 +294,7 @@ impl Read<'_> {
     /// The batch of the last change to `relation`. A commit without a list of
     /// its rows makes the space load its image again, which counts as a change
     /// to each relation.
-    fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+    pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
         let changed = self.revisions.get(&key(plan, relation)).copied();
         changed.unwrap_or(0).max(self.host.loaded)
     }
@@ -394,6 +394,7 @@ impl Read<'_> {
             bindings: _,
             controls: _,
             prediction: _,
+            holds: _,
             projected_editors: _,
             expiry,
             // `unchanged` or its caller compares these.
@@ -517,7 +518,10 @@ impl Read<'_> {
             && basis.positions.current(&self.page_positions(plan, demand))
             && self.check_existence().is_ok();
         if same && cursor::check_loads() {
-            let fresh = self.fresh(verified, demand).map(|(image, ..)| image);
+            let fresh = self.fresh(verified, demand).map(|(mut image, ..)| {
+                demand.holds.omit(&mut image);
+                image
+            });
             assert!(
                 fresh.is_ok_and(|image| Some(&image) == shown),
                 "A page that was not computed again has changed"
@@ -694,8 +698,9 @@ impl Read<'_> {
             // A changed position invalidates views of its holder even when
             // only the text row changed in the ordinary image.
             demand.cache.park();
+            let edits = mode == ProjectionMode::Reference;
             self.store
-                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+                .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
@@ -1570,6 +1575,12 @@ impl ExecSpaceCore {
             installation.selection.directory.is_some(),
             (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
+        // A retained position cannot distinguish an input hold from a
+        // finished window after an earlier withdrawal. A diff cannot erase
+        // that window. Send the fresh checked baseline in either case.
+        if !demand.holds.is_empty() {
+            return Err("Input holds require a fresh baseline".into());
+        }
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
         // reader sees the difference and may have no access to the input.

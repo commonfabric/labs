@@ -452,7 +452,8 @@ fn replacing_a_comment_erases_the_old_source_and_preserves_rows() {
     let plan = plan();
     let secret = b"// private comment 13059d6ca02b4da69d75b66b16cf2442\n";
     let old = bundle(secret.repeat(4096));
-    let new = bundle(b"// public comment\n".to_vec());
+    let mut new = bundle(b"// public comment\n".to_vec());
+    new.compiler_version = "compiler-2".into();
     store.install_plan_with_source(&plan, Some(&old)).unwrap();
     store
         .write(|writer| writer.upsert(RELATION, &row(2, 0)))
@@ -462,6 +463,9 @@ fn replacing_a_comment_erases_the_old_source_and_preserves_rows() {
     assert!(before.windows(secret.len()).any(|w| w == secret));
     let mut store = Store::open(&path).unwrap();
     store.install_plan_with_source(&plan, Some(&new)).unwrap();
+    let version = |bundle| store.compiler_version(hash(&plan), bundle).unwrap();
+    assert_eq!(version(old.bundle_hash), None);
+    assert_eq!(version(new.bundle_hash).as_deref(), Some("compiler-2"));
     assert_eq!(references(&store), BTreeMap::from([(new.bundle_hash, 1)]));
     reclaim(&mut store);
     assert!(fs::metadata(&path).unwrap().len() < before.len() as u64);

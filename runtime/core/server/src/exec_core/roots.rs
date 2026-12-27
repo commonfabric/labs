@@ -1180,7 +1180,11 @@ impl Roots {
         let auth = self.sessions.get(&actor.id);
         let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && self.reader(actor).is_some();
-        SpaceAccess::new(role(actor.principal, &self.roles), for_person)
+        let access = SpaceAccess::new(role(actor.principal, &self.roles), for_person)?;
+        Some(match auth {
+            Some(auth) => access.with_role(Some(auth.cap())),
+            None => access,
+        })
     }
 
     /// The labels that the session may read here: as itself, or as the person

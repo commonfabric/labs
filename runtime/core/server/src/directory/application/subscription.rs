@@ -222,7 +222,7 @@ pub(crate) fn delivered_file<'a>(
     });
     let items = mounts
         .iter()
-        .flat_map(|mount| &mount.changes)
+        .flat_map(|mount| mount.changes.iter())
         .filter(|((view, window), _)| view.0 == at.view && *window != 0)
         .flat_map(|(_, edits)| edits)
         .filter_map(delivered_row)
@@ -459,7 +459,7 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         let _display = live.application.display(peer);
-        let _read = super::compose::ViewRead::new(&live.application);
+        let mut read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
         self.unread.take();
         self.missing_requests.clear();
@@ -526,6 +526,10 @@ impl Subscription {
         } else {
             self.window.sources(&request, installed.plan.windows())
         };
+        if check_loads() && delta && names.is_some() {
+            let others = self.dependencies.union(&self.upstream).copied();
+            read.reserve(others.filter(|&space| space != live.core.space_id()));
+        }
         // The full-load oracle scans all relations but confirms the same
         // authored windows and retains only handles from their shown rows.
         let windows = names
@@ -1242,9 +1246,7 @@ impl Projection {
             .collect();
         live.reader
             .borrow_mut()
-            .read(|s| {
-                super::layout::fit_earlier_plan(&installed.plan, s, &self.classes, &mut selected)
-            })
+            .read(|s| super::layout::fit_earlier_plan(&installed.plan, s, &mut selected))
             .ok()?;
         for client::ConfirmedRow { row, .. } in &selected {
             for &id in row

@@ -147,6 +147,7 @@ impl PreparedBatch {
             writer.text_appends.replace(Some(BTreeMap::new()));
         }
         let mut inserts = BTreeMap::new();
+        let read = change_index::NamedIndexes::load(writer.db())?;
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
@@ -157,8 +158,8 @@ impl PreparedBatch {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
             };
-            let old_keys = change_index::keys(relation, schema, before.as_ref())?;
-            let new_keys = change_index::keys(relation, schema, after.as_ref())?;
+            let old_keys = change_index::keys(relation, schema, before.as_ref(), &read)?;
+            let new_keys = change_index::keys(relation, schema, after.as_ref(), &read)?;
             let new = before.is_none();
             let mut prior = capture(writer, relation, id, before, after.as_ref())?;
             prior.sender = crate::binding::sender::transition(
@@ -424,9 +425,17 @@ pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions)
     Ok(())
 }
 
+/// The generation of a store and the number of its last batch.
+pub(super) fn last_batch(db: &crate::binding::ReadOnlyDb<'_>) -> Result<(u64, u64)> {
+    use crate::binding::counter;
+    let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                      (SELECT v FROM meta WHERE k='batch')";
+    Ok(db.query(sql, [], |row| Ok((counter(row, 0)?, counter(row, 1)?)))?[0])
+}
+
 /// The comparisons of [`verify_head`], as an answer instead of a refusal.
 pub(super) fn holds_head(
-    db: crate::binding::ReadOnlyDb<'_>,
+    db: &crate::binding::ReadOnlyDb<'_>,
     epoch: u64,
     positions: &SpacePositions,
 ) -> Result<bool> {
@@ -714,7 +723,12 @@ fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
     let mut store = Store::open(&path)?;
     let (epoch, positions, _) = claim_epoch(&mut store)?;
     store.take_work();
-    assert!(holds_head(store.db(), epoch, &positions)?);
+    assert!(holds_head(&store.db(), epoch, &positions)?);
+    assert_eq!(store.take_work().rows_read, 1);
+    assert_eq!(
+        last_batch(&store.db())?,
+        (positions.generation, positions.batch)
+    );
     assert_eq!(store.take_work().rows_read, 1);
     let other = rusqlite::Connection::open(&path)?;
     for (key, value) in [
@@ -730,7 +744,7 @@ fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
             )
         };
         change(value + 1)?;
-        assert!(!holds_head(store.db(), epoch, &positions)?);
+        assert!(!holds_head(&store.db(), epoch, &positions)?);
         let result = store.write(|w| verify_head(w.db(), epoch, &positions));
         match key {
             "writer_epoch" => assert!(matches!(result, Err(Error::Format("Stale writer epoch")))),
@@ -742,7 +756,7 @@ fn one_head_read_checks_the_epoch_and_each_position() -> Result<()> {
             )),
         }
         change(value)?;
-        assert!(holds_head(store.db(), epoch, &positions)?);
+        assert!(holds_head(&store.db(), epoch, &positions)?);
     }
     Ok(())
 }

@@ -8,6 +8,8 @@ use std::{
     },
     thread,
 };
+#[cfg(feature = "test-support")]
+use std::{sync::mpsc, time::Duration};
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
@@ -16,6 +18,8 @@ use commonfabric_core_ir::plan::{
     encode_executable, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
+#[cfg(feature = "test-support")]
+use commonfabric_core_store::binding::COMMIT_PAGES;
 use commonfabric_core_store::{
     binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
@@ -124,7 +128,9 @@ fn image_counters_read_one_row_and_reject_malformed_values() {
             Ok(())
         })
         .unwrap();
-    reader.take_work();
+    // One row for both snapshot versions and one for the counters, even
+    // on the first read of the catalog.
+    assert_eq!(reader.take_work().rows_read, 2);
     reader.read(|s| s.image_positions()).unwrap();
     assert_eq!(reader.take_work().rows_read, 2);
     store.take_work();
@@ -304,7 +310,7 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
         assert_eq!(work.rows_decoded, 50);
         assert_eq!(
             work.rows_read, 51,
-            "50 data rows and one data version row: {work:?}"
+            "50 data rows and one row of snapshot versions: {work:?}"
         );
         assert!((1..=70).contains(&work.pages_read), "{work:?}");
         assert!(work.read_steps < 4_000, "{work:?}");
@@ -1407,6 +1413,55 @@ fn verify_wal(commits: u64) {
     }
 }
 
+/// A copy of the log can take seconds. A small commit has room in the log until
+/// the copy has ended.
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_34_a_small_commit_does_not_wait_for_a_copy_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let held = store.hold_log_copies_for_test().unwrap();
+    store.fill_wal_for_test(COMMIT_PAGES as u32).unwrap();
+    assert!(store.log_is_full().unwrap());
+    let (saved, wait) = mpsc::channel();
+    let release = thread::spawn(move || {
+        let in_time = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(held);
+        in_time
+    });
+    store
+        .write(|tx| tx.upsert(RELATION, &row(1, GRANTED)))
+        .unwrap();
+    saved.send(()).unwrap();
+    assert!(release.join().unwrap());
+}
+
+/// A copy leaves out what is committed after it has started, so a wait for one
+/// that was under way does not show that the log is copied.
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_34_a_copy_under_way_does_not_count_as_a_copy_of_the_whole_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let held = store.hold_log_copies_for_test().unwrap();
+    store.fill_wal_for_test(COMMIT_PAGES as u32).unwrap();
+    assert!(store.is_copying_log());
+    let (ended, wait) = mpsc::channel();
+    let wait_for_copy = || {
+        let ended = ended.clone();
+        let copied = move |copied| ended.send(copied).unwrap();
+        store.copy_log(copied).unwrap();
+    };
+    wait_for_copy();
+    drop(held);
+    assert!(!wait.recv_timeout(Duration::from_secs(60)).unwrap());
+    assert!(!store.is_copying_log());
+    wait_for_copy();
+    assert!(wait.recv_timeout(Duration::from_secs(60)).unwrap());
+}
+
 #[test]
 fn t_store_8_bounded_wal_with_readers_and_reopen() {
     verify_wal(500);
@@ -1673,7 +1728,9 @@ fn full_row_upsert_requires_every_nonoptional_top_level_field() {
 
 #[test]
 fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
-    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number, PolicyId};
+    use commonfabric_core_ir::plan::{
+        Confidentiality, Constant, ConstantId, IntegrityExpr, Literal, Number, PolicyDef, PolicyId,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("column-default");
@@ -1722,6 +1779,29 @@ fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
             "Adding a required field to a populated relation requires a lifecycle migration"
         ))
     ));
+    // A rule about who may read asks nothing of the old rows.
+    let mut rule = PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    protected.policies.insert(PolicyId(1), rule.clone());
+    assert!(
+        !store
+            .read(|r| r.needs_column_migration(&protected))
+            .unwrap()
+    );
+    rule.integrity = IntegrityExpr::Any { terms: vec![] };
+    protected.policies.insert(PolicyId(1), rule);
+    assert!(
+        store
+            .read(|r| r.needs_column_migration(&protected))
+            .unwrap()
+    );
     store.install_plan(&p).unwrap();
     assert!(matches!(
         store.write(|tx| tx.upsert(RELATION, &first)),
@@ -2102,11 +2182,10 @@ fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
     ));
     let work = store.take_work();
     assert_eq!(work.transactions, 0);
-    // Half of the frame allowance plus one WAL header.
-    assert!(
-        work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
-        "{work:?}"
-    );
+    // One WAL header and at most one ordinary transaction's frames.
+    let frame = (store.wal_bound_bytes() - 32) / binding::WAL_PAGE_BOUND;
+    let bound = 32 + binding::WAL_BATCH_FRAMES as u64 * frame;
+    assert!(work.bytes_written <= bound, "{work:?}");
     assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     assert_eq!(
         store
@@ -2240,7 +2319,7 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             Ok(())
         })
         .unwrap();
-    // One data version, one row per ID, and one lookup per distinct blob.
+    // One version pair, one row per ID, and one lookup per distinct blob.
     let work = reader.take_work();
     assert_eq!(work.rows_read, 1 + rows.len() as u64 + 2000);
     assert_eq!(work.rows_decoded, rows.len() as u64);
