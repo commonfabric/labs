@@ -498,6 +498,70 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
     Ok(())
 }
 
+#[tokio::test]
+async fn a_protocol_end_reaches_its_own_request_and_leaves_the_other_session_open() -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let vectors: Json = serde_json::from_str(include_str!("../../../abi/vectors/messages.json"))?;
+    let message =
+        |index: usize| hex::decode(vectors["accepted"][index]["hex"].as_str().unwrap()).unwrap();
+    let event = message(3);
+    let ServerMessage::Frame(mut frame) = ServerMessage::decode(&message(8))? else {
+        panic!()
+    };
+    frame.seq = 1;
+    let key = Key::Request(frame.deltas[0].sub_id);
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        assert_eq!(binary(&mut peer).await?, Further.encode());
+        let open = challenge(&mut peer, &server, 2, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 7, 60000).await?;
+        for id in [0, 7] {
+            let bytes = binary(&mut peer).await?;
+            assert_eq!(Routing::decode(&bytes).unwrap().session, id);
+        }
+        let closing = Control::Closing {
+            reason: Closing::Protocol,
+            retry_after_ms: None,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(closing.last(), Some(&4));
+        send(&mut peer, 0, closing).await?;
+        send(&mut peer, 7, ServerMessage::Frame(frame).encode()?).await
+    };
+    let clients = async {
+        let a = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let b = a.open_further_session(person.clone()).await?;
+        let mut replies = Vec::new();
+        for client in [&a, &b] {
+            replies.push(client.start_request(key, event.clone(), false).await?);
+        }
+        let error = replies[0].receive().await.unwrap_err();
+        let error = error.downcast::<Failure>().unwrap().0;
+        assert_eq!(
+            (&error["status"], &error["reason"]),
+            (&json!("closing"), &json!("protocol"))
+        );
+        assert!(!a.is_connected());
+        replies[1].receive().await?;
+        assert!(b.is_connected());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
+    Ok(())
+}
+
 #[test]
 fn private_roots_accept_pem_bundles_and_reject_empty_or_invalid_inputs() {
     let root = include_bytes!("test-root.crt.txt").as_slice();

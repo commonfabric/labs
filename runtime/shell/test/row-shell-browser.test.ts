@@ -840,6 +840,55 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   });
 
+  it("sends an event that the server cannot read once, and waits for the person", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      let connections = 0;
+      let spoiled = true;
+      const answered = Promise.withResolvers<void>();
+      const sent: string[] = [];
+      const reasons: (number | undefined)[] = [];
+      await page.routeWebSocket(/\/ws$/, (socket) => {
+        connections++;
+        const server = socket.connectToServer();
+        socket.onMessage((bytes) => {
+          if (typeof bytes !== "string" && bytes[5] === 41 && spoiled) {
+            const event = decodeSigned(new Uint8Array(bytes));
+            // The shell's own events have the authority of an export.
+            if (
+              event.kind === "event" && event.authority.kind === "ordinary"
+            ) {
+              sent.push(event.clientEventId.toHex());
+              // The signature no longer covers the event.
+              bytes = Buffer.from(bytes);
+              bytes[bytes.indexOf(event.clientEventId)] ^= 1;
+            }
+          }
+          server.send(bytes);
+        });
+        server.onMessage((bytes) => {
+          if (typeof bytes !== "string") {
+            if (bytes[5] === 5 && !spoiled) answered.resolve();
+            if (bytes[5] === 19) reasons.push(bytes.at(-1));
+          }
+          socket.send(bytes);
+        });
+      });
+      await page.reload();
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.getByText("Session ended (protocol).").waitFor();
+      expect(reasons).toEqual([4]);
+      expect(connections).toBe(1);
+      expect(sent).toHaveLength(1);
+
+      spoiled = false;
+      await page.getByRole("button", { name: "Reconnect" }).click();
+      await answered.promise;
+      expect(connections).toBe(2);
+      expect(reasons).toEqual([4]);
+    });
+  });
+
   it("stops when the page goes away between two attempts", async () => {
     await exerciseInstance(draft, async (page) => {
       await page.locator("cf-input input").waitFor();
