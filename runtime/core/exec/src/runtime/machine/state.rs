@@ -174,6 +174,7 @@ impl Machine<'_, '_, '_> {
         let world = self.environment.world;
         let gone = &self.environment.gone;
         world.partial
+            || world.omitted.contains_key(key)
             || world.tombstones.contains_key(key)
             || gone.is_some_and(|gone| gone.contains_key(key))
             || self

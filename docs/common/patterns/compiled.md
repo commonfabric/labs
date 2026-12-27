@@ -1500,6 +1500,10 @@ unambiguously, so use distinct interfaces for separate collections.
   - The optional field is `undefined` only for people who can know that the row
     was there. If a role or the signed-in person decides who sees the rows of
     that list, a shared reference stays, and reading through it shows nothing.
+  - In a view that the browser evaluates, the fallback needs a session with
+    [`removed-rows`](../../specs/compiled-row-runtime/17-connection-and-compatibility.md).
+    A browser without that feature, or a session routed through another server,
+    still shows the reference as present.
   - A handler that changes only `PerSession` fields runs in the browser. It still
     finds the reference to a removed row in a `PerSession` field.
 

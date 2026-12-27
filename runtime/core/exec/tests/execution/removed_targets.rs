@@ -472,3 +472,66 @@ fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
     let world = world.unwrap();
     assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
 }
+
+/// A view can go on showing the note when its task was withheld. A probe
+/// learns the same thing as when the task was removed.
+#[test]
+fn a_withheld_task_leaves_the_note_readable() {
+    let mut links = Links::new(OWN);
+    let mut world = links
+        .world("alice", false, Reference::Private, Loaded::All)
+        .unwrap();
+    let task = RowKey {
+        relation: links.relation("tasks"),
+        id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+    };
+    world.partial = false;
+    world.tombstones.remove(&task);
+    world.omitted.insert(task, ());
+    assert_eq!(
+        links.row("titles", "alice", &world).unwrap(),
+        [text("note"), failed()]
+    );
+    assert_eq!(
+        links.row("tested", "alice", &world).unwrap(),
+        [text("note"), Value::Bool(true)]
+    );
+}
+
+/// A partial image does not prove the absence of a row it did not send.
+#[test]
+fn a_field_reference_waits_for_a_missing_part_of_the_image() {
+    use commonfabric_core_exec::sources::Access;
+    let mut links = Links::new(ALICE);
+    let mut world = links
+        .world("alice", false, Reference::Private, Loaded::Unknown)
+        .unwrap();
+    let relation = links.relation("tasks");
+    let task = RowKey {
+        relation,
+        id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+    };
+    let link = Datum::new(
+        Value::Reference(commonfabric_core_exec::Reference::Field {
+            row: task.clone(),
+            field: FieldId(links.field(relation, "title")),
+            writable: false,
+        }),
+        links.labels.public(),
+    );
+    let session = links.reader("alice");
+    let read = |world: &World, labels: &mut LabelDictionary| {
+        Access {
+            world,
+            session: &session,
+            plan: &links.plan,
+            labels,
+        }
+        .dereference(&link)
+    };
+    world.partial = true;
+    world.tombstones.remove(&task);
+    assert_eq!(read(&world, &mut links.labels), Err(Refusal::Missing));
+    world.tombstones.insert(task, links.labels.public());
+    assert_eq!(read(&world, &mut links.labels), Ok(None));
+}

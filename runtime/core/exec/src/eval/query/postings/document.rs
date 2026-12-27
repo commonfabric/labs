@@ -139,7 +139,9 @@ impl Functions {
     pub fn outdated(&self, world: &World) -> bool {
         self.targets.iter().any(|&relation| {
             let mut gone = world.tombstones.range(RowKey::start(relation)..);
-            gone.next().is_some_and(|(key, _)| key.relation == relation)
+            world.partial
+                || world.withholds_any(relation)
+                || gone.next().is_some_and(|(key, _)| key.relation == relation)
         })
     }
 

@@ -496,7 +496,10 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         }
         values
     };
-    let (never, other) = ([0x55; 32], [0x66; 32]);
+    // A run of 32 identical bytes can also match a window one byte
+    // earlier or later when the adjacent byte happens to match.
+    let absent_id = |start: u8| std::array::from_fn(|i| start + i as u8);
+    let (never, other) = (absent_id(32), absent_id(64));
     // What the page gets: its size, and how often it names each row.
     let told = |message: &ServerMessage, rows: [[u8; 32]; 2]| {
         let bytes = message.encode().unwrap();
@@ -513,7 +516,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     let mut answers = vec![];
     let mut sent = vec![];
     // The first press changes the report, so its answer has another size.
-    for rows in std::iter::once([never, [0x77; 32]]).chain(absent) {
+    for rows in std::iter::once([never, absent_id(96)]).chain(absent) {
         let mut press = app.submit(1, click("Report"));
         let values = &mut press.event.as_mut().unwrap().session_values;
         *values = naming(std::mem::take(values), rows);

@@ -2455,7 +2455,11 @@ impl Read<'_, '_> {
             return Ok(None);
         };
         let reader = self.evaluator.session.clearance();
-        if self.labels.can_access_id(reader, &row.existence) != Ok(true) {
+        if !self
+            .labels
+            .can_access_id(reader, &row.existence)
+            .map_err(|_| Refusal::Refused)?
+        {
             return Ok(None);
         }
         self.scan_row(key, row, false).map(Some)
