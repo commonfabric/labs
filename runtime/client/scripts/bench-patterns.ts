@@ -32,17 +32,29 @@ export const steps = ["compile", "check", "install"] as const;
 
 type Step = typeof steps[number];
 
+/** A program that ended with a failure. */
+export class ProgramError extends Error {
+  readonly #printed: string;
+
+  constructor(command: string, args: string[], printed: string) {
+    super(`${command} ${args.join(" ")} failed\n${printed}`);
+    this.name = "ProgramError";
+    this.#printed = printed;
+  }
+
+  /** What the program printed. */
+  get printed(): string {
+    return this.#printed;
+  }
+}
+
 /** Runs a program and returns what it prints. */
 export async function output(command: string, args: string[]): Promise<string> {
   const result = await new Deno.Command(command, { args }).output();
   const decoder = new TextDecoder();
   const text = decoder.decode(result.stdout);
   if (!result.success) {
-    throw new Error(
-      `${command} ${args.join(" ")} failed\n${text}${
-        decoder.decode(result.stderr)
-      }`,
-    );
+    throw new ProgramError(command, args, text + decoder.decode(result.stderr));
   }
   return text;
 }
@@ -159,24 +171,18 @@ async function round(
   };
 }
 
-async function main() {
-  const flags = parseArgs(Deno.args, {
-    string: ["iterations", "source", "output"],
-    boolean: ["help"],
-    default: { iterations: "50" },
-    unknown() {
-      throw new Error(usage);
-    },
-  });
-  if (flags.help) return console.log(usage);
-  const iterations = Number(flags.iterations);
-  if (!Number.isInteger(iterations) || iterations < 1 || flags.source === "") {
-    throw new Error(usage);
-  }
-  const root = flags.source ??
-    fromFileUrl(new URL("../../../patterns", import.meta.url));
+/** The release programs that are timed, by name. */
+export interface Programs {
+  cf: string;
+  "commonfabric-compiler": string;
+}
 
-  const { binaries } = await buildRelease(false, false, true, false);
+/** Takes each step `iterations` times with the patterns under `source`. */
+export async function timePatterns(
+  programs: Programs,
+  source: string,
+  iterations: number,
+) {
   const temp = await Deno.makeTempDir({ prefix: "bench-patterns-" });
   const sizes = Object.keys(patterns) as Size[];
   const samples = Object.fromEntries(
@@ -185,7 +191,7 @@ async function main() {
   const plans: Partial<Record<Size, string>> = {};
   try {
     const deployment = await deploy(
-      binaries.cf,
+      programs.cf,
       temp,
       (iterations + 1) * sizes.length,
     );
@@ -194,8 +200,8 @@ async function main() {
         for (const size of sizes) {
           const { ms, planHash } = await round(
             deployment,
-            binaries["commonfabric-compiler"],
-            root,
+            programs["commonfabric-compiler"],
+            source,
             patterns[size],
             join(temp, `${size}-${i}`),
           );
@@ -211,7 +217,7 @@ async function main() {
     await Deno.remove(temp, { recursive: true });
   }
 
-  const record = {
+  return {
     iterations,
     patterns: Object.fromEntries(
       sizes.map((size) => [size, {
@@ -226,6 +232,33 @@ async function main() {
       }]),
     ),
   };
+}
+
+async function main() {
+  const flags = parseArgs(Deno.args, {
+    string: ["iterations", "source", "output"],
+    boolean: ["help"],
+    default: { iterations: "50" },
+    unknown() {
+      throw new Error(usage);
+    },
+  });
+  if (flags.help) return console.log(usage);
+  const iterations = Number(flags.iterations);
+  if (!Number.isInteger(iterations) || iterations < 1 || flags.source === "") {
+    throw new Error(usage);
+  }
+  const source = flags.source ??
+    fromFileUrl(new URL("../../../patterns", import.meta.url));
+  const { binaries } = await buildRelease(false, false, true, false);
+  const record = await timePatterns(
+    {
+      cf: binaries.cf,
+      "commonfabric-compiler": binaries["commonfabric-compiler"],
+    },
+    source,
+    iterations,
+  );
   const text = JSON.stringify(record, null, 2) + "\n";
   console.log(text);
   if (flags.output) await Deno.writeTextFile(flags.output, text);

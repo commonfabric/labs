@@ -1976,6 +1976,7 @@ for (
   const [name, id, script] of [
     ["Topics", "topics-timing", "bench-topics-guard"],
     ["server", "server-timing", "bench-server-guard"],
+    ["pattern", "pattern-timing", "bench-patterns-guard"],
   ]
 ) {
   test(`the ${name} comparison runs without a passing version, and skips its upload only without a finding`, async () => {
