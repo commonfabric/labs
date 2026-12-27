@@ -175,14 +175,15 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether `reader`, whose session has the labels that `admits` holds, may have
-    /// every input.
+    /// Whether the reader can use these inputs. A wish checks each linked
+    /// field later, with the session that reads the export.
     pub fn readable(
         &self,
         reader: &str,
         admits: impl Fn(&FactoredLabel) -> bool,
         labels: &LabelStore,
         time: u64,
+        root_read: bool,
     ) -> bool {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
@@ -190,9 +191,66 @@ impl DirectoryInputs {
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| r.readable(reader, &admits, time)),
+                .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
             _ => inputs::readable(b, labels, &admits).is_some(),
         })
+    }
+
+    /// A wish reads one export. Keep the other exports when a linked value
+    /// is withheld. An expired role cannot authorize any read through it.
+    pub(super) fn for_wishes(
+        &self,
+        plan: &ExecutablePlan,
+        reader: PrincipalId,
+        time: u64,
+        admits: impl Fn(&FactoredLabel) -> bool,
+    ) -> HostResult<std::borrow::Cow<'_, Self>> {
+        let references = self
+            .references
+            .as_ref()
+            .ok_or("Instance input unavailable")?;
+        if references.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let policies = plan.policies.values().collect::<Vec<_>>();
+        if !inputs::current(&policies, references, time) {
+            return Err("Expired role input".into());
+        }
+        let reader = subject(reader);
+        let mut selected = std::borrow::Cow::Borrowed(self);
+        for (input, reference) in references {
+            if !reference.readable(&reader, &admits, time) {
+                let link = selected
+                    .to_mut()
+                    .references
+                    .as_mut()
+                    .and_then(|links| links.get_mut(input))
+                    .ok_or("Missing reference input")?;
+                link.withhold().ok_or("Invalid reference label")?;
+                // The replacement carries no readable value and remains withheld.
+                link.expiry = None;
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn reference_expiry(&self, time: u64) -> ProviderExpiry {
+        self.references
+            .as_ref()
+            .map_or_else(ProviderExpiry::default, |links| {
+                inputs::reference_expiry(links, time)
+            })
+    }
+
+    /// The last second at which a linked value became unavailable.
+    pub(super) fn reference_clock(&self, time: u64) -> u64 {
+        self.references
+            .iter()
+            .flat_map(|links| links.values())
+            .filter_map(|link| u64::try_from(link.expiry?).ok())
+            .filter(|end| *end < time)
+            .max()
+            .map_or(0, |end| end + 1)
     }
 
     fn resolve(
