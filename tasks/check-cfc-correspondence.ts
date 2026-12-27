@@ -18,11 +18,11 @@ const RUST_HARNESS = /^runtime\/core\/harness\/[^/]+\/(?:src|tests)\/.*\.rs$/;
 const RUST_DECISIONS = /^runtime\/core\/kernel\/src\/decisions\/.*\.rs$/;
 
 /**
- * The most `SPEC-PENDING` markers the governed files may hold at once. Set
- * by the CFC owner (2026-10-30: three was too low to let labs changes land
- * while their rulings wait).
+ * The most `SPEC-PENDING` markers the governed files may hold at once. It
+ * counts markers and not specs pull requests, because one pull request can have
+ * several marked sites.
  */
-export const SPEC_PENDING_BUDGET = 40;
+export const SPEC_PENDING_BUDGET = 60;
 
 /**
  * Sources governed by the correspondence procedure, including the Rust

@@ -27,6 +27,7 @@ import {
   FRAGMENT_SUFFIX,
   FragmentWriter,
   gunzipToText,
+  KeyRefusedError,
   listSpools,
   listStagingSpools,
   RECORD_SCHEMA_VERSION,
@@ -595,6 +596,33 @@ describe("test-records-local", () => {
           `^shipping ${spool.dir} failed; it stays for a later sweep: `,
         ),
       );
+      expect(await listSpools(root)).toEqual([spool.dir]);
+    });
+
+    it("says so, keeping the spool, when Google refuses the key", async () => {
+      const spool = await createRunSpool(root, CONTEXT);
+      spool.close();
+      const warned: string[] = [];
+      for (
+        const refusal of [
+          new KeyRefusedError("the token endpoint refused the key"),
+          new Error("token exchange failed: HTTP 503"),
+        ]
+      ) {
+        const shipped = await shipSpool(spool.dir, SHIPPER, {
+          mintToken: () => Promise.reject(refusal),
+          warn: (message) => warned.push(message),
+        });
+        expect(shipped).toBe(false);
+      }
+      expect(warned).toEqual([
+        "Google no longer accepts the reporting key (the token endpoint " +
+        "refused the key), so test runs here are not reported; their " +
+        "records stay spooled, and the key tool's setup command makes a " +
+        "new key",
+        `shipping ${spool.dir} failed; it stays for a later sweep: ` +
+        "Error: token exchange failed: HTTP 503",
+      ]);
       expect(await listSpools(root)).toEqual([spool.dir]);
     });
 

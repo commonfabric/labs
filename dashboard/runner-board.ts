@@ -309,13 +309,11 @@ export interface Board {
 
 /**
  * What the page remembers while it shows, so that nothing on it moves that
- * need not: every pool and box it has shown, in the order it first showed
- * them, which place each machine has, which places hold VMs not yet made,
+ * need not: which place each machine has, which places hold VMs not yet made,
  * and how many places each box has had at most; and which machines it showed
  * running a job.
  */
 export interface Steadiness {
-  pools: Pool[];
   /**
    * Each machine's place, by the key of its box and the machine's name, or,
    * for a job running on a machine not known, the job's ID.
@@ -642,7 +640,7 @@ export function buildBoard(
     machinePools.push(pool);
   }
   for (const { members: unsorted } of machinePools) {
-    const members = [...unsorted].sort((a, b) => compareTuples([a.name], [b.name]));
+    const members = [...unsorted].sort((a, b) => compareTuples([lower(a.name)], [lower(b.name)]));
     const names = new Set(members.map((member) => lower(member.name)));
     const labels = members.flatMap((member) => member.runners.flatMap((runner) => runner.labels));
     const roles = distinctive(labels).filter((label) => !names.has(lower(label))).join(", ");
@@ -800,7 +798,7 @@ export function buildBoard(
 
   // The jobs queued, each in the queue of the pool that will take it. Online
   // runners in service come first, as the others take nothing.
-  const poolOrder = (pool: Pool) => [pool.kind, pool.title, pool.id];
+  const poolOrder = (pool: Pool) => [pool.kind, lower(pool.title), pool.id];
   const order = [...pools.values()].sort((a, b) => compareTuples(poolOrder(a), poolOrder(b)))
     .map((pool) => pool.id);
   const candidates = [...places].map(([id, place]) => ({
@@ -851,14 +849,16 @@ export function buildBoard(
     }
   }
 
-  // Everything in the order the board shows it: pools by kind and name,
-  // GitHub's boxes by name, and jobs the oldest first.
+  // Everything in the order the board shows it, whatever it showed before:
+  // pools by kind and then by title, whatever its case, GitHub's boxes by
+  // their labels, which their IDs are, a machine pool's boxes by name, as
+  // they were made, and jobs the oldest first.
   const older = (a: Token, b: Token) =>
     compareTuples([a.since ?? Infinity, a.id], [b.since ?? Infinity, b.id]);
   const sorted = [...pools.values()].sort((a, b) => compareTuples(poolOrder(a), poolOrder(b)));
   for (const pool of sorted) {
     pool.queue.sort(older);
-    if (pool.kind === 3) pool.boxes.sort((a, b) => compareTuples([a.title], [b.title]));
+    if (pool.kind === 3) pool.boxes.sort((a, b) => compareTuples([a.id], [b.id]));
     for (const box of pool.boxes) box.jobs.sort(older);
   }
   const freedVms = [...pools.values()].flatMap((pool) => pool.kind === 1 ? pool.boxes[0].other : [])
@@ -892,7 +892,6 @@ export const MOST_PLACES = 512;
 /** Returns a new, empty memory of what the board has shown. */
 export function newSteadiness(): Steadiness {
   return {
-    pools: [],
     places: new Map(),
     requested: new Map(),
     missing: new Map(),
@@ -905,7 +904,6 @@ export function newSteadiness(): Steadiness {
 /** Returns a copy of `memory`, which `steadyBoard()` can change without changing `memory`. */
 export function copySteadiness(memory: Steadiness): Steadiness {
   return {
-    pools: [...memory.pools],
     places: new Map(memory.places),
     requested: new Map(memory.requested),
     missing: new Map(memory.missing),
@@ -916,69 +914,43 @@ export function copySteadiness(memory: Steadiness): Steadiness {
 }
 
 /**
- * Returns `board` as it was last shown, as far as it can be: its pools and
- * boxes in the order they were first shown, those that are new after them; and
- * each box that is not a machine's given numbered places, a place for each
- * machine it shows: one running a job, an idle runner, a VM booting, or another
- * VM the controller holds, which is finishing if it was shown running a job,
- * and unknown otherwise. A machine keeps the place it had. One missing from
- * `board` keeps its place while the place stays empty, for `MISSING_PLACE_MS`
- * of the controller's passes, which do not come while the dashboard is not
- * connected to it. When the controller names its other VMs, a machine missing
- * is gone, and keeps no place. A machine new to the box takes the first place
- * that a VM requested but not yet made held, if the controller names it as idle
- * or booting, or else the first empty place no missing machine keeps, or else
- * the first empty place, or else a new one at the end. The places of VMs
- * requested never move: there are more of them only in empty places, and
- * otherwise fewer only by the last of them emptying; while nothing says how
- * many there are, they are kept, empty. A box has as many places as it has
- * needed. The only box of a larger runner's pool, or of a pool of runners that
- * come and go, has at least as many as its pool's capacity, if so many are left
- * of `MOST_PLACES` by the pools before it. A machine that goes leaves its place
- * empty. A place says since when its machine has done what it does: for an
- * idle runner or a VM booting or unknown, as the controller's report says, and
- * for a VM finishing, as `board.freed` says. Updates `memory`, forgetting the
- * pools and boxes that `board` lacks, and their places.
+ * Returns `board` as it was last shown, as far as it can be: each box that is
+ * not a machine's given numbered places, a place for each machine it shows: one
+ * running a job, an idle runner, a VM booting, or another VM the controller
+ * holds, which is finishing if it was shown running a job, and unknown
+ * otherwise. A machine keeps the place it had. One missing from `board` keeps
+ * its place while the place stays empty, for `MISSING_PLACE_MS` of the
+ * controller's passes, which do not come while the dashboard is not connected
+ * to it. When the controller names its other VMs, a machine missing is gone,
+ * and keeps no place. A machine new to the box takes the first place that a VM
+ * requested but not yet made held, if the controller names it as idle or
+ * booting, or else the first empty place no missing machine keeps, or else the
+ * first empty place, or else a new one at the end. The places of VMs requested
+ * never move: there are more of them only in empty places, and otherwise fewer
+ * only by the last of them emptying; while nothing says how many there are,
+ * they are kept, empty. A box has as many places as it has needed. The only box
+ * of a larger runner's pool, or of a pool of runners that come and go, has at
+ * least as many as its pool's capacity, if so many are left of `MOST_PLACES` by
+ * the pools before it. A machine that goes leaves its place empty. A place says
+ * since when its machine has done what it does: for an idle runner or a VM
+ * booting or unknown, as the controller's report says, and for a VM finishing,
+ * as `board.freed` says. Updates `memory`, forgetting the places of the boxes
+ * that `board` lacks.
  */
 export function steadyBoard(board: Board, memory: Steadiness): Board {
-  const emptyBox = (box: Box): Box => ({
-    ...box,
-    jobs: [],
-    slots: box.slots?.map((slot) => ({ ...slot, job: null })) ?? null,
-  });
-  const emptyPool = (pool: Pool): Pool => ({ ...pool, queue: [], boxes: pool.boxes.map(emptyBox) });
   const current = (id: string) => board.pools.find((pool) => pool.id === id);
   const shows = (pool: string, box: string) => current(pool)?.boxes.some((candidate) => candidate.id === box) ?? false;
   for (const key of [...memory.counts.keys()]) {
     const [pool, box] = key.split("\n");
     if (!shows(pool, box)) memory.counts.delete(key);
   }
-  const remembered = memory.pools.filter((pool) => current(pool.id))
-    .map((pool) => ({ ...pool, boxes: pool.boxes.filter((box) => shows(pool.id, box.id)) }));
-  for (const pool of board.pools) {
-    const index = remembered.findIndex((candidate) => candidate.id === pool.id);
-    if (index < 0) {
-      remembered.push(emptyPool(pool));
-      continue;
-    }
-    const boxes = [...remembered[index].boxes];
-    for (const box of pool.boxes) {
-      if (!boxes.some((candidate) => candidate.id === box.id)) boxes.push(emptyBox(box));
-    }
-    remembered[index] = { ...emptyPool(pool), boxes };
-  }
-  memory.pools = remembered;
-  const pools = remembered.flatMap((past) => {
-    const pool = current(past.id);
-    return pool ? [{ ...pool, boxes: past.boxes.flatMap((box) => pool.boxes.filter(({ id }) => id === box.id)) }] : [];
-  });
   const places = new Map<string, number>();
   const requestedPlaces = new Map<string, readonly number[]>();
   const missing = new Map<string, number>();
   const passes = new Map<string, number>();
   const ran = new Set<string>();
   let reserve = MOST_PLACES;
-  const steadied = pools.map((pool) => ({
+  const steadied = board.pools.map((pool) => ({
     ...pool,
     boxes: pool.boxes.map((box): Box => {
       if (box.slots !== null) return box;

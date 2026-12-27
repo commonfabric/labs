@@ -379,6 +379,7 @@ fn t_store_28_million_rows_and_ten_gb_logical_payload() {
                     contribution: 0,
                     equality: b"",
                     fields: &[Text::from("needle")],
+                    tested: &[],
                 }),
             )?;
             Ok(())

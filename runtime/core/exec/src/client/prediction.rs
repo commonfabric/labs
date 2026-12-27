@@ -4,11 +4,11 @@ use super::*;
 use crate::{
     Reference, RowKey,
     eval::{EventOrigin, OutputRow},
-    runtime::Observations,
+    runtime::{Observations, RunFault},
 };
-use commonfabric_core_ir::identity::Id;
+use commonfabric_core_ir::{identity::Id, plan::SELECTION};
 
-pub use commonfabric_core_store::schema::projection::AllocationCause;
+pub use commonfabric_core_store::schema::projection::{AllocationCause, Creation};
 
 /// A destination resolved by a verified binding at the mounted row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +105,12 @@ pub(super) fn arguments(
                         .clone()
                 }
             }
+            EventArgument::Payload { name }
+                if name.index_key() == b"detail"
+                    && gesture.event_type.index_key() == b"cf-selection-change" =>
+            {
+                selection(plan, input, gesture, &supplier(labels)?)?
+            }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
                 let supplied = supplier(labels)?;
@@ -158,17 +164,17 @@ pub(super) fn arguments(
                 } else {
                     vec![row.ok_or(Refusal::Missing)?.record.clone()]
                 };
-                let run = evaluator.function(*function, args, labels, BUDGET)?;
+                let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
                 crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
                 observed.extend_reads(run.observations);
                 run.result.map_err(|_| Refusal::Refused)?
             }
         };
         // The verifier admits an optional expression for a sparse field.
-        // CLIENT-67 gives reviewed captures to the server to reconstruct.
         if matches!(
             binding.target,
             EventBindingTarget::Handler { .. }
+                | EventBindingTarget::Reviewed { .. }
                 | EventBindingTarget::VerbRef {
                     reference: Binding::Verb { .. }
                 }
@@ -180,9 +186,37 @@ pub(super) fn arguments(
         ) {
             field_payload(plan, input, &mut value, labels)?;
         }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if value.reason().is_some() {
+            return Err(Refusal::Refused);
+        }
         fields.insert(field.0, value);
     }
     Ok(fields)
+}
+
+/// The browser sends the four values of a selection. A handler that takes the
+/// event's whole `detail` gets them as one record.
+fn selection(
+    plan: &ExecutablePlan,
+    input: &FieldType,
+    gesture: &Gesture,
+    label: &TimedLabel,
+) -> Result<Datum, Refusal> {
+    let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize] else {
+        return Err(Refusal::Refused);
+    };
+    if fields.len() != SELECTION.len() {
+        return Err(Refusal::Refused);
+    }
+    let mut record = PlanTable::new();
+    for (&field, name) in fields.keys().zip(SELECTION) {
+        let Some(GesturePayload::Literal(value)) = gesture.payload.get(&name.into()) else {
+            return Err(Refusal::Refused);
+        };
+        record.insert(field, crate::eval::constant_datum(value, label));
+    }
+    Ok(Datum::new(Value::Record(record), label.clone()))
 }
 
 pub(super) fn captured(
@@ -218,20 +252,58 @@ pub(super) fn captured(
         }
         Binding::Constant { constant } => evaluator.constant(*constant, labels)?,
         Binding::Compute { function } => {
-            let run =
-                evaluator.function(*function, vec![mounted()?.record.clone()], labels, BUDGET)?;
+            let row = mounted()?.record.clone();
+            let run = evaluator.capture_function(*function, vec![row], labels, BUDGET)?;
             crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
+            observed.extend_reads(run.observations);
             run.result.map_err(|_| Refusal::Refused)?
         }
         Binding::Input { input } => evaluator.input(*input, labels)?,
         _ => return Err(Refusal::Refused),
     };
-    if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
-        .map_err(|_| Refusal::Refused)?
+    if value.reason().is_some()
+        || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
+            .map_err(|_| Refusal::Refused)?
     {
         return Err(Refusal::Refused);
     }
     Ok(value)
+}
+
+/// Whether a run stopped at a row that this browser does not hold.
+pub(super) fn lacks_row(run: &crate::runtime::Run) -> bool {
+    matches!(&run.result, Err(fault) if fault.fault == RunFault::MissingRow)
+}
+
+/// Reports a handler's message or the limit it reached when the person
+/// may read what made the handler fail.
+pub(super) fn refusal(
+    run: &crate::runtime::Run,
+    session: &Session,
+    display: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<Change, Refusal> {
+    let Err(fault) = &run.result else {
+        return Err(Refusal::Refused);
+    };
+    let work = run.bound.map(|_| &run.fuel_label);
+    for label in [&run.branch_label, &fault.label].into_iter().chain(work) {
+        for clearance in [session.clearance(), display] {
+            if labels.can_access_id(clearance, label) != Ok(true) {
+                return Err(crate::cfc::Cause::Clearance.refused());
+            }
+        }
+    }
+    if let Some((bound, value)) = run.bound {
+        let message = format!("The handler reached the {} limit ({value}).", bound.name());
+        return Ok(Change::Threw {
+            text: message.as_str().into(),
+        });
+    }
+    let RunFault::FailedAssertion(text) = &fault.fault else {
+        return Err(Refusal::Refused);
+    };
+    Ok(Change::Threw { text: text.clone() })
 }
 
 pub(super) fn resolve(
@@ -290,7 +362,38 @@ pub(super) struct Candidate<'a> {
     pub id: &'a [u8],
     pub revisions: Revisions,
     pub edits: Vec<Staged>,
-    pub allocations: PlanTable<Id, (SiteId, u64)>,
+    pub allocations: PlanTable<Id, Creation>,
+}
+
+/// Puts what the handler found in the fields of the tab in place of what the run
+/// left there, because the server runs the handler again from these values. A
+/// found value that names a row which the page does not have stays out. Another
+/// person may have removed that row, and the server would refuse the event.
+pub(super) fn restore_found(
+    observed: &mut Observations,
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+) {
+    let (plan, world) = (evaluator.plan.executable(), evaluator.world);
+    for ((row, field), value) in observed.fields.iter_mut() {
+        if plan.relations[&row.relation].scope != Scope::PerSession {
+            continue;
+        }
+        let Some(fields) = world.rows.get(row).map(|row| &row.fields) else {
+            continue;
+        };
+        let found = match (
+            fields.get(field),
+            world.field_labels.get(&(row.relation, *field)),
+        ) {
+            (Some(found), _) => found.clone(),
+            (None, Some(label)) => Datum::new(Value::Undefined, label.clone()),
+            (None, None) => continue,
+        };
+        if evaluator.may_name(&found, labels) {
+            *value = found;
+        }
+    }
 }
 
 pub(super) fn dependencies(
@@ -327,15 +430,14 @@ pub(super) fn dependencies(
                 .iter()
                 .any(|range| range.conflicts(key, before.as_ref(), after.as_ref()))
         });
-        for (id, (site, ordinal)) in &event.allocations {
+        for (id, creation) in &event.allocations {
             if ids.contains(id) {
                 depends = true;
                 causes.insert(
                     *id,
                     AllocationCause {
                         event: event.id.to_vec(),
-                        site: *site,
-                        ordinal: *ordinal,
+                        creation: *creation,
                     },
                 );
             }
@@ -380,9 +482,10 @@ impl Pending {
         let event_session = replay.session.at_event_time(self.time);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
+        let stated = tab_lists::as_stated(world, &self.lists, &event_session, labels);
         let mut evaluator = Evaluator::new(
             replay.plan,
-            world,
+            &stated,
             &event_session,
             replay.identity,
             &bindings,
@@ -390,10 +493,15 @@ impl Pending {
         );
         evaluator.origin = EventOrigin::Session;
         // Replay the session inputs the server received, even after another edit.
+        // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);
-        let Ok(mut run) =
-            evaluator.run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET)
-        else {
+        let Ok(mut run) = evaluator.run_handler(
+            handler,
+            self.args.clone(),
+            self.ordinal,
+            labels,
+            HANDLER_BASE_FUEL,
+        ) else {
             failed.insert(self.id.clone());
             return None;
         };

@@ -8,6 +8,8 @@
 //! [`Client::follow_handle`] returns a [`FollowHandle`] with a typed baseline
 //! and ordered deltas. Consume it promptly. A full queue ends only that
 //! subscription and requires opening a fresh baseline.
+//! [`Client::read_list`] and [`Client::follow_list`] return the items of an
+//! exported list, whichever form the pattern delivers it in.
 //!
 //! A deployment answers `busy` while a space moves, wakes or is over its
 //! quota. The client waits as it asks and retries, within the budget of
@@ -31,6 +33,7 @@ mod calls;
 mod error;
 mod handle;
 mod journal;
+mod list;
 mod read;
 pub mod releases;
 mod retry;
@@ -50,15 +53,17 @@ pub use commonfabric_core_kernel::Label;
 pub use commonfabric_core_protocol::admin::Surface;
 pub use commonfabric_core_protocol::administration::LockEdit;
 pub use commonfabric_core_protocol::describe::Described;
+pub use commonfabric_core_protocol::lifecycle::verify_description;
 pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
 pub use error::{ClientError, ClientResult};
 pub use handle::ClientHandle;
-pub use journal::{Journal, LabeledOutcome};
+pub use journal::{Journal, LabeledOutcome, Retirement, Unrecorded};
+pub use list::{Items, ListHandle};
 pub use read::{Delivery, FollowHandle, Read};
 pub use retry::{BusyKind, BusyNotice, BusyRetry};
 pub use session::{Client, ClientConfig, Credentials};
-pub use source::{Condition, Save, invalid_bundle};
+pub use source::{Condition, EarlierSave, Save, invalid_bundle};
 pub use typed::{TypedDelivery, TypedEdit, TypedField, TypedRow, TypedValue};
 pub use values::reference_paths;
 

@@ -3,7 +3,7 @@
 use super::*;
 use crate::runtime::{
     PositionBinding, Reference, TextBinding,
-    collaborative::{Address, TextWrite},
+    collaborative::{Address, TextWrite, map_position},
     numeric,
 };
 use commonfabric_core_ir::collaborative::{Change, Edit};
@@ -33,6 +33,13 @@ impl Machine<'_, '_, '_> {
                 write,
             },
         );
+    }
+
+    /// Whether each person or session has its own value of a field in a shared
+    /// row.
+    fn scoped(&self, relation: RelationId, field: FieldId) -> bool {
+        let column = FieldUse { relation, field };
+        self.plan.interface.field_scopes.contains_key(&column)
     }
 
     /// Keeps a position on an exact copy rebuilt to strip nested evidence.
@@ -125,7 +132,8 @@ impl Machine<'_, '_, '_> {
             }
             return self.immutable_result(Value::Map(values));
         }
-        let len = text.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        text.charge(&mut self.fuel).map_err(numeric::fault)?;
+        let len = text.units() as u32;
         let (value, write) = if op == LibraryOpId::TEXT_APPLY {
             let Value::Array(items) = &*rest[0].value else {
                 return Err(Failure::invalid_value());
@@ -165,6 +173,7 @@ impl Machine<'_, '_, '_> {
             let base = rest.get(count).map(integer).transpose()?.unwrap_or(version);
             let mut fields = PlanTable::new();
             let mut prior = 0;
+            let mut read = None;
             for (i, arg) in rest[..count].iter().enumerate() {
                 let mut n = offset(arg)?;
                 if base > version {
@@ -172,10 +181,25 @@ impl Machine<'_, '_, '_> {
                 }
                 if base < committed {
                     let state = state.ok_or_else(Failure::invalid_value)?;
-                    self.charge(state.edits.len() as u64)?;
-                    n = state
-                        .position(base, n)
-                        .map_err(|_| Failure::invalid_value())?;
+                    // Charge the same history in a full and a selective load.
+                    self.charge(committed - state.floor)?;
+                    let edits = if state.omits(base) {
+                        let from = self
+                            .environment
+                            .text_edits
+                            .ok_or_else(Failure::invalid_value)?;
+                        if read.is_none() {
+                            let edits = from(&address, base).ok_or_else(Failure::invalid_value)?;
+                            if edits.len() as u64 != committed - base {
+                                return Err(Failure::invalid_value());
+                            }
+                            read = Some(edits);
+                        }
+                        read.as_deref().ok_or_else(Failure::invalid_value)?
+                    } else {
+                        state.since(base).map_err(|_| Failure::invalid_value())?
+                    };
+                    n = map_position(edits, n).map_err(|_| Failure::invalid_value())?;
                 }
                 for edit in &pending[base.saturating_sub(committed) as usize..] {
                     self.charge(1 + edit.changes().len() as u64)?;
@@ -225,6 +249,11 @@ impl Machine<'_, '_, '_> {
         stored: bool,
         previous: Option<&Datum>,
     ) -> Step<Option<TextWrite>> {
+        // Edits and positions belong to the row that everyone reads. The value
+        // of a scoped field is stored apart, for one person or one session.
+        if self.scoped(address.0.relation, address.1) {
+            return Ok(None);
+        }
         let value = if let Value::Some(inner) = &*value.value {
             inner
         } else {
@@ -268,7 +297,8 @@ impl Machine<'_, '_, '_> {
         let Value::Text(next) = &*value.value else {
             return Err(Failure::invalid_value());
         };
-        let len = old.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        old.charge(&mut self.fuel).map_err(numeric::fault)?;
+        let len = old.units() as u32;
         self.charge(next.index_key().len() as u64)?;
         let edit = Edit::new(
             len,
@@ -390,7 +420,7 @@ impl Machine<'_, '_, '_> {
                 && matches!(self.plan.types[column.ty.ty.0 as usize], TypeDef::Bool)
                 && matches!(self.plan.types[self.plan.inputs[&input].ty.0 as usize],TypeDef::Reference{kind:RefKind::Writable{field:f,row_type}} if f==*field && row_type==relation.row_type)
         } else {
-            column.storage == StorageClass::CollaborativeText
+            column.storage == StorageClass::CollaborativeText && !self.scoped(row.relation, *field)
         };
         if !compatible
             || relation.scope == Scope::PerSession

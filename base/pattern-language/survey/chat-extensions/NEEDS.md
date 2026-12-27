@@ -53,7 +53,7 @@ with its imports. The sizes below include only the root plans.
 
 ```sh
 set -eu
-(cd runtime/core && cargo build -p commonfabric-core-compiler)
+(cd runtime/core && cargo build --locked --bin commonfabric-compiler)
 src=base/pattern-language/survey/chat-extensions
 out=$(mktemp -d)
 deno check "$src"/*.ts "$src"/*.tsx
@@ -96,8 +96,7 @@ The
 compiles Chat first and Sticker last, installs each entry through the server
 catalog in one file-backed store, and verifies each root and its imports after
 reopening the store. Run from `runtime/core` with
-`cargo test -p commonfabric-core-workloads --test chat-extensions -- --nocapture`.
-The
+`cargo test --workspace --test chat-extensions -- --nocapture`. The
 [participant scenarios](../../../../runtime/core/workloads/chat-extensions/scenarios.rs)
 use the native
 [composition host](../../../../runtime/core/server/src/exec_core/composition/mod.rs)

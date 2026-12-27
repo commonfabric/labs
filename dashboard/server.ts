@@ -65,6 +65,7 @@ import { dashboardRunnerController, type RunnerController } from "./runner-contr
 import { dashboardRunnersGitHub, RunnersFeed } from "./runners-feed.ts";
 import { runnersPage } from "./runners-page.ts";
 import {
+  RUNNERS_CHANGED_PATH,
   RUNNERS_KEY_PATH,
   RUNNERS_PATH,
   RUNNERS_SOCKET_PATH,
@@ -910,6 +911,21 @@ export async function handle(req: Request): Promise<Response> {
         "cache-control": "no-store",
       },
     });
+  }
+  if (url.pathname === RUNNERS_CHANGED_PATH) {
+    if (req.method !== "POST") {
+      return new Response("Method not allowed", { status: 405, headers: { allow: "POST" } });
+    }
+    // A browser names the origin of every page that posts, and none of the
+    // dashboard's own pages posts here, so a request that names one comes
+    // from a page of another site.
+    if (req.headers.has("origin")) {
+      return new Response("Only tools, not pages, say the runners changed.", { status: 403 });
+    }
+    runnersFeed.runnersChanged().catch((error) =>
+      console.error("runners page: reading the runners again failed:", describeFailure(error))
+    );
+    return new Response(null, { status: 202 });
   }
   if (url.pathname === RUNNERS_SOCKET_PATH) {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {

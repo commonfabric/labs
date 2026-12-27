@@ -2,9 +2,10 @@
 
 import {
   bindBootstrapKey,
-  nextSigningSequence,
   onSigningLookup,
+  sendInOrder,
 } from "../host/transport.ts";
+import { signingQueue } from "../host/signing-queue.ts";
 import {
   type Bytes,
   type Described,
@@ -15,6 +16,7 @@ import {
   type FrameMessage,
   interfaceExport,
   type SubscribeMessage,
+  viewRefusalMessage,
 } from "../protocol/mod.ts";
 import type { Delivery } from "./connection.ts";
 
@@ -149,11 +151,11 @@ export class EngineSession {
       opening.target?.space !== sub.space ||
       opening.target.instance !== sub.instance || sub.branch !== undefined ||
       sub.parameters.length || sub.window.cursor.length ||
-      sub.window.count !== 65536 ||
-      sub.includeChanges
+      sub.window.count !== 65536
     ) return;
     this.#opening = undefined;
     opening.callbacks.settle = settle;
+    opening.view.repeatWith({ ...sub, requestId: 3, heldPlanHashes: [] });
     return { view: opening.view, screen: opening.screen };
   }
 
@@ -191,9 +193,9 @@ export class EngineSession {
     return ++this.#request;
   }
 
-  /** Uses the same signing sequence for exported verbs and rendered gestures. */
-  nextSequence() {
-    return nextSigningSequence(this.#socket);
+  /** The one order of exported verbs and rendered gestures. */
+  get signing() {
+    return signingQueue(this.#socket);
   }
 
   /** Makes verified directory coordinates available to gestures in any view. */
@@ -281,6 +283,13 @@ export class EngineView {
   #opening?: PromiseWithResolvers<FirstMessage>;
   #initial?: number;
   #early?: Bytes[];
+
+  /** The opening subscription, encoded so that it can be sent again. */
+  #subscribe?: Bytes;
+
+  /** The server's delay is over, and the subscription is not sent again yet. */
+  #repeatDue = false;
+  #repeating?: ReturnType<typeof setTimeout>;
   #listener?: (bytes: Bytes) => void;
   #closed = false;
 
@@ -318,14 +327,28 @@ export class EngineView {
   open(sub: Omit<SubscribeMessage, "kind" | "requestId" | "heldPlanHashes">) {
     const requestId = this.nextRequest();
     const ready = this.expectFirst(requestId);
-    this.#socket.send(encodeMessage({
+    this.repeatWith({ ...sub, requestId, heldPlanHashes: [] });
+    sendInOrder(this.#socket, this.#subscribe!);
+    return ready;
+  }
+
+  /** Names the subscription to send again while the server is too busy for it. */
+  repeatWith(sub: Omit<SubscribeMessage, "kind">) {
+    this.#subscribe = encodeMessage({
       ...sub,
       kind: "subscribe",
       subId: this.#id,
-      requestId,
-      heldPlanHashes: [],
-    }));
-    return ready;
+    });
+    this.#repeat();
+  }
+
+  /** Sends the opening subscription again when it is due and known. */
+  #repeat() {
+    if (!this.#repeatDue || !this.#subscribe) return;
+    this.#repeatDue = false;
+    if (this.#socket.readyState === WebSocket.OPEN) {
+      sendInOrder(this.#socket, this.#subscribe);
+    }
   }
 
   /** Reserves a session-wide request ID for this host. */
@@ -409,7 +432,7 @@ export class EngineView {
     for (const r of refusals ?? []) this.#requests.delete(r.requestId);
     for (const o of outcomes) this.#events.set(o.clientEventId, o);
     if (this.#opening && refusals?.length) {
-      this.#opening.reject(new Error("Pattern subscription refused"));
+      this.#opening.reject(new Error(viewRefusalMessage()));
     }
     this.deliver(
       deltas.length === message.deltas.length &&
@@ -438,8 +461,18 @@ export class EngineView {
       if (message.kind === "first" && message.requestId === this.#initial) {
         this.#opening.resolve(message);
         this.#opening = undefined;
+      } else if (message.kind === "refusal" && message.reason === "busy") {
+        // No worker has seen the request yet, so the view repeats it itself.
+        this.#repeating = setTimeout(() => {
+          this.#repeatDue = true;
+          this.#repeat();
+        }, message.retryAfterMs);
+        return;
       } else if (message.kind === "refusal") {
-        this.#opening.reject(new Error("Pattern subscription refused"));
+        const bound = message.reason === "refused" && message.code === "budget"
+          ? message.bound
+          : undefined;
+        this.#opening.reject(new Error(viewRefusalMessage(bound)));
       } else if (message.kind === "first") {
         this.#opening.reject(new Error("Unexpected engine request"));
       }
@@ -458,6 +491,7 @@ export class EngineView {
   /** Resolution stopped before the server created a subscription. */
   cancelOpening() {
     this.#closed = true;
+    clearTimeout(this.#repeating);
     this.#release(this.#events);
     this.#early = undefined;
     this.#opening?.reject(new Error("No opening view"));
@@ -467,13 +501,15 @@ export class EngineView {
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    clearTimeout(this.#repeating);
     this.#release(this.#events);
     this.#events.clear();
     this.#early = undefined;
     this.#listener = undefined;
     this.#opening?.reject(new Error("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
-      this.#socket.send(
+      sendInOrder(
+        this.#socket,
         encodeMessage({ kind: "unsubscribe", subId: this.#id }),
       );
     }

@@ -592,6 +592,50 @@ export const setup = test("ledger", (t) => {
 }
 
 #[test]
+fn parses_json_rows_in_a_handler_and_a_derived_value() {
+    let dir = scenario(
+        r#"import { handler, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { id: string; total: number; note?: string }
+type State = { orders: Default<Order[], []>; raw: Default<string, "[]"> };
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  const orders: Order[] = JSON.parse(text);
+  for (const order of orders) s.orders.push(order);
+  s.raw = JSON.stringify(orders.map((order) => ({ id: order.id, note: order.note, total: order.total })));
+});
+const total = (raw: string): number => {
+  const orders: { total: number }[] = JSON.parse(raw);
+  return orders.reduce((sum: number, order) => sum + order.total, 0);
+};
+export default pattern((s: PatternState<State>) => ({
+  notes: s.orders.map((order) => order.note ?? order.id),
+  raw: s.raw,
+  total: total(s.raw),
+  load: load(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Orders from "./main.tsx";
+export const orders = test("orders", (t) => {
+  const ada = t.owner("Ada");
+  const app = Orders({});
+  return [
+    ada.sees(app.total, 0),
+    ada.sends(app.load, { text: '[{"total":1,"id":"a","extra":null},{"id":"b","total":2,"note":"x"}]' }),
+    ada.sees(app.notes, ["a", "x"]),
+    ada.sees(app.raw, '[{"id":"a","total":1},{"id":"b","note":"x","total":2}]'),
+    ada.sees(app.total, 3),
+    ada.sends(app.load, { text: '[{"id":"c","total":4},{"id":"d"}]' }).refused("handler"),
+    ada.sees(app.notes, ["a", "x"]),
+    ada.sees(app.total, 3),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS orders\n"
+    );
+}
+
+#[test]
 fn decodes_enum_cases_in_inputs_and_events() {
     let dir = scenario(
         r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
@@ -634,6 +678,103 @@ export const theme = test("theme", (t) => {
     let source = fs::read_to_string(&path).unwrap();
     fs::write(&path, source.replace(r#""dark""#, r#""sepia""#)).unwrap();
     assert!(run(dir.path(), &["main.test.ts"], 2).contains("sepia"));
+}
+
+#[test]
+fn views_show_union_values_in_text_names_and_reviews() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI,
+} from "@commonfabric/pattern-language";
+type Color = "green" | "yellow";
+type State = {
+  on: Default<boolean, false>;
+  count: Default<number, 3>;
+  color: Default<Color, "green">;
+  spare?: Color;
+  limit?: number | string;
+  saved: TrustedActionWrite<Default<string, "">, typeof save, "Save", "Card">;
+};
+const toggle = handler<void, State>((_, s) => {
+  s.on = !s.on;
+  s.color = "yellow";
+  s.spare = "green";
+  s.limit = s.on ? 1.5 : "few";
+});
+const save = handler<void, State>((_, s) => { s.saved = "saved"; });
+export default pattern((s: PatternState<State>) => {
+  const shown = s.on ? s.count : "none";
+  return {
+    saved: s.saved, toggle: toggle(s),
+    [UI]: <div>
+      <p>{shown}</p>
+      <i>{s.color}</i>
+      <b>{s.spare}</b>
+      <em>{s.limit}</em>
+      <button onClick={toggle(s)}>{s.color}</button>
+      <button aria-label={s.color}>Labeled color</button>
+      <button onClick={toggle(s)}>{shown}</button>
+      <select aria-label={s.spare} />
+      <cf-chip interactive label={s.color} onClick={toggle(s)} />
+      <section data-ui-pattern="Card" data-ui-event-integrity="Card">
+        <button data-ui-action="Save" discloses={[shown, s.color]} onClick={save(s)}>Save</button>
+      </section>
+    </div>,
+  };
+});"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Card from "./main.tsx";
+export const scalars = test("number or string", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("p", "").textContent, "none"),
+    ada.presses(button("none")),
+    ada.sees(control("p", "").textContent, "3"),
+    ada.sees(control("em", "").textContent, "1.5"),
+    ada.presses(button("3")),
+    ada.sees(control("em", "").textContent, "few"),
+    ada.sees(card.saved, ""),
+  ];
+});
+export const optional = test("optional", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("b", "").textContent, ""),
+    ada.sees(control("em", "").textContent, ""),
+    ada.lacks(control("combobox", "green")),
+    ada.sends(card.toggle, undefined),
+    ada.sees(control("b", "").textContent, "green"),
+    ada.sees(control("combobox", "green").textContent, ""),
+  ];
+});
+export const literals = test("string literals", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.sees(control("i", "").textContent, "green"),
+    ada.sees(control("button", "green").all.textContent, ["green", "Labeled color", ""]),
+    ada.lacks(button("yellow")),
+    ada.sends(card.toggle, undefined),
+    ada.sees(control("i", "").textContent, "yellow"),
+    ada.lacks(button("green")),
+  ];
+});
+export const review = test("review", (t) => {
+  const ada = t.owner("Ada");
+  const card = Card({});
+  return [
+    ada.presses(button("Save")),
+    ada.sees(card.saved, "saved"),
+  ];
+});"#,
+    );
+    let output = run(dir.path(), &["main.test.ts"], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS number or string\nPASS optional\nPASS string literals\nPASS review\n"
+    );
 }
 
 #[test]
@@ -794,7 +935,7 @@ export default pattern((s:PatternState<State>)=>({
     {s.entries.length === 0 && <cf-empty-state message="Nothing here" />}
     <button className={s.entries.length === 0 ? "empty" : "full"}
       style={{backgroundColor:s.entries.length === 0 ? "gray" : "blue", opacity:0.5}}>Status</button>
-    {s.entries.map(x=><cf-link-preview url={`https://example.org/${x.title}`} />)}
+    {s.entries.map(x=><cf-badge>{x.title}</cf-badge>)}
   </section>
 }));"#;
 
@@ -806,7 +947,7 @@ export const checks=test("rendered controls", t=>{
   const board=Board({});
   return [
     ada.sees(control("cf-empty-state","").message,"Nothing here"),
-    ada.sees(control("cf-link-preview","").count,0),
+    ada.sees(control("cf-badge","").count,0),
     ada.sees(field("New item")["aria-label"],"New item"),
     ada.sees(button("Status").className,"empty"),
     ada.sees(button("Status").style.backgroundColor,"gray"),
@@ -821,13 +962,11 @@ export const checks=test("rendered controls", t=>{
     ada.sees(button("Status").className,"full"),
     ada.sees(button("Status").style,"background-color:blue;opacity:0.5;"),
     ada.sees(button("Status").style.backgroundColor,"blue"),
-    ada.sees(control("cf-link-preview","").url,"https://example.org/Tea"),
+    ada.sees(control("cf-badge","").textContent,"Tea"),
     other.presses(field("New item")),
     ada.presses(field("Another")),
-    ada.sees(control("cf-link-preview","").count,3),
-    ada.sees(control("cf-link-preview","").all.url,[
-      "https://example.org/Tea","https://example.org/Milk","https://example.org/Jam"
-    ]),
+    ada.sees(control("cf-badge","").count,3),
+    ada.sees(control("cf-badge","").all.textContent,["Tea","Milk","Jam"]),
   ];
 });"#;
 
@@ -840,11 +979,91 @@ fn sends_the_selected_sessions_draft_and_reads_current_projected_rows() {
     );
 }
 
+/// The test draws the page without its parts, so it cannot say that a control of
+/// a part is absent.
+#[test]
+fn a_control_inside_a_part_is_neither_found_nor_absent() {
+    let app = r#"import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+type State={n:Default<number,0>};
+const add=handler<{by:number},State>(({by},s)=>{s.n=s.n+by;});
+const Inner=pattern((s:PatternState<{text:string}>)=>({[UI]:<p><cf-button aria-label="Deep">{s.text}</cf-button></p>}));
+const Note=pattern((s:PatternState<{text:string}>)=>({text:s.text,[UI]:<button>Delete</button>}));
+const keep=handler<void,{}>(()=>{const note:InstanceRef<{text:string}>=Note({text:"a"});});
+const Card=pattern((s:PatternState<{label:string;add:Verb<{by:number}>}>)=>({keep:keep(s),[UI]:<div>
+  <button onClick={()=>s.add({by:1})}>Add</button>
+  <button>{s.label}</button>
+  <button aria-label={`Drop ${s.label}`}>Drop</button>
+  <button><svg viewBox="0 0 1 1" /><span aria-hidden="true">+</span><b class="wide">Save</b></button>
+  <cf-chip label="Milk" removable />
+  <cf-chip removable><span>Rice</span></cf-chip>
+  <div aria-hidden="true">{s.label === "More" && <button>Secret</button>}</div>
+  <Inner text="x"/>
+</div>}));
+export default pattern((s:PatternState<State>)=>({n:s.n,add:add(s),[UI]:<div><button onClick={()=>add(s)({by:1})}>Here</button>{s.n < 1 ? <Card label="More" add={add(s)}/> : null}</div>}));"#;
+    let hint = "`cf test` does not draw the parts of a page";
+    for (steps, message) in [
+        (
+            r#"ada.presses(button("Here")),ada.lacks(button("Add"))"#,
+            None,
+        ),
+        (
+            r#"ada.lacks(button("Other")),ada.lacks(button("Secret")),ada.lacks(button("Delete"))"#,
+            None,
+        ),
+        // The part computes this name. A person hears "Drop More".
+        (r#"ada.lacks(button("Drop"))"#, None),
+        (
+            r#"ada.lacks(button("Save"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.lacks(button("Remove Milk"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.lacks(button("Remove Rice"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.lacks(button("Add"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.lacks(button("Deep"))"#,
+            Some("the part `Inner` has one"),
+        ),
+        (
+            r#"ada.sees(button("Add").count,0)"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.presses(button("Add"))"#,
+            Some("the part `Card` has one"),
+        ),
+        (
+            r#"ada.presses(button("More"))"#,
+            Some("which can have it: Card, Inner"),
+        ),
+    ] {
+        let test = format!(
+            r#"import {{button,test}} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const parts=test("parts",t=>{{const ada=t.owner("Ada");const app=App({{}});return [{steps}];}});"#
+        );
+        let dir = scenario(app, &test);
+        let failure = run(dir.path(), &["main.test.ts"], i32::from(message.is_some()));
+        if let Some(message) = message {
+            assert!(failure.contains(message), "{steps}: {failure}");
+            assert!(failure.contains(hint), "{steps}: {failure}");
+        }
+    }
+}
+
 #[test]
 fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
     for (step, detail) in [
         (
-            r#"ada.sees(control("cf-link-preview","").url,"x")"#,
+            r#"ada.sees(control("cf-badge","").textContent,"x")"#,
             "ambiguous control",
         ),
         (
@@ -860,7 +1079,7 @@ fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
             "received \"full\"",
         ),
         (
-            r#"ada.lacks(control("cf-link-preview",""))"#,
+            r#"ada.lacks(control("cf-badge",""))"#,
             "unexpected or ambiguous control",
         ),
         (r#"ada.presses(field("New item"))"#, "missing field message"),
@@ -930,6 +1149,47 @@ fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
         std::os::unix::fs::symlink(dir.path().join("outside.ts"), shared.join("outside.ts"))
             .unwrap();
         check("../../system/cfc/trusted-surfaces/outside.ts", 2);
+    }
+}
+
+#[test]
+fn a_fill_sends_the_component_event_and_then_the_native_one() {
+    for tag in ["cf-input", "cf-textarea"] {
+        let dir = scenario(
+            &r#"import {
+  type Default, handler, pattern, type PatternState, UI,
+} from "@commonfabric/pattern-language";
+type State = { draft: Default<string, "">; seen: Default<string, ""> };
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; },
+);
+const note = handler<void, State>((_, s) => { s.seen = s.seen + s.draft + ";"; });
+export default pattern((s: PatternState<State>) => ({
+  draft: s.draft,
+  seen: s.seen,
+  [UI]: <TAG aria-label="Draft" value={s.draft} onInput={note(s)} oncf-input={edit(s)} />,
+}));"#
+                .replace("TAG", tag),
+            r#"import { field, test } from "@commonfabric/pattern-language/test";
+import Notes from "./main.tsx";
+export const fill = test("a fill sends both events", (t) => {
+  const ada = t.owner("Ada");
+  const notes = Notes({});
+  return [
+    ada.fills(field("Draft"), "Lime"),
+    ada.sees(notes.draft, "Lime"),
+    ada.sees(notes.seen, "Lime;"),
+    ada.fills(field("Draft"), ""),
+    ada.sees(notes.draft, ""),
+    ada.sees(notes.seen, "Lime;;"),
+  ];
+});"#,
+        );
+        assert_eq!(
+            run(dir.path(), &["main.test.ts"], 0),
+            "seed 0\nPASS a fill sends both events\n",
+            "{tag}"
+        );
     }
 }
 
@@ -1379,7 +1639,7 @@ export const membership = test("room roles", t => {
   return [
     owner.sees(room.role, "owner"),
     writer.sees(room.role, "writer"),
-    writer.sends(room.rename, { title: "Wrong" }).refused("policy"),
+    writer.sends(room.rename, { title: "Wrong" }).refused("role"),
     owner.sees(room.title, "Old"),
     owner.sends(room.rename, { title: "New" }),
     writer.sees(room.title, "New"),
@@ -1511,6 +1771,177 @@ fn handler_creates_a_linked_child_with_its_inputs() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn a_failed_value_of_a_child_leaves_the_rest_of_the_view() {
+    let dir = scenario(
+        r#"import {handler, isUnavailable, pattern, UI, type JSX, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+interface Order {name: string; price: number}
+type OrderState = {name: string; loaves: number};
+const priced = (loaves: number): number => {
+  if (loaves < 0) throw new Error("negative");
+  return loaves * 3;
+};
+export const Bread = pattern((s: PatternState<OrderState>): {name: string; price: number; [UI]: JSX.Element} => ({
+  name: s.name, price: priced(s.loaves), [UI]: <p>{s.name}</p>,
+}));
+type State = {orders: Default<{item: InstanceRef<Order>}[], []>};
+const add = handler<OrderState, State>(({name, loaves}, s) => {
+  const item: InstanceRef<Order> = Bread({name, loaves});
+  s.orders.push({item});
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), names: s.orders.map((o) => o.item.name),
+  prices: s.orders.map((o) => isUnavailable(o.item.price) ? "?" : `${o.item.price}`),
+  [UI]: <main>
+    <p role="status" aria-label="Count">{s.orders.length}</p>
+    <ul>{s.orders.map((o) => <li>
+      <b role="status" aria-label={`Name ${o.item.name}`}>{o.item.name}</b>
+      <i role="status" aria-label={`Price ${o.item.name}`}>{o.item.price}</i>
+    </li>)}</ul>
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const guarded = test("guarded", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(p.names, ["Rye", "Oat"]), a.sees(p.prices, ["6", "?"]) ]; });
+export const plain = test("plain", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(control("status", "Count").textContent, "2"),
+  a.sees(control("status", "Price Rye").textContent, "6"),
+  a.sees(control("status", "Name Oat").textContent, "Oat"),
+  a.sees(control("status", "Price Oat").textContent, "") ]; });"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn a_failed_value_of_a_child_given_as_an_input_leaves_the_rest_of_the_view() {
+    let dir = scenario(
+        r#"import {isUnavailable, pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Priced = { name: string; price: number };
+export const Middle = pattern((s: PatternState<{ card: InstanceRef<Priced> }>) => ({
+  title: s.card.name, twice: s.card.price * 2,
+  [UI]: <main>
+    <p role="status" aria-label="Name">{s.card.name}</p>
+    <p role="status" aria-label="Price">{s.card.price}</p>
+    <p role="status" aria-label="Guarded">{isUnavailable(s.card.price) ? "?" : `${s.card.price}`}</p>
+    <p role="status" aria-label="Twice">{s.card.price * 2}</p>
+  </main>,
+}));
+type Doubled = { title: string; twice: number };"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import { Bread } from "./bread.tsx";
+import { Bare } from "./bare.tsx";
+import { Middle } from "./main.tsx";
+import { Rows } from "./rows.tsx";
+export const direct = test("a direct child", (t) => {
+  const a = t.owner("Ada");
+  const card = Bread({ name: "Rye", loaves: 2 });
+  const p = Middle({ card });
+  return [
+    a.sees(control("status", "Price", p).textContent, "6"), a.sees(control("status", "Guarded", p).textContent, "6"),
+    a.sees(p.twice, 12), a.sends(card.change, { loaves: -1 }),
+    a.sees(control("status", "Name", p).textContent, "Rye"), a.sees(p.title, "Rye"),
+    a.sees(control("status", "Price", p).textContent, ""), a.sees(control("status", "Twice", p).textContent, ""),
+    a.sees(control("status", "Guarded", p).textContent, "?"),
+  ];
+});
+export const bare = test("a child that nothing guards", (t) => {
+  const a = t.owner("Ada");
+  const card = Bread({ name: "Rye", loaves: -1 });
+  const p = Bare({ card });
+  return [
+    a.sees(control("status", "Name", p).textContent, "Rye"), a.sees(control("status", "Price", p).textContent, ""),
+  ];
+});
+export const rows = test("a record", (t) => {
+  const a = t.owner("Ada");
+  const p = Rows({ orders: [{ name: "Rye", loaves: 2 }, { name: "Oat", loaves: -1 }] });
+  return [
+    a.sees(control("status", "Whole Rye", p).textContent, "Rye"), a.sees(control("status", "Part Rye", p).textContent, "6"),
+    a.sees(control("status", "Whole Oat", p).textContent, "bad"), a.sees(control("status", "Part Oat", p).textContent, ""),
+  ];
+});"#,
+    );
+    let bread = r#"import {handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+const priced = (loaves: number): number => {
+  if (loaves < 0) throw new Error("negative");
+  return loaves * 3;
+};
+const change = handler<{ loaves: number }, Order>(({ loaves }, s) => { s.loaves = loaves; });
+export const Bread = pattern((s: PatternState<Order>) => ({
+  name: s.name, price: priced(s.loaves), change: change(s),
+}));"#;
+    fs::write(dir.path().join("bread.tsx"), bread).unwrap();
+    let rows = r#"import {isUnavailable, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+const priced = (loaves: number): number => {
+  if (loaves < 0) throw new Error("negative");
+  return loaves * 3;
+};
+export const Rows = pattern((s: PatternState<{ orders: Default<Order[], []> }>) => {
+  const rows = s.orders.map((o) => ({ name: o.name, cost: priced(o.loaves) }));
+  return { [UI]: <ul>{rows.map((r) => <li>
+    <b role="status" aria-label={`Whole ${r.name}`}>{isUnavailable(r) ? "bad" : r.name}</b>
+    <b role="status" aria-label={`Part ${r.name}`}>{r.cost}</b>
+  </li>)}</ul> };
+});"#;
+    fs::write(dir.path().join("rows.tsx"), rows).unwrap();
+    let bare = r#"import {pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Priced = { name: string; price: number };
+export const Bare = pattern((s: PatternState<{ card: InstanceRef<Priced> }>) => ({
+  [UI]: <main>
+    <p role="status" aria-label="Name">{s.card.name}</p>
+    <p role="status" aria-label="Price">{s.card.price}</p>
+  </main>,
+}));"#;
+    fs::write(dir.path().join("bare.tsx"), bare).unwrap();
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn a_rule_does_not_run_on_a_value_of_which_a_part_failed() {
+    let dir = scenario(
+        r#"import {handler, once, pattern, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Card = { row: { title: string; phase: "draft" | "sent" } };
+type State = { cards: { card: InstanceRef<Card> }[]; log: Default<{ by: string }[], []> };
+const note = handler<{ by: string }, State>(({ by }, s) => { s.log.push({ by }); });
+export default pattern((s: PatternState<State>) => {
+  const send = note(s);
+  return {
+    send, log: s.log.map((l) => l.by),
+    sent: s.cards.map((c) => once(send, c.card.row.phase !== "draft" ? { by: "rule" } : undefined)),
+  };
+});"#,
+        r#"import { test, wait } from "@commonfabric/pattern-language/test";
+import { Card } from "./card.tsx";
+import App from "./main.tsx";
+export const fine = test("fine", (t) => {
+  const a = t.owner("Ada"); const card = Card({ text: "old" }); const p = App({ cards: [{ card }] });
+  return [a.sends(p.send, { by: "me" }), wait({ hours: 1 }), a.sees(p.log, ["me", "rule"])];
+});
+export const failed = test("failed", (t) => {
+  const a = t.owner("Ada"); const card = Card({ text: "" }); const p = App({ cards: [{ card }] });
+  return [a.sends(p.send, { by: "me" }), wait({ hours: 1 }), a.sees(p.log, ["me"])];
+});"#,
+    );
+    let card = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+const good = (text: string): boolean => {
+  if (text === "") throw new Error("empty");
+  return text !== "new";
+};
+export const Card = pattern((s: PatternState<{ text: string }>) => ({
+  row: { title: "card", phase: good(s.text) ? "sent" as const : "draft" as const },
+}));"#;
+    fs::write(dir.path().join("card.tsx"), card).unwrap();
+    let report = run(dir.path(), &["main.test.ts"], 1);
+    assert!(report.contains("PASS fine"), "{report}");
+    let refused = "`once(send)` could not run because it could not compute a value that it needs";
+    assert!(report.contains(refused), "{report}");
 }
 
 #[test]
@@ -2605,7 +3036,7 @@ export const rows = test("copied rows", t => {
         failure["detail"]
             .as_str()
             .unwrap()
-            .contains(r#"[0].note: stated null, read "A""#),
+            .contains(r#"[0].note: stated undefined, read "A""#),
         "{report}"
     );
 }
@@ -2955,4 +3386,153 @@ export const check = test("mixed chain", t => {
 });"#,
     );
     run(dir.path(), &["main.test.ts"], 0);
+}
+
+/// A value that a handler gives a new row needs the press or the writer that the
+/// field names. The author's own default needs neither.
+#[test]
+fn first_values_of_a_row_pass_the_checks_of_their_field() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState,
+  type TrustedActionUiContract, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Card = {
+  title: string;
+  level: TrustedActionUiContract<Default<number, 3>, "Raise", "Card">;
+  note: WriteAuthorizedBy<Default<string, "none">, typeof sign>;
+};
+type State = { cards: Default<Card[], []> };
+const sign = handler<void, State>((_, s) => {
+  for (const card of s.cards) card.note = "signed";
+});
+const plain = handler<void, State>((_, s) => { s.cards.push({ title: "plain" }); });
+const levelled = handler<void, State>((_, s) => { s.cards.push({ title: "a", level: 7 }); });
+const noted = handler<void, State>((_, s) => { s.cards.push({ title: "b", note: "forged" }); });
+const later = handler<void, State>((_, s) => {
+  s.cards.push({ title: "c" });
+  for (const card of s.cards) card.level = 7;
+});
+export default pattern((s: PatternState<State>) => ({
+  cards: s.cards, sign: sign(s), plain: plain(s), levelled: levelled(s), noted: noted(s),
+  later: later(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const press = test("a press", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.levelled, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const writer = test("a writer", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.noted, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const after = test("a write after the creation", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.later, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const declared = test("the declared default", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.sends(page.plain, undefined),
+    ada.sees(page.cards, [{ title: "plain", level: 3, note: "none" }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS a press\nPASS a writer\nPASS a write after the creation\nPASS the declared default\n"
+    );
+}
+
+/// The author's name on a field needs the press that it declares, also when the
+/// new row takes the default.
+#[test]
+fn a_default_in_a_new_row_names_no_author() {
+    let dir = scenario(
+        r#"import {
+  type AuthoredByCurrentUser, type Default, handler, pattern,
+  type PatternState, type TrustedActionUiContract,
+} from "@commonfabric/pattern-language";
+type Note = {
+  title: string;
+  text: AuthoredByCurrentUser<TrustedActionUiContract<Default<string, "">, "Post", "Desk">>;
+};
+type State = { notes: Default<Note[], []> };
+const note = handler<void, State>((_, s) => { s.notes.push({ title: "plain" }); });
+export default pattern((s: PatternState<State>) => ({ notes: s.notes, note: note(s) }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const author = test("no author", (t) => {
+  const ada = t.owner("Ada");
+  const bea = t.writer("Bea");
+  const page = Page({});
+  return [
+    bea.sends(page.note, undefined).refused("policy"),
+    ada.sees(page.notes, []),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS no author\n"
+    );
+}
+
+/// A field that only one person may write stays with that person when somebody
+/// else adds the row.
+#[test]
+fn a_default_leaves_the_field_to_its_owner() {
+    let dir = scenario(
+        r#"import {
+  type Cfc, type CurrentPrincipal, type Default, handler, pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+type Item = {
+  title: string;
+  approval: Cfc<Default<string, "nobody yet">, { ownerPrincipal: CurrentPrincipal }>;
+};
+type State = { items: Default<Item[], []> };
+const add = handler<void, State>((_, s) => { s.items.push({ title: "plain" }); });
+const forge = handler<{ approval: string }, State>(({ approval }, s) => {
+  s.items.push({ title: "forged", approval });
+});
+const approve = handler<void, State>((_, s) => {
+  for (const item of s.items) item.approval = "approved";
+});
+const both = handler<void, State>((_, s) => {
+  s.items.push({ title: "both" });
+  for (const item of s.items) item.approval = "approved";
+});
+export default pattern((s: PatternState<State>) => ({
+  items: s.items, add: add(s), forge: forge(s), approve: approve(s), both: both(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const owner = test("the owner", (t) => {
+  const ada = t.owner("Ada");
+  const bea = t.writer("Bea");
+  const page = Page({});
+  return [
+    bea.sends(page.forge, { approval: "approved" }).refused("policy"),
+    bea.sends(page.forge, { approval: "nobody yet" }).refused("policy"),
+    bea.sends(page.both, undefined).refused("policy"),
+    ada.sees(page.items, []),
+    bea.sends(page.add, undefined),
+    ada.sees(page.items, [{ title: "plain", approval: "nobody yet" }]),
+    bea.sends(page.approve, undefined).refused("policy"),
+    ada.sees(page.items, [{ approval: "nobody yet" }]),
+    ada.sends(page.approve, undefined),
+    bea.sees(page.items, [{ title: "plain", approval: "approved" }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS the owner\n"
+    );
 }

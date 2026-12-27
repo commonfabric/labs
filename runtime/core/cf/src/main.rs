@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
+mod agent;
+#[cfg(not(target_arch = "wasm32"))]
 mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
@@ -42,6 +44,8 @@ mod space;
 mod surface;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_command;
+#[cfg(not(target_arch = "wasm32"))]
+mod verify;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -67,7 +71,7 @@ fn code(reply: &Value) -> u8 {
     match reply["status"].as_str() {
         Some(
             "committed" | "checked" | "found" | "described" | "first" | "journal" | "identity"
-            | "retired",
+            | "retired" | "verified",
         ) => 0,
         Some("usage") => 2,
         Some("refused") => match reply["class"].as_str() {
@@ -81,6 +85,9 @@ fn code(reply: &Value) -> u8 {
             Some("evidence") => 27,
             Some("budget") => 28,
             Some("unavailable") => 29,
+            Some("role") => 30,
+            Some("session") => 31,
+            Some("unsupported") => 32,
             _ => 3,
         },
         Some("rejected") => 4,
@@ -94,6 +101,7 @@ fn code(reply: &Value) -> u8 {
         Some("no-source") => 12,
         Some("unknowable") => 13,
         Some("fresh-gesture-required") => 14,
+        Some("incomplete") => 15,
         _ => 1,
     }
 }
@@ -117,6 +125,30 @@ fn view(v: &View) -> Result<Read> {
             .map_err(|_| usage("Expected hex parameters"))?
             .unwrap_or_default(),
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_view(client: &mut Client, v: &View) -> Result<Value> {
+    let target = address(&v.address)?;
+    if v.named {
+        client.read_named(&target, view(v)?).await
+    } else {
+        client.read(&target, view(v)?).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn follow_view(
+    client: Client,
+    v: &View,
+    emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let target = address(&v.address)?;
+    if v.named {
+        client.follow_named(&target, view(v)?, emit).await
+    } else {
+        client.follow(&target, view(v)?, emit).await
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,6 +194,7 @@ async fn run(cli: Cli) -> Result<Value> {
             return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
         }
         RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
+        Verify(command) => return verify::run(command, io::stdin().lock()),
         Index(args) => return index::run(&cli, args).await,
         Identity { action: None } => {
             return Ok(
@@ -200,7 +233,8 @@ async fn run(cli: Cli) -> Result<Value> {
     if cli.branch.is_some()
         && matches!(
             cli.command,
-            Home(_)
+            Agent(_)
+                | Home(_)
                 | Create { .. }
                 | Source { .. }
                 | Outcome { .. }
@@ -217,6 +251,13 @@ async fn run(cli: Cli) -> Result<Value> {
         )
     {
         return Err(usage("This command does not accept --branch").into());
+    }
+    // The host of a session asks with `pending`. One entry that cannot be read
+    // must not keep the session from starting.
+    if let Session(options) = cli.command {
+        return tokio::task::LocalSet::new()
+            .run_until(session::run(cli, options, journal))
+            .await;
     }
     for pending in journal.list(true)? {
         eprintln!("Pending event {}", pending["client_event_id"])
@@ -235,6 +276,8 @@ async fn run(cli: Cli) -> Result<Value> {
         | RecoveryPhrase
         | Journal { .. }
         | Index(_)
+        | Session(_)
+        | Verify(_)
         | WakeFollowers { .. } => {
             unreachable!()
         }
@@ -250,6 +293,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Identity {
             action: Some(args::Identity::Retire { confirm }),
         } => retire::run(&mut client, confirm).await,
+        Agent(action) => agent::run(&mut client, &cli, action, &mut review).await,
         Home(args::Home::Setup { entry, lock }) => {
             install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }
@@ -257,24 +301,18 @@ async fn run(cli: Cli) -> Result<Value> {
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
-        Read(v) => client.read(&address(&v.address)?, view(v)?).await,
-        Session => {
-            tokio::task::LocalSet::new()
-                .run_until(session::run(client))
-                .await
-        }
+        Read(v) => read_view(&mut client, v).await,
         Follow(f) if f.lineage.is_none() && !f.standing => {
             if f.mode.is_some() || f.hold_ms.is_some() || f.keep_source {
                 return Err(usage("Provide a lineage or --standing for release settings").into());
             }
             let v = &f.view;
-            client
-                .follow(&address(&v.address)?, view(v)?, |value| {
-                    writeln!(io::stdout(), "{value}")?;
-                    io::stdout().flush()?;
-                    Ok(())
-                })
-                .await?;
+            follow_view(client, v, |value| {
+                writeln!(io::stdout(), "{value}")?;
+                io::stdout().flush()?;
+                Ok(())
+            })
+            .await?;
             Ok(Value::Null)
         }
         Publish { .. }
@@ -355,7 +393,7 @@ fn main() -> ExitCode {
             commonfabric_core_store::allocator::configure();
             commonfabric_core_store::binding::configure_sqlite().expect("Configure SQLite");
         }
-        return tokio::runtime::Runtime::new()
+        return commonfabric_core_server::launch::runtime()
             .expect("server runtime")
             .block_on(finish(cli));
     }
@@ -440,6 +478,7 @@ mod tests {
             "plan-changed",
             "not-found",
             "no-source",
+            "incomplete",
         ] {
             assert!(codes.insert(code(&json!({"status":status}))));
         }
@@ -454,6 +493,9 @@ mod tests {
             "evidence",
             "budget",
             "unavailable",
+            "role",
+            "session",
+            "unsupported",
         ] {
             assert!(codes.insert(code(&json!({"status":"refused","class":class}))));
         }

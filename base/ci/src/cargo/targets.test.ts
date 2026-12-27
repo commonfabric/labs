@@ -80,12 +80,13 @@ describe("cargoTargets()", () => {
         "[[example]]",
         'name = "tour"',
       ].join("\n"),
-      "core/kit/src/lib.rs": "",
-      "core/kit/src/inner.rs": "",
+      "core/kit/src/lib.rs": "mod inner;\n",
+      "core/kit/src/inner.rs": "#[test]\nfn adds() {}\n",
+      "core/kit/src/unused.rs": "",
       "core/kit/src/notes.md": "",
       "core/kit/src/main.rs": "",
       "core/kit/src/target/built.rs": "",
-      "core/kit/tests/wire.rs": "",
+      "core/kit/tests/wire.rs": "mod support;\n",
       "core/kit/tests/figures.rs": "",
       "core/kit/tests/support/mod.rs": "",
       "core/kit/examples/tour.rs": "",
@@ -131,7 +132,15 @@ describe("cargoTargets()", () => {
         },
       ]);
       // The library's modules reach it, and neither a root of another
-      // target nor what a build writes does.
+      // target, nor a file no module is written in, nor what a build writes
+      // does.
+      expect(targets[0]!.modules).toEqual(
+        new Map([
+          ["", ["core/kit/src/lib.rs"]],
+          ["inner", ["core/kit/src/inner.rs"]],
+        ]),
+      );
+      expect(targets[0]!.tested).toEqual(["core/kit/src/inner.rs"]);
       expect(targets[0]!.sources).toEqual([
         "core/kit/src/inner.rs",
         "core/kit/src/lib.rs",
@@ -188,6 +197,8 @@ describe("featuresOff()", () => {
     },
     memberFeatures: [],
     harness: true,
+    modules: new Map(),
+    tested: [],
     sources: [],
   };
 

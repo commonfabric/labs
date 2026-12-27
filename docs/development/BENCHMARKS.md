@@ -127,23 +127,189 @@ cannot establish retained memory cost.
 ## The pipeline
 
 The Benchmarks workflow (`.github/workflows/benchmarks.yml`) runs every four
-hours and on manual dispatch. The two jobs keep their results for 90 days.
+hours and on manual dispatch. One job takes every timing on one machine, because
+the report names one processor and carries one machine calibration. It keeps its
+results for 90 days.
 
-- The dashboard job runs `deno bench --json` over selected benchmarks in
+- The job runs `deno bench --json` over selected benchmarks in
   `base/collections`, `base/js-values` and `dashboard` on `ubuntu-32-core`. Its
   `bench-results` artifact contains JSON stdout and a copy of stderr.
   The key tile tracks cache hits and deep equality of dense object arrays.
-  The job then times the Topics page in Chrome, on a generated board of 4,800
+- The job runs the
+  [Topics workload](../../runtime/core/workloads/topics/README.md) in release
+  mode, and `tasks/add-topics-engine-benchmarks.ts` adds 20 of its timings to the
+  same report. They are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=topics%20engine`. Use these charts to see
+  movements over weeks. A single run can differ much from the one before it with
+  no code change, so they are not a check. The `compiled-row-bench-results`
+  artifact contains `topics-figures.jsonl`, which has every timing with its
+  rows, pages and syncs. Each run starts with metadata followed by the workload's
+  measurements.
+- The job times compiling, checking and installing a small pattern (Bookmarks)
+  and a large one (FabriChat) with `deno task bench-patterns`, and
+  `tasks/add-pattern-benchmarks.ts` adds the six timings to the same report. They
+  are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=bench-patterns`. "Compile" runs
+  `commonfabric-compiler --compile` on local files. "Check" runs `cf check`
+  against a local server. "Install" runs `cf save` and then `cf instantiate` in a
+  new space. Each time includes the start of the programs, as an author waits for
+  it. The server compiles the pattern again for a check and for a save. The
+  sources are those of the measured commit, so a timing also rises when the
+  pattern grows.
+- The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell.
-- The compiled row job runs the [Topics workload](../../runtime/core/workloads/topics/README.md)
-  in release mode on `ubuntu-24.04`. The `compiled-row-bench-results` artifact
-  contains `topics-figures.jsonl`. Each run starts with metadata followed by
-  the workload's measurements. The dashboard reads only `bench-results`.
+  and reloading the board use the demo client, not the web shell, so they leave
+  out the time to load the shell's files. The benchmark starts the server anew
+  for each sample. "Open the board in the demo client" is the first visit to that
+  server and includes its first read of the board. The timing marked "server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server.
+
+- The job then opens pattern pages in the web shell and presses their controls
+  with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
+  to the same report under `match=bench-pages`. The next section describes the
+  task.
+
+The dashboard reads only `bench-results`. The job saves its Rust dependencies in
+a build cache for later runs.
+
+## Opening and pressing pattern pages
+
+`deno task bench-pages` shows whether a pattern opens and reacts as fast as a
+person expects. It installs each pattern in `runtime/client/bench/pages.json`
+from its source on a new local server, signs in through the web shell in Chrome,
+opens the page several times and presses the listed controls. The network has no
+delay. A `!` in its table marks an opening that takes longer than 300 ms, and a
+press whose first change takes longer than 50 ms.
+
+The list holds small pages that measure one thing each, some of the shipped apps,
+and the larger patterns in `patterns/showcase/`. Those have big pictures, many
+rows and longer code, so they show costs that a small page hides.
+Some of them, such as `bar-42`, `cuttings`, `laundry-room` and `shadow-line`,
+also show something that follows from the current date, so their bytes can differ
+a little between days.
+
+To add a page, add it to the list. `calls` names the exported verbs that fill it
+with data before its first opening. A call can repeat (`times`, with `$n` for
+its number), run once for each row of an exported list (`rows`, with `$row` for
+the row), or be made by each visitor (`"by": "visitors"`). `sources` makes an
+instance of a second entry in each of `spaces` new spaces, fills it with `calls`
+of its own, and a call of the page with `"rows": "$sources"` gives the page each
+address as `$row`. The page `many-spaces` lists 20 counters this way. `setup`
+holds steps on the page itself, after its first opening. `presses` holds one
+round, which must lead back to where it began. A round can fill in fields. That
+is not timed.
+
+- "Shown" is the drawing with nine tenths of the finished page's text. For a
+  press, it is the drawing of the first change. A mark that a control is waiting,
+  such as `aria-busy`, does not count as a change.
+- "Finished" is the drawing of the last change. A press can show one style at
+  once and the rest with the server's answer, so compare both.
+- "Answer" is the server's first message after the press.
+- The line "first" is the first opening after the server started.
+
+`"visitors": 10` repeats the rounds while ten other people have the page open.
+Each has a key made for the run and may write to the space. They connect without
+a browser, but the server treats the connections as those of browsers and
+computes the page for each of them. A visitor holds only the subscription to the
+page, not the shell's own ones, and costs the server about as much as an open
+tab. The table lists these presses again, with the number of visitors.
+"Visitors" is the time from the click until the last visitor received the
+change. Compare "server" and "rows" with those of the same press without
+visitors: they show what a change costs the server for each open page. The page
+`long-list` shows 20 of 2,000 rows. Its press "Count for me" changes only a
+number of the person who presses. The visitors receive no update, but the server
+still computes their pages again. So the difference between this press with and
+without visitors is the cost of pages that do not change.
+
+"Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
+covers the time and the store reads from the start of the request until the
+server has computed and queued the change for every subscriber of that space,
+not only for the person who pressed. It leaves out the wait for the space's
+turn, the sending over the network, the work in other spaces, and calls to
+outside services that the event starts. The line of an opening covers the time
+that the server takes to open and read other spaces, but not the rows that it
+reads there. So the line "first" of `many-spaces` shows the cost of opening 20
+spaces in its times only, and `--check`, which compares counts, does not notice
+when that cost grows. For a press that changes a source, "server" and "rows" are
+those of the source's space. Only "shown" and "finished" include the change of
+the page's own view. Rows count only what is read from the store, so a page that
+is computed again from rows in memory adds to the time and not to the rows.
+
+`--output` also writes counts that are the same on a slow or busy machine: the
+bytes on the socket, the rows that the server read, its transactions and syncs,
+and whether the page showed the effect of a press before the answer. Only the
+bytes of an opening differ between runs, by about 0.1%, in the message with the
+page's first view.
+`runtime/client/bench/pages.work.json` holds the accepted counts. `--check` fails
+when bytes or rows grow by more than 10%, when a page or press needs another
+transaction or sync, or when a press that did not wait for the server now does.
+After an intended change, or after a gain, write the new counts with `--accept`
+and commit the file. A page without accepted counts also fails the check, which
+prints the page's counts.
+
+`--pages FILE` times patterns outside the repository. The accepted counts are
+then in `FILE` with `.work.json` in place of `.json`.
+
+## How the work of a press grows
+
+`deno task bench-pages` counts at one size of the data. The server test
+[`work_of_a_press.rs`](../../runtime/core/server/tests/support/work_of_a_press.rs)
+shows whether a press does more work because the page lists more or because more
+people have it open. It starts the real server, opens a page on a socket, sends
+the same press at two sizes, and divides the difference between the counts by the
+number of added items. A press that does not depend on the size has a growth of 0.
+The counts are the same on a busy machine, so the comparison is exact. It needs at
+least four processors: with fewer, the server computes the pages of several people
+in more groups, which changes `writer_rows_read`.
+
+| Page | Presses | Grows with |
+| --- | --- | --- |
+| Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
+| Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
+| Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
+| Shows a draft beside a list of rows | Types a second character in the draft (`type`) | The rows, 10 and 100 |
+| Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
+
+The first page shows the work that a press does for cards which its handler does
+not read. The second adds the work of showing the page again. `hit` on the page of
+plain rows shows that the measurement itself adds nothing.
+
+The counts come from the line that `CF_WORK_LOG` holds for the press:
+
+- `projections`: how often `project_with()` collected the rows of an instance. It
+  also grows when those rows were in memory and nothing was read. It does not
+  grow with the people who have the page open. The two counts of rows do.
+- `rows_read`: the rows that the server read to compute pages.
+- `writer_rows_read`, `transactions` and `syncs`: the work of saving the change.
+  `writer_rows_read` also grows with the people who have the page open.
+
+For `type`, the server's projection observer also counts `rows_loaded` during
+the press, including rows already in memory. The test checks that opening the
+page loads the list and that the refresh uses a directory projection.
+
+The test needs no browser. It is part of the server's tests, so it runs on `main`
+and in `deno task test-gap`. A pull request runs it only if it changes the test,
+or if the test is among those that its lanes choose.
+
+```bash
+cd runtime/core
+cargo test --locked --workspace --test space_admin_wire work_of_a_press
+```
+
+[`work_of_a_press.json`](../../runtime/core/server/tests/support/work_of_a_press.json)
+holds the accepted growth. The test fails when a number is higher. When a number
+is lower, the test passes and prints that the accepted number can be lowered.
+CI does not show what a passing test prints, so run the test locally after a
+change that should lower a number. Both messages name the press with its old and
+new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, which
+writes the new numbers, and commit the file. A press whose growth is not 0 needs a
+`reason` in the file, which says why it grows or what will repair it. A change
+that repairs a press lowers its numbers in the same pull request.
 
 ## The nightly comparison of the Topics page
 
@@ -155,12 +321,51 @@ each version twice. It compares each version's lowest time and lowest byte count
 
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over
-the socket, which hardly vary between runs. The workflow only reports. Without
-`--report-only`, the task fails when an action exceeds either limit.
+the socket, which hardly vary between runs. Opening and reloading the board have
+a wider byte limit, because more than half of their bytes are the compiled app,
+which grows with its features. The workflow only reports. Without
+`--report-only`, the task repeats a comparison in which an action exceeds either
+limit, and fails when the same action exceeds the same limit again. A run that
+is cut off before the repeat ends does not succeed, but it leaves no finding, even
+when the first comparison exceeded a limit.
+
+It then searches for the cause. It builds and times versions between the baseline
+and `main`, starting at the last version that passed, and halves the range each
+time. The search ends at one commit, or when a version cannot be timed, or when
+no time is left for another version, which takes about 25 minutes on the CI
+machine. `--finding FILE` receives the slow actions with the commits that remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
 board changes, because the task refuses to compare different boards.
+
+## The nightly comparison of the server
+
+The Server timing workflow (`.github/workflows/server-timing.yml`) does the same
+for the server's operations, and `deno task bench-server-guard` runs it locally.
+Both checks share `runtime/client/scripts/bench-guard.ts`, so the repeat, the
+search for the cause and `--finding` work alike. These parts differ:
+
+- It compares the Topics engine timings that the dashboard charts, and
+  operations of the `gate-a` program. Operations that take about a microsecond,
+  the one that applies a single handler, and adding a favorite to a Home are left
+  out, because copies of one program differ too much in them.
+- Each version's programs are built once. Both versions run each program at the
+  same moment, four times, so that a change of the machine's speed reaches both.
+  The check compares the middle of the four ratios. Between copies of one program
+  on the CI machine's type, it differed by at most 2.2%, and by at most 3.8% when
+  one copy started 10 seconds late.
+- It needs a machine with many cores. On four cores the two versions slow each
+  other, and an operation can seem more than 10% slower because the other version
+  was doing something else at that moment.
+- A search runs each older version beside `main`. One more version takes at most
+  about 40 minutes.
+- `runtime/client/bench/server-timing-baseline.json` names the baseline commit
+  and the limit.
+
+The baseline commit runs its own copy of the benchmark. After a change to what an
+operation does, move the baseline to a commit that contains the change. A
+comparison stops when a version lacks an operation.
 
 ## Constraints on bench files
 

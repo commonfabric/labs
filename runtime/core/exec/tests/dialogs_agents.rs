@@ -5,14 +5,14 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 use commonfabric_core_exec::outbox::{
     OutboxCheck, OutboxResponse, SinkSpec, State,
     dialog::{
-        Action, Budget, CallKind, Destination, Dialog, Message, Operation, ReadContext, RoleKind,
-        Status, Tool,
+        Action, Budget, CallKind, Command, Destination, Dialog, Message, Operation, ReadContext,
+        RoleKind, Status, Tool, ToolResult, View,
     },
     recover,
 };
 use commonfabric_core_ir::{identity::SiteId, plan::*};
 use commonfabric_core_kernel::{
-    Atom, IntegrityAtom, IntegrityPattern, Label,
+    Atom, Confidentiality, IntegrityAtom, IntegrityPattern, Label, can_access,
     ref_writes::{ReferenceWrite, Requirement, Writer},
 };
 use commonfabric_core_store::{
@@ -147,13 +147,26 @@ fn view(ctx: ReadContext<'_>, _: Option<Id>, _: &str) -> Result<(String, u32)> {
     ))
 }
 
+fn expiring() -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::Expires(5)]],
+        ..Default::default()
+    }
+}
+
+fn expiry_view(ctx: ReadContext<'_>, _: Option<Id>, _: &str) -> Result<(String, u32)> {
+    let live = can_access(&ctx.viewer, &expiring());
+    Ok((if live { "live" } else { "expired" }.into(), 0))
+}
+
 struct Fixture {
     outbox: Option<Outbox>,
     path: PathBuf,
     sinks: BTreeMap<Id, SinkSpec>,
     ingress: u64,
     budget: Budget,
-    ceiling: bool,
+    ceiling: Confidentiality,
+    now_ms: i64,
 }
 
 impl Drop for Fixture {
@@ -260,7 +273,8 @@ impl Fixture {
                 charge_per_request: 2,
                 charge_limit: 20,
             },
-            ceiling: true,
+            ceiling: vec![vec![secret()]],
+            now_ms: 1,
         }
     }
 
@@ -294,11 +308,7 @@ impl Fixture {
             relation: MESSAGES,
             principal: USER,
             facts: &[],
-            ceiling: if self.ceiling {
-                vec![vec![secret()]]
-            } else {
-                vec![]
-            },
+            ceiling: self.ceiling.clone(),
             system: "Help".into(),
             model: destination(20),
             budget: self.budget,
@@ -370,12 +380,26 @@ impl Fixture {
                 },
             );
         }
+        for (name, handler, view) in [("read", 11, view as View), ("expiry", 13, expiry_view)] {
+            d.tools.insert(
+                name.into(),
+                Tool {
+                    handler,
+                    confirmation: false,
+                    operation: Operation::View(view),
+                },
+            );
+        }
         d.tools.insert(
-            "read".into(),
+            "export".into(),
             Tool {
-                handler: 11,
+                handler: 14,
                 confirmation: false,
-                operation: Operation::View(view),
+                operation: Operation::Export {
+                    view: None,
+                    input: json!({"properties":{"input":{"type":"string"}}}),
+                    result: json!({"type":"string"}),
+                },
             },
         );
         d.tools.insert(
@@ -427,17 +451,24 @@ impl Fixture {
             plan_hash: PLAN,
             arguments: vec![],
             evidence,
-            admitted_at_ms: 1,
+            admitted_at_ms: self.now_ms,
             random_seed: [0; 32],
         };
-        d.run(
+        d.run_compiled(
             self.outbox.as_mut().unwrap(),
             &OutboxCheck {
                 sinks: &self.sinks,
                 subject: |_| "alice".into(),
             },
             event,
-            action,
+            Command::Action(action),
+            &mut |_, _, _, _, _| {
+                Ok(Some(ToolResult {
+                    writes: vec![],
+                    text: "exported".into(),
+                    label: expiring(),
+                }))
+            },
         )
     }
 
@@ -555,7 +586,9 @@ fn proposal_needs_evidence_for_that_call_and_carries_person_integrity() {
 fn read_checks_its_ceiling_and_the_next_request_checks_the_joined_label() {
     for allowed in [true, false] {
         let mut f = Fixture::new();
-        f.ceiling = allowed;
+        if !allowed {
+            f.ceiling.clear();
+        }
         f.start();
         let id = f.reply(json!({"text":"","calls":[{"name":"read","input":""}]}));
         f.run(Action::Dispatch(id)).unwrap();
@@ -573,6 +606,35 @@ fn read_checks_its_ceiling_and_the_next_request_checks_the_joined_label() {
         }
         assert!(f.queue().ready().unwrap().is_empty());
     }
+}
+
+#[test]
+fn views_receive_a_viewer_whose_clock_uses_the_unit_of_expiry_atoms() {
+    for (now_ms, text) in [(4_999, "live"), (5_999, "live"), (6_000, "expired")] {
+        let mut f = Fixture::new();
+        f.now_ms = now_ms;
+        f.start();
+        let id = f.reply(json!({"text":"","calls":[{"name":"expiry","input":""}]}));
+        f.run(Action::Dispatch(id)).unwrap();
+        assert_eq!(f.rows().pop().unwrap().text, text, "at {now_ms} ms");
+    }
+}
+
+#[test]
+fn an_export_with_an_unexpired_deadline_is_refused_and_leaves_a_readable_label() {
+    let mut f = Fixture::new();
+    f.ceiling = expiring().confidentiality;
+    f.now_ms = 4_999;
+    f.start();
+    let id = f.reply(json!({"text":"","calls":[{"name":"export","input":""}]}));
+    f.run(Action::Dispatch(id)).unwrap();
+    f.restart();
+    let result = f.rows().pop().unwrap();
+    assert_eq!(result.role, RoleKind::ToolResult);
+    assert_eq!(result.status, Status::Error);
+    assert_eq!(result.text, "Tool refused");
+    let labels = LabelStore::open(f.queue().store()).unwrap();
+    assert!(labels.label(result.label).is_some());
 }
 
 #[test]

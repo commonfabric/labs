@@ -99,3 +99,28 @@ pub(super) fn lines<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Vec
         .map(decode)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_records::Event;
+
+    #[test]
+    fn a_log_is_read_whole_and_a_changed_one_is_refused() {
+        let log = include_str!("../../records/examples/Event.session.jsonl");
+        let whole = log.lines().count();
+        assert_eq!(lines::<Event>(log.as_bytes()).unwrap().len(), whole);
+        assert!(lines::<Event>(b"").unwrap().is_empty());
+
+        let refused = |log: String| lines::<Event>(log.as_bytes()).unwrap_err().to_string();
+        assert_eq!(
+            refused(log.trim_end().into()),
+            "AH-ART-2: incomplete record"
+        );
+        assert_eq!(refused(format!("{log}{{\n")), "RUN-17: malformed record");
+        assert_eq!(
+            refused(log.replacen('{', r#"{"note":"Ana was here","#, 1)),
+            "RUN-17: unrecognized or omitted fields"
+        );
+    }
+}

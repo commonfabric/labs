@@ -4,12 +4,17 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Row {
-    path: String,
-    scope: Scope,
-    fields: Fields,
-    collection: Option<Field>,
-    input: Option<String>,
-    key: Option<Key>,
+    pub(super) path: String,
+    pub(super) scope: Scope,
+    pub(super) fields: Fields,
+    pub(super) collection: Option<Field>,
+    pub(super) input: Option<String>,
+    /// The path of the declaration that gives a collection its read floor.
+    floor: String,
+    /// Whether the input declares a read floor itself, for the collection of
+    /// another pattern.
+    input_floor: bool,
+    pub(super) key: Option<Key>,
 }
 
 pub(super) fn attribute<'a>(field: &'a Field, name: &str) -> Option<&'a Ty> {
@@ -20,7 +25,7 @@ fn policy_error(message: &str) -> Error {
     Error::error("", "PLAN-50", message)
 }
 
-fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
+pub(super) fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
     Ok(match value {
         Ty::Numeric(n) => Literal::Number {
             value: Number::new(
@@ -70,6 +75,25 @@ pub(super) fn policy_path(lock: Option<&PlanLock>, path: &str, role: &str) -> St
     }
 }
 
+/// The path of an output's policy beside a stored field of the same name.
+pub(super) fn own_output_path(path: &str) -> String {
+    format!("output:{path}")
+}
+
+/// Returns the path under which the lock names an output's policy.
+pub(super) fn output_path(lock: Option<&PlanLock>, path: &str, role: &str) -> String {
+    let own = own_output_path(path);
+    if lock.is_some_and(|l| {
+        l.policies
+            .active
+            .contains_key(&policy_path(Some(l), &own, role))
+    }) {
+        own
+    } else {
+        path.into()
+    }
+}
+
 pub(super) fn write_attribute(role: &str) -> bool {
     matches!(
         role,
@@ -86,13 +110,21 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
         } else {
             role.as_str()
         };
-        if !seen.insert(n) {
+        // Both wrappers declare the field's one authorship claim.
+        let slot = if n == "AuthoredForCurrentUser" {
+            "AuthoredByCurrentUser"
+        } else {
+            n
+        };
+        if !seen.insert(slot) {
             return Err(policy_error("duplicate field wrapper"));
         }
         match n {
             "Confidential" | "MaxConfidentiality" => d.policies.push(format!("{path}:{n}")),
             "WriteAuthorizedBy" => d.policies.push(format!("{path}:authorizedWriters")),
-            "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
+            "AuthoredByCurrentUser" | "AuthoredForCurrentUser" => {
+                d.policies.push(format!("{path}:authorship"))
+            }
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
@@ -150,9 +182,10 @@ fn row_policy(f: &Field) -> Option<Field> {
 }
 
 /// A child that receives a row must resolve it with the owner's permanent
-/// relation and field IDs. A second owner makes that choice ambiguous.
+/// relation and field IDs. A second owner makes that choice ambiguous, and
+/// its path is kept to name both.
 #[derive(Default)]
-pub(super) struct Owners(Map<Key, Option<Row>>);
+pub(super) struct Owners(Map<Key, (Row, Option<String>)>);
 
 impl Owners {
     /// Propagates the exact storage shape down application edges only.
@@ -161,15 +194,15 @@ impl Owners {
             if let Some(key) = &row.key {
                 self.0
                     .entry(key.clone())
-                    .and_modify(|prior| {
-                        if prior.as_ref().is_some_and(|r| r.path != row.path) {
-                            *prior = None;
+                    .and_modify(|(first, second)| {
+                        if first.path != row.path {
+                            second.get_or_insert_with(|| row.path.clone());
                         }
                     })
                     .or_insert_with(|| {
                         let mut shared = row.clone();
                         shared.input = None;
-                        Some(shared)
+                        (shared, None)
                     });
             }
         }
@@ -178,8 +211,15 @@ impl Owners {
     fn provider(&self, key: &Key) -> std::result::Result<Option<Row>, String> {
         match self.0.get(key) {
             None => Ok(None),
-            Some(Some(row)) => Ok(Some(row.clone())),
-            Some(None) => Err("ambiguous row provider".into()),
+            Some((row, None)) => Ok(Some(row.clone())),
+            Some((first, Some(second))) => {
+                let name = |path: &str| path.rsplit('.').next().unwrap_or(path).to_owned();
+                Err(format!(
+                    "ambiguous row provider: `{}` and `{}` hold rows of the same type, and an instance created here takes rows of that type. Give one of the two lists an `interface` of its own",
+                    name(&first.path),
+                    name(second),
+                ))
+            }
         }
     }
 }
@@ -193,10 +233,6 @@ pub(super) struct Providers {
 }
 
 impl Providers {
-    pub fn is_forwarded(&self, input: InputId) -> bool {
-        self.fields.contains_key(&input)
-    }
-
     pub fn forward(&mut self, input: InputId, slot: &Slot) -> Result<()> {
         let field = slot
             .field
@@ -235,6 +271,19 @@ fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
 
+/// The interface whose stored row an input refers to. A wish, a presence value
+/// and an input that allows `null` hold the record itself.
+pub(super) fn referenced_row(f: &Field) -> Option<&Key> {
+    let ty = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    match ty {
+        Ty::Row(key, _) if wish(f).is_none() && !attribute_present(f) => Some(key),
+        _ => None,
+    }
+}
+
 // An optional writable input still binds its backing column. Only the
 // column can be absent. Its value is not another writable reference.
 fn writable_input(ty: &Ty) -> Option<&Ty> {
@@ -270,11 +319,29 @@ fn scope(f: &Field) -> std::result::Result<Scope, String> {
     Ok(scope.unwrap_or(Scope::PerSpace))
 }
 
+/// Adds the interfaces of all records in the type of a value.
+fn named_records(ty: &Ty, found: &mut Set<Key>) {
+    match ty {
+        Ty::Row(key, fields) => {
+            if found.insert(key.clone()) {
+                fields.values().for_each(|f| named_records(&f.ty, found));
+            }
+        }
+        Ty::Record(fields) => fields.values().for_each(|f| named_records(&f.ty, found)),
+        Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => named_records(t, found),
+        Ty::Tuple(ts) | Ty::Union(ts) => ts.iter().for_each(|t| named_records(t, found)),
+        _ => {}
+    }
+}
+
+/// Lists the rows that the pattern `root` stores or takes from its callers.
+/// `given` names the inputs that some caller in the program gives.
 pub(super) fn inventory(
     owners: &Owners,
     root: &str,
     state: &Fields,
     d: &mut Declarations,
+    given: &Set<String>,
     needs_owner: bool,
 ) -> std::result::Result<Vec<Row>, String> {
     let mut rows = Map::new();
@@ -337,8 +404,10 @@ pub(super) fn inventory(
                 }
                 if source.attributes.is_empty() && !f.attributes.is_empty() {
                     provider.collection = Some(f.clone());
+                    provider.floor.clone_from(&path);
                 }
                 provider.input = Some(name.clone());
+                provider.input_floor = attribute(f, "Confidential").is_some();
                 borrowed.insert(provider.path.clone());
                 if rows.insert(provider.path.clone(), provider).is_some() {
                     return Err("ambiguous collection input".into());
@@ -349,6 +418,7 @@ pub(super) fn inventory(
                 matches!(
                     name.as_str(),
                     "AuthoredByCurrentUser"
+                        | "AuthoredForCurrentUser"
                         | "RepresentsCurrentUser"
                         | "RequiresIntegrity"
                         | "AddIntegrity"
@@ -367,6 +437,7 @@ pub(super) fn inventory(
             rows.insert(
                 path.clone(),
                 Row {
+                    floor: path.clone(),
                     path,
                     scope,
                     fields: fields.clone(),
@@ -377,6 +448,7 @@ pub(super) fn inventory(
                     },
                     collection: Some(f.clone()),
                     input: Some(name.clone()),
+                    input_floor: false,
                 },
             );
         } else {
@@ -389,11 +461,13 @@ pub(super) fn inventory(
             };
             rows.entry(key.clone())
                 .or_insert_with(|| Row {
+                    floor: key.clone(),
                     path: key,
                     scope,
                     fields: Map::new(),
                     collection: None,
                     input: None,
+                    input_floor: false,
                     key: None,
                 })
                 .fields
@@ -413,11 +487,13 @@ pub(super) fn inventory(
                 .attributes
                 .push(("Default".into(), Some(Ty::Boolean(true))));
             Row {
+                floor: path.clone(),
                 path,
                 scope: Scope::PerSpace,
                 fields: Map::from([(name.into(), owner)]),
                 collection: None,
                 input: None,
+                input_floor: false,
                 key: None,
             }
         });
@@ -433,19 +509,13 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| wish(field).is_none() && !attribute_present(field))
-        .filter_map(|field| {
-            let ty = match &field.ty {
-                Ty::Optional(t) => t.as_ref(),
-                t => t,
-            };
-            if let Ty::Row(key, _) = ty {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
+        .filter_map(referenced_row)
+        .cloned()
         .collect::<Set<_>>();
+    let mut taken = Set::new();
+    for (_, field) in state.iter().filter(|(name, _)| given.contains(*name)) {
+        named_records(&field.ty, &mut taken);
+    }
 
     let mut pending = rows
         .keys()
@@ -471,7 +541,12 @@ pub(super) fn inventory(
                 nested.push(owner);
                 continue;
             }
-            if !standalone.contains(key) {
+            // An input that a caller gives takes the caller's value, and that
+            // is a record where no caller has rows of this type. An input that
+            // no caller gives, as in the installed pattern, has a row here.
+            // An interface has one form in a pattern, so a record of it inside
+            // another given input counts too.
+            if !standalone.contains(key) || taken.contains(key) {
                 continue;
             }
             known.insert(key.clone());
@@ -488,11 +563,13 @@ pub(super) fn inventory(
                 declare_row_policies(&format!("{path}.{n}"), field, d).map_err(|e| e.message)?;
             }
             nested.push(Row {
+                floor: path.clone(),
                 path,
                 scope: row.scope,
                 fields: (**fields).clone(),
                 collection: None,
                 input: None,
+                input_floor: false,
                 key: Some(key.clone()),
             });
         }
@@ -649,6 +726,17 @@ impl Field {
     }
 }
 
+/// Whether the field requires a claim that belongs to one value, such as its
+/// author. Only a certificate passes from several values to a computed one.
+pub(super) fn requires_own_claim(field: &Field) -> bool {
+    let claims = match attribute(field, "RequiresIntegrity") {
+        Some(Ty::Tuple(claims)) => claims.as_slice(),
+        Some(claim) => std::slice::from_ref(claim),
+        None => &[],
+    };
+    claims.iter().any(|claim| certification(claim).is_none())
+}
+
 /// String IDs and the structured PolicyCertified form denote the same witness.
 fn certification(item: &Ty) -> Option<AtomParameter> {
     let policy = match item {
@@ -773,40 +861,35 @@ pub(super) fn viewer_policy() -> PolicyDef {
 
 impl Lower<'_, '_> {
     pub(super) fn policy(&mut self, path: &str, f: &Field, role: &str) -> Result<Option<PolicyId>> {
-        let Some(value) = attribute(f, role) else {
+        let mut clauses = |role: &str| {
+            let Some(value) = attribute(f, role) else {
+                return Ok(None);
+            };
+            policy_clauses(value, |item| {
+                Ok(match item {
+                    Ty::Policy(key) => self.module_policy(key),
+                    _ => atom(item, &self.policy_inputs),
+                })
+            })?
+            .map(Some)
+            .ok_or_else(|| {
+                Error::error(
+                    &self.graph.request.entry,
+                    "PLAN-50",
+                    format!("unresolved {role} policy on {path}"),
+                )
+            })
+        };
+        let Some(mut policy) = clauses(role)? else {
             return Ok(None);
         };
-        let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
-        let mut clauses = policy_clauses(value, |item| {
-            Ok(match item {
-                Ty::Policy(key) => self.module_policy(key),
-                _ => atom(item, &self.policy_inputs),
-            })
-        })?
-        .ok_or_else(|| {
-            Error::error(
-                &self.graph.request.entry,
-                "PLAN-50",
-                format!("unresolved {role} policy on {path}"),
-            )
-        })?;
-        if role == "MaxConfidentiality"
-            && let Some(floor) =
-                self.lock
-                    .policies
-                    .active
-                    .get(&policy_path(Some(&self.lock), path, "Confidential"))
-        {
-            clauses.extend(
-                self.plan.policies[&PolicyId(*floor)]
-                    .confidentiality
-                    .clauses
-                    .iter()
-                    .cloned(),
-            );
+        // A write ceiling includes the read floor of the same declaration.
+        if role == "MaxConfidentiality" {
+            policy.extend(clauses("Confidential")?.into_iter().flatten());
         }
+        let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
         let policy = PolicyDef {
-            confidentiality: Confidentiality { clauses },
+            confidentiality: Confidentiality { clauses: policy },
             integrity: IntegrityExpr::None,
             authorship: None,
             represented_principal: None,
@@ -925,12 +1008,14 @@ impl Lower<'_, '_> {
         // Replacing another writer's evidence requires an explicit floor
         // for the acting principal on the new value.
         if alternatives.len() > 1
-            && f.attributes
-                .iter()
-                .any(|(n, _)| n == "AuthoredByCurrentUser")
+            && let Some(kind) = f.attributes.iter().find_map(|(n, _)| match n.as_str() {
+                "AuthoredByCurrentUser" => Some(atom_kind::AUTHORED_BY),
+                "AuthoredForCurrentUser" => Some(atom_kind::AUTHORED_FOR),
+                _ => None,
+            })
         {
             policy.integrity = IntegrityExpr::Atom {
-                atom: current_principal(atom_kind::AUTHORED_BY),
+                atom: current_principal(kind),
             };
         }
         policy.authorized_writers = Some(Confidentiality {
@@ -954,6 +1039,11 @@ impl Lower<'_, '_> {
                 atom_kind::AUTHORED_BY,
             ),
             (
+                "AuthoredForCurrentUser",
+                "authorship",
+                atom_kind::AUTHORED_FOR,
+            ),
+            (
                 "RepresentsCurrentUser",
                 "representedPrincipal",
                 atom_kind::REPRESENTS_PRINCIPAL,
@@ -964,10 +1054,10 @@ impl Lower<'_, '_> {
             }
             let mut policy = floor.map_or_else(empty_policy, |id| self.plan.policies[&id].clone());
             let atom = current_principal(kind);
-            if kind == atom_kind::AUTHORED_BY {
-                policy.authorship = Some(atom)
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.represented_principal = Some(atom)
+            } else {
+                policy.authorship = Some(atom)
             }
             floor = Some(self.install_policy(path, role, policy));
         }
@@ -1020,6 +1110,7 @@ impl Lower<'_, '_> {
             let kind = match item.principal_claim().ok_or_else(fail)? {
                 "represents-principal" => atom_kind::REPRESENTS_PRINCIPAL,
                 "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
                 _ => return Err(fail()),
             };
             terms.push(IntegrityExpr::Atom {
@@ -1044,6 +1135,34 @@ impl Lower<'_, '_> {
         }
     }
 
+    /// Verb inputs and interface members use the handler's sparse argument row.
+    pub(super) fn verb_row(&mut self, event: &Ty) -> Result<(TypeId, Vec<String>)> {
+        let mut fields = Map::new();
+        let mut names = Vec::new();
+        if let Some(args) = event.fields() {
+            for (name, field) in args {
+                let ty = self.scalar(&field.ty)?;
+                fields.insert(FieldId(names.len() as u32), self.sparse_field(ty));
+                names.push(name.clone());
+            }
+        } else if !matches!(event, Ty::Void | Ty::Undefined) {
+            let ty = self.scalar(event)?;
+            fields.insert(FieldId(0), self.sparse_field(ty));
+            names.push("value".into());
+        }
+        Ok((self.ty(TypeDef::Row { fields }), names))
+    }
+
+    /// The type of a list that an expression makes. For a list of instances,
+    /// [`Self::scalar`] gives the type of a stored list of members.
+    pub(super) fn made(&mut self, t: &Ty) -> Result<TypeId> {
+        let Ty::Array(item, _) = t else {
+            return self.scalar(t);
+        };
+        let element = self.made(item)?;
+        Ok(self.ty(TypeDef::Array { element }))
+    }
+
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {
         t.check_collection_key(|id| self.row_types.contains_key(id))
             .map_err(|msg| Error::error("", "PLAN-14", msg))?;
@@ -1059,23 +1178,16 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Verb(event) => {
-                let mut fields = Map::new();
-                if !matches!(**event, Ty::Void | Ty::Undefined) {
-                    if let Some(fs) = event.fields() {
-                        for (i, f) in fs.values().enumerate() {
-                            if f.attributes
-                                .iter()
-                                .any(|(n, _)| n != "RequiresMemberIntegrity")
-                            {
-                                return Err(policy_error("unsupported verb argument policy"));
-                            }
-                            fields.insert(FieldId(i as u32), field_type(self.scalar(&f.ty)?));
-                        }
-                    } else {
-                        fields.insert(FieldId(0), field_type(self.scalar(event)?));
+                for (_, field) in event.fields().into_iter().flatten() {
+                    if field
+                        .attributes
+                        .iter()
+                        .any(|(n, _)| n != "RequiresMemberIntegrity")
+                    {
+                        return Err(policy_error("unsupported verb argument policy"));
                     }
                 }
-                let row = self.ty(TypeDef::Row { fields });
+                let (row, _) = self.verb_row(event)?;
                 let result = self.ty(TypeDef::Unit);
                 let signature = self.ty(TypeDef::Signature {
                     parameters: vec![row],
@@ -1088,6 +1200,12 @@ impl Lower<'_, '_> {
             Ty::Optional(inner) => TypeDef::Optional {
                 value: self.scalar(inner)?,
             },
+            Ty::Temporal(kind) => return self.scalar(&kind.plain()),
+            Ty::Null => return Ok(self.null_type()),
+            Ty::Nullable(inner) => {
+                let value = self.scalar(inner)?;
+                return Ok(self.nullable(value));
+            }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Literal(_))) => {
                 let names = items
                     .iter()
@@ -1124,19 +1242,32 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
-                let mut cases = Map::new();
-                for (i, item) in items.iter().enumerate() {
-                    cases.insert(i as u32, self.scalar(item)?);
+                let mut cases = Vec::new();
+                for item in items.iter() {
+                    // The functions of `dates.ts` use the plain types.
+                    cases.push((item.undated(), self.scalar(item)?));
                 }
-                let definition = TypeDef::Union { cases };
                 for (id, variants) in &self.variants {
-                    if variants == items.as_ref() {
+                    if variants.len() == cases.len()
+                        && cases.iter().all(|(item, _)| variants.contains(item))
+                    {
                         return Ok(*id);
                     }
                 }
+                // The type of a call's result can list the cases of the handler's
+                // result in another order. Both have to number them alike.
+                let items: Vec<_> = cases.iter().map(|(item, _)| item.clone()).collect();
+                if let Some(order) = self.variants.values().find_map(|v| same_tags(&items, v)) {
+                    let mut order = order.into_iter();
+                    cases.sort_by_cached_key(|_| order.next());
+                }
+                let (items, types): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+                let definition = TypeDef::Union {
+                    cases: (0..).zip(types).collect(),
+                };
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
-                self.variants.insert(id, items.as_ref().clone());
+                self.variants.insert(id, items);
                 return Ok(id);
             }
             Ty::Row(key, fields) if !self.row_types.contains_key(key) => {
@@ -1201,7 +1332,8 @@ impl Lower<'_, '_> {
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },
-            Ty::Record(fields) => {
+            Ty::Match(groups) => return self.match_type(groups),
+            Ty::Record(fields) | Ty::Headers(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();
                 for (name, field) in fields.iter() {
@@ -1259,6 +1391,7 @@ impl Lower<'_, '_> {
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
             Ty::Text | Ty::String | Ty::Literal(_) => TypeDef::String,
             Ty::Bytes => TypeDef::Bytes,
+            Ty::Opaque => TypeDef::Opaque,
             Ty::Int | Ty::IntLiteral(_) => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
             Ty::Blob => TypeDef::Blob,
@@ -1296,10 +1429,8 @@ impl Lower<'_, '_> {
         for row in &rows {
             if let Some(key) = &row.key {
                 let id = TypeId(self.plan.types.len() as u32);
-                // Reserve a slot that no stored type can intern before the row is filled.
-                self.plan.types.push(TypeDef::FunctionLocal {
-                    ty: commonfabric_core_ir::plan::FunctionType::Null,
-                });
+                // Reserve a slot that no type can intern before the row is filled.
+                self.plan.types.push(TypeDef::Optional { value: id });
                 reserved.insert(row.path.clone(), id);
                 if self
                     .row_types
@@ -1389,7 +1520,7 @@ impl Lower<'_, '_> {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
                 let default = attribute(f, "Default")
-                    .map(|value| default_literal(&self.plan.types[ty.0 as usize], value))
+                    .map(|value| self.default_value(ty, value))
                     .transpose()?
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
@@ -1434,18 +1565,14 @@ impl Lower<'_, '_> {
                 .as_ref()
                 .is_some_and(|f| f.attributes.iter().any(|(n, _)| n == "AllowListingSkip"));
             if let Some(f) = row.collection {
+                // Do not decide this from the lock. An output of the same name
+                // can have a policy there, with other readers.
                 let path = row
                     .input
                     .as_ref()
-                    .filter(|name| {
-                        self.lock.policies.active.contains_key(&policy_path(
-                            Some(&self.lock),
-                            &format!("{root}.{name}"),
-                            "Confidential",
-                        ))
-                    })
+                    .filter(|_| row.input_floor)
                     .map(|name| format!("{root}.{name}"))
-                    .unwrap_or_else(|| row.path.clone());
+                    .unwrap_or(row.floor);
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
@@ -1464,8 +1591,13 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry
-                            || row.scope != Scope::PerSpace
+                        if !self.entry {
+                            let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
+                            return Err(policy_error(&format!(
+                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                            )));
+                        }
+                        if row.scope != Scope::PerSpace
                             || f.attributes
                                 .iter()
                                 .any(|(name, _)| !matches!(name.as_str(), "Default" | "PerSpace"))
@@ -1473,18 +1605,12 @@ impl Lower<'_, '_> {
                                 .fields
                                 .values()
                                 .any(|column| !column.attributes.is_empty())
-                            || fields.values().any(|field| {
-                                !matches!(
-                                    self.plan.types[field.ty.ty.0 as usize],
-                                    TypeDef::String
-                                        | TypeDef::Number
-                                        | TypeDef::Bool
-                                        | TypeDef::Enum { .. }
-                                )
-                            })
+                            || !fields
+                                .values()
+                                .all(|field| is_plain_scalar(&self.plan.types, field.ty.ty))
                         {
                             return Err(policy_error(
-                                "starting rows require an entry pattern and a per-space collection of plain scalar fields without policies",
+                                "starting rows require a per-space collection of plain scalar fields without policies",
                             ));
                         }
                         let mut rows = Vec::with_capacity(items.len());
@@ -1498,10 +1624,7 @@ impl Lower<'_, '_> {
                                 let ty = fields[&FieldId(field)].ty.ty;
                                 values.push(LiteralField {
                                     field,
-                                    value: default_literal(
-                                        &self.plan.types[ty.0 as usize],
-                                        &value.ty,
-                                    )?,
+                                    value: self.default_value(ty, &value.ty)?,
                                 });
                             }
                             values.sort_by_key(|v| v.field);
@@ -1817,6 +1940,29 @@ impl Lower<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Finds the place of each record in `variants`, if both lists name the same
+/// records with the same tags.
+fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
+    if items.len() != variants.len() {
+        return None;
+    }
+    items.first()?.fields()?.keys().find_map(|key| {
+        let place = |item: &Ty| {
+            let fields = item.fields()?;
+            let Ty::Literal(tag) = &fields.get(key)?.ty else {
+                return None;
+            };
+            Ty::tagged_case(items, key, tag)?;
+            let place = Ty::tagged_case(variants, key, tag)?;
+            fields
+                .keys()
+                .eq(variants[place].fields()?.keys())
+                .then_some(place)
+        };
+        items.iter().map(place).collect()
+    })
 }
 
 #[cfg(test)]

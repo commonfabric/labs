@@ -533,6 +533,12 @@ class GateTests(Temporary):
                          "Unresolved type")
         self.assertEqual(gates.parse_diagnostics("other format"), [])
         self.assertEqual(gates.parse_diagnostics(""), [])
+        unexpected = []
+        notice = "notice: main.tsx:4:5 [CLIENT-50] The server confirms this event\n  before the view updates."
+        self.assertEqual(gates.parse_diagnostics(notice, unexpected=unexpected), [])
+        self.assertEqual(unexpected, [])
+        self.assertEqual(gates.parse_diagnostics("a.ts:1:2 [LANG-1] invalid\n" + notice),
+                         [dict(file="a.ts", line=1, column=2, rule="LANG-1", message="invalid")])
 
     def test_pass_failure_and_compile_reports(self):
         row = dict(name="goal_0_x", passed=True)
@@ -874,8 +880,10 @@ class GateTests(Temporary):
                      code="migration-required", severity="Error", message="A migration is required")
         refused = {**ok, "status": "rejected", "class": "incompatible", "diagnostics": [error]}
         self.assertTrue(upgrade_check.verdict(0, ok, "b")["passed"])
+        notice = dict(error, rule="CLIENT-50", code="CLIENT-50", severity="Notice")
+        self.assertTrue(upgrade_check.verdict(0, dict(ok, diagnostics=[notice]), "b")["passed"])
         self.assertFalse(upgrade_check.verdict(4, refused, "b")["infra"])
-        for code, reply, diagnostics in [(0, ok, None), (0, ok, [error]),
+        for code, reply, diagnostics in [(0, ok, None), (0, ok, [error]), (0, ok, [notice, None]),
                                          (4, refused, [error, None]), (4, refused, [{"rule": "upgrade"}]),
                                          (4, refused, [dict(error, column=False)]),
                                          (4, refused, [dict(error, code="other")])]:

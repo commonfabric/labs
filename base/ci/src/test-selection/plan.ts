@@ -851,6 +851,64 @@ export function suiteCharge(
 }
 
 /**
+ * What one run of each unit of `selections` of `suite` is priced at, by
+ * the unit: its selections and the tests around them, and its hooks, as
+ * `suiteCharge()` counts them each time the unit runs.
+ */
+export function unitPrices(
+  manifest: Manifest,
+  suite: string,
+  selections: readonly Pick<Selection, "entry" | "repeats">[],
+): Map<string, number> {
+  const fitted = chargesOf(manifest.calibration.suites[suite]);
+  const around = aroundOf(manifest, selections);
+  return new Map(
+    [...Map.groupBy(selections, ({ entry }) => entry.unit)].map((
+      [unit, held],
+    ) => [
+      unit,
+      testsOf(held.map((one) => ({ ...one, repeats: 1 })), around, fitted)
+        .ran,
+    ]),
+  );
+}
+
+/**
+ * What a lane is charged for a batch of the shape `shape` by a suite's
+ * figures `fit`: its overhead for each pass, its per-unit charge for each
+ * unit a pass opens, and its tests at the larger of the correction's
+ * reading of them and their floor, as `chargedTests()` charges them.
+ */
+export function shapeCharge(
+  fit: Pick<SuiteFit, "overhead" | "correction" | "unitOverhead">,
+  shape: SuiteShape,
+): number {
+  return fit.overhead * shape.passes + fit.unitOverhead * shape.units +
+    Math.max(fit.correction * shape.tests, shape.floor);
+}
+
+/** What a lane's charge for a batch of one suite is made of. */
+export interface SuiteShape {
+  /** How many passes the batch makes. */
+  passes: number;
+
+  /** How many times its passes open a unit between them. */
+  units: number;
+
+  /**
+   * What its tests and the tests around them take, and their units' hooks,
+   * once for each time their unit runs: what the correction multiplies.
+   */
+  tests: number;
+
+  /**
+   * What the unit taking longest in each pass takes, added together, which
+   * the tests' charge is never below.
+   */
+  floor: number;
+}
+
+/**
  * What `lane`'s selections of the suite of `entry` take once it holds
  * `entry` as well, and what its unit then takes. `ran` and `floor` are
  * what the two figures the lane is charged the larger of grow by, worked

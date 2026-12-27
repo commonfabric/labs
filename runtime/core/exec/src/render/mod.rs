@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
-use crate::{Datum, Refusal, Value, eval::OutputRow};
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_kernel::TimedLabel;
+
+use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
 /// A mounted instance or the implicit instance of an active region.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -36,6 +39,8 @@ pub struct Registration {
     /// Browser projection slots in document order, populated at publication.
     pub list_windows: Vec<u32>,
     pub constants: PlanTable<ConstantId, Literal>,
+    /// Names of the string literal unions that fill holes, with stored tags.
+    pub cases: Vec<(HoleId, u32, Text)>,
 }
 
 /// A command consumed by the host renderer.
@@ -80,8 +85,21 @@ pub enum Change {
         from: Id,
         to: Id,
     },
+    /// Shows why the list has no items, or that it has items again.
+    ListReason {
+        list: ListRef,
+        reason: Option<UnavailableReason>,
+    },
     Refused {
         event: Option<Vec<u8>>,
+    },
+    /// The batch paints the new baseline of a view that the page already showed.
+    Baseline,
+    /// The element of a gesture is gone, or stands for another row or view.
+    Outdated,
+    /// A handler refused its gesture in the browser with this message.
+    Threw {
+        text: Text,
     },
 }
 
@@ -113,33 +131,81 @@ pub(crate) struct Node {
     leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Node>)>,
     lists: Vec<Vec<(Id, Node)>>,
+    /// For each of `lists`, why it could not be computed.
+    reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Scene {
     /// Visit the owners in a fresh mount's command order. Lists mount from
-    /// the end so each item can name its already mounted successor.
-    pub(crate) fn visit_owners(self, mut visit: impl FnMut(TemplateId, OutputRow)) {
-        fn walk(node: Node, visit: &mut impl FnMut(TemplateId, OutputRow)) {
+    /// the end so each item can name its already mounted successor. The last
+    /// argument of `visit` holds the labels of what selected the template: the
+    /// rows around it, and the selector of each region that it is in.
+    pub(crate) fn visit_owners(
+        self,
+        plan: &ExecutablePlan,
+        mut visit: impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+    ) {
+        fn walk(
+            node: Node,
+            plan: &ExecutablePlan,
+            selected_by: &mut Vec<TimedLabel>,
+            visit: &mut impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+        ) {
+            let outer = selected_by.len();
+            let def = &plan.templates[&node.template];
+            // The row has the selectors. A scene keeps only shown holes.
+            let label = |selector: &HoleId| {
+                let row = node.row.as_ref()?;
+                let value = row.field(def.holes[selector].field).ok()?;
+                Some(value.label.clone())
+            };
+            let selectors: Vec<_> = region_selectors(&def.root).iter().map(label).collect();
+            let row = node.row.as_ref().map(|row| row.record.label.clone());
             if let Some(row) = node.row {
-                visit(node.template, row);
+                visit(node.template, row, selected_by);
             }
-            for (_, child) in node.regions {
+            selected_by.extend(row);
+            for (selector, (_, child)) in selectors.into_iter().zip(node.regions) {
                 if let Some(child) = child {
-                    walk(child, visit);
+                    let inner = selected_by.len();
+                    selected_by.extend(selector);
+                    walk(child, plan, selected_by, visit);
+                    selected_by.truncate(inner);
                 }
             }
             for list in node.lists {
                 for (_, child) in list.into_iter().rev() {
-                    walk(child, visit);
+                    walk(child, plan, selected_by, visit);
                 }
             }
+            selected_by.truncate(outer);
         }
         if let Some(root) = self.root {
-            walk(root, &mut visit);
+            walk(root, plan, &mut vec![], &mut visit);
         }
     }
+}
+
+/// The selectors of a template's regions, in the order of [`Node::regions`].
+fn region_selectors(root: &TemplateNode) -> Vec<HoleId> {
+    fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
+        match node {
+            TemplateNode::Region { selector, .. } => out.push(*selector),
+            TemplateNode::Element { children, .. }
+            | TemplateNode::Fragment { children }
+            | TemplateNode::Component { children, .. } => {
+                for child in children {
+                    collect(child, out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut selectors = Vec::new();
+    collect(root, &mut selectors);
+    selectors
 }
 
 #[derive(Clone)]
@@ -199,22 +265,7 @@ impl Scene {
                         old.record = Datum::new(Value::Record(fields), new.record.label.clone());
                     }
                 }
-                let mut selectors = Vec::new();
-                fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
-                    match node {
-                        TemplateNode::Region { selector, .. } => out.push(*selector),
-                        TemplateNode::Element { children, .. }
-                        | TemplateNode::Fragment { children }
-                        | TemplateNode::Component { children, .. } => {
-                            for child in children {
-                                collect(child, out)
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                collect(&def.root, &mut selectors);
-                for (index, key) in selectors.iter().enumerate() {
+                for (index, key) in region_selectors(&def.root).iter().enumerate() {
                     if holes.contains(key)
                         && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
                     {
@@ -244,7 +295,8 @@ impl Scene {
     }
 }
 
-type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
+type ReadView<'a> =
+    dyn FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal> + 'a;
 type ShowHole<'a> =
     dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
 
@@ -325,6 +377,14 @@ impl Builder<'_, '_, '_> {
                         .sink = SinkClass::Style;
                 }
             }
+            let mut cases = Vec::new();
+            for (&id, hole) in &definition.holes {
+                if let Some(TypeDef::Enum { cases: names }) = present_type(self.plan, hole.ty) {
+                    for (&tag, name) in names {
+                        cases.push((id, tag, name.clone()));
+                    }
+                }
+            }
             self.targets.insert(id, targets);
             self.registrations.insert(
                 id,
@@ -334,6 +394,7 @@ impl Builder<'_, '_, '_> {
                     definition: registered,
                     list_windows: Vec::new(),
                     constants,
+                    cases,
                 },
             );
         }
@@ -355,6 +416,7 @@ impl Builder<'_, '_, '_> {
             leaf_cost: leaf.map_or(0, |m| m.leaf_cost),
             regions: Vec::new(),
             lists: Vec::new(),
+            reasons: Vec::new(),
             slots: Vec::new(),
         };
         let targets = &self.targets[&id];
@@ -362,8 +424,11 @@ impl Builder<'_, '_, '_> {
             for (key, hole) in &definition.holes {
                 let target = targets.get(key).copied().unwrap_or_default();
                 let checked = match row.field(hole.field) {
-                    Ok(value) => (self.show_hole)(id, *key, target, value)?,
-                    Err(_) => None,
+                    // A position without a value shows nothing (LANG-92).
+                    Ok(value) if value.reason().is_none() => {
+                        (self.show_hole)(id, *key, target, value)?
+                    }
+                    _ => None,
                 };
                 if leaf.is_none() {
                     if let Some(value) = checked {
@@ -375,7 +440,7 @@ impl Builder<'_, '_, '_> {
                     continue;
                 }
                 let shown = checked
-                    .map(|v| display_value(self.plan, hole, v))
+                    .map(|v| display_value(self.plan, hole, target, v))
                     .transpose()?;
                 if node.holes.get(key) != shown.as_ref() {
                     let bindings = Rc::make_mut(&mut node.holes);
@@ -403,7 +468,9 @@ impl Builder<'_, '_, '_> {
             definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
         });
         for (id, datum) in Rc::make_mut(&mut node.holes).iter_mut() {
-            *datum = display_value(self.plan, &definition.holes[id], datum.clone())?;
+            let target = self.targets[&node.template].get(id).copied();
+            let hole = &definition.holes[id];
+            *datum = display_value(self.plan, hole, target.unwrap_or_default(), datum.clone())?;
         }
         Ok(node)
     }
@@ -429,8 +496,15 @@ impl Builder<'_, '_, '_> {
                 arms,
                 default,
             } => {
-                let arm = node.holes.get(selector).and_then(selector_arm);
-                let template = arm.and_then(|arm| arms.get(&arm).copied()).or(*default);
+                let value = node.holes.get(selector);
+                let arm = value.and_then(selector_arm);
+                let unavailable = node.row.as_ref().is_some_and(|row| {
+                    let field = self.plan.templates[&node.template].holes[selector].field;
+                    row.field(field).is_ok_and(|v| v.reason().is_some())
+                });
+                let template = value
+                    .map_or(*default, |value| selected(value, arms, *default))
+                    .filter(|_| !unavailable);
                 let child = template
                     .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
                     .transpose()?;
@@ -439,7 +513,10 @@ impl Builder<'_, '_, '_> {
             TemplateNode::List {
                 view, window, item, ..
             } => {
-                let rows = (self.read)(*view, Some(window))?;
+                let (rows, reason) = match (self.read)(*view, Some(window))? {
+                    Ok(rows) => (rows, None),
+                    Err(failure) => (Vec::new(), Some((&failure.reason).into())),
+                };
                 let mut list = Vec::with_capacity(rows.len());
                 let mut seen = crate::Positions::default();
                 let old = previous.and_then(|m| m.lists.get(node.lists.len()));
@@ -461,6 +538,7 @@ impl Builder<'_, '_, '_> {
                     list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
                 }
                 node.lists.push(list);
+                node.reasons.push(reason);
             }
             TemplateNode::Application { sub_plan, bindings } => {
                 let key = (node.template, node.slots.len());
@@ -478,7 +556,9 @@ impl Builder<'_, '_, '_> {
             } => {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
-                    Some(Value::Undefined) | None => None,
+                    // The slot of an instance that the page opens itself is
+                    // empty here (CLIENT-41).
+                    Some(Value::Undefined | Value::Opaque(_)) | None => None,
                     _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));
@@ -489,8 +569,53 @@ impl Builder<'_, '_, '_> {
     }
 }
 
-// Keep the typed row for captures and selectors. Text holes display the case name.
-fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result<Datum, Refusal> {
+/// The type of a value that is present.
+fn present_type(plan: &ExecutablePlan, ty: TypeId) -> Option<&TypeDef> {
+    let mut ty = plan.types.get(ty.0 as usize)?;
+    while let TypeDef::Optional { value } = ty {
+        ty = plan.types.get(value.0 as usize)?;
+    }
+    Some(ty)
+}
+
+/// Replaces a string literal's tag by its name and a scalar union by the value
+/// of its case, which is what a person sees. A union becomes `Some`, so its
+/// label still covers the payload. A union of records keeps its case. Returns
+/// `None` when the value does not have the declared type.
+pub fn displayed(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Option<Datum> {
+    let (ty, inner) = match (present_type(plan, ty)?, &*datum.value) {
+        (TypeDef::Enum { cases }, Value::Enum(tag)) => {
+            let name = Value::Text(cases.get(tag)?.clone());
+            return Some(Datum::new(name, datum.label.clone()));
+        }
+        (_, Value::Some(inner)) => (ty, inner),
+        (TypeDef::Union { cases }, Value::Union { tag, payload })
+            if matches!(
+                present_type(plan, *cases.get(tag)?)?,
+                TypeDef::Bool
+                    | TypeDef::Int
+                    | TypeDef::Number
+                    | TypeDef::String
+                    | TypeDef::Principal
+                    | TypeDef::Enum { .. }
+            ) =>
+        {
+            (*cases.get(tag)?, payload)
+        }
+        _ => return Some(datum.clone()),
+    };
+    let value = Value::Some(displayed(plan, ty, inner)?);
+    Some(Datum::new(value, datum.label.clone()))
+}
+
+// Keep the typed row for captures and selectors. The browser receives the
+// characters that a review of the same hole signs.
+fn display_value(
+    plan: &ExecutablePlan,
+    hole: &Hole,
+    target: Target,
+    mut datum: Datum,
+) -> Result<Datum, Refusal> {
     // A prediction contains ordinary authored strings or references.
     // Only the checked server projection carries a link destination.
     if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
@@ -503,23 +628,30 @@ fn display_value(plan: &ExecutablePlan, hole: &Hole, mut datum: Datum) -> Result
         datum = Datum::new(shown, datum.label.clone());
         return Ok(datum);
     }
-    if !matches!(hole.sink, SinkClass::Text | SinkClass::Title) {
-        return Ok(datum);
+    let shown = match hole.sink {
+        SinkClass::Text | SinkClass::Title | SinkClass::Attribute => true,
+        // The client names the cases in a component's property, from the shape
+        // that its attribute carries. A native control's property has no shape.
+        SinkClass::ComponentProperty { .. } => target.native,
+        _ => false,
+    };
+    if shown {
+        datum = displayed(plan, hole.ty, &datum).ok_or(Refusal::InvalidInput)?;
     }
-    let mut ty = hole.ty;
-    while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
-        ty = value;
-    }
-    let mut inner = &*datum.value;
-    while let Value::Some(value) = inner {
-        inner = &value.value;
-    }
-    if let (TypeDef::Enum { cases }, Value::Enum(tag)) = (&plan.types[ty.0 as usize], inner) {
-        let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
-        datum = Datum::new(Value::Text(text.clone()), datum.label.clone());
-    }
-
     Ok(datum)
+}
+
+/// Returns the template that a region shows for its selector's value. A
+/// selector without a value shows none (LANG-92).
+pub(crate) fn selected(
+    value: &Datum,
+    arms: &PlanMap<u32, TemplateId>,
+    default: Option<TemplateId>,
+) -> Option<TemplateId> {
+    selector_arm(value)
+        .and_then(|arm| arms.get(&arm).copied())
+        .or(default)
+        .filter(|_| value.reason().is_none())
 }
 
 fn selector_arm(value: &Datum) -> Option<u32> {
@@ -663,7 +795,7 @@ mod tests {
                 fixture::VIEW,
                 &[],
                 previous,
-                &mut |_, _| Ok(rows.clone()),
+                &mut |_, _| Ok(Ok(rows.clone())),
                 &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
             )
             .unwrap();

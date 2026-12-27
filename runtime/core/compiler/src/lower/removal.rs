@@ -27,8 +27,9 @@ struct Removal {
 #[derive(Clone, Default)]
 pub(super) struct RowUses {
     removals: Vec<Removal>,
-    /// Removals on the paths that have left this function.
-    left: Vec<Removal>,
+    /// Removals on the paths that have left an enclosing block, with the length
+    /// of the path of that block. The function has the length zero.
+    left: Vec<(usize, Removal)>,
     uses: Map<RowPlace, Span>,
     /// The rows a helper received, and the line that called it.
     pub(super) arguments: Vec<Option<RowPlace>>,
@@ -38,32 +39,31 @@ pub(super) struct RowUses {
 
 impl RowUses {
     pub(super) fn work(&self) -> usize {
-        size_of::<Removal>() * (self.removals.len() + self.left.len())
+        size_of::<Removal>() * self.removals.len()
+            + size_of::<(usize, Removal)>() * self.left.len()
             + size_of::<RowPlace>() * self.uses.len()
     }
 
     /// Adds what a nested block did. `len` counts the slots of this block,
-    /// which cannot name a value of the nested one. `leaves` says that the
-    /// nested block ends the function.
-    pub(super) fn merge(&mut self, inner: &Self, len: usize, leaves: bool) {
+    /// which cannot name a value of the nested one. `path` is the length of the
+    /// nested block's path, and `end` is that of the block its exit leaves. This
+    /// block continues after a path that left the nested block and no other.
+    pub(super) fn merge(&mut self, inner: &Self, len: usize, path: usize, end: usize) {
         let visible =
             |place: &RowPlace| !matches!(place, RowPlace::Value(id) if id.0 as usize >= len);
-        let mut add = |removals: &[Removal], leaves: bool| {
-            let list = if leaves {
-                &mut self.left
-            } else {
-                &mut self.removals
-            };
-            for removal in removals {
-                let mut removal = removal.clone();
-                removal.place = removal.place.filter(visible);
-                if !list.contains(&removal) {
-                    list.push(removal);
+        let ended = inner.removals.iter().map(|removal| (end, removal));
+        let left = inner.left.iter().map(|(end, removal)| (*end, removal));
+        for (end, removal) in ended.chain(left) {
+            let mut removal = removal.clone();
+            removal.place = removal.place.filter(visible);
+            if end == path {
+                if !self.removals.contains(&removal) {
+                    self.removals.push(removal);
                 }
+            } else if !self.left.contains(&(end, removal.clone())) {
+                self.left.push((end, removal));
             }
-        };
-        add(&inner.removals, leaves);
-        add(&inner.left, true);
+        }
         for (place, &at) in &inner.uses {
             if visible(place) {
                 self.uses.entry(place.clone()).or_insert(at);
@@ -74,7 +74,8 @@ impl RowUses {
     /// Forgets a variable that now holds another value.
     pub(super) fn assign(&mut self, local: LocalId) {
         let place = RowPlace::Local(local);
-        for removal in self.removals.iter_mut().chain(&mut self.left) {
+        let left = self.left.iter_mut().map(|(_, removal)| removal);
+        for removal in self.removals.iter_mut().chain(left) {
             if removal.place.as_ref() == Some(&place) {
                 removal.place = None;
             }
@@ -116,7 +117,8 @@ impl RowUses {
                 .find(|(_, place)| place == own)
                 .map(|(place, _)| place.clone())
         };
-        for removal in helper.removals.iter().chain(&helper.left) {
+        let left = helper.left.iter().map(|(_, removal)| removal);
+        for removal in helper.removals.iter().chain(left) {
             let removal = Removal {
                 place: removal.place.as_ref().and_then(outer),
                 relation: removal.relation,
@@ -141,6 +143,25 @@ impl Lower<'_, '_> {
         self.row_relation(value.ty).is_some()
     }
 
+    /// Says why two values of these types cannot be compared or added.
+    pub(super) fn unlike(&self, a: TypeId, b: TypeId) -> &'static str {
+        let row = |ty: TypeId| self.row_relation(ty).is_some();
+        let record = |ty: TypeId| {
+            let ty = match self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. })
+        };
+        match (row(a), row(b)) {
+            (true, true) => function::NEVER_ONE_ROW,
+            (true, false) if record(b) => function::NEVER_ONE_ROW,
+            (false, true) if record(a) => function::NEVER_ONE_ROW,
+            (false, false) if record(a) && record(b) => function::TWO_RECORDS,
+            _ => "mixed numeric operands",
+        }
+    }
+
     /// Finds the relation of a row, or of a row that can be absent.
     fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
         let ty = match self.plan.types[ty.0 as usize] {
@@ -148,6 +169,57 @@ impl Lower<'_, '_> {
             _ => ty,
         };
         self.relation(ty).ok()
+    }
+
+    /// Whether a value of the type can be a row whose list the type does not name. The
+    /// state can have several lists of the type, or the type is written at the list.
+    pub(super) fn unlinked_row(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Optional(inner) | Ty::Nullable(inner) => self.unlinked_row(inner),
+            Ty::Row(key, _) => !self.row_types.contains_key(key),
+            Ty::Record(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The reference to a row in a type that can also be absent or `null`.
+    pub(super) fn row_reference(&self, ty: TypeId) -> Option<TypeId> {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => self.row_reference(value),
+            _ => match self.nullable_payload(ty) {
+                Some(value) => self.row_reference(value),
+                None => self.relation(ty).ok().map(|_| ty),
+            },
+        }
+    }
+
+    /// Lets a value be missing or `null` as the checked type does.
+    pub(super) fn with_absence(&mut self, checked: &Ty, value: TypeId) -> TypeId {
+        match checked {
+            Ty::Optional(inner) => {
+                let value = self.with_absence(inner, value);
+                self.optional(value)
+            }
+            Ty::Nullable(inner) => {
+                let value = self.with_absence(inner, value);
+                self.nullable(value)
+            }
+            _ => value,
+        }
+    }
+
+    /// The type of an expression at `span` that gives `row` or nothing.
+    pub(super) fn row_or_nothing(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        row: Option<TypeId>,
+    ) -> Result<TypeId> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        match row {
+            Some(row) if self.unlinked_row(&checked) => Ok(self.with_absence(&checked, row)),
+            _ => self.scalar(&checked),
+        }
     }
 
     pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {
@@ -202,17 +274,17 @@ impl Lower<'_, '_> {
 
     /// Checks that no step of a loop can use a row that an earlier step
     /// removed. `entry` is the frame around the loop and `body` is the frame
-    /// after one step. `item` holds the element that the step visits.
+    /// after one step. `item` holds the element that the step visits, if the
+    /// loop visits the elements of an array.
     pub(super) fn check_loop_rows(
         &self,
         entry: &Frame,
         body: &Frame,
-        item: ValueId,
-        element: TypeId,
+        item: Option<(ValueId, TypeId)>,
     ) -> Result<()> {
         let len = entry.types.len();
-        let item = RowPlace::Value(item);
-        let relation = self.row_relation(element);
+        let relation = item.and_then(|(_, element)| self.row_relation(element));
+        let item = item.map(|(id, _)| RowPlace::Value(id));
         for removal in &body.rows.removals[entry.rows.removals.len()..] {
             let outer = removal.place.as_ref().filter(|place| {
                 matches!(place, RowPlace::Value(id) if (id.0 as usize) < len)
@@ -221,8 +293,8 @@ impl Lower<'_, '_> {
             let used = outer
                 .and_then(|place| body.rows.uses.get(place))
                 .or_else(|| {
-                    (relation == Some(removal.relation) && removal.place.as_ref() != Some(&item))
-                        .then(|| body.rows.uses.get(&item))
+                    (relation == Some(removal.relation) && removal.place != item)
+                        .then(|| body.rows.uses.get(item.as_ref()?))
                         .flatten()
                 });
             if let Some(&span) = used {

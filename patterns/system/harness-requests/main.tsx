@@ -119,6 +119,42 @@ const recordResult = handler<{ requestId: string; result: string }, Queue>(
   },
 );
 
+/** Finds a request for the person who made it. */
+function own(row: Request | undefined, issuer: Principal): Request {
+  if (row === undefined || row.requester !== issuer) {
+    throw new Error("Only the requester can end or remove a request.");
+  }
+  return row;
+}
+
+/** Ends a waiting or claimed request. The claimant then loses its claim. */
+const cancel = handler<{ requestId: string }, Queue>(
+  ({ requestId }, state, { issuer }) => {
+    const row = own(
+      state.requests.find((r) => r.requestId === requestId),
+      issuer,
+    );
+    if (row.status !== "pending" && row.status !== "claimed") {
+      throw new Error("The request has already ended.");
+    }
+    row.status = "canceled";
+  },
+);
+
+/** Deletes a request that has ended, with its prompt and its result. */
+const remove = handler<{ requestId: string }, Queue>(
+  ({ requestId }, state, { issuer }) => {
+    const row = own(
+      state.requests.find((r) => r.requestId === requestId),
+      issuer,
+    );
+    if (row.status !== "completed" && row.status !== "canceled") {
+      throw new Error("Cancel the request before removing it.");
+    }
+    state.requests.remove(row);
+  },
+);
+
 /** The connector inserts requests. Each worker signs with its own key. */
 export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
   requests: state.requests.map((r) => ({
@@ -145,6 +181,8 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
   reportProgress: reportProgress(state),
   recordProgress: recordProgress(state),
   recordResult: recordResult(state),
+  cancel: cancel(state),
+  remove: remove(state),
   [UI]: (
     <section>
       <h2>Harness requests</h2>

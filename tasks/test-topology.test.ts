@@ -299,14 +299,14 @@ describe("reading the topology as a whole", () => {
   it("gives every measured set a member with lines a report can name", async () => {
     // A chosen coverage gate fails where its set's reports name no line of
     // its member, which is sound only where the member has a line a
-    // report could name. An empty report charges every such line, so a
-    // member it charges nothing has none.
+    // report could name. Coverage with no record charges every such line,
+    // so a member it charges nothing has none.
     const members = await LABS.coverage.members(root);
     for (const suite of suites) {
       for (const set of suite.measured ?? []) {
         const { uncoveredLines } = await collectMeasuredSetDebt({
           rootDir: root,
-          lcov: "",
+          coverage: new Map(),
           member: set.member,
           members,
           sources: LABS.coverage.sources,

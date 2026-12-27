@@ -19,11 +19,28 @@ impl Env {
             self.narrow(x, logical);
             self.narrow(y, logical);
         } else if matches!((logical, op.as_str()), ("&&", "!==") | ("||", "==="))
-            && let (Expr::Slot(index), Expr::Undefined) | (Expr::Undefined, Expr::Slot(index)) =
-                (&**x, &**y)
-            && let S::Optional(inner) = &self.slots[*index].1
+            && let (Expr::Slot(index), empty) | (empty, Expr::Slot(index)) = (&**x, &**y)
         {
-            self.slots[*index].1 = (**inner).clone();
+            let mut slot = &mut self.slots[*index].1;
+            // A value can be absent or `null`. Each guard removes its own case.
+            if matches!(empty, Expr::Null)
+                && let S::Optional(inner) = slot
+            {
+                slot = inner;
+            }
+            match (empty, &*slot) {
+                (Expr::Undefined, S::Optional(inner)) => *slot = (**inner).clone(),
+                (Expr::Null, S::Union(cases)) => {
+                    let mut others: Vec<_> =
+                        cases.iter().filter(|t| **t != S::Null).cloned().collect();
+                    *slot = if others.len() == 1 {
+                        others.remove(0)
+                    } else {
+                        S::Union(others)
+                    };
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -235,7 +252,11 @@ impl Context<'_> {
             return self.check(e, t, partial, env);
         }
         let want = self.resolve_row(want, e.span())?;
-        if matches!(want, S::Instance)
+        let instance = match want {
+            S::Union(cases) => cases.contains(&S::Instance),
+            _ => *want == S::Instance,
+        };
+        if instance
             && let Some(name) = id(e)
             && env.read.as_deref() != Some(name)
             && !env.slots.iter().any(|(slot, _)| slot == name)
@@ -317,6 +338,7 @@ impl Context<'_> {
             E::BooleanLiteral(b) => (Expr::Bool(b.value), S::Bool),
             E::NumericLiteral(n) => (Expr::Number(Number::new(n.value)), S::Number),
             E::Identifier(i) if i.name == "undefined" => (Expr::Undefined, S::Undefined),
+            E::NullLiteral(_) => (Expr::Null, S::Null),
             E::Identifier(i) => {
                 let (index, (_, t)) = env
                     .slots

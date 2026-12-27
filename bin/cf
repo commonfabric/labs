@@ -57,7 +57,7 @@ if [ ! -x "$binary" ] || [ -n "$(find "$core" "$root/patterns/system" \
     mkdir -p target/debug
     start=$(mktemp "$stamp.XXXXXXXX")
     trap 'rm -f "$start"' EXIT
-    cargo build --locked --target-dir target -p commonfabric-core-cf
+    cargo build --locked --target-dir target --workspace --bin cf
     mv "$start" "$stamp"
   )
 fi

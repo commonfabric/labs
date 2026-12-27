@@ -26,7 +26,9 @@ impl Recorder<'_> {
 
     fn argument_aspects(&mut self, kinds: &[Aspect], value: &QueryArgument) -> Result<()> {
         let source = match *value {
-            QueryArgument::Compute { function } => Source::Function(function),
+            QueryArgument::Compute { function } | QueryArgument::Shared { function, .. } => {
+                Source::Function(function)
+            }
             QueryArgument::ComputeWithParameter { function, id } => {
                 self.aspects(Source::Function(function), kinds)?;
                 Source::Parameter(id)
@@ -306,6 +308,11 @@ impl Recorder<'_> {
                 if let ApplyWithArguments { arguments, .. } | Project { arguments, .. } = op {
                     for argument in arguments {
                         self.argument(aspect, argument)?;
+                    }
+                    if let Some(function) = QueryArgument::shared_function(arguments)
+                        && !sources.is_empty()
+                    {
+                        self.count_inputs(lengths, function, sources)?;
                     }
                 }
                 for edge in sources {

@@ -164,6 +164,19 @@ const receipt = z.object({
   minted: z.array(z.string()),
 });
 
+/**
+ * A write that failed once dispatched, and whether it committed: certainly
+ * not, certainly (when reading it back failed), or unknown, when only naming
+ * the invocation again finds out.
+ */
+export class WriteFailure extends Error {
+  readonly outcome: "uncommitted" | "committed" | "unknown";
+  constructor(outcome: WriteFailure["outcome"], message: string) {
+    super(message);
+    this.outcome = outcome;
+  }
+}
+
 /** Binds recovery to this principal, board and exact command. */
 export async function write(
   session: Pick<Session, "board" | "read" | "request">,
@@ -230,7 +243,8 @@ export async function write(
       (status === "usage" && !invocation);
   };
   const unsettled = (error: unknown) =>
-    new Error(
+    new WriteFailure(
+      settled(error) ? "uncommitted" : "unknown",
       messageOf(error) + (settled(error)
         ? " Invocation " + id + " did not commit."
         : " The outcome of invocation " + id + " is unknown. Run the same" +
@@ -272,7 +286,8 @@ export async function write(
     }
     return topic;
   } catch (error) {
-    throw new Error(
+    throw new WriteFailure(
+      "committed",
       "Invocation " + id + " committed, but reading it back failed (" +
         messageOf(error) +
         "). Read the Topic with show instead of writing again.",

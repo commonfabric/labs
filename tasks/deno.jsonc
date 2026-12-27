@@ -2,6 +2,8 @@
   // Dependency guide: ../docs/development/DEPENDENCIES.md
   "imports": {
     "@std/yaml": "jsr:@std/yaml@^1.0.12",
+    "entities": "npm:entities@^8.1.0",
+    "marked": "npm:marked@^18.0.6",
     "typescript": "npm:typescript@6.0.3"
   },
   "tasks": {

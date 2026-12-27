@@ -25,6 +25,8 @@ const KINDS = [
   "units",
   "passes",
   "projected",
+  "priced",
+  "stoppedFloor",
 ] as const;
 
 describe("lane-measurement", () => {
@@ -42,6 +44,13 @@ describe("lane-measurement", () => {
     it("names what the packer charged a lane for a batch", () => {
       expect(batchMeasurementName("workspace-unit", false, "projected"))
         .toBe("ci-lane projected batch workspace-unit");
+    });
+
+    it("names what a batch's tests were priced at, and the floor of a batch the stop cut short", () => {
+      expect(batchMeasurementName("workspace-unit", false, "priced"))
+        .toBe("ci-lane priced batch workspace-unit");
+      expect(batchMeasurementName("workspace-unit", true, "stoppedFloor"))
+        .toBe("ci-lane stopped floor batch workspace-unit with coverage");
     });
 
     it("names a batch run with coverage apart from one run without", () => {

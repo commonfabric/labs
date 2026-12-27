@@ -4,7 +4,8 @@
  * slightly lighter surface for bars and dialogs.
  */
 
-import { hex } from "./ansi.ts";
+import { hex, type Style } from "./ansi.ts";
+import type { TokenClass } from "./model.ts";
 
 const C = {
   // Surfaces, darkest to lightest.
@@ -27,7 +28,7 @@ const C = {
   purple: hex("#c678dd"),
   cyan: hex("#56b6c2"),
   white: hex("#ffffff"),
-  // Full-row diff tints.
+  // Full-row tints for what was added and what was taken out.
   addBg: hex("#172a18"),
   delBg: hex("#331c22"),
   // The green button face.
@@ -36,3 +37,23 @@ const C = {
 
 /** The dark theme palette shared by CLI terminal UIs. */
 export const palette = C;
+
+const TOKEN_STYLES: Record<TokenClass, Style> = {
+  plain: { fg: C.fg },
+  punctuation: { fg: C.fgDim },
+  string: { fg: C.green },
+  markdownQuote: { fg: C.fgDim },
+  sectionHeader: { fg: C.fgBright, bold: true, underline: true },
+  callName: { fg: C.blue },
+};
+
+/** The style rendered Markdown draws a token of class `cls` in. */
+export function styleFor(cls: TokenClass): Style {
+  return TOKEN_STYLES[cls];
+}
+
+/** Chrome styles for interactive UI elements. */
+export const ui: { readonly buttonKey: Style } = {
+  /** The highlighted shortcut letter on a button face. */
+  buttonKey: { fg: C.yellow, bg: C.button, bold: true },
+};

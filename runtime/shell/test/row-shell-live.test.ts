@@ -57,6 +57,7 @@ import {
 } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
+  DeviceKey,
   didFromDigest,
   didFromPublicKey,
   parseDid,
@@ -113,12 +114,13 @@ function storage() {
 async function link(
   disk: ReturnType<typeof storage>,
   seed: Bytes,
-  home?: Deployment,
+  server: Deployment,
+  home = false,
 ) {
   const root = new SigningKey(seed);
   if (home) {
     await registerHome(
-      { base: new URL(home.url), identity: home.identity },
+      { base: new URL(server.url), identity: server.identity },
       root,
     );
   }
@@ -126,6 +128,7 @@ async function link(
   const device = await DeviceIdentity.link(
     disk,
     () => Promise.resolve(root),
+    server.identity,
     BigInt(Date.now() + 120000),
     (verb, bytes) => {
       expect(verb).toBe("record-delegation");
@@ -139,12 +142,12 @@ async function link(
   expect(statement.kind).toBe("represents");
   expect(statement.issuer).toBe(device.principal);
   expect(statement.delegate).not.toBe(device.principal);
-  expect(new SigningKey(saved.deviceSeed).did).toBe(
+  expect(DeviceKey.restore(saved.deviceKey).did).toBe(
     statement.delegate,
   );
   expect(saved).toEqual({
     principal: device.principal,
-    deviceSeed: saved.deviceSeed,
+    deviceKey: saved.deviceKey,
     chain: records,
   });
   for (const value of disk.writes) {
@@ -389,11 +392,12 @@ async function reload(
     // The server committed the first call, but the shell missed its receipt.
     const lost = committed(events[0], (await receipt(socket)).outcomes[0]);
     expect(session.pending.map((a) => a.clientEventId)).toEqual(ids);
+    const restored = (await DeviceIdentity.restore(disk))!;
     await using old = await connect(deployment);
     const end = await open(
       old.socket,
       identity,
-      (await DeviceIdentity.restore(disk))!,
+      restored,
       { ...browserSupport, formats: [99] },
     );
     if (end.kind !== "refused" || end.reason !== "update-required") {
@@ -632,10 +636,10 @@ async function installation(
   };
 }
 
-/** Links a new key and retains only the device and its public identifier. */
-async function newDevice(seed: Bytes) {
+/** Links a new key to `server` and retains only the device and its public identifier. */
+async function newDevice(seed: Bytes, server: Deployment) {
   const disk = storage();
-  const device = await link(disk, seed.slice());
+  const device = await link(disk, seed.slice(), server);
   const statement = (await savedDevice(disk)).chain[0];
   return { device, delegate: decodeDelegation(statement).delegate };
 }
@@ -794,10 +798,11 @@ async function serverBinaries() {
     "--locked",
     "--target-dir",
     target,
-    "-p",
-    "commonfabric-core-server",
-    "-p",
-    "commonfabric-core-compiler",
+    "--workspace",
+    "--bin",
+    "commonfabric-row-server",
+    "--bin",
+    "commonfabric-compiler",
   ], core);
   return join(target, "debug");
 }
@@ -869,11 +874,14 @@ describe("row-shell-live", () => {
           welcome.token,
           parseDid(principal.did)!.toHex(),
         );
-        const { device, delegate } = await newDevice(seed);
+        const { device, delegate } = await newDevice(seed, b);
         firstDelegate = delegate;
+        // The challenge can arrive as soon as the socket opens, so the device
+        // comes first.
+        const { device: visitor } = await newDevice(seed, a);
         // The room server has no lease on the personal server's revocations.
         await using foreign = await connect(a);
-        expect(await open(foreign.socket, a.identity, device, null))
+        expect(await open(foreign.socket, a.identity, visitor, null))
           .toMatchObject({
             kind: "refused",
             reason: "authentication",
@@ -936,7 +944,7 @@ describe("row-shell-live", () => {
         );
       });
       await both(async (a, b) => {
-        const { device, delegate } = await newDevice(seed);
+        const { device, delegate } = await newDevice(seed, b);
         expect(delegate).not.toBe(firstDelegate);
         if (access === "private") {
           await checkOutsider(a, outsider, target, first.clientEventId);
@@ -977,7 +985,7 @@ describe("row-shell-live", () => {
           deriveProtocolEventId(Uint8Array.fromHex(accepted.id), "redeem")
             .toHex(),
         );
-        const third = await newDevice(seed);
+        const third = await newDevice(seed, b);
         await using secondSession = await openPersonal(
           b,
           home,
@@ -1069,7 +1077,7 @@ describe("row-shell-live", () => {
     const principal = new SigningKey(seed).did;
     await withDirectory(new SigningKey(), principal, async (deployment) => {
       for (const disk of [storage(), storage()]) {
-        const device = await link(disk, seed.slice(), deployment);
+        const device = await link(disk, seed.slice(), deployment, true);
         await using guest = await connect(deployment);
         expect(await open(guest.socket, deployment.identity, device, null))
           .toMatchObject({ kind: "welcome", principal });
@@ -1084,7 +1092,7 @@ describe("row-shell-live", () => {
     await withDirectory(owner, principal, async (deployment) => {
       const url = await invite(deployment, owner);
       const disk = storage();
-      const device = await link(disk, seed, deployment);
+      const device = await link(disk, seed, deployment, true);
       const server = {
         base: new URL(deployment.url),
         identity: deployment.identity,
@@ -1137,7 +1145,7 @@ describe("row-shell-live", () => {
     await withDirectory(owner, principal, async (deployment, manifest) => {
       const url = await invite(deployment, owner);
       const disk = storage();
-      const device = await link(disk, seed.slice(), deployment);
+      const device = await link(disk, seed.slice(), deployment, true);
       let consumed: Bytes | undefined;
       let target: Target | undefined;
       await joinPage(url, disk, async (request) => {

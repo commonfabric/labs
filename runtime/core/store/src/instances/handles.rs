@@ -191,15 +191,18 @@ impl Snapshot<'_> {
         external_instance(self.db(), handle)
     }
 
+    /// Whether the space holds a reference to an instance of another space.
+    pub fn has_external_instances(&self) -> Result<bool> {
+        let first = self
+            .db()
+            .query("SELECT 1 FROM external_instances LIMIT 1", [], |_| Ok(()))?;
+        Ok(!first.is_empty())
+    }
+
     /// Resolve new dependency candidates in one snapshot. Local references
     /// can greatly outnumber external handles, especially on first mount.
     pub fn external_instances(&self, handles: &[Id]) -> Result<BTreeMap<Id, ExternalInstance>> {
-        if handles.len() > 1
-            && self
-                .db()
-                .query("SELECT 1 FROM external_instances LIMIT 1", [], |_| Ok(()))?
-                .is_empty()
-        {
+        if handles.len() > 1 && !self.has_external_instances()? {
             return Ok(BTreeMap::new());
         }
         read_window(

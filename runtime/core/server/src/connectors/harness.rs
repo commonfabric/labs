@@ -2,7 +2,11 @@
 //! the row key, so recovery can resume a reservation after either commit.
 
 use super::*;
-use crate::{auth::hex, directory::system::REQUESTS};
+use crate::{
+    auth::hex,
+    directory::system::REQUESTS,
+    protocol::{ReasonClass, Unsupported},
+};
 use commonfabric_core_exec::{RowKey, World, runtime::Destination};
 use commonfabric_core_ir::{
     identity::Id,
@@ -11,7 +15,9 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, can_write};
 use commonfabric_core_store::{
     binding::{Row, RowLabels},
-    events::{Admission, AdmittedEvent, EventTarget, InternalEvent, reserved_bound},
+    events::{
+        Admission, AdmittedEvent, EventTarget, InternalEvent, pending_internal, reserved_bound,
+    },
     labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     schema::{RelationKey, Value},
@@ -56,8 +62,9 @@ fn requester(principal: PrincipalId) -> Value {
     )
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct AgentPayload {
+/// The request of an `agent` call, as the outbox keeps it for the harness.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct AgentPayload {
     #[serde(default)]
     pub unbounded: bool,
     pub parts: Vec<(String, Label)>,
@@ -72,10 +79,37 @@ impl AgentPayload {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(bytes.strip_prefix(&[2])?).ok()
     }
+
+    /// The task of any request for a harness. An effect with a plain text asks
+    /// with a prompt of one part, and names no profile and no schema. `asked`
+    /// is the label of the request.
+    pub(crate) fn of(request: &Request, asked: &Label) -> Option<Self> {
+        let (kind, text) = request.payload_bytes.split_first()?;
+        if *kind > 1 {
+            return Self::decode(&request.payload_bytes);
+        }
+        let author = (*kind == 1).then(|| IntegrityAtom::AuthoredBy {
+            sender: did(&request.principal.0),
+            message_id: None,
+        });
+        let label = Label {
+            confidentiality: asked.confidentiality.clone(),
+            integrity: author.into_iter().collect(),
+        };
+        // A stored text can hold unpaired surrogates, which no JSON has.
+        let text = commonfabric_core_ir::plan::Text::from_index_key(text).ok()?;
+        let text = String::from_utf16_lossy(&text.to_utf16());
+        Some(Self {
+            parts: vec![(text, label)],
+            ..Self::default()
+        })
+    }
 }
 
-/// Only the connector constructs this envelope from the admitted typed event.
-pub(crate) fn agent_bytes(
+/// Only a host constructs this envelope, from the admitted typed event. A press
+/// counts only for the run that it started, and the request does not say which
+/// press that is. So the evidence of a press stays here (LABEL-129).
+pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
     space: [u8; 32],
@@ -117,7 +151,11 @@ pub(crate) fn agent_bytes(
                     // VIEW-68 applies to the firing. Authorship belongs to
                     // the bytes of this part alone (AGENT-50).
                     confidentiality: label.join(trigger).confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
+                    integrity: {
+                        let mut claims = label.integrity().to_vec();
+                        claims.retain(|claim| !matches!(claim, IntegrityAtom::PromptSlotBound(_)));
+                        claims
+                    },
                 },
             ))
         })
@@ -161,6 +199,31 @@ pub(crate) fn agent_bytes(
     Some(bytes)
 }
 
+/// Whether the requester, and no worker, sends this queue verb.
+pub(crate) fn ends_request(verb: u32) -> bool {
+    verb == REQUESTS.verb("cancel") || verb == REQUESTS.verb("remove")
+}
+
+/// Whether the originating row has received this request's response.
+fn answered(store: &Store, request: &Request) -> HostResult<bool> {
+    if matches!(
+        request.state,
+        State::Pending | State::Reserved | State::Sent
+    ) {
+        return Ok(false);
+    }
+    let target = EventTarget {
+        instance: request.binding.instance,
+        handler: request.binding.handler,
+        owning_row: request.binding.owning_row,
+    };
+    Ok(!store.reader()?.read(pending_internal)?.iter().any(|p| {
+        p.event.target() == target
+            && p.event.principal() == request.principal
+            && p.causing_batch == Some(request.batch)
+    }))
+}
+
 /// The single row covered by a verified harness reservation.
 pub(crate) struct RequestWrite {
     pub row: RowKey,
@@ -170,6 +233,8 @@ pub(crate) struct RequestWrite {
 impl RequestWrite {
     /// RULING-PENDING(IDENT-26) Resolve the mutable fields' floor and ceiling
     /// for this invocation only. Sink integrity stays on the request itself.
+    /// The row's existence has the response's confidentiality, so its removal
+    /// can depend on the same fields.
     pub(crate) fn bind(&self, world: &mut World, labels: &mut LabelDictionary) -> Option<()> {
         let relation = self.row.relation;
         let fields = &REQUESTS.compiled.updated_lock.fields[&relation.0].active;
@@ -195,6 +260,10 @@ impl RequestWrite {
                 .get_mut(&Destination::Field(relation, field))?
                 .ceiling = label.clone();
         }
+        world
+            .destinations
+            .get_mut(&Destination::Membership(relation))?
+            .ceiling = label;
         Some(())
     }
 }
@@ -210,10 +279,7 @@ impl Registry {
         if spec.repeatable
             || !spec.idempotent
             || spec.integrity.is_empty()
-            || spec
-                .integrity
-                .iter()
-                .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+            || spec.integrity.iter().any(IntegrityAtom::is_of_one_value)
             || target.workers.is_empty()
             || !(1..=9_007_199_254_740_991).contains(&target.max_lease_ms)
             || self.harness_target(target.instance).is_some()
@@ -232,6 +298,10 @@ impl Registry {
 
     /// An otherwise authorized worker still needs a live reservation in
     /// this queue. A stale row alone cannot authorize a result.
+    ///
+    /// A requester's `cancel` and `remove` need only their own row, because
+    /// the reservation can expire while the row still waits. Removal waits
+    /// for the originating row to receive its response.
     pub(crate) fn open_request(
         &self,
         store: &Store,
@@ -240,14 +310,14 @@ impl Registry {
         instance: [u8; 32],
         verb: u32,
         arguments: &[u8],
-    ) -> HostResult<Option<RequestWrite>> {
+    ) -> HostResult<Result<RequestWrite, ReasonClass>> {
         let lock = &REQUESTS.compiled.updated_lock;
         let verbs = lock.verb_fields();
         let Some(names) = verbs.get(&verb) else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
         };
         let Some(args) = commonfabric_core_abi::space::read_arguments(arguments) else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Invalid));
         };
         let argument = |name: &str| {
             names
@@ -256,28 +326,31 @@ impl Registry {
                 .and_then(|slot| args.get(&(slot as u32)))
         };
         let Some(Value::Text(key)) = argument("requestId") else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(id) = std::str::from_utf8(key)
             .ok()
             .and_then(crate::auth::decode_hex)
         else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(request) = Outbox::lookup(store, id)? else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::NotFound));
         };
         let Some(target) = self.harnesses.get(&request.sink_id) else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::NotFound));
         };
+        if target.instance != instance || request.principal != actor {
+            return Ok(Err(ReasonClass::NotFound));
+        }
         if verb == REQUESTS.verb("claim") || verb == REQUESTS.verb("renew") {
             let lease = match argument("leaseMs") {
                 None => 30_000.0,
                 Some(Value::Number(bits)) => f64::from_bits(*bits),
-                _ => return Ok(None),
+                _ => return Ok(Err(ReasonClass::Invalid)),
             };
             if !(lease > 0.0 && lease <= target.max_lease_ms as f64) {
-                return Ok(None);
+                return Ok(Err(ReasonClass::Invalid));
             }
         }
         // RULING-PENDING(IDENT-26) A run with no declared ceiling may
@@ -292,35 +365,47 @@ impl Registry {
                 &floor.confidentiality,
             );
         }
-        if target.instance != instance
-            || request.state != State::Reserved
-            || request.principal != actor
-            || floor.is_some_and(|bound| !can_write(bound, &response))
-        {
-            return Ok(None);
+        let own = ends_request(verb);
+        if !own && request.state != State::Reserved {
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
+        }
+        if floor.is_some_and(|bound| !can_write(bound, &response)) {
+            return Ok(Err(ReasonClass::Policy));
         }
         let relation = requests();
         let fields = &lock.fields[&relation.relation.0].active;
         let Some(row) = store.reader()?.read(|s| s.get(relation, &id))? else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::NotFound));
         };
         if row.owner != instance
             || row.fields.get(&fields["requestId"]) != argument("requestId")
             || row.fields.get(&fields["requester"]) != Some(&requester(actor))
         {
-            return Ok(None);
+            return Ok(Err(ReasonClass::NotFound));
         }
         let check = OutboxCheck {
             sinks: &self.specs,
             subject: did,
         };
-        if check
+        if own {
+            // `harness` inserts a missing row while its request is reserved,
+            // and the response reads the result's label from this row.
+            let ended = [
+                Value::text(&"completed".into()),
+                Value::text(&"canceled".into()),
+            ]
+            .iter()
+            .any(|v| row.fields.get(&fields["status"]) == Some(v));
+            if verb == REQUESTS.verb("remove") && ended && !answered(store, &request)? {
+                return Ok(Err(ReasonClass::Unavailable));
+            }
+        } else if check
             .verify(store, &request, crate::lifecycle::now() as i64)
             .is_err()
         {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         }
-        Ok(Some(RequestWrite {
+        Ok(Ok(RequestWrite {
             row: RowKey {
                 relation: relation.relation,
                 id: Id::from_bytes(id),
@@ -406,12 +491,14 @@ impl OutboxDispatcher {
         Ok((entry, notice))
     }
 
+    /// Advances an agent request. Returns `false` if the request only waits for
+    /// its worker.
     pub(super) fn harness(
         &mut self,
         target: &Harness,
         mut request: Request,
         now: i64,
-    ) -> HostResult<()> {
+    ) -> HostResult<bool> {
         let check = OutboxCheck {
             sinks: &self.sinks,
             subject: did,
@@ -419,7 +506,7 @@ impl OutboxDispatcher {
         if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
             self.outbox
                 .settle(&request, OutboxResponse::Error(reason))?;
-            return Ok(());
+            return Ok(true);
         }
         let id = request.request_id;
         let pattern = &*REQUESTS;
@@ -434,9 +521,10 @@ impl OutboxDispatcher {
         {
             self.outbox
                 .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-            return Ok(());
+            return Ok(true);
         }
-        if request.state == State::Pending {
+        let reserving = request.state == State::Pending;
+        if reserving {
             self.outbox.reserve(&request, now)?;
             request.attempt += 1;
             request.state = State::Reserved;
@@ -452,10 +540,16 @@ impl OutboxDispatcher {
             if row.fields.get(&fields["requester"]) != Some(&requester(request.principal)) {
                 self.outbox
                     .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-                return Ok(());
+                return Ok(true);
             }
-            if row.fields.get(&fields["status"]) != Some(&text("completed")) {
-                return Ok(());
+            let status = row.fields.get(&fields["status"]);
+            if status == Some(&text("canceled")) {
+                self.outbox
+                    .settle(&request, OutboxResponse::Error(Failure::Canceled))?;
+                return Ok(true);
+            }
+            if status != Some(&text("completed")) {
+                return Ok(reserving);
             }
             let response = match row.fields.get(&fields["result"]) {
                 Some(Value::Text(bytes))
@@ -475,7 +569,7 @@ impl OutboxDispatcher {
             )?;
             crate::directory::restore::mirror(&self.outbox, id, request.attempt)?;
             recover(&mut self.outbox, id, &self.sinks)?;
-            return Ok(());
+            return Ok(true);
         }
 
         let mut labels = LabelStore::open(self.outbox.store())?;
@@ -500,7 +594,7 @@ impl OutboxDispatcher {
             ))
         })?;
         let (entry, notice) = self.admit_harness(request.principal, target.instance, id, now)?;
-        let event = entry.queue(
+        let mut event = entry.queue(
             pattern.hash().0,
             vec![LoggedArgument {
                 value: id.to_vec(),
@@ -617,6 +711,7 @@ impl OutboxDispatcher {
         };
         let mut seq = Sequencer::open(self.outbox.store_mut(), Default::default())?;
         let time = now.max(seq.coarse_time_ms());
+        event.admitted_at_ms = time;
         let report = seq.submit(
             vec![event],
             &mut |_: &_, _: &mut OverlayView<'_>| {
@@ -634,7 +729,7 @@ impl OutboxDispatcher {
             return Err("Harness row refused".into());
         }
         self.publications.insert(target.instance);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -705,6 +800,49 @@ mod tests {
         ] {
             assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
         }
+    }
+
+    #[test]
+    fn the_evidence_of_a_press_does_not_reach_a_harness() {
+        use commonfabric_core_kernel::{CommandCapture, FactoredLabel};
+
+        let mut labels = LabelDictionary::new();
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:ada".into(),
+            message_id: None,
+        };
+        let press = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "e1".into(),
+            value_digest: [2; 32],
+        }));
+        let label = Label {
+            confidentiality: vec![],
+            integrity: vec![author.clone(), press],
+        };
+        let label = labels
+            .intern(FactoredLabel::new(label, vec![]).unwrap())
+            .unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| V::Text(Text::from(v));
+        let payload = datum(V::Record(
+            [
+                (
+                    0,
+                    datum(V::Array(vec![Datum::new(text("Order rye"), label)])),
+                ),
+                (1, datum(V::Array(vec![]))),
+                (2, datum(text(""))),
+                (3, datum(V::Bool(false))),
+                (4, datum(text("{}"))),
+            ]
+            .into(),
+        ));
+        let bytes = agent_bytes(&payload, &labels, [1; 32], true).unwrap();
+        let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(task.parts[0].1.integrity, [author]);
     }
 
     #[test]

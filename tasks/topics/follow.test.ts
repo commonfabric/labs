@@ -1,10 +1,11 @@
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { type Board, load, save } from "./board.ts";
-import { follow, reconnection, record } from "./follow.ts";
+import { follow, record } from "./follow.ts";
 import { detailPage, topic } from "./test/pages.ts";
 import { CfFailure } from "./session.ts";
 import { discussion } from "./views.ts";
@@ -25,7 +26,13 @@ async function withBoard(run: (board: Board, seen: string) => Promise<void>) {
   const dir = await Deno.makeTempDir();
   try {
     await run(
-      { address: topic, env: {}, scope: "Alice", path: join(dir, "board") },
+      {
+        address: topic,
+        viewer: "did:key:alice",
+        env: {},
+        scope: "Alice",
+        path: join(dir, "board"),
+      },
       join(dir, "seen"),
     );
   } finally {
@@ -60,20 +67,26 @@ function closing(reason: string, retry_after_ms?: number) {
   return new CfFailure({ status: "closing", reason, retry_after_ms });
 }
 
-const unreachable = new CfFailure({
-  status: "unreachable",
-  message: "Connection refused",
-});
-
 describe("follow", () => {
   it("reports a comment made while the server restarted, on a new connection", async () => {
     await withBoard(async (board, seen) => {
       const connections = sessions(board, [closing("restart", 0)], [[], [
         "Hello",
       ]]);
-      expect(await follow(connections.open, seen, ["7"])).toBe(
-        "top/7 comment by Ben\nHello",
-      );
+      using time = new FakeTime();
+      const retrying = Promise.withResolvers<void>();
+      const { error } = console;
+      try {
+        console.error = (text: string) => {
+          if (text.includes("Reconnecting in")) retrying.resolve();
+        };
+        const following = follow(connections.open, seen, ["7"]);
+        await retrying.promise;
+        await time.tickAsync(1000);
+        expect(await following).toBe("top/7 comment by Ben\nHello");
+      } finally {
+        console.error = error;
+      }
       expect(connections.opened).toBe(2);
     });
   });
@@ -84,40 +97,6 @@ describe("follow", () => {
       await expect(follow(connections.open, seen, ["7"])).rejects.toBe(refused);
       expect(connections.opened).toBe(1);
     });
-  });
-  it("waits at least as long as the server asks, and longer after each failed connection", () => {
-    expect(reconnection(closing("restart", 1000), false, 0)).toBe(1000);
-    expect(reconnection(closing("restart"), true, 0)).toBe(0);
-    expect(reconnection(closing("restart"), true, 1)).toBe(1000);
-    expect(reconnection(closing("expired"), true, 3)).toBe(4000);
-    expect(reconnection(closing("restart", 1000), true, 20)).toBe(60_000);
-    expect(
-      reconnection(
-        new CfFailure({
-          status: "refused",
-          reason: "unavailable",
-          retry_after_ms: 1000,
-        }),
-        false,
-        0,
-      ),
-    ).toBe(1000);
-  });
-  it("retries an unreachable server only once following has started", () => {
-    expect(reconnection(unreachable, true, 0)).toBe(0);
-    expect(reconnection(unreachable, true, 2)).toBe(2000);
-    expect(reconnection(unreachable, false, 0)).toBeUndefined();
-  });
-  it("does not retry a failure that a new connection cannot fix", () => {
-    for (
-      const error of [
-        closing("features"),
-        closing("authority"),
-        new CfFailure({ status: "refused", reason: "authentication" }),
-        new CfFailure({ status: "usage", message: "Expected a string field" }),
-        new Error("Missing Topic."),
-      ]
-    ) expect(reconnection(error, true, 1)).toBeUndefined();
   });
   it("replaces a seen file from an earlier version with the current baseline", async () => {
     await withBoard(async (board, seen) => {

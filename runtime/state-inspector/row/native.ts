@@ -1,4 +1,4 @@
-/** Links the offline decoder against the locked native store outside the checkout. */
+/** Links the offline decoder against the locked native store. */
 
 import { dirname, fromFileUrl, join } from "@std/path";
 
@@ -21,20 +21,11 @@ export function buildDecoder(
   directory: string,
   source: "decode" | "fixture" = "decode",
 ) {
-  const target = Deno.env.get("CARGO_TARGET_DIR") ??
-    join(
-      Deno.env.get("HOME") ?? directory,
-      ".cache",
-      "cf-inspector",
-      "target",
-    );
   const artifacts = run("cargo", [
     "build",
     "--locked",
     "--offline",
     "--lib",
-    "--target-dir",
-    target,
     "-p",
     "commonfabric-core-exec",
     "-p",
@@ -66,21 +57,22 @@ export function buildDecoder(
     "rusqlite",
     "rmp_serde",
   ]);
+  // Each library's dependencies sit beside the files Cargo reports for them.
+  const directories = new Set<string>();
   for (const line of artifacts.trim().split("\n")) {
     const artifact = JSON.parse(line);
     const name = artifact.target?.name;
+    for (const file of artifact.filenames ?? []) directories.add(dirname(file));
     if (!crates.has(name)) continue;
     const lib = artifact.filenames.find((path: string) =>
       path.endsWith(".rlib")
     );
     if (lib && (name !== "serde_json" || lib.endsWith("/libserde_json.rlib"))) {
-      if (name === "commonfabric_core_store") {
-        args.push("-L", "dependency=" + dirname(lib));
-      }
       args.push("--extern", name + "=" + lib);
       crates.delete(name);
     }
   }
+  for (const path of directories) args.push("-L", "dependency=" + path);
   run("rustc", args);
   return executable;
 }

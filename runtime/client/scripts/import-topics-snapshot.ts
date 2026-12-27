@@ -54,8 +54,9 @@ export async function importTopics(
         "build",
         "--locked",
         "--release",
-        "-p",
-        "commonfabric-core-server",
+        "--workspace",
+        "--bin",
+        "commonfabric-row-server",
       ],
     }).spawn().status;
     if (!status.success) throw new Error("Server build failed");

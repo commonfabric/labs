@@ -17,6 +17,9 @@ import runner_process
 import visual_judge as judge
 
 
+HOLDER = Path(__file__).parents[3] / "runtime/core/server/src/guest-frame.html"
+
+
 def probe(**overrides):
     return dict({"goal": "Add a tray",
                  "steps": [{"action": "click", "name": "Count"}],
@@ -326,7 +329,7 @@ class BrowserChecks(unittest.TestCase):
                 browser.deploy("cf", "server", "owner", "journal", "did", item)
             self.assertEqual(call.call_count, 3)
 
-    def run_chrome_cases(self, markup, plans, *, visible=None, expect_guest=False):
+    def run_chrome_cases(self, markup, plans, *, visible=None, expect_guest=False, holder=False):
         if not shutil.which("deno") or not (
                 Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")):
             self.skipTest("Needs local Chrome and Deno")
@@ -339,6 +342,11 @@ class BrowserChecks(unittest.TestCase):
             def do_GET(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
+                if holder and self.path == "/.guest":
+                    self.send_header("Content-Security-Policy", "sandbox allow-scripts")
+                    self.end_headers()
+                    self.wfile.write(HOLDER.read_bytes())
+                    return
                 self.end_headers()
                 self.wfile.write(b"""
                 <dialog class="row-auth" open>
@@ -596,6 +604,45 @@ class BrowserChecks(unittest.TestCase):
         for size in ("desktop", "mobile"):
             self.assertIn("Starting", result[size]["guestFrames"][0]["textSample"])
         self.assertEqual(result["interaction"]["status"], "verified", result)
+
+    def test_chrome_reaches_a_guest_inside_the_server_holder_document(self):
+        markup = b"""
+            <div class="row-shell"><main><cf-theme>
+              <button>Open</button>
+              <cf-iframe style="display:block;width:260px;height:150px">
+                <iframe sandbox="allow-scripts" src="/.guest"></iframe>
+              </cf-iframe>
+            </cf-theme></main></div>
+            <script>
+              window.commonfabric = {viewSettled: async () => {}};
+              const host = document.querySelector("cf-iframe");
+              const iframe = document.querySelector("iframe");
+              iframe.onload = () => iframe.contentWindow.postMessage({
+                kind: "guest-document", sandbox: "allow-scripts", allow: "",
+                title: "Tray", scheme: "light",
+                srcdoc: `<button>Load</button><main>Starting</main><script>
+                  document.querySelector("button").onclick = () =>
+                    document.querySelector("main").textContent = "Tray ready";
+                <\\/script>`,
+              }, "*", [new MessageChannel().port2]);
+              if (location.pathname === "/opened") {
+                host.remove();
+                document.querySelector("button").onclick = () =>
+                  document.querySelector("cf-theme").append(host);
+              }
+            </script>
+        """
+        inside = probe(steps=[dict(action="click", name="Load", guest=True)],
+                       expect=dict(text="Tray ready", guest=True))
+        opened = probe(guestAfterClick="visible",
+                       steps=[dict(action="click", name="Open")],
+                       expect=dict(text="Starting", guest=True))
+        rows = self.run_chrome_cases(markup, dict(inside=inside, opened=opened), holder=True)
+        for row in rows.values():
+            self.assertEqual(row["status"], "verified", row)
+            self.assertEqual(row["interaction"]["status"], "verified", row["interaction"])
+        for size in ("desktop", "mobile"):
+            self.assertIn("Starting", rows["inside"][size]["guestFrames"][0]["textSample"])
 
     def test_chrome_distinguishes_a_painted_guest_from_an_empty_frame(self):
         markup = b"""

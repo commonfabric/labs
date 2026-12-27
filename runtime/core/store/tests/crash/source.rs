@@ -111,6 +111,8 @@ fn one_bundle_per_compile_and_one_reference_per_plan() {
         .unwrap();
     store.install_plan_with_source(&sub, Some(&second)).unwrap();
     store.install_plan_with_source(&sub, Some(&second)).unwrap();
+    // This source has no files, and so no lock.
+    assert_eq!(store.source_lock(hash(&sub)).unwrap(), None);
     store.install_plan(&original).unwrap();
     assert_eq!(
         references(&store),
@@ -223,6 +225,10 @@ fn two_manifests_share_four_of_five_modules_and_verify_every_digest() {
     assert_eq!(saved.debug.as_deref(), Some(b"debug".as_slice()));
     assert_eq!(saved.files, Some(first.clone()));
     assert_eq!(saved.bytes, record.bytes);
+    let lock = Some(first.lock.clone());
+    assert_eq!(store.source_lock(hash(&sub)).unwrap(), lock);
+    let read = store.read(|snapshot| snapshot.source_lock(hash(&original)));
+    assert_eq!(read.unwrap(), lock);
     let before = references(&store);
     assert_eq!(before.len(), 8);
     assert_eq!(before[&record.bundle_hash], 2);
@@ -292,7 +298,7 @@ fn shared_files_survive_the_last_plan_leaving_each_older_manifest() {
     let path = dir.path().join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     let plans = [plan(), child()];
-    let generations = [b'x', b'y', b'z'].map(generation);
+    let generations = b"xyz".map(generation);
     let records = generations
         .each_ref()
         .map(|source| source.record("compiler").unwrap());
@@ -381,7 +387,8 @@ fn replacing_a_comment_erases_the_old_source_and_preserves_rows() {
     let plan = plan();
     let secret = b"// private comment 13059d6ca02b4da69d75b66b16cf2442\n";
     let old = bundle(secret.repeat(4096));
-    let new = bundle(b"// public comment\n".to_vec());
+    let mut new = bundle(b"// public comment\n".to_vec());
+    new.compiler_version = "compiler-2".into();
     store.install_plan_with_source(&plan, Some(&old)).unwrap();
     store
         .write(|writer| writer.upsert(RELATION, &row(2, 0)))
@@ -391,6 +398,9 @@ fn replacing_a_comment_erases_the_old_source_and_preserves_rows() {
     assert!(before.windows(secret.len()).any(|w| w == secret));
     let mut store = Store::open(&path).unwrap();
     store.install_plan_with_source(&plan, Some(&new)).unwrap();
+    let version = |bundle| store.compiler_version(hash(&plan), bundle).unwrap();
+    assert_eq!(version(old.bundle_hash), None);
+    assert_eq!(version(new.bundle_hash).as_deref(), Some("compiler-2"));
     assert_eq!(references(&store), BTreeMap::from([(new.bundle_hash, 1)]));
     reclaim(&mut store);
     assert!(fs::metadata(&path).unwrap().len() < before.len() as u64);
@@ -800,6 +810,40 @@ fn source_history_refuses_a_valid_executable_under_the_wrong_key() -> crate::bin
             (key, original.bundle_hash),
             (hash(&second), successor.bundle_hash)
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_plan_that_does_not_decode_leaves_a_legacy_predecessor_unknown() -> crate::binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.sqlite");
+    let [(first, original), (second, successor), ..] = upgrades();
+    let mut store = Store::open(&path)?;
+    store.install_plan_with_source(&first, Some(&original))?;
+    store.park()?;
+
+    // The bytes match their hash, and this build does not know their form.
+    let mut bytes = encode_executable(&first)?;
+    bytes[0] ^= 1;
+    let db = Connection::open(&path)?;
+    db.execute_batch("DROP TABLE plan_history")?;
+    db.execute(
+        "INSERT INTO plans (hash, executable, bundle_hash) VALUES (?, ?, ?)",
+        rusqlite::params![
+            commonfabric_core_ir::bundle::content_hash(&bytes),
+            bytes,
+            original.bundle_hash
+        ],
+    )?;
+    drop(db);
+
+    store = Store::open(&path)?;
+    store.install_plan_with_source(&second, Some(&successor))?;
+    let saved = hash(&second);
+    assert_eq!(
+        store.source_history(saved)?,
+        [(saved, successor.bundle_hash)]
     );
     Ok(())
 }

@@ -187,6 +187,36 @@ test("the row Markdown component renders once and restricts links and images", a
   }
 });
 
+test("the row Markdown component resolves references and label escapes", async () => {
+  registerRowComponents();
+  const host = document.createElement("cf-markdown");
+  assertInstanceOf(host, RowCFMarkdown);
+  document.body.append(host);
+  try {
+    for (
+      const [content, shown] of [
+        ["a &amp; b &#60;i&#x3e; &copy;", "a & b <i> \u00a9"],
+        // Markdown knows only references that end in a semicolon.
+        ["?a=1&copy=2&notify=3 &notit; &nosuch;", undefined],
+        [
+          "![5\\*6 \\[a\\] C:\\dir &lt;b>](https://example.test/i)",
+          "5*6 [a] C:\\dir <b>",
+        ],
+      ] as const
+    ) {
+      host.setAttribute("content", content);
+      await host.updateComplete;
+      assertEquals(
+        host.shadowRoot!.querySelector("p")?.textContent,
+        shown ?? content,
+      );
+      assertEquals(host.shadowRoot!.querySelectorAll("i,b").length, 0);
+    }
+  } finally {
+    host.remove();
+  }
+});
+
 test("a keybind sends its match as data and ignores other keys", async () => {
   using keybind = await mounted(CFKeybind, "cf-keybind", {
     name: "next",

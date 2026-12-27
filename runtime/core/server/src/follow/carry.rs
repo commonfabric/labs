@@ -3,7 +3,7 @@
 
 use crate::{
     connectors::{Registry, SinkBinding},
-    directory::Peer,
+    lifecycle::chain::Verified,
 };
 use commonfabric_core_exec::{outbox::SinkSpec, space_instance::SpaceInstance};
 use commonfabric_core_identity::releases::{Action, ReplacementMap, SignedStatement, Statement};
@@ -40,14 +40,14 @@ fn mapped(
 
 pub(in crate::directory) fn permits(
     core: Option<&SpaceInstance>,
-    peer: &Peer,
+    session: &Verified,
     plan: &ExecutablePlan,
     verb: VerbId,
 ) -> bool {
     let allows = |plan: &ExecutablePlan, id| {
         plan.interface.verbs.get(&id).is_some_and(|v| {
             String::from_utf16(&v.name.current.to_utf16())
-                .is_ok_and(|name| peer.verified.permits(plan.header.lineage.0, &name))
+                .is_ok_and(|name| session.permits(plan.header.lineage.0, &name))
         })
     };
     allows(plan, verb)

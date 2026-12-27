@@ -142,6 +142,7 @@ export type Profile = {
   "attachments"?: AttachmentBounds | null;
   "ceiling": Label;
   "child_profiles"?: Array<ProfileName>;
+  "child_runs_at_once"?: number | null;
   "context_replacement": ContextReplacement;
   "enforcement": EnforcementMode;
   "idle_ms"?: number | null;
@@ -344,9 +345,9 @@ export type NetworkPosture = { "posture": "none" } | {
   "posture": "constrained";
 } | { "posture": "general" };
 
-export type ProfileOwed = { "result": { "schema": unknown } } | {
-  "receipt": { "name": string };
-};
+export type ProfileOwed = {
+  "result": { "schema": unknown; "shown"?: SchemaPlace | null };
+} | { "receipt": { "name": string } };
 
 export type ProviderEntry = {
   "default_label"?: Label | null;
@@ -430,7 +431,9 @@ export type IntegrityAtom =
   | { "external_ingest": ExternalIngest }
   | { "runtime_image": { "image_hash": string } }
   | { "represents_principal": { "subject": string } }
-  | { "prompt_slot_influence": PromptSlotInfluence };
+  | { "authored_for": { "delegate": string; "principal": string } }
+  | { "prompt_slot_influence": PromptSlotInfluence }
+  | { "prompt_slot_bound": CommandCapture };
 
 export type SessionOpened = { "profile"?: ProfileName | null };
 
@@ -523,6 +526,8 @@ export type EventKind =
   | "usage";
 
 export type CostLimit = { "amount": number; "currency": string };
+
+export type SchemaPlace = "instructions" | "prompt";
 
 export type Destination = { "kind": "open-internet" } | {
   "kind": "tool-endpoint";
@@ -636,6 +641,14 @@ export type ExternalIngest = {
   "received_at": string;
   "skill": string;
   "value_digest": string;
+};
+
+export type CommandCapture = {
+  "event_id": string;
+  "kernel_name": string;
+  "subject": string;
+  "surface": string;
+  "value_digest": Array<number>;
 };
 
 export type MessageSource = "caller" | "loop";

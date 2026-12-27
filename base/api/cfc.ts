@@ -960,6 +960,7 @@ export const CFC_CANONICAL_ALIAS_NAMES = [
   "AddIntegrity",
   "RepresentsCurrentUser",
   "AuthoredByCurrentUser",
+  "AuthoredForCurrentUser",
   "RequiresIntegrity",
   "MaxConfidentiality",
   "AnyOf",
@@ -1039,11 +1040,30 @@ export type RepresentsCurrentUser<T> = Cfc<T, {
  * label is authority, not intent: it shows that a run acting for the principal
  * wrote or created the value, not that they asked for it. Where the position
  * also requires a gesture, as `TrustedActionWrite` does, a write to it came
- * under one.
+ * under one. It does not show who first wrote the words: a person who stores a
+ * copy of another person's text is the author of the copy. A pattern that
+ * quotes keeps a reference to the original, whose own label names its author.
  */
 export type AuthoredByCurrentUser<T> = Cfc<T, {
   addIntegrity: readonly [{
     readonly kind: "authored-by";
+    readonly subject: CurrentPrincipal;
+  }];
+}>;
+
+/**
+ * `T`, labeled with who wrote it for the principal each write acts for: that
+ * principal, or an agent whose session acts for them. Use it in place of
+ * `AuthoredByCurrentUser` where either is acceptable. A value the principal
+ * wrote carries `authored-by`, which also meets a requirement for
+ * `authored-for`. A value the agent wrote carries `authored-for`, which never
+ * meets a requirement for `authored-by`, and only where the deployment records
+ * what agents write. Elsewhere it carries neither. The position must name its
+ * writer, as for `AuthoredByCurrentUser`.
+ */
+export type AuthoredForCurrentUser<T> = Cfc<T, {
+  addIntegrity: readonly [{
+    readonly kind: "authored-for";
     readonly subject: CurrentPrincipal;
   }];
 }>;

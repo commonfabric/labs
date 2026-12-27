@@ -3,20 +3,23 @@ name: Topics page timing
 # Times the Topics page of main against the baseline commit named in
 # runtime/client/bench/topics-timing-baseline.json, both on one machine, and
 # writes the comparison to the run's summary. With --report-only a slowdown is
-# reported and the run passes.
+# reported and the run passes. Without it, a slowdown is measured again, the
+# commit that caused it is searched for, and the run fails. The Benchmark Topic
+# workflow then reports the finding to the team.
 on:
   schedule:
     - cron: "30 9 * * *" # Every night in the team's time zones
   workflow_dispatch: {} # Allow manual trigger
 
 permissions:
+  actions: read # To find the last run that passed.
   contents: read
 
 jobs:
   topics-timing:
     name: "Time the Topics page against the baseline"
     runs-on: ubuntu-32-core
-    timeout-minutes: 130
+    timeout-minutes: 285
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,11 +54,24 @@ jobs:
           fi
           test -x /opt/google/chrome/chrome
 
+      - name: 🔍 Find the last version that passed
+        id: passed
+        continue-on-error: true # The search works without it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(gh run list --workflow topics-timing.yml --branch main \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: 🏋️ Compare the Topics page with the baseline
-        timeout-minutes: 120
+        timeout-minutes: 270
+        env:
+          PASSED: ${{ steps.passed.outputs.sha }}
         run: >
           deno task bench-topics-guard --report-only
           --output "$RUNNER_TEMP/topics-timing.json"
+          --finding "$RUNNER_TEMP/finding.json" --passed="$PASSED"
 
       - name: 📤 Upload the comparison
         if: always()
@@ -65,3 +81,22 @@ jobs:
           path: ${{ runner.temp }}/topics-timing.json
           retention-days: 90
           if-no-files-found: ignore
+
+      - name: 🔍 Look for slowdowns
+        id: slowdowns
+        if: always()
+        run: |
+          if [[ ! -e "$RUNNER_TEMP/finding.json" ]]; then
+            echo "none=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The Benchmark Topic workflow reads this step's name. A skipped step tells
+      # it that no slowdown was found.
+      - name: 📤 Upload the slowdowns for the Topic
+        if: always() && steps.slowdowns.outputs.none != 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-finding
+          path: ${{ runner.temp }}/finding.json
+          retention-days: 90
+          if-no-files-found: error

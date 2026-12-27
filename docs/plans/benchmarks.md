@@ -6,8 +6,10 @@ switch to the Rust runtime removed 111 benchmark files. The
 lists them and what exists today.
 
 `deno task work-limits` fails a pull request that makes a main action in one of
-four apps do more work. A nightly run compares the Topics page with an accepted
-version. No scheduled benchmark times a page of another shipped app.
+four apps do more work. The Topics page and some server operations are timed
+every night, and the work of a list of pages is compared every four hours. A test
+compares how the work of a press grows in small patterns. Other tests limit what
+single requests read, and check that some views of the Topics app use an index.
 
 ## Goals
 
@@ -44,20 +46,49 @@ So a pull request is judged by work and not by time:
 1. A test starts the real server with a shipped app and a fixed, generated data
    set.
 2. It performs each measured action once and records the rows read, rows
-   decoded, database steps, syncs, messages and bytes on the socket.
+   decoded, database steps, transactions, syncs, messages and bytes on the
+   socket.
 3. It compares each number with a limit in a file in the repository. A number
    above its limit fails the test, and the failure names the action, the old
    number and the new one.
 4. A change that needs more work raises the limit in the same pull request, so a
    reviewer sees it. A change that needs less work lowers it.
 
-Rows, steps, syncs and messages have exact limits. Bytes have a margin of 2%,
-because identifiers and compression change them slightly. The size limit of the
-browser's WebAssembly module (`runtime/core/wasm-size-ceiling.txt`) already
-works this way.
+Rows, steps, transactions and messages have exact limits. Bytes have a margin of
+2%, because identifiers and compression change them slightly. Syncs can exceed
+their limit by one for each transaction, because SQLite sometimes adds one when
+it restarts the write-ahead log. The browser's
+WebAssembly module also has its limit in a file
+(`runtime/core/wasm-size-ceiling.txt`), but a change does not raise that one to
+make itself pass. The owner sets it for planned work together (CORE-17).
 
 Work limits do not see a change that does the same work more slowly. The nightly
 comparison does.
+
+A limit at one size does not show whether the work grows with the data. This is
+a common cause of a slow press: it does work for each card, row or person
+that it has nothing to do with. The check therefore also compares two sizes, and
+the accepted number is the work for each added item. A press that has nothing to
+do with the items has the number 0.
+
+What exists:
+
+- `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
+  the pages in its list, at one size, on `main` every four hours.
+- The server test `work_of_a_press` compares how rows, projections, transactions
+  and syncs grow with the cards of a page and with the people who have it open.
+  It uses small patterns written for it. See
+  [How the work of a press grows](../development/BENCHMARKS.md#how-the-work-of-a-press-grows).
+
+What is left:
+
+- The check of the shipped apps on every pull request, at two sizes.
+- That `work_of_a_press` runs on every pull request that changes the server.
+- The queries that a request evaluates over rows in memory. The server does not
+  count them.
+- The drawing in the browser: how many elements a press draws again.
+- More actions: opening a page, search, removing a row, and a press on a page that
+  shows instances of other spaces.
 
 Counting processor instructions could also judge a pull request, because the
 counts stayed within 0.5% on different machines. It is left out at first. Almost
@@ -116,11 +147,13 @@ After a failed comparison, the workflow does these steps:
 
 1. It repeats the comparison once for the actions that failed. If they pass, the
    run passes and its summary says that it was repeated.
-2. It finds the cause. It compares published programs from between the last
-   passing night and tonight, and halves the range each time. Not every commit has
-   a published program, so the result is one commit or a short range. When it
-   cannot narrow the range, for example because the programs have expired, the
-   Topic gives the whole range and says that the cause was not found.
+2. It finds the cause. It builds and times versions from between the last
+   passing night and tonight, and halves the range each time, until one commit is
+   left. A page timing runs a server, a compiler, a browser module and a loader
+   for its data, all built from the version that it times. Only `cf` is published,
+   and not for every commit. When it cannot narrow the range further,
+   for example because the time for the search has run out, the Topic says
+   that the cause was not found, and why, and gives the range that remains.
 3. It files a Topic on the team board. The Topic names the action, the timings
    before and after, the commits with their authors, and the run.
 
@@ -157,7 +190,7 @@ The order puts first what people use most and what nothing measures today.
 | ---: | --- | --- | --- | --- |
 | 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Built: `deno task work-limits`, described in [Benchmarks](../development/BENCHMARKS.md#limits-on-the-work-of-an-action). |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
-| 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI takes the first set today, but nothing reads it. | Runtime developers | Small: the programs exist. |
+| 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
 | 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. No page timing covers it now, although a target does. | The onboarding work | Medium: the steps must be scripted in the published page. |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
@@ -186,10 +219,8 @@ and the lower-bound programs as they are, run on request.
 
 Each step is one item. Steps on one line can be built at the same time.
 
-1. Make the scheduled Rust job keep a build cache, and write its timings into the
-   charted report.
-   In parallel, let CI file a Topic: the network login in `commonfabric/infra`, the
-   signing key, and the job that posts. A test post to a test board proves it.
+1. Let CI file a Topic: the network login in `commonfabric/infra`, the signing
+   key, and the job that posts. A test post to a test board proves it.
 2. Nightly server timings (3). Compile and install timings (6). The work limits
    (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow

@@ -105,6 +105,10 @@ export type Attribute =
 export interface Hole {
   readonly field: number;
   readonly ty: number;
+
+  /** The names of a string literal union, by the tag its stored value holds. */
+  readonly cases?: ReadonlyMap<number, string>;
+
   readonly sink: SinkClass;
 }
 

@@ -13,7 +13,9 @@ use commonfabric_core_kernel::{
 
 use super::QueryCursor;
 
-/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// The evidence of how a file came into its space, bound to its digest. For a
+/// picture that was added by its address it says so, and not from where.
+/// RULING-PENDING(LABEL-105) The channel of an upload binds the server's
 /// receipt identifier to this digest and space across same-space copies.
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
@@ -28,7 +30,12 @@ pub fn file_evidence(
     }
     let upload = file.upload.as_ref()?;
     Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel: format!("upload/{}", hex(&upload.id)),
+        channel: if upload.from_address {
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
+            "picture-address".into()
+        } else {
+            format!("upload/{}", hex(&upload.id))
+        },
         audience: hex(&file.space),
         received_at: upload.received_at.to_string(),
         value_digest: hex(&file.hash),
@@ -77,6 +84,7 @@ impl LocalCollection {
         let capacity = match &*datum.value {
             Value::Array(items) | Value::Set(items) => items.len(),
             Value::Map(items) => items.len(),
+            Value::Reason(_) => 0,
             _ => unreachable!(),
         };
         Self {
@@ -95,20 +103,17 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
-    pending_selections: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
-        self.pending_selections += usize::from(value.pending_selection);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
-        self.pending_selections -= usize::from(value.pending_selection);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -118,7 +123,6 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
-        datum.pending_selection = self.pending_selections != 0;
     }
 }
 
@@ -186,10 +190,6 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
-    // Selection follows projections and aliases, even after a snapshot.
-    // Only paths with deferred work need rebuilding at the boundary.
-    pub(super) pending_selection: bool,
-    pub(super) selected: bool,
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -254,17 +254,50 @@ impl Datum {
 
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
-        let (height, nested_aliases, pending_selection) = value.shape();
+        let (height, nested_aliases) = value.shape();
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
             nested_aliases,
-            pending_selection,
-            selected: false,
             alias: None,
         }
+    }
+
+    /// The same value with another label.
+    pub(super) fn with_label(&self, label: TimedLabel) -> Self {
+        Self {
+            value: self.value.clone(),
+            label,
+            query_cursor: self.query_cursor.clone(),
+            height: self.height,
+            nested_aliases: self.nested_aliases,
+            alias: self.alias.clone(),
+        }
+    }
+
+    /// Labels a value that has no parts, and that other data can share.
+    pub(super) fn leaf(value: Rc<Value>, label: TimedLabel) -> Self {
+        debug_assert!(value.children().next().is_none());
+        Self {
+            value,
+            label,
+            query_cursor: None,
+            height: 0,
+            nested_aliases: false,
+            alias: None,
+        }
+    }
+
+    /// Record a projected occurrence without retaining provider sort fields.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
+        self.query_cursor = Some(Rc::new(QueryCursor {
+            id,
+            input_order: Rc::new(super::QueryOrder::Ordinal(position)),
+            fields: Default::default(),
+        }));
     }
 
     /// Returns the saved order position of a row returned by a window query.
@@ -273,12 +306,11 @@ impl Datum {
         self.query_cursor.as_deref()
     }
 
-    pub(super) fn replace_data(&mut self, other: &Self) {
+    /// Takes the data of another value and keeps the label.
+    pub(crate) fn replace_data(&mut self, other: &Self) {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
-        self.selected |= other.selected;
-        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -286,52 +318,93 @@ impl Datum {
     }
 
     pub(super) fn refresh_shape(&mut self) {
-        (self.height, self.nested_aliases, self.pending_selection) = self.value.shape();
+        (self.height, self.nested_aliases) = self.value.shape();
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
-        self.pending_selection |= child.pending_selection;
-    }
-
-    /// Selection drops authorship on this path and on later projections of its fields.
-    pub(crate) fn strip_authorship(
-        &mut self,
-        labels: &mut LabelDictionary,
-    ) -> Result<(), KernelFault> {
-        self.label = labels.without_authorship(&self.label)?;
-        self.mark_selected();
-        Ok(())
-    }
-
-    pub(super) fn mark_selected(&mut self) {
-        self.pending_selection |= !self.selected && self.height != 0;
-        self.selected = true;
     }
 
     pub(super) fn has_aliases(&self) -> bool {
         self.alias.is_some() || self.nested_aliases
     }
 
+    /// The instance that this reference names, if it is one and is present.
+    pub fn instance(&self) -> Option<Id> {
+        match &*self.value {
+            Value::Reference(Reference::Handle(id)) => Some(*id),
+            Value::Some(value) => value.instance(),
+            _ => None,
+        }
+    }
+
+    /// Every instance that this value names, at any depth.
+    pub fn instances(&self) -> Vec<Id> {
+        let mut found = vec![];
+        let mut parts = vec![self];
+        while let Some(part) = parts.pop() {
+            match &*part.value {
+                Value::Reference(Reference::Handle(id)) => found.push(*id),
+                _ => parts.extend(part.children()),
+            }
+        }
+        found
+    }
+
     /// Visits the children in the value's deterministic structural order.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
+
+    /// Joins the labels of this value and of every value that it holds.
+    pub fn joined_label(&self, labels: &mut LabelDictionary) -> Result<TimedLabel, KernelFault> {
+        join_nested_labels(self.label.clone(), self.children(), labels)
+    }
+
+    /// Whether this value is a failed computation, which a view goes on
+    /// without (VIEW-79). No other reason is a failure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+    }
+
+    /// Whether this value or one that it holds is a failed computation.
+    pub(crate) fn has_failure(&self) -> bool {
+        self.failed() || self.children().any(Self::has_failure)
+    }
+
+    /// Gives the first-ranked reason that this value, or one that it holds, is
+    /// unavailable (VIEW-80).
+    pub fn reason(&self) -> Option<UnavailableReason> {
+        match *self.value {
+            Value::Reason(reason) => Some(reason),
+            _ => self
+                .children()
+                .filter_map(Self::reason)
+                .min_by_key(|&reason| crate::availability::Reason::from(reason).priority()),
+        }
+    }
 }
 
 impl Value {
+    /// Reports whether this value holds a file kept by a space other than
+    /// `space`, at any depth.
+    pub(super) fn holds_foreign_file(&self, space: &[u8; 32]) -> bool {
+        matches!(self, Self::Blob(file) if file.space != *space)
+            || self
+                .children()
+                .any(|child| child.value.holds_foreign_file(space))
+    }
+
     /// Collects shape properties in one traversal of the immediate children.
-    fn shape(&self) -> (usize, bool, bool) {
+    fn shape(&self) -> (usize, bool) {
         let mut height = 0;
         let mut aliases = false;
-        let mut pending = false;
         for child in self.children() {
             height = height.max(child.height.saturating_add(1));
             aliases |= child.has_aliases();
-            pending |= child.pending_selection;
         }
-        (height, aliases, pending)
+        (height, aliases)
     }
 
     /// Estimates the allocation of this value's own data and shared child slots.
@@ -390,26 +463,58 @@ impl Value {
         }
         full {
             /// Visits the children in the value's deterministic structural order.
-            pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
+            pub(crate) fn children(&self) -> Children<'_> {
                 match self {
-                    Value::Record(fields) => Box::new(fields.values()),
-                    Value::Object(fields) => Box::new(fields.iter().map(|(_, value)| value)),
-                    Value::Array(values) | Value::Set(values) => Box::new(values.iter()),
-                    Value::Map(entries) => Box::new(entries.iter().flat_map(|(k, v)| [k, v])),
+                    Value::Record(fields) => Children::Fields(fields.values()),
+                    Value::Object(fields) => Children::Named(fields.iter()),
+                    Value::Array(values) | Value::Set(values) => Children::Items(values.iter()),
+                    Value::Map(entries) => Children::Entries(None, entries.iter()),
                     Value::Union { payload, .. } | Value::Some(payload) => {
-                        Box::new(std::iter::once(payload))
+                        Children::One(Some(payload))
                     }
-                    Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
-                    _ => Box::new(std::iter::empty()),
+                    Value::Reference(Reference::Pattern { bindings, .. }) => {
+                        Children::Bindings(bindings.values())
+                    }
+                    _ => Children::One(None),
                 }
             }
         }
     }
+}
 
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
+commonfabric_core_oplib::select_build! {
+    browser {}
+    full {
+        /// The parts of one value. Most values have none, and finding that out
+        /// allocates nothing.
+        pub(crate) enum Children<'a> {
+            One(Option<&'a Datum>),
+            Items(std::slice::Iter<'a, Datum>),
+            Fields(std::collections::btree_map::Values<'a, u32, Datum>),
+            Named(std::slice::Iter<'a, (Text, Datum)>),
+            /// A value whose key was the last part, and the entries after it.
+            Entries(Option<&'a Datum>, std::slice::Iter<'a, (Datum, Datum)>),
+            Bindings(std::collections::btree_map::Values<'a, InputId, Datum>),
+        }
+
+        impl<'a> Iterator for Children<'a> {
+            type Item = &'a Datum;
+
+            fn next(&mut self) -> Option<&'a Datum> {
+                match self {
+                    Self::One(part) => part.take(),
+                    Self::Items(items) => items.next(),
+                    Self::Fields(fields) => fields.next(),
+                    Self::Named(fields) => fields.next().map(|(_, value)| value),
+                    Self::Entries(value, entries) => value.take().or_else(|| {
+                        let (key, next) = entries.next()?;
+                        *value = Some(next);
+                        Some(key)
+                    }),
+                    Self::Bindings(bindings) => bindings.next(),
+                }
+            }
+        }
     }
 }
 
@@ -418,6 +523,24 @@ impl Value {
 /// per-node charge includes the child pointers, metadata, and alignment.
 pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
     (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
+}
+
+/// Joins to `label` the labels of `values` and of every value that they hold.
+pub(crate) fn join_nested_labels<'a>(
+    mut label: TimedLabel,
+    values: impl IntoIterator<Item = &'a Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, KernelFault> {
+    let mut pending = Vec::from_iter(values);
+    // A list can hold one value many times. What that holds is read once.
+    let mut shared = super::Seen::default();
+    while let Some(value) = pending.pop() {
+        label = labels.join_ids(&label, &value.label)?;
+        if Rc::strong_count(&value.value) == 1 || shared.insert(Rc::as_ptr(&value.value)) {
+            pending.extend(value.children());
+        }
+    }
+    Ok(label)
 }
 
 /// Portable function values. An optional carries its shape separately from its payload.
@@ -472,6 +595,16 @@ impl Value {
         }
     }
 
+    /// Whether the value is `NaN`, also as a case of a union. It has a key, but
+    /// `===` holds for no value beside it, not even for another `NaN`.
+    pub(super) fn is_nan(&self) -> bool {
+        match self.key_payload() {
+            Self::Number(n) => f64::from_bits(n.bits()).is_nan(),
+            Self::Union { payload, .. } => payload.value.is_nan(),
+            _ => false,
+        }
+    }
+
     /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
@@ -481,9 +614,10 @@ impl Value {
         value
     }
 
-    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Compares key contents with SameValueZero, and does not compare labels.
+    /// A caller whose result depends on the comparison observes them itself.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
-    pub(crate) fn same_key(&self, other: &Self) -> bool {
+    pub fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
@@ -544,6 +678,7 @@ impl Value {
         let child = |value: &Literal| Datum::new(Self::literal(value, label), label.clone());
         match value {
             Literal::Unit | Literal::None => Self::Undefined,
+            Literal::Null => Self::Null,
             Literal::Bool { value } => Self::Bool(*value),
             Literal::Number { value } => Self::Number(*value),
             Literal::Int { value } => Self::Int(*value),
@@ -571,6 +706,53 @@ impl Value {
                 components: components.clone(),
             },
         }
+    }
+
+    /// Returns plain data as a plan literal without its labels, or `None` for
+    /// a value that plain data cannot hold.
+    pub(crate) fn to_literal(&self) -> Option<Literal> {
+        let child = |value: &Datum| value.value.to_literal();
+        Some(match self {
+            Self::Undefined => Literal::None,
+            Self::Null => Literal::Null,
+            Self::Opaque(value) => Literal::Opaque {
+                value: value.clone(),
+            },
+            Self::Bool(value) => Literal::Bool { value: *value },
+            Self::Number(value) => Literal::Number { value: *value },
+            Self::Text(value) => Literal::String {
+                value: value.clone(),
+            },
+            Self::Enum(tag) => Literal::Enum { tag: *tag },
+            Self::Some(value) => Literal::Some {
+                value: Box::new(child(value)?),
+            },
+            Self::Array(values) => Literal::Array {
+                elements: values.iter().map(child).collect::<Option<_>>()?,
+            },
+            Self::Record(fields) => Literal::Record {
+                fields: fields
+                    .iter()
+                    .filter(|(_, value)| *value.value != Self::Undefined)
+                    .map(|(&field, value)| {
+                        // An optional field can hold a wrapped value.
+                        let value = match &*value.value {
+                            Self::Some(value) => value,
+                            _ => value,
+                        };
+                        Some(LiteralField {
+                            field,
+                            value: child(value)?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
+            Self::Union { tag, payload } => Literal::Union {
+                tag: *tag,
+                payload: Box::new(child(payload)?),
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -761,6 +943,30 @@ fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
 }
 
 #[test]
+fn the_evidence_of_a_picture_from_an_address_does_not_name_the_upload() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+    let channel = |from_address| {
+        let file = BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 5,
+            upload: Some(Box::new(Upload {
+                id: [3; 32],
+                received_at: 7,
+                from_address,
+            })),
+        };
+        match file_evidence(&file) {
+            Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel { channel, .. })) => channel,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(channel(false), format!("upload/{}", "03".repeat(32)));
+    assert_eq!(channel(true), "picture-address");
+}
+
+#[test]
 fn same_key_uses_blob_identity_without_upload_evidence() {
     use commonfabric_core_store::schema::{BlobRef, Upload};
 
@@ -772,6 +978,7 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let blob = |file| Value::Blob(Box::new(file));

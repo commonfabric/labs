@@ -1683,6 +1683,81 @@ describe("runners-feed", () => {
         });
       });
 
+      describe("runnersChanged()", () => {
+        /** A runner of a Mac, with `labels` as well as those GitHub gives it. */
+        const mac = (...labels: string[]): ListedRunner => ({
+          owner: "example",
+          name: "ci-mac-01-6",
+          labels: ["self-hosted", "macOS", ...labels],
+          online: true,
+        });
+
+        it("has a visible page shown the runners read again at once, though they were read a moment ago", async () => {
+          using _time = new FakeTime(NOW);
+          github.runnerList = [mac("cf-mac", "ci-mac-01")];
+          const socket = await openPage();
+          github.runnerList = [mac()];
+
+          await feed.runnersChanged();
+
+          expect(github.runnerReads).toBe(2);
+          expect(socket.runnerUpdates.at(-1)?.runners).toEqual([{ ...mac("cf-mac", "ci-mac-01"), outOfService: true }]);
+          // A page that opens next is shown what that read found, without another.
+          await feed.serve(new FakeSocket());
+          expect(github.runnerReads).toBe(2);
+        });
+
+        it("follows a read under way that started before it with another, which every call during that read shares", async () => {
+          using _time = new FakeTime(NOW);
+          github.runnerList = [mac("cf-mac", "ci-mac-01")];
+          const socket = await openPage();
+          github.holdRunners = Promise.withResolvers();
+          const hold = github.holdRunners;
+          const first = feed.runnersChanged();
+          expect(github.runnerReads).toBe(2);
+
+          const changed = [feed.runnersChanged(), feed.runnersChanged()];
+          github.holdRunners = Promise.withResolvers();
+          const next = github.holdRunners;
+          hold.resolve();
+          await first;
+          expect(socket.runnerUpdates.at(-1)?.runners).toEqual([{ ...mac("cf-mac", "ci-mac-01"), outOfService: false }]);
+          github.runnerList = [mac()];
+          next.resolve();
+          await Promise.all(changed);
+
+          expect(github.runnerReads).toBe(3);
+          expect(socket.runnerUpdates.at(-1)?.runners).toEqual([{ ...mac("cf-mac", "ci-mac-01"), outOfService: true }]);
+        });
+
+        it("reads nothing after a read under way once no page is visible", async () => {
+          using _time = new FakeTime(NOW);
+          const socket = await openPage();
+          github.holdRunners = Promise.withResolvers();
+          const hold = github.holdRunners;
+          const first = feed.runnersChanged();
+          const changed = feed.runnersChanged();
+          feed.see(socket, false);
+
+          hold.resolve();
+          await Promise.all([first, changed]);
+
+          expect(github.runnerReads).toBe(2);
+        });
+
+        it("reads nothing while no page is visible, and has the next page a reader sees read the runners again", async () => {
+          using _time = new FakeTime(NOW);
+          const socket = await openPage();
+          feed.see(socket, false);
+
+          await feed.runnersChanged();
+          expect(github.runnerReads).toBe(1);
+
+          await feed.serve(new FakeSocket());
+          expect(github.runnerReads).toBe(2);
+        });
+      });
+
       describe("prime()", () => {
         it("takes in what GitHub's API lists over the jobs held, forgets those of a deleted run, and sends every page a snapshot", async () => {
           github.runs.set(REPO, [apiRun(1)]);

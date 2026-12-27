@@ -5,11 +5,12 @@ use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -52,7 +53,8 @@ impl ReviewNonce {
 }
 
 /// A binding admitted by the deployment policy at review or commit (CLIENT-70).
-pub(super) struct EndorsedSurface(Surface);
+/// A decision on a Home proposal also names the view that shows it.
+pub(super) struct EndorsedSurface(Surface, pub(super) Option<u32>);
 
 #[test]
 fn exported_review_ignores_a_colliding_handler_number() {
@@ -62,17 +64,10 @@ fn exported_review_ignores_a_colliding_handler_number() {
     plan.handlers.insert(HandlerId(7), handler.clone());
     handler.exported_verb = Some(VerbId(7));
     plan.handlers.insert(HandlerId(8), handler);
-    let installed = super::views::InstancePlan {
-        plan: plan.into(),
-        hash: PlanHash([1; 32]),
-        existence: Default::default(),
-        ui: None,
-        branch: None,
-        lock: None,
-    };
+    let hash = PlanHash([1; 32]);
     let policy = super::CreationPolicy {
         reviewed_actions: vec![Surface {
-            plan: hex(&installed.hash.0),
+            plan: hex(&hash.0),
             kind: SurfaceKind::Verb,
             verb: 7,
             template: hex(&[2; 32]),
@@ -82,8 +77,8 @@ fn exported_review_ignores_a_colliding_handler_number() {
         }],
         ..Default::default()
     };
-    assert!(!policy.requires_review(&installed, HandlerId(7)));
-    assert!(policy.requires_review(&installed, HandlerId(8)));
+    assert!(!policy.requires_review(hash, &plan, HandlerId(7)));
+    assert!(policy.requires_review(hash, &plan, HandlerId(8)));
 }
 
 #[test]
@@ -192,20 +187,39 @@ impl super::CreationPolicy {
     /// Both wire identities of an exported handler share its deployment policy.
     pub(super) fn requires_review(
         &self,
-        installed: &super::views::InstancePlan,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
         handler: HandlerId,
     ) -> bool {
-        installed.plan.interface.reviewed_writers.contains(&handler)
-            || installed
-                .plan
+        plan.interface.reviewed_writers.contains(&handler)
+            || plan
                 .handlers
                 .get(&handler)
                 .and_then(|h| h.exported_verb)
-                .is_some_and(|verb| {
-                    self.reviewed_actions
-                        .iter()
-                        .any(|s| s.matches_export(installed.hash, verb))
-                })
+                .is_some_and(|verb| self.reviews(hash, verb))
+    }
+
+    /// Whether an exported verb needs a gesture for a deployment surface.
+    pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
+        self.surface(plan, verb.0, None).is_some()
+    }
+
+    /// Whether a setting names plans by their hashes.
+    pub(crate) fn names_plans(&self) -> bool {
+        self.require_plan_endorsement || !self.reviewed_actions.is_empty()
+    }
+
+    /// The exported verbs for which the deployment configured a surface. The
+    /// decisions on agent proposals, which `reviews` includes, are not in it.
+    pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
+        let verbs = self.reviewed_actions.iter();
+        let verbs = verbs.filter(|surface| surface.kind == SurfaceKind::Verb);
+        verbs
+            .filter_map(|surface| {
+                let plan = crate::auth::decode_hex(&surface.plan)?;
+                Some((PlanHash(plan), VerbId(surface.verb)))
+            })
+            .collect()
     }
 
     /// Applies the same policy at challenge and commit. A configured binding
@@ -218,6 +232,12 @@ impl super::CreationPolicy {
         verb: u32,
         binding: Option<(&TemplateReview, &super::application::TemplateAction)>,
     ) -> Option<EndorsedSurface> {
+        if binding.is_none()
+            && let Some(release) = self.supplied.proposals(plan)
+            && let Some(decision) = release.decisions.iter().find(|s| s.verb == verb)
+        {
+            return Some(EndorsedSurface(decision.clone(), release.view));
+        }
         let configured = self.reviewed_actions.iter().find(|s| match binding {
             None => s.matches_export(plan, VerbId(verb)),
             Some((a, _)) => {
@@ -232,7 +252,7 @@ impl super::CreationPolicy {
             if binding.is_some_and(|(_, state)| state.inputs != surface.inputs) {
                 return None;
             }
-            return Some(EndorsedSurface(surface.clone()));
+            return Some(EndorsedSurface(surface.clone(), None));
         }
         // A bare exported verb always needs an explicit deployment surface.
         let (action, state) = binding?;
@@ -240,7 +260,7 @@ impl super::CreationPolicy {
         if self.require_plan_endorsement && !self.endorsed_plans.contains(&plan) {
             return None;
         }
-        Some(EndorsedSurface(Surface {
+        let surface = Surface {
             plan,
             kind: SurfaceKind::Template,
             verb,
@@ -251,7 +271,8 @@ impl super::CreationPolicy {
                 state.contract.action, state.contract.trusted_pattern
             ),
             inputs: state.inputs.clone(),
-        }))
+        };
+        Some(EndorsedSurface(surface, None))
     }
 }
 
@@ -396,7 +417,7 @@ struct Lookup<'a> {
 
 // Only signed invocations admitted by the socket can carry this evidence.
 // Resolve the delivery again at commit, after any time in the writer queue.
-fn rendered(
+pub(super) fn rendered(
     peer: &Peer,
     message: &EventMessage,
 ) -> Option<(
@@ -434,17 +455,18 @@ fn rendered(
 
 /// Returns only a slice matching both signed digests, including the labels
 /// and provenance that distinguish otherwise identical displayed values.
+/// A decision on a Home proposal has no template and discloses no binding.
 fn signed_slice(
     review: &trusted::interaction::Review,
     plan: [u8; 32],
-    current: &super::application::TemplateAction,
+    current: Option<&super::application::TemplateAction>,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest, snapshot_bytes};
     let disclosed = current
-        .disclosed
-        .iter()
-        .map(|(name, value)| {
+        .into_iter()
+        .flat_map(|current| current.disclosed.iter().map(move |shown| (current, shown)))
+        .map(|(current, (name, value))| {
             let (label, provenance) = current.bindings.get(name)?;
             Some(Binding {
                 name: name.as_bytes(),
@@ -462,23 +484,44 @@ fn signed_slice(
         .then_some(slice)
 }
 
+/// Until when a press can commit (CLIENT-68), if it names a delivery. The next
+/// delivery can have set an end since the press was admitted.
+pub(super) fn deadline(peer: &Peer, message: &EventMessage) -> Option<u64> {
+    peer.verified.render_deadline(message)?;
+    Some(rendered(peer, message).map_or(0, |(_, render)| render.until))
+}
+
+/// Whether the state at the delivery that a refused press names is rebuilt for
+/// the record. A page can stand for hours, and history is walked back to its
+/// delivery on the space's own turn (CLIENT-68).
+pub(super) fn recent(peer: &Peer, message: &EventMessage) -> bool {
+    rendered(peer, message)
+        .is_some_and(|(_, render)| render.is_recent(now(), peer.verified.validity))
+}
+
 pub(super) fn original_slice(
     peer: &Peer,
     message: &EventMessage,
     action: &super::application::TemplateAction,
 ) -> Option<Vec<u8>> {
     let (review, _) = rendered(peer, message)?;
-    signed_slice(&review, message.plan?, action)
+    signed_slice(&review, message.plan?, Some(action))
 }
 
+/// Reads the evidence signed with the event. `shown` names the view it must
+/// come from when no template contains the action.
 fn confirmation(
     peer: &Peer,
     message: &EventMessage,
-    current: &super::application::TemplateAction,
+    current: Option<&super::application::TemplateAction>,
+    shown: Option<u32>,
 ) -> Option<(SignedGesture, NonceRecord, Option<Vec<u8>>)> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest};
     let (review, render) = rendered(peer, message)?;
+    if shown.is_some_and(|view| view != render.view) {
+        return None;
+    }
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
         key: peer.verified.public_key.as_deref()?.to_vec(),
@@ -519,14 +562,14 @@ fn confirmation(
         claim_class: message.handler,
         nonce: evidence.nonce,
         issued_at: render.at,
-        expires_at: render.at.checked_add(peer.verified.validity)?,
+        expires_at: render.until,
         instance: hex(&review.instance_handle),
         owning_row: hex(&review.row_handle),
         plan_hash: hex(&plan),
         template_hash: hex(&review.template_hash),
         action_node: review.action_node.to_string(),
         positions,
-        disclosed_bindings: current.disclosed.clone(),
+        disclosed_bindings: current.map(|c| c.disclosed.clone()).unwrap_or_default(),
     };
     Some((proof, record, slice))
 }
@@ -626,7 +669,7 @@ pub(super) fn verify_gesture(
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
-    let EndorsedSurface(surface) = surface.ok_or(Refusal::Endorsement)?;
+    let EndorsedSurface(surface, view) = surface.ok_or(Refusal::Endorsement)?;
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
@@ -637,12 +680,16 @@ pub(super) fn verify_gesture(
     {
         (signed, None, None)
     } else {
+        let shown = match template {
+            Some(_) => None,
+            None => Some(view.ok_or(Refusal::Missing)?),
+        };
         let (signed, record, slice) =
-            confirmation(peer, m, template.ok_or(Refusal::Missing)?.0).ok_or(Refusal::Binding)?;
+            confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;
         (
             signed,
             Some(ReviewNonce {
-                kind: SurfaceKind::Template,
+                kind: surface.kind,
                 record,
             }),
             Some(slice.ok_or(Refusal::Digest)?),
@@ -684,11 +731,11 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
+    let crypto = GestureCrypto {
+        verified: tx.direct.as_ref().map(|_| &signed),
+        principal: peer.session.session_signing_key,
+    };
     if let Some((state, binding, plan, handler, ingress)) = template {
-        let crypto = GestureCrypto {
-            verified: tx.direct.as_ref().map(|_| &signed),
-            principal: peer.session.session_signing_key,
-        };
         session.verify_template(
             &crypto,
             &mut tx,
@@ -712,7 +759,7 @@ pub(super) fn verify_gesture(
     } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {
-        trusted::commit(&ReviewCrypto, &mut tx, request)?;
+        trusted::commit(&crypto, &mut tx, request)?;
     }
     Ok(Some(ApprovalEvidence {
         id: crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
@@ -791,6 +838,12 @@ impl Transaction for Approval<'_> {
             let known = args
                 .keys()
                 .all(|id| current.captures.contains_key(id) || current.inputs.contains_key(id));
+            // The control need not show each value that it sends. The person
+            // chose the action with the values that their page had.
+            let unchanged = current.captures.iter().all(|(id, value)| {
+                args.get(id)
+                    .is_some_and(|sent| sent.value.same_key(&value.value))
+            });
             let confirmed = current.inputs.iter().all(|(id, key)| {
                 let value = match (args.get(id), current.input_wrappers.get(id)) {
                     (Some(arg), Some(field)) => match &*arg.value {
@@ -802,7 +855,7 @@ impl Transaction for Approval<'_> {
                 };
                 value.is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
             });
-            return self.peer.active() && known && confirmed;
+            return self.peer.active() && known && unchanged && confirmed;
         }
         self.peer.active()
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)
@@ -929,16 +982,17 @@ impl Live {
         let expires = gesture_time_ms
             .checked_add(peer.verified.validity as i64)
             .ok_or(invalid)?;
-        if !(gesture_time_ms..=expires).contains(&time) {
+        // The device signed the time of the gesture. This bounds how old that
+        // may be, and admission how far ahead it may lie (CALL-6).
+        if time > expires {
             return Err(invalid.into());
         }
         // The executor consumes this claim in the space transaction. Its key
-        // carries the signed timestamp and a digest of this exact transcript.
+        // is the digest of this exact transcript.
         let payload = envelope
             .payload(anchor, None, commonfabric_core_identity::sha256)
             .map_err(|_| invalid)?;
-        let mut nonce = commonfabric_core_identity::sha256(&payload);
-        nonce[..8].copy_from_slice(&gesture_time_ms.to_le_bytes());
+        let nonce = commonfabric_core_identity::sha256(&payload);
         let db = super::restore::space_writer(self.core.store().path())
             .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
         db.execute(

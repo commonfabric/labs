@@ -9,6 +9,7 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
     sequencer::text::Field,
 };
+use std::sync::Weak;
 
 type Room = (RelationKey, [u8; 32], u32);
 
@@ -332,10 +333,10 @@ impl Running {
         core: &ExecSpaceCore,
         session: &Arc<Session>,
         control: Control,
-    ) -> HostResult<bool> {
+    ) -> bool {
         let key = (session.acting.id, control.editor);
         self.subscribed.editors.request(session, control);
-        let sequencer = Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing);
+        let sequencer = Sequencer::resume(&mut self.store, &mut self.sequencing);
         self.subscribed.editors.refresh(
             core,
             CoreRead {
@@ -346,11 +347,7 @@ impl Running {
             &[],
             &[],
         );
-        Ok(self
-            .subscribed
-            .editors
-            .streams
-            .get(&key)
-            .is_some_and(|s| s.joined))
+        let streams = &self.subscribed.editors.streams;
+        streams.get(&key).is_some_and(|s| s.joined)
     }
 }

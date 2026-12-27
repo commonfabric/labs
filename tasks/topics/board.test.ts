@@ -11,11 +11,10 @@ import {
   watchSearch,
   Window,
 } from "./views.ts";
-import { reader } from "./browse.ts";
 import { detailPage } from "./test/pages.ts";
 import { CfFailure, failure, parameters } from "./session.ts";
 import { changes, record } from "./follow.ts";
-import { topicRecord } from "./topic.ts";
+import { formatTopic, formatTopicLine, topicRecord } from "./topic.ts";
 import { split } from "./write.ts";
 
 const space = "cf://localhost:8090/did:peer:example/cfrow1:";
@@ -362,15 +361,59 @@ describe("Topics board", () => {
       "cf request failed (not-found): No such Topic",
     );
   });
-  it("renders author and body text without passing terminal controls through", () => {
-    const topic = board()[1];
-    topic.createdBy = "Ada\x1b[31m";
-    topic.body = "\x1b]0;title\x07";
-    const text = reader(topic, 42).flat().map((s) => s.text).join("");
-    expect(text).toContain("Ada");
-    expect(text).not.toContain("\x1b");
-    expect(text).not.toContain("\x07");
+  it("formats a Topic whole, and as one line of a listing", () => {
+    const t = board()[1];
+    expect(formatTopic(t, t.address, { last: 1 }).split("\n")).toEqual([
+      "# top/7: Pastry",
+      "",
+      "Address: " + first,
+      "Created 1970-01-01 00:01Z by Ada; last activity 1970-01-01 00:08Z; " +
+      "2 comments; 1 link.",
+      "",
+      "Apple Pie",
+      "",
+      "## Links",
+      "",
+      "- [pr] Fix <https://example.org/> (Tom)",
+      "",
+      "## Mentions",
+      "",
+      "- " + second,
+      "",
+      "## Comments",
+      "",
+      "1 of 2 shown.",
+      "",
+      "### 2. Bob, 1970-01-01 00:08Z",
+      "",
+      "Warm",
+    ]);
+    const listed = {
+      ...t,
+      comments: 1,
+      lastActivityAt: 10 * 60_000,
+    };
+    const at = (minutes: number) => ({
+      now: 10 * 60_000 + minutes * 60_000,
+      timeZone: "UTC",
+    });
+    expect(formatTopicLine(listed, at(0))).toBe(
+      "top/7  just now    Pastry  [1 comment]",
+    );
+    expect(formatTopicLine(listed, at(5))).toBe(
+      "top/7  5m ago      Pastry  [1 comment]",
+    );
+    expect(formatTopicLine({ ...listed, comments: 2 }, at(120))).toBe(
+      "top/7  2h ago      Pastry  [2 comments]",
+    );
+    expect(formatTopicLine({ ...listed, comments: 0 }, at(48 * 60))).toBe(
+      "top/7  1970-01-01  Pastry",
+    );
+    expect(formatTopicLine({ ...listed, lastActivityAt: 0 }, at(0))).toBe(
+      "top/7  -           Pastry  [1 comment]",
+    );
   });
+
   it("keeps thread numbering, timestamps and continued text when filtering", () => {
     const topics = board();
     const t = topics[1];
@@ -412,6 +455,7 @@ describe("Topics board", () => {
     try {
       const client = {
         address: first,
+        viewer: "did:key:alice",
         env: {},
         scope: "Alice",
         path: dir + "/board",

@@ -1,12 +1,15 @@
 /** Compares live row identities so retractions cannot shift the rest of a thread. */
 
+import { delay } from "@std/async/delay";
 import { dirname } from "@std/path/dirname";
 
 import { z } from "zod";
 
-import { type Board, load, messageOf, save } from "./board.ts";
-import { CfFailure, type Session } from "./session.ts";
+import { type Board, load, save } from "./board.ts";
+import { reconnection, retrying } from "./connection.ts";
+import type { Session } from "./session.ts";
 import { ConcurrentEdit, discussion as readDiscussion } from "./views.ts";
+import { changes as between } from "./events.ts";
 import { discussion, type Topic } from "./topic.ts";
 
 /** Kinds accepted by the follow filter. */
@@ -30,55 +33,46 @@ interface Change {
 
 /** Changes to a single discussion between two reads. */
 export function changes(before: Topic, after: Topic, topics: Topic[]) {
-  const results: Change[] = [];
-  if (before.title !== after.title) {
-    results.push({ kind: "retitled", text: after.title });
-  }
-  if (before.body !== after.body) {
-    results.push({ kind: "body", text: after.body });
-  }
-  for (
-    const [left, right, added] of [[before, after, true], [
-      after,
-      before,
-      false,
-    ]] as const
-  ) {
-    const comments = new Map(left.comments.map((c) => [c.address, c]));
-    for (const c of right.comments) {
-      const previous = comments.get(c.address);
-      if (previous && added && previous.body !== c.body) {
-        results.push({ kind: "edited", text: c.body });
-      } else if (!previous) {
-        results.push({
-          kind: added ? "comment" : "retracted",
-          text: c.body,
-          author: added ? c.author : undefined,
-        });
+  return between(before, after, 0).flatMap((event): Change[] => {
+    switch (event.kind) {
+      case "filed":
+        return [];
+      case "retitled":
+        return [{ kind: event.kind, text: after.title }];
+      case "body":
+        return [{ kind: event.kind, text: after.body }];
+      case "comment":
+        return [{
+          kind: event.kind,
+          text: event.comment.body,
+          author: event.comment.author,
+        }];
+      case "edited":
+      case "retracted":
+        return [{ kind: event.kind, text: event.comment.body }];
+      case "link":
+        return [{
+          kind: event.kind,
+          text: event.link.url + " " + event.link.label,
+          author: event.link.addedBy,
+        }];
+      case "unlinked":
+        return [{
+          kind: event.kind,
+          text: event.link.url + " " + event.link.label,
+        }];
+      case "mention":
+      case "unmentioned": {
+        const other = topics.find((t) => t.address === event.other.address);
+        return [{
+          kind: event.kind,
+          text: other
+            ? "top/" + other.number + " " + other.title
+            : event.other.label ?? event.other.address,
+        }];
       }
     }
-    const links = new Set(left.links.map((l) => l.address));
-    for (const l of right.links) {
-      if (!links.has(l.address)) {
-        results.push({
-          kind: added ? "link" : "unlinked",
-          text: l.url + " " + l.label,
-          author: added ? l.addedBy : undefined,
-        });
-      }
-    }
-    for (const address of right.mentions) {
-      if (left.mentions.includes(address)) continue;
-      const other = topics.find((t) => t.address === address);
-      results.push({
-        kind: added ? "mention" : "unmentioned",
-        text: other
-          ? "top/" + other.number + " " + other.title
-          : right.mentionLabels?.[address] ?? address,
-      });
-    }
-  }
-  return results;
+  });
 }
 
 const seenFile = z.looseObject({
@@ -133,32 +127,6 @@ export async function record(
     }
   }
   await save(path, file);
-}
-
-/**
- * How long to wait before following on a new connection after `error`, or
- * `undefined` when a new connection cannot help. The wait is at least what the
- * server asked for, and doubles from 1 to 60 seconds with each `attempt`, the
- * connections that have failed since the last complete observation. A server
- * that cannot be reached is retried only once following has `started`.
- */
-export function reconnection(
-  error: unknown,
-  started: boolean,
-  attempt: number,
-) {
-  if (!(error instanceof CfFailure)) return;
-  const { status, reason, retry_after_ms: after } = error.reply;
-  const transient = status === "closing"
-    ? reason === "restart" || reason === "expired"
-    : status === "refused"
-    ? reason === "unavailable"
-    : status === "unreachable" && started;
-  if (!transient) return;
-  return Math.max(
-    typeof after === "number" ? after : 0,
-    attempt && Math.min(500 * 2 ** attempt, 60_000),
-  );
 }
 
 type Following = Pick<Session, "board" | "read" | "follow"> & AsyncDisposable;
@@ -216,12 +184,10 @@ export async function follow(
       }
       throw new Error("The board ended the subscription.");
     } catch (error) {
-      const delay = reconnection(error, started, attempt++);
-      if (delay === undefined) throw error;
-      console.error(
-        messageOf(error) + " Following again in " + delay / 1000 + " s.",
-      );
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      const wait = reconnection(error, started, attempt++);
+      if (wait === undefined) throw error;
+      console.error(retrying(error, wait));
+      await delay(wait);
     }
   }
 }

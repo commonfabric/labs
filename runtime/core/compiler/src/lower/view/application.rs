@@ -277,10 +277,7 @@ impl<'a> Lower<'a, '_> {
             };
             let input =
                 InputId(self.lock.exports.active[&format!("input:{}.{}", provider.target, name)]);
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             trace.extend(value.trace.clone());
             bindings.insert(input, binding);
             values.insert(name, value);
@@ -320,6 +317,7 @@ impl<'a> Lower<'a, '_> {
                     query: QueryId(sub_plan.0),
                 },
                 bindings,
+                element: None,
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -347,6 +345,7 @@ impl<'a> Lower<'a, '_> {
             .map(|(i, v)| (i as u32, field_type(v.ty)))
             .collect();
         let input = self.record_type(values.keys().cloned().collect(), fields);
+        self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let value = self.value_record(f, input, &values.into_values().collect::<Vec<_>>());
         let old_file = std::mem::replace(&mut f.file, file);
         let env = std::mem::take(&mut f.env);
@@ -544,21 +543,32 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         args: Vec<(String, ArgumentValue<'a>)>,
     ) -> Result<TemplateNode> {
-        let app = self
-            .applications
-            .remove(&(f.file.clone(), span.start))
-            .ok_or_else(|| {
-                self.graph
-                    .error(&f.file, span, "PLAN-4", "missing child application site")
-            })?;
+        let key = (f.file.clone(), span.start);
+        let app = if self.positions.is_empty() {
+            self.applications.remove(&key)
+        } else {
+            self.applications.get(&key).cloned()
+        }
+        .ok_or_else(|| {
+            self.graph
+                .error(&f.file, span, "PLAN-4", "missing child application site")
+        })?;
         if !app.has_view {
             return Err(f.fail("a mounted child must export a view"));
         }
-        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
+        let path = composition::positioned_site(&app.site, &self.positions);
+        let Some(&id) = self.lock.derived_sites.active.get(&path) else {
+            return Err(f.fail("missing position for a mapped child"));
+        };
+        let sub_plan = SubPlanUseId(id);
+        if !self.mounted.insert(sub_plan) {
+            return Err(f.fail("duplicate mounted child position"));
+        }
         let site = self
             .lock
-            .site_id(&app.site)
+            .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
+        let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -570,6 +580,23 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("unknown child input"))?,
             );
             let field = &app.inputs[&name];
+            if schema::requires_own_claim(field)
+                && matches!(field.ty.present(), Ty::Array(..))
+                && let ArgumentValue::Expression(e) = arg
+                && self.makes_list(&f.file, e)
+            {
+                return Err(self.plan_error(
+                    &f.file,
+                    e.span(),
+                    format!(
+                        "`{name}` requires integrity that belongs to one value, such as its \
+                         author, and a list that a view makes has none. Pass a stored list, or \
+                         let the pattern take one value and show it for each: \
+                         `{{list.map((item) => <Pattern {name}={{item}} />)}}`. A value that the \
+                         view computes has no author either.",
+                    ),
+                ));
+            }
             if matches!(field.ty, Ty::Verb(_))
                 && let ArgumentValue::Expression(e) = arg
                 && let Some(handler) = self.verb(f, e)?
@@ -589,6 +616,14 @@ impl<'a> Lower<'a, '_> {
                 bindings.insert(input, Capture::Verb { handler, state });
                 continue;
             }
+            if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
+                && let ArgumentValue::Expression(e) = arg
+                && let Some(Binding::Field(source)) = self.binding(f, e)
+                && self.state[&source].field.is_none()
+                && let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source)
+            {
+                return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+            }
             if let Ty::Array(element, _) = &field.ty
                 && element.fields().is_some()
             {
@@ -596,10 +631,16 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass a collection reference"));
                 };
                 let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a stored collection"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        e.span(),
+                        "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
+                    ));
                 };
-                let slot = &self.state[&source];
-                let relation = slot.relation;
+                if let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source) {
+                    return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+                }
+                let relation = self.state[&source].relation;
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -615,11 +656,18 @@ impl<'a> Lower<'a, '_> {
             // The view reads the projected value. A handler also needs the
             // original field reference, including when forwarding a binding.
             if app.handler_fields.contains(&name) && !matches!(field.ty, Ty::Instance(_)) {
-                let ArgumentValue::Expression(e) = arg else {
-                    return Err(f.fail("pass a field for child handler state"));
+                let (at, source) = match arg {
+                    ArgumentValue::Expression(e) => (e.span(), self.binding(f, e)),
+                    _ => (span, None),
                 };
-                let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a field for child handler state"));
+                let Some(Binding::Field(source)) = source else {
+                    return Err(self.plan_error(
+                        &f.file,
+                        at,
+                        format!(
+                            "The state of a handler in `{child}` has `{name}`, so pass a stored field of this page. To pass another value, leave `{name}` out of the state and send it with the event, as in `onClick={{() => press(s)({{ {name}: s.{name} }})}}`.",
+                        ),
+                    ));
                 };
                 let writable = self.state[&source]
                     .writable
@@ -628,6 +676,27 @@ impl<'a> Lower<'a, '_> {
                     InputId(self.lock.exports.active[&format!("state:{}.{}", app.target, name)]);
                 self.providers.forward(state, &self.state[&source])?;
                 bindings.insert(state, Capture::Input { input: writable });
+            }
+            // Where the child refers to a stored row, an object is none, and a page
+            // that stores no row of the type has nothing to refer to.
+            let object = matches!(arg, ArgumentValue::Expression(e)
+                if matches!(e.get_inner_expression(), Expression::ObjectExpression(_)));
+            if let Some(key) = schema::referenced_row(field)
+                && app.rows.contains(key)
+                && (object || !self.row_types.contains_key(key))
+            {
+                let at = match arg {
+                    ArgumentValue::Expression(e) => e.span(),
+                    _ => span,
+                };
+                let row = self.graph.interface_name(key);
+                return Err(self.plan_error(
+                    &f.file,
+                    at,
+                    format!(
+                        "`{child}` takes a stored row as `{name}`, because its type is the interface `{row}`. To pass an object, declare the type as `type {row} = {{ … }}`.",
+                    ),
+                ));
             }
             let ty = self.scalar(&field.ty)?;
             let value = match arg {
@@ -642,10 +711,7 @@ impl<'a> Lower<'a, '_> {
                             self.lock.exports.active
                                 [&format!("member:{}.{}.{}", app.target, name, label)],
                         );
-                        self.arguments
-                            .entry(id)
-                            .or_default()
-                            .extend(value.trace.iter().chain(&f.branch).cloned());
+                        self.pass(f, id, &value)?;
                         bindings.insert(
                             id,
                             Capture::Column {
@@ -675,10 +741,7 @@ impl<'a> Lower<'a, '_> {
                 }
             };
             let value = self.cast_value(f, value, ty, span)?;
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             let capture = Capture::Column {
                 field: p.column(value),
             };
@@ -707,9 +770,56 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: defaults,
                 mode,
+                element: Some((f.file.clone(), span)),
             },
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// Whether the expression always gives a list that the view makes. A stored
+    /// list or the list of another instance can be one of several results, and
+    /// then the answer is no.
+    fn makes_list(&self, file: &str, list: &Expression<'a>) -> bool {
+        match self.list_initializer(file, list) {
+            Expression::ArrayExpression(_) => true,
+            Expression::ConditionalExpression(c) => {
+                self.makes_list(file, &c.consequent) && self.makes_list(file, &c.alternate)
+            }
+            Expression::CallExpression(call) => {
+                let Ok(Ty::Method(receiver, name)) = self.graph.operation(file, call) else {
+                    return false;
+                };
+                match &**receiver {
+                    Ty::Array(..) => matches!(
+                        name.as_str(),
+                        "concat"
+                            | "entries"
+                            | "filter"
+                            | "flat"
+                            | "flatMap"
+                            | "keys"
+                            | "map"
+                            | "slice"
+                            | "toReversed"
+                            | "toSorted"
+                            | "toSpliced"
+                            | "values"
+                            | "with"
+                    ),
+                    Ty::String | Ty::Text | Ty::Literal(_) => {
+                        matches!(name.as_str(), "matchAll" | "split")
+                    }
+                    Ty::Builtin(owner) => matches!(
+                        (owner.as_str(), name.as_str()),
+                        ("Array", "from")
+                            | ("JSON", "parse")
+                            | ("Object", "entries" | "keys" | "values")
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 }

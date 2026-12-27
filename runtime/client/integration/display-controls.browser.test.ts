@@ -113,11 +113,18 @@ describe("display controls in a native view", { ignore: unitOnly }, () => {
           );
           await page.getByText("Open: yes").waitFor();
 
+          expect(await page.locator("#untouched").textContent()).toBe("none");
+          await page.getByText("Tile: none").waitFor();
           await commitGesture(
             live,
             () => page.keyboard.press("Control+KeyK"),
           );
           await page.getByText("Keys: 1").waitFor();
+          // A value whose computation fails shows nothing, and the rest stays.
+          await page.locator("#guarded", { hasText: "failed" }).waitFor();
+          expect(await page.locator("#untouched").textContent()).toBe("");
+          expect(await page.locator(".tile").count()).toBe(0);
+          await page.getByText("Open: yes").waitFor();
 
           await commitGesture(
             live,

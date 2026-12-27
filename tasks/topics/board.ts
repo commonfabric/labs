@@ -22,6 +22,9 @@ export const row = z.string().regex(
 /** One signed session configuration and its principal-specific storage. */
 export interface Board {
   address: string;
+
+  /** The DID of the identity the board is read and written as. */
+  viewer: string;
   env: Record<string, string>;
   scope: string;
   path: string;
@@ -105,6 +108,7 @@ export async function boardFor(identity?: string): Promise<Board> {
     join(Deno.env.get("HOME")!, ".cache");
   return {
     address,
+    viewer: did,
     env,
     scope,
     path: join(cache, "commonfabric", "topics", id + ".json"),

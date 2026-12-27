@@ -6,6 +6,7 @@ import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
 import { SigningKey } from "../src/identity/mod.ts";
 import {
   bindWasmCore,
+  changedReview,
   componentBindings,
   confirmAction,
   decodeClientMessage,
@@ -71,7 +72,7 @@ const host = new RowClientHost({
   renderer: {
     components: componentBindings,
     onRefused: (m) => {
-      if (m.reason.class === "guard") {
+      if (m.reason === changedReview) {
         root.dataset.refusals = String(++refusals);
       } else console.error("Refusal", JSON.stringify(m));
     },

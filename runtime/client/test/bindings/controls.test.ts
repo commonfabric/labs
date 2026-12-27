@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { rowPath } from "../../src/address/mod.ts";
-import { avatarSource, linkPath } from "../../src/bindings/controls.ts";
+import { linkPath } from "../../src/bindings/controls.ts";
 import { componentBindings } from "../../src/bindings/mod.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
 import { makeWriter } from "../../src/render/sinks.ts";
@@ -15,7 +15,7 @@ const did = didFromDigest(Uint8Array.fromHex(digest));
 const handle = "34".repeat(32);
 const origin = "https://shop.example";
 const base = "cf://shop.example/" + did;
-const page = new URL(rowPath(base + "/~root", false), origin);
+const page = new URL(rowPath(base + "/~root", false, "shop.example"), origin);
 
 describe("controls", () => {
   it("applies and resets clipboard text, profile records and instance handles", () => {
@@ -24,6 +24,9 @@ describe("controls", () => {
       ["cf-copy-button", "text", "text", "one", ""],
       ["cf-profile-badge", "profile", "profile", { name: "Ada" }, undefined],
       ["cf-profile-badge", "$profile", "profile", "Grace", undefined],
+      ["cf-profile-badge", "person", "person", {
+        address: "ada@example.com",
+      }, undefined],
       ["cf-cell-link", "$cell", "cell", { handle }, undefined],
       ["cf-cell-link", "link", "link", base + "/~root", undefined],
     ] as const;
@@ -91,25 +94,6 @@ describe("controls", () => {
     }
   });
 
-  it("accepts HTTPS and local images and refuses active or ambiguous sources", () => {
-    expect(avatarSource("/faces/one.png")).toBe("/faces/one.png");
-    expect(avatarSource(origin + "/face")).toBe(origin + "/face");
-    for (
-      const src of [
-        "",
-        "data:image/svg+xml,<svg/>",
-        "javascript:bad",
-        "https://user@shop.example/image",
-        "https:///shop.example",
-        "//other.example",
-        "/\\bad",
-        "/bad\ninput",
-      ]
-    ) {
-      expect(avatarSource(src)).toBeUndefined();
-    }
-  });
-
   it("resolves addresses and handles on the current deployment and preserves embedding", () => {
     const address = base + "/cfrow1:" + handle;
     for (
@@ -122,10 +106,13 @@ describe("controls", () => {
         "cfrow1:" + handle,
       ]
     ) {
-      expect(linkPath(target, "", page)).toBe(rowPath(address, false));
+      for (const path of [page.pathname, "/" + encodeURIComponent(address)]) {
+        expect(linkPath(target, "", new URL(path, origin)))
+          .toBe("/" + did + "/cfrow1:" + handle);
+      }
     }
     expect(linkPath(handle, did, new URL("/.embed/", origin))).toBe(
-      rowPath(address, true),
+      "/.embed/" + did + "/cfrow1:" + handle,
     );
     for (
       const target of [

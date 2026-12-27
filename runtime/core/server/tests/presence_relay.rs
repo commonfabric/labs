@@ -716,7 +716,7 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
                 .any(|c| matches!(c, Change::ListRemove { .. }))
         );
         let event = drop.event.unwrap();
-        assert!(event.session_values.is_empty());
+        assert!(event.session_values.fields.is_empty());
         assert_eq!(core.publications()[0].value.as_ref(), Some(&value));
         core.frame(Frame {
             sequence,
@@ -910,6 +910,7 @@ export const Board = pattern((s:PatternState<State>) => ({
     fn image(view: ViewId, count: f64) -> views::Image {
         let number = |n: f64| views::Field {
             wrapped: false,
+            reason: None,
             value: Some(Value::Number(n.to_bits())),
             labels: vec![Default::default()],
             references: Default::default(),
@@ -1000,6 +1001,7 @@ export const Board = pattern((s:PatternState<State>) => ({
                 plans: vec![],
                 settlements: vec![],
                 deltas: vec![ConfirmedDelta {
+                    session: vec![],
                     subscription: 1,
                     space_position: 2,
                     user_position: None,

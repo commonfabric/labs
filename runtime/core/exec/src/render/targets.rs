@@ -59,7 +59,7 @@ pub(crate) fn bound_text(
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
-    native: bool,
+    pub native: bool,
     pub local: bool,
     pub style: bool,
 }
@@ -112,15 +112,21 @@ impl Target {
                 value = Datum::new(Value::Text(text.clone()), value.label);
             }
         }
-        let allowed = cfc::sink_at(
-            sink,
-            self.native,
-            self.local,
-            &value,
-            evaluator.world,
-            display,
-            labels,
-        )?;
+        let allowed = if names_instance(def, id) {
+            // The reference selects a view for this person. Nothing writes it
+            // to the document, so whoever may read it may see the view.
+            cfc::readable(&value, display, labels).map_err(|_| Refusal::Refused)?
+        } else {
+            cfc::sink_at(
+                sink,
+                self.native,
+                self.local,
+                &value,
+                evaluator.world,
+                display,
+                labels,
+            )?
+        };
         if !allowed {
             cfc::Cause::SinkCheck {
                 sink: if editor.is_some() {
@@ -136,6 +142,14 @@ impl Target {
         }
         Ok(allowed.then_some(value))
     }
+}
+
+/// Whether a hole only names an instance to show. The value of a hole that is
+/// also written to the document has to pass the check of that place.
+fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
+    matches!(&def.holes[&id].sink, SinkClass::ComponentProperty { property } if property.index_key() == b"member")
+        && crate::client::projected::member_holes(def).any(|hole| hole == id)
+        && !hole_targets(&def.root).contains_key(&id)
 }
 
 pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
@@ -185,19 +199,8 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     // The verifier restricts native properties to scalar controls.
                     ordinary
                 } else {
-                    matches!(
-                        (tag, name),
-                        // CLIENT-93: the renderer retains these arguments in
-                        // the shell's proposal. Only confirmation sends their
-                        // values. Routing fields still require a public sink.
-                        (b"cf-space-act", b"bindings" | b"subjects" | b"subject")
-                            // CLIENT-132: the shell writes this value after
-                            // the `#` of the viewer's own address bar.
-                            | (b"cf-url-param", b"value")
-                            | (b"cf-markdown", b"content")
-                            | (b"cf-textarea", b"rows")
-                            | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
-                    )
+                    let text = |key| std::str::from_utf8(key).unwrap_or_default();
+                    commonfabric_core_verify::viewer_property(text(tag), text(name))
                 };
                 if let Some(target) = targets.get_mut(&hole) {
                     target.native |= native;
@@ -225,7 +228,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_shell_held_values_are_local_to_the_viewer() {
+    fn a_hole_that_also_writes_to_the_document_does_not_only_name_an_instance() {
+        let member = HoleId(0);
+        let view = TemplateNode::MemberView {
+            member,
+            interface: InterfaceId(0),
+            view: ViewId(0),
+        };
+        let template = |children: Vec<TemplateNode>| TemplateDef {
+            view: ViewId(1),
+            root: TemplateNode::Fragment { children },
+            holes: [(
+                member,
+                Hole {
+                    field: FieldId(0),
+                    ty: TypeId(0),
+                    sink: SinkClass::ComponentProperty {
+                        property: "member".into(),
+                    },
+                },
+            )]
+            .into(),
+        };
+        let written = TemplateNode::Hole { hole: member };
+        assert!(names_instance(&template(vec![view.clone()]), member));
+        assert!(!names_instance(
+            &template(vec![view, written.clone()]),
+            member
+        ));
+        assert!(!names_instance(&template(vec![written]), member));
+    }
+
+    #[test]
+    fn values_held_by_the_shell_are_local_to_the_viewer() {
         let hole = HoleId(0);
         let component = |name: &str, property: &str| TemplateNode::Component {
             component: name.into(),

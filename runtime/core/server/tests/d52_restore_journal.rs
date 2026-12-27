@@ -227,6 +227,7 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     }
     .encode_read(&ReadOptions {
         once: true,
@@ -342,15 +343,32 @@ async fn stale_entries_with_current_checkpoint_requires_gap() {
 
 #[tokio::test]
 async fn effect_dispatch_retains_direct_and_prior_rule_origins() {
-    check_rule_origins(false).await;
+    check_rule_origins(false, Files::Kept).await;
+}
+
+/// The active space holds the only record of the request that left. The backup
+/// shows it as waiting.
+#[tokio::test]
+async fn a_restore_takes_attempts_from_the_active_space_when_the_journal_lacks_them() {
+    for files in [Files::Older, Files::Lost] {
+        check_rule_origins(false, files).await;
+    }
 }
 
 #[tokio::test]
 async fn budget_deferred_issue_retains_its_origin_after_scan_retention() {
-    check_rule_origins(true).await;
+    check_rule_origins(true, Files::Kept).await;
 }
 
-async fn check_rule_origins(deferred: bool) {
+/// What a restore finds of the two files of the journal.
+#[derive(PartialEq)]
+enum Files {
+    Kept,
+    Older,
+    Lost,
+}
+
+async fn check_rule_origins(deferred: bool, files: Files) {
     use commonfabric_core_server::connectors::OutboxDispatcher;
     use commonfabric_core_store::{
         binding::Store,
@@ -476,6 +494,9 @@ async fn check_rule_origins(deferred: bool) {
     // The dispatcher has only the request's captured origins at reservation.
     conn.execute("DELETE FROM events WHERE ingress=102", [])
         .unwrap();
+    let waiting = temp.path().join("waiting");
+    conn.execute("VACUUM INTO ?", [waiting.to_str().unwrap()])
+        .unwrap();
     drop(conn);
     let mut outbox = Outbox::open(
         EventAdmission::open(Store::open(&db).unwrap(), Default::default(), 0, |_| Ok(())).unwrap(),
@@ -486,7 +507,23 @@ async fn check_rule_origins(deferred: bool) {
         .unwrap();
     drop(outbox);
     drop(open());
-    Directory::restore_backup(&root, target.0, &backup, false).unwrap();
+    match files {
+        Files::Kept => (),
+        Files::Older => {
+            fs::write(&journal, before.0).unwrap();
+            fs::write(&sidecar, before.1).unwrap();
+        }
+        Files::Lost => {
+            fs::remove_file(&journal).unwrap();
+            fs::remove_file(&sidecar).unwrap();
+        }
+    }
+    let backup = if files == Files::Kept {
+        backup
+    } else {
+        waiting
+    };
+    Directory::restore_backup(&root, target.0, &backup, files == Files::Lost).unwrap();
     let dispatcher = open();
     assert!(dispatcher.outbox().ready().unwrap().is_empty());
     let mut admission =
@@ -878,6 +915,7 @@ async fn delegated_device_redeems_only_with_personal_authority_and_scope() {
         Delegation::issue(
             &key(3),
             key(4).did().clone(),
+            Some(key(99).did().clone()),
             kind,
             scope,
             start,

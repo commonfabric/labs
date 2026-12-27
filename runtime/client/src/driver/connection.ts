@@ -15,6 +15,7 @@ import {
   type Delegation,
   encodeDetachedDelegation,
   encodeScope,
+  holdsOn,
   keyThumbprint,
   proveOpen,
   proveRenewal,
@@ -300,6 +301,15 @@ export class Connection {
     if (this.#leases.size >= this.maxSessions) {
       throw new Error("Session limit reached");
     }
+    // The server waits for an `open` once it is asked for a session, so a
+    // delegation it would refuse (IDENT-30) is found before asking.
+    const { chain = [], readsFor } = options;
+    const server = this.#identity;
+    if (
+      !(readsFor ? [...chain, readsFor] : chain).every((link) =>
+        holdsOn(link, server)
+      )
+    ) throw new Error("The delegation is not for this server");
     const opening = new Opening(key, options, this.#leases.size > 0);
     if (opening.further) this.#socket.send(encodeControl({ kind: "further" }));
     this.#opening = opening;
@@ -333,10 +343,15 @@ export class Connection {
     this.#socket.send(bytes);
   }
 
+  /** Settles when the shared transport has closed. */
+  get closed() {
+    return this.#closed.promise;
+  }
+
   /** Ends the shared transport and waits for the close event. */
   close() {
     this.#socket.close();
-    return this.#closed.promise;
+    return this.closed;
   }
 
   #control(bytes: Bytes) {

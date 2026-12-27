@@ -5,6 +5,13 @@ starts with `CRAB 01`. A reply starts with that header and a status byte. Status
 zero introduces the payloads below. Status one uses the scalar ABI error
 envelope.
 
+The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
+name the bound that the page reached, as a limit name, a space and a decimal
+value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
+the other limits of an evaluation appear only when the viewer may see every row
+that the evaluation was given, with all of its contents. Otherwise the detail is
+empty.
+
 ## Primitives
 
 Unsigned integers, signed 64-bit integers, and binary64 use little-endian bytes.
@@ -120,33 +127,51 @@ canonical envelopes.
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
   (2), or window refusal (3). The reply echoes the applied number followed by a
-  sorted list of plan hashes. If the core canceled events, a list of their
-  identifiers follows the hashes. A gap or repeat fails the call. The host
-  advances confirmed positions, settles events, and stops retries for canceled
-  events on this acknowledgment, before the next paint.
+  sorted list of the hashes of the plans that the core holds. After a first,
+  this list has no other version of the pattern that the view shows, and the
+  host sends it when it continues that view. If the core canceled events, a list
+  of their identifiers follows the hashes. A gap or repeat fails the call. The
+  host advances confirmed positions, settles events, and stops retries for
+  canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery
-  number and returns an empty success payload. Each subscription must resume
-  through a catch-up or a fresh baseline before a live resync can reuse its
-  confirmed request. The first accepted baseline names the new session.
+  number. Its success payload is empty, or it is a list with a u32 subscription
+  number and a blob for each subscription whose view reads values that the tab
+  gave to its own fields. The host puts the blob, which is encoded as the
+  session values of an event, into the `subscribe` of the new session and names
+  no positions there. The blob is empty if none of the values can be sent. Each
+  subscription must resume through a catch-up or a fresh baseline before a live
+  resync can reuse its confirmed request. The first accepted baseline names the
+  new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
-  a u32 binding index, its event type as text, a list of named handles, and a
-  list of named payload fields. Each entry is text then a value. Payload values
-  use tags 0, 1, 2, 3, 4, 5, and 8 below. Handles use tags 10, 21, and 22. The
-  core resolves each reference against the mounted row or one of its reference
-  fields. Missing or ill-typed arguments refuse only that gesture. The reply is
-  a render batch followed by an optional u32 subscription number and a blob
-  containing the complete CRAB `event` message. The instance identifier names
-  the durable event target. Tagged field 1 carries the 32-byte hash of the plan
-  that supplied the binding. The field may occur only once. Outcome tag 4
-  (`plan-changed`) has no payload and cancels prediction for the stale event.
-  The event's `arguments` blob is a list of u32 field numbers and values. A
-  reference target prefixes that list with u32 0xffffffff and one target — tag 0
-  with u32 handler and captured value list, tag 1 with a 32-byte verb handle, or
-  tag 2 with row target and u32 field. The session input blob is empty or a list
-  of row target, u32 field, and value triples. An expected refusal succeeds with
-  a Refused command and no outbound event.
+  a u32 binding index, its event type as text, a list of named handles, a list
+  of named payload fields, and a u32 with the number of Baseline commands that
+  the page applied after the person made the gesture. The number counts all
+  views. The core finds out which of them concern the view of the gesture. It
+  keeps what the page showed of each view before the last new baseline, so it
+  refuses a gesture that two new baselines of its own view overtook. Each entry
+  of a list is text then a value. Payload values use tags 0, 1, 2, 3, 4, 5, and
+  8 below. Handles use tags 10, 21, and 22. The core resolves each reference
+  against the mounted row or one of its reference fields. Missing or ill-typed
+  arguments refuse only that gesture. The reply is a render batch followed by an
+  optional u32 subscription number and a blob containing the complete CRAB
+  `event` message. After the blob follows a list with the identifiers of the
+  pending events that this one can run before
+  ([CLIENT-139](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+  The instance identifier names the durable event target. Tagged field 1 carries
+  the 32-byte hash of the plan that supplied the binding. The field may occur
+  only once. Outcome tag 4 (`plan-changed`) has no payload and cancels
+  prediction for the stale event. The event's `arguments` blob is a list of u32
+  field numbers and values. A reference target prefixes that list with u32
+  0xffffffff and one target — tag 0 with u32 handler and captured value list,
+  tag 1 with a 32-byte verb handle, or tag 2 with row target and u32 field. The
+  session input blob is empty or a list of row target, u32 field, and value
+  triples. If the event carries lists of the tab, a list of them follows: each
+  is a u32 relation and a list of its rows in order, which can be empty, and
+  each row is its 32-byte identifier and a list of u32 field numbers and values.
+  An expected refusal succeeds with a Refused, a Threw, or an Outdated command
+  and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
@@ -266,8 +291,13 @@ transport carries unchanged.
   requested slice and the browser applies the same window to its confirmed query
   output. A window refusal retains the current image. Optional first changes
   encode a render batch in a fresh mount namespace. On delivery one the host can
-  paint it immediately. The core checks the batch against the admitted image and
-  adopts those mounts. Later deliveries use the session's existing mount
+  paint it immediately. It decodes the whole batch before it applies a command.
+  If it cannot, it paints nothing and gives the core the message without the
+  changes. The core's first tick then contains the whole render. With changes,
+  the core renders the admitted image and compares the result with the batch. If
+  they are equal, its first tick is empty. If they differ, its first tick begins
+  with an Unmount of instance 0 and contains the whole render. The core ignores
+  the changes in later deliveries, which use the session's existing mount
   namespace.
 - First rows and support rows are lists of rows. A row is u32 relation, row
   identity, u64 version, u32 existence class, optional u64 occurrence position,
@@ -275,12 +305,25 @@ transport carries unchanged.
   row is unavailable. Each field is u32 field number, u32 label class, and
   optional stored value. Handler support rows are excluded from view membership
   even when their relation is visible.
+- Each field of a view row update is its u32 field number and a presence byte.
+  Presence 0 removes the field, and nothing follows. Presence 1 is followed by a
+  state byte. After state 0 or 1 comes an optional stored value, which is a
+  presence byte and then the value if there is one. State 1 marks that the value
+  is inside an optional field. After state 2 comes a reason byte and no value (0
+  pending, 1 syncing, 2 refused, 3 error, 4 obsolete). After each state come the
+  list of labels and the list of row references. A field with a reason has
+  exactly one label, which is the label of the reason.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
-  update preserves an existing row's support status. A zero-length blob leaves
-  rows unchanged. To confirm a window change, the correlated delta appends an
-  optional 32-byte cursor and a u32 count after the edit list, including an
-  explicit zero edit count when the rows are unchanged.
+  update preserves an existing row's support status. Tag 3 carries the edits of
+  the views. Tag 4 carries a blob with the values that one event of this session
+  left in its session fields: the identifier of the event, a plan hash, and a
+  list of values. A value is a u32 relation, a u32 field, the state and value of
+  a view field, a list of label blobs, and a list of row references, each with
+  its u32 relation. A zero-length blob leaves rows unchanged. To confirm a
+  window change, the correlated delta appends an optional 32-byte cursor and a
+  u32 count after the edit list, including an explicit zero edit count when the
+  rows are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob
@@ -311,10 +354,13 @@ channel and a pinned fetch. All tags are bytes.
 
 A render batch is a list of template registrations then a list of commands. Each
 registration carries plan hash, u32 template number, u32 view number, the root
-node, a list of holes, and a list of constants. Each hole is u32 hole number,
-u32 field number, u32 type number, and sink tag. Sink tags are 0 text, 1
-attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5 component property
-with property text. A constant is a u32 constant number and a value.
+node, a list of holes, a list of constants, and a list of case names. Each hole
+is u32 hole number, u32 field number, u32 type number, and sink tag. Sink tags
+are 0 text, 1 attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5
+component property with property text. A constant is a u32 constant number and a
+value. A case name is u32 hole number, u32 tag, and name text, for each case of
+a hole whose type is a string literal union. The host uses it to compare a
+confirmed tag with the name a person read.
 
 The browser ABI uses these template node tags.
 
@@ -333,9 +379,8 @@ The browser ABI uses these template node tags.
 
 The core assigns each list a positive window ID with `views::window_id`. The
 host uses this ID for review bindings. Zero identifies the subscription. Tag 4
-is reserved. A server supplying optional first changes and the browser adopting
-them use the same render encoding. The core checks the supplied bytes against
-its own rendering before it adopts the mounts.
+is reserved. Optional first changes use the same render encoding as a tick. The
+core compares the supplied bytes with its own rendering.
 
 Children are lists of nodes. Attributes and properties are lists of name text
 and attribute pairs. Attribute tag 0 carries a u32 constant and tag 1 carries a
@@ -360,22 +405,36 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command    | Tag | Payload                                                              |
-| ---------- | --- | -------------------------------------------------------------------- |
-| Mount      | 0   | u32 instance, plan hash, u32 template, parent                        |
-| Unmount    | 1   | Instance reference                                                   |
-| SetHole    | 2   | Instance reference, u32 hole, value                                  |
-| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                     |
-| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item |
-| ListMove   | 5   | List reference, row identity, optional row identity before           |
-| ListRemove | 6   | List reference, row identity                                         |
-| Rekey      | 7   | List reference, old row identity, new row identity                   |
-| Refused    | 8   | Optional event identifier                                            |
+| Command    | Tag | Payload                                                                |
+| ---------- | --- | ---------------------------------------------------------------------- |
+| Mount      | 0   | u32 instance, plan hash, u32 template, parent                          |
+| Unmount    | 1   | Instance reference                                                     |
+| SetHole    | 2   | Instance reference, u32 hole, value                                    |
+| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                       |
+| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item   |
+| ListMove   | 5   | List reference, row identity, optional row identity before             |
+| ListRemove | 6   | List reference, row identity                                           |
+| Rekey      | 7   | List reference, old row identity, new row identity                     |
+| Refused    | 8   | Optional event identifier                                              |
+| Threw      | 11  | Text with the message of a handler that refused in the browser         |
+| Outdated   | 12  | Nothing. See below                                                     |
+| Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
 
-A parent is tag 0 for a root or tag 1 followed by a list reference. A refusal
-carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte, 2 i64, 3
-binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values, 9 a list
-of u32 field and value pairs, and 10 u32 relation and row identity.
+An Outdated command answers a gesture that lacks evidence for what it would act
+on. Its element is gone, or stands for another row, template or view, or two new
+baselines of its view overtook the gesture. A reviewed gesture also gets it if
+one new baseline of its view overtook it, because the evidence names an earlier
+delivery (CLIENT-65).
+
+No view has instance 0. An Unmount of it is only the first command of the core's
+first tick. It tells the host to remove everything that it painted from the
+changes of the first message, with the templates, before it applies the other
+commands.
+
+A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
+command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
+2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values,
+9 a list of u32 field and value pairs, and 10 u32 relation and row identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |
@@ -394,12 +453,15 @@ of u32 field and value pairs, and 10 u32 relation and row identity.
 | 29        | Event argument with a 32-byte target space and a 32-byte instance ID       |
 
 A row target is a confirmed reference (10) or a provisional reference (20). An
-allocation cause carries an event identifier blob, a 32-byte site and a u64
-ordinal at that site. A provisional owning row uses that cause as the contents
-of its identity blob. A confirmed owning row uses 32 bytes. A committed
-outcome's allocation blob is empty or a list of 32-byte site, u64 ordinal and
-32-byte confirmed identity triples. The enclosing outcome names the event.
-Reconciliation matches site and ordinal independently of list order.
+allocation cause carries an event identifier blob, a 32-byte site and a u64. The
+u64 holds the place of the row (CLIENT-46) in bits 24 to 62 with bit 63 set, and
+the ordinal at that site below them. It is the ordinal alone for a row without a
+place. A provisional owning row uses that cause as the contents of its identity
+blob. A confirmed owning row uses 32 bytes. A committed outcome's allocation
+blob is empty or a list of 32-byte site, u64 ordinal and 32-byte confirmed
+identity triples. The enclosing outcome names the event. Reconciliation matches
+site and ordinal independently of list order. The server finds a named row by
+event, site and place, and does not compare the ordinal beside the place.
 
 The [TypeScript codec](browser-codec.ts) implements `HostCoreCodec` for these
 bytes.

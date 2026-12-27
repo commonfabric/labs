@@ -7,6 +7,8 @@ For a change to a subsystem, start with its implementation and contract.
 - [State scopes](../specs/scoped-cell-instances.md), [storage and commit](../specs/compiled-row-runtime/06-store-and-commit.md)
   and [queries and views](../specs/compiled-row-runtime/07-queries-views-and-rules.md)
   cover data flow.
+- [Pattern and runtime updates](../common/concepts/updating-patterns-and-the-runtime.md)
+  says who is responsible for each and what happens to installed patterns.
 - [Identifiers](did-identifiers.md), [membership](../specs/compiled-row-runtime/21-spaces-and-membership.md)
   and [invitations](../specs/compiled-row-runtime/23-sharing-and-invitations.md)
   cover who can act.

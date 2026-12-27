@@ -11,6 +11,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { provision } from "../demo/serve.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
+import { buildFixture } from "../scripts/native-fixture.ts";
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { FrameReader } from "../src/protocol/mod.ts";
 import type * as files from "../src/render/files.ts";
@@ -25,6 +26,38 @@ const image = new TextEncoder().encode(
   `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="10">${script}<rect width="12" height="10" /></svg>`,
 );
 const html = new TextEncoder().encode(script);
+
+/** Admits the small files here and refuses one byte more than a kilobyte. */
+const uploads = {
+  max_file_bytes: 1024,
+  max_pending_file_bytes: 4096,
+  upload_lifetime_ms: 60000,
+  file_retention_ms: 50,
+};
+
+/** Gives `page` the numbered viewer's identity before it opens the server. */
+async function signIn(
+  page: Page,
+  origin: string,
+  dir: string,
+  index: number,
+  identity: string,
+  space: string,
+) {
+  await page.addInitScript(({ origin, value }) => {
+    if (location.origin === origin) {
+      sessionStorage.setItem("row-fixture", value);
+    }
+  }, {
+    origin,
+    value: JSON.stringify({
+      seed: (await Deno.readFile(join(dir, "viewer-" + index + ".seed")))
+        .toHex(),
+      identity,
+      space,
+    }),
+  });
+}
 
 describe("T-CLIENT-26", { ignore: unitOnly }, () => {
   it("treats an HTML file supplied to an image as inert bytes", async () => {
@@ -47,6 +80,9 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
         const writer = fileWriter(img, "src", {
           upload: () => {
             throw new Error("Unexpected upload");
+          },
+          add: () => {
+            throw new Error("Unexpected address");
           },
           read: () => Promise.resolve(data),
         }, () => ({ view: 1, row: "00".repeat(32), column: 1 }));
@@ -74,6 +110,55 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
     });
   });
 
+  it("shows a profile picture to its owner and another member, and after a reload", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    await build(
+      fromFileUrl(new URL("patterns/system/profile/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      undefined,
+      undefined,
+      uploads,
+    );
+    const svg = join(dir, "picture.svg");
+    await Deno.writeFile(svg, image);
+    await chrome(async (owner) => {
+      const member = await owner.context().newPage();
+      const origin = child.native;
+      for (const [index, page] of [owner, member].entries()) {
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      const name = '[aria-label="Profile name"] input';
+      await owner.locator(name).fill("Ada");
+      await owner.getByRole("button", { name: "Save name" }).click();
+      await member.locator("cf-avatar").waitFor();
+      await owner.locator("cf-file input[type=file]").setInputFiles([svg]);
+      const shown = async (page: Page) => {
+        const picture = page.locator("img[src^='blob:'][alt='Ada']");
+        await picture.waitFor();
+        const width = await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return el.naturalWidth;
+        });
+        expect(width).toBe(12);
+        await page.getByText("Ada", { exact: true }).waitFor();
+      };
+      await shown(owner);
+      await shown(member);
+      // A page opened later receives the picture with its first rows.
+      await owner.reload();
+      await shown(owner);
+    });
+  });
+
   it("sends one event per admitted selection and shows files to another member without navigating", async () => {
     await using resources = new AsyncDisposableStack();
     const dir = await Deno.makeTempDir();
@@ -89,12 +174,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       dir,
       undefined,
       undefined,
-      {
-        max_file_bytes: 1024,
-        max_pending_file_bytes: 4096,
-        upload_lifetime_ms: 60000,
-        file_retention_ms: 50,
-      },
+      uploads,
     );
     const svg = join(dir, "picture.svg");
     const clip = join(dir, "video.webm");
@@ -114,19 +194,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       const locations: string[] = [];
       const origin = child.native;
       const visit = async (page: Page, index: number) => {
-        await page.addInitScript(({ origin, value }) => {
-          if (location.origin === origin) {
-            sessionStorage.setItem("row-fixture", value);
-          }
-        }, {
-          origin,
-          value: JSON.stringify({
-            seed: (await Deno.readFile(join(dir, "viewer-" + index + ".seed")))
-              .toHex(),
-            identity: signers.identity,
-            space: ids[0],
-          }),
-        });
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
         page.on("request", (request) => {
           locations.push(request.url());
           if (!request.url().startsWith(origin + "/api/")) return;
@@ -134,7 +202,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
         });
         const ready = page.waitForEvent("websocket");
         await page.goto(origin + "/?viewer=" + index);
-        await page.locator("cf-file input").waitFor();
+        await page.locator("cf-file input[type=file]").waitFor();
         return await ready;
       };
       const socket = await visit(writer, 0);
@@ -150,7 +218,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
           counts.push(r.u32());
         }
       });
-      const picker = writer.locator("cf-file input");
+      const picker = writer.locator("cf-file input[type=file]");
       await commitGesture(socket, () => picker.setInputFiles([svg, clip]));
       expect(counts).toEqual([2]);
       const picture = viewer.locator("img[src^='blob:']");
@@ -230,6 +298,100 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
           source.url,
         ),
       ).toBe(false);
+    });
+  });
+
+  it("shows a picture held in an optional field to another member", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    await build(
+      fromFileUrl(new URL("patterns/examples/image/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      undefined,
+      undefined,
+      uploads,
+    );
+    const svg = join(dir, "picture.svg");
+    await Deno.writeFile(svg, image);
+    await chrome(async (writer) => {
+      const viewer = await writer.context().newPage();
+      const origin = child.native;
+      for (const [index, page] of [writer, viewer].entries()) {
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      await writer.locator("cf-file input[type=file]").setInputFiles([svg]);
+      const picture = viewer.locator("img[src^='blob:']");
+      await picture.waitFor();
+      expect(
+        await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return el.naturalWidth;
+        }),
+      ).toBe(12);
+    });
+  });
+
+  it("shows a picture added by its address to another member, whose browser never requests the address", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    const { fixture } = await buildFixture(
+      dir,
+      fromFileUrl(new URL("./pictures.rs", import.meta.url)),
+    );
+    await build(
+      fromFileUrl(new URL("patterns/examples/image/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      fixture,
+      undefined,
+      uploads,
+    );
+    await chrome(async (writer) => {
+      const viewer = await writer.context().newPage();
+      const origin = child.native;
+      const requested: string[] = [];
+      for (const [index, page] of [writer, viewer].entries()) {
+        page.on("request", (request) => requested.push(request.url()));
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      await writer.getByText("Add a picture from the web").click();
+      const field = writer.getByLabel("Picture address");
+      const add = writer.getByRole("button", { name: "Add picture" });
+
+      await field.fill("http://127.0.0.1/loaf.png");
+      await add.click();
+      await writer.getByRole("alert")
+        .filter({ hasText: "The address could not be loaded." }).waitFor();
+      expect(await field.inputValue()).toBe("http://127.0.0.1/loaf.png");
+
+      await field.fill("http://pictures.example/loaf.png");
+      await add.click();
+      const picture = viewer.locator("img[src^='blob:']");
+      await picture.waitFor();
+      expect(
+        await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return [el.naturalWidth, el.naturalHeight];
+        }),
+      ).toEqual([12, 10]);
+      expect(requested.join("\n")).toContain(origin + "/api/upload/address");
+      expect(requested.join("\n")).not.toContain("loaf.png");
+      expect(await viewer.content()).not.toContain("pictures.example");
     });
   });
 });

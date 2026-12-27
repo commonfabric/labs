@@ -6,7 +6,7 @@
  * standing for it, so that what the board holds cannot drive the terminal.
  */
 
-import { RESET, type Rgb, sgr, type Style, term } from "./ansi.ts";
+import type { Rgb, Style } from "./ansi.ts";
 import { printable } from "./display.ts";
 import { palette as C } from "./theme.ts";
 import { charColumns, columns, graphemes } from "./width.ts";
@@ -100,20 +100,6 @@ export function fit<C>(
     out.push(span(" ".repeat(width - used), { bg: last }));
   }
   return out;
-}
-
-/**
- * `left` and `right` at either end of a row `width` wide, on `bg`, `left`
- * cut short where both do not fit.
- */
-export function spread<C>(
-  left: readonly Span<C>[],
-  right: readonly Span<C>[],
-  width: number,
-  bg: Rgb,
-): Row<C> {
-  const room = width - rowColumns(right);
-  return fit([...fit(left, room, bg), ...right], width, bg);
 }
 
 /** Whitespace a row may break at: any but the non-breaking kinds. */
@@ -248,25 +234,17 @@ export function linkable(href: string | undefined): href is string {
   return href !== undefined && /^https?:\/\//i.test(href);
 }
 
-/** One run of a painted row: its text, its style, and where it links. */
-function paintSpan<C>(s: Span<C>, bg: Rgb): string {
-  return RESET + sgr({ bg, ...s.style }) +
-    (linkable(s.href) ? term.hyperlink(s.href, s.text) : s.text);
+/** `14:02` for a time today, else `Oct 24`, in local time, six columns wide. */
+export function day(at: number, now: number): string {
+  if (at <= 0) return "      ";
+  const date = new Date(at);
+  return (date.toDateString() === new Date(now).toDateString()
+    ? date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })
+    : date.toLocaleDateString("en-US", { month: "short", day: "2-digit" }))
+    .padStart(6);
 }
 
-/**
- * `rows` painted from the top left, each padded to `width`, on `bg` wherever
- * a run names no background of its own: one string per row, each of which
- * moves to the start of its row and paints every cell of it, so a frame is
- * drawn by writing the rows that differ from the last one.
- */
-export function paintRows<C>(
-  rows: readonly (readonly Span<C>[])[],
-  width: number,
-  bg: Rgb,
-): string[] {
-  return rows.map((row, index) =>
-    term.moveTo(index + 1, 1) + term.clearLine +
-    fit(row, width, bg).map((s) => paintSpan(s, bg)).join("") + RESET
-  );
+/** `14:02:31`, in local time. */
+export function clock(at: number): string {
+  return new Date(at).toLocaleTimeString("en-GB", { hour12: false });
 }

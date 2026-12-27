@@ -3,7 +3,10 @@
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #![forbid(unsafe_code)]
 
-use commonfabric_core_exec::{Datum, Value, upgrade::*};
+#[path = "support/compiler.rs"]
+mod compiler;
+
+use commonfabric_core_exec::{Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, Label, LabelDictionary, make_principal,
@@ -16,10 +19,7 @@ use commonfabric_core_store::{
     labels::{ConsumedClaim, Grant, LabelStore},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
-    schema::{
-        Index, RelationKey, Value as Stored,
-        outcome::{Disposition, ReasonClass},
-    },
+    schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
     sequencer::{EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer},
 };
 use commonfabric_core_verify::{
@@ -735,9 +735,8 @@ fn three_versions_project_defaults_and_retire_fields_without_touching_old_rows()
     assert_eq!(physical(space.home()), first);
     let old = space.row(R, id(1)).unwrap().unwrap();
     assert_eq!(old.fields[&FLAG.0], Stored::Bool(true));
-    let label = space.label(old.field_labels[&FLAG.0]).unwrap();
-    assert_eq!(label.confidentiality(), &[vec![Atom::User("Ada".into())]]);
-    assert!(label.integrity().is_empty());
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&FLAG.0], 0);
     let mut second = row(2, 22);
     second.fields.insert(FLAG.0, Stored::Bool(false));
     commit(&mut space, 3, second);
@@ -911,6 +910,7 @@ fn consumer<'a>(plan: &'a VerifiedPlan<'a>) -> ConsumerContract<'a> {
         bound: plan,
         verbs: [VERB].into(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     }
 }
@@ -997,15 +997,6 @@ fn every_static_refusal_preserves_the_durable_generation() {
     let mut input = change(&old, &new, &l, &l);
     input.consumers = &bound;
     reject(input, ConsumerContractBroken(OTHER));
-    let label = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), label.clone()))].into()),
-        label,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&old, &new, HANDLER, &args).refusal(),
-        Some(Disposition::PlanChanged)
-    );
 }
 
 #[test]
@@ -1583,38 +1574,13 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         outbox::Outbox,
     };
     let dir = Directory::new();
-    let source = dir.0.join("main.ts");
-    fs::write(
-        &source,
+    let compiled = compiler::compile(
         r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
     export const Lookup=pattern<{ text: PerSpace<string> },{ pending:boolean }>(state=>({
-      pending:embed({sink:"encoder",text:state.text,freshness_interval_ms:1000}).pending
+      pending:embed({sink:"encoder",text:state.text,freshness_interval_ms:60000}).pending
     }));"#,
-    )
-    .unwrap();
-    let output = std::process::Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "run",
-            "--quiet",
-            "--locked",
-            "-p",
-            "commonfabric-core-compiler",
-            "--",
-            "--compile",
-        ])
-        .arg(source)
-        .arg("--out-dir")
-        .arg(&dir.0)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
     );
-    let (plan, hash) =
-        decode_hashed_executable(&fs::read(dir.0.join("root.plan")).unwrap()).unwrap();
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let site = Site::from_plan(
         &verify_plan(&plan).unwrap(),
         id(5),

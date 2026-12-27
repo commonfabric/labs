@@ -348,6 +348,21 @@ mod tests {
             Err(Refusal::Signature)
         );
         signed.signature[0] ^= 1;
+        let alter = |signed: &SignedGesture, key: &str, value| {
+            let mut data: Json = serde_json::from_str(&signed.payload).unwrap();
+            data[key] = value;
+            let payload = data.to_string();
+            let signature = actor
+                .key
+                .try_sign_deterministic(&SignedGesture::to_be_signed(&payload))
+                .unwrap()
+                .to_vec();
+            SignedGesture {
+                payload,
+                key: actor.key.public_key().to_vec(),
+                signature,
+            }
+        };
         for (key, value, error) in [
             ("owning_row", json!("other"), Refusal::Target),
             ("instance", json!("other"), Refusal::Target),
@@ -360,35 +375,29 @@ mod tests {
                 Refusal::Authorization,
             ),
         ] {
-            let mut data: Json = serde_json::from_str(&signed.payload).unwrap();
-            data[key] = value;
-            let payload = data.to_string();
-            let signature = actor
-                .key
-                .try_sign_deterministic(&SignedGesture::to_be_signed(&payload))
-                .unwrap()
-                .to_vec();
-            let altered = SignedGesture {
-                payload,
-                key: actor.key.public_key().to_vec(),
-                signature,
-            };
+            let altered = alter(&signed, key, value);
             assert_eq!(
                 review.verify(&actor, &mut session, target(), &altered, 42),
                 Err(error)
             );
         }
-        assert_eq!(
-            review.verify(&actor, &mut session, target(), &signed, 60_043),
-            Err(Refusal::Time)
-        );
-        assert_eq!(
-            review.verify(&actor, &mut session, target(), &signed, 42),
-            Ok(())
-        );
-        assert_eq!(
-            review.verify(&actor, &mut session, target(), &signed, 42),
-            Err(Refusal::Replay)
-        );
+        // Neither a slow nor a fast clock on the device changes what the record's
+        // own times decide.
+        for gesture_time in [0, 42, 400_000] {
+            review.claimed = false;
+            let signed = alter(&signed, "gesture_time", json!(gesture_time));
+            for (now, expected) in [
+                (41, Err(Refusal::Time)),
+                (60_043, Err(Refusal::Time)),
+                (42, Ok(())),
+                (42, Err(Refusal::Replay)),
+            ] {
+                assert_eq!(
+                    review.verify(&actor, &mut session, target(), &signed, now),
+                    expected,
+                    "{gesture_time} at {now}"
+                );
+            }
+        }
     }
 }

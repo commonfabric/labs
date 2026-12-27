@@ -124,7 +124,10 @@ interface Send<R> extends Step {
       | "guard"
       | "evidence"
       | "budget"
-      | "unavailable",
+      | "unavailable"
+      | "role"
+      | "session"
+      | "unsupported",
   ): Step;
 }
 
@@ -171,7 +174,12 @@ interface Actor extends Principal {
   /** Activates a visible control through its binding. */
   presses(target: Selector): Step;
 
-  /** Requires the control to be absent for this principal. */
+  /**
+   * Requires the control to be absent for this principal. It fails if a pattern
+   * that the page applies can show a control with this fixed name, because a test
+   * does not draw it. A name that such a pattern computes is not noticed, and
+   * neither is a control in a pattern that the page selects from a value.
+   */
   lacks(target: Selector): Step;
 }
 
@@ -219,8 +227,19 @@ export declare function including<T>(rows: readonly T[]): Included<T>;
 /** A test-space reference to UTF-8 content for exercising file handlers. */
 export declare function mockFile(mediaType: string, content: string): BlobRef;
 
-/** Supplies one queued reply, in connector wire order, to a test sink. */
+/**
+ * Supplies one queued reply, in connector wire order, to a test sink. The
+ * status and headers are for an HTTP request. A pattern receives only the
+ * headers that its request lists. An `agent` run asks the sink `harness`, and
+ * its reply is the result as JSON.
+ */
 export declare function mock(
   sink: string,
-  response: { ok: string } | { error: string },
+  response:
+    | {
+      ok: string;
+      status?: number;
+      headers?: Readonly<Record<string, string>>;
+    }
+    | { error: string },
 ): Step;

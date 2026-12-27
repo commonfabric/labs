@@ -48,6 +48,9 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
       that exists. Both forms take --gateway NAME and --profile NAME, which
       are `main` where not stated, and --fabric FILE, which adds the file's
       entry of the Fabric provider to the profile.
+  config person [--profile NAME]
+      Lets the profile `main`, or NAME, work with what the person of its Fabric
+      delegation can read, and its gateway's model provider receive it.
   config check | config path
       Checks the home's files, or prints the home's path.
   models
@@ -400,9 +403,12 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
     let home = Home::open(arguments.home)?;
     let configuration = home.configuration()?;
     match runtime()?.block_on(run::run(&home, &configuration, options)) {
-        Ok(report) => {
+        Ok(run::Ended { report, problem }) => {
             run::print(&report, json);
-            Ok(run::status(&report.outcome))
+            match problem {
+                Some(problem) => Err(End::Failed(problem)),
+                None => Ok(run::status(&report.outcome)),
+            }
         }
         // No run was started: the command stated something the harness
         // could not use (RUN-23).
@@ -458,11 +464,12 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             crate::worker::serve(&service, &configuration)?;
         }
         // The runs of the last process are resumed while connections are
-        // served. A request that names one of their sessions waits for it.
+        // served. A request that acts on one of their sessions waits for that
+        // attempt, and is refused where the session cannot be restored.
         service.spawn({
             let service = service.clone();
             async move {
-                if let Err(problem) = service.resume(None).await {
+                if let Err(problem) = service.resume().await {
                     eprintln!("cf-harness: {problem}");
                 }
             }
@@ -608,14 +615,29 @@ fn init(mut arguments: Arguments) -> Result<u8, End> {
     Ok(0)
 }
 
+fn person(mut arguments: Arguments) -> Result<u8, End> {
+    let profile = arguments.value("--profile")?;
+    if !arguments.values.is_empty() || !arguments.flags.is_empty() {
+        return Err(End::Arguments(
+            "`config person` takes `--profile` and `--home`.".into(),
+        ));
+    }
+    let home = Home::open(arguments.home)?;
+    println!("{}", init::name_person(&home, profile)?);
+    Ok(0)
+}
+
 fn config(arguments: Arguments) -> Result<u8, End> {
     let words: Vec<&str> = arguments.rest.iter().map(String::as_str).collect();
     if words == ["init"] {
         return init(arguments);
     }
+    if words == ["person"] {
+        return person(arguments);
+    }
     if !arguments.values.is_empty() || !arguments.flags.is_empty() {
         return Err(End::Arguments(
-            "Only `config init` takes options other than `--home`.".into(),
+            "Only `config init` and `config person` take options other than `--home`.".into(),
         ));
     }
     let home = Home::open(arguments.home)?;
@@ -634,7 +656,7 @@ fn config(arguments: Arguments) -> Result<u8, End> {
         }
         _ => {
             return Err(End::Arguments(
-                "`config` takes `init`, `check`, or `path`.".into(),
+                "`config` takes `init`, `person`, `check`, or `path`.".into(),
             ));
         }
     }

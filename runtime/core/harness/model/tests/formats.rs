@@ -290,6 +290,31 @@ async fn a_step_and_the_step_after_its_call_are_written_and_read_in_each_format(
 }
 
 #[tokio::test]
+async fn what_a_run_owes_follows_the_instructions_as_a_message_of_their_authority() {
+    for way in WAYS {
+        let pair = pair(way, vec![message("Done.")], json!({})).await;
+        let mut ask = Ask {
+            owed_result: Some("Result schema (JSON):\n{}".into()),
+            ..Ask::default()
+        };
+        ask.context = vec![command("List the files.")];
+        ask.send(&*pair.gateway).await.unwrap();
+
+        let view = pair.kit.recorded()[0].view(NameTable::same()).unwrap();
+        let chat = way.format == WireFormat::ChatCompletions;
+        let role = if chat { "system" } else { "developer" };
+        let owed = Item::Message {
+            role: role.into(),
+            text: "Result schema (JSON):\n{}".into(),
+            images: Vec::new(),
+            other_parts: 0,
+        };
+        let items = &view.items[usize::from(chat)..];
+        assert_eq!(items, [owed, user("List the files.")], "{way:?}");
+    }
+}
+
+#[tokio::test]
 async fn each_counter_of_a_usage_is_reported_or_absent_as_the_response_has_it() {
     let whole = ScriptedUsage {
         input_tokens: Some(50),
@@ -466,6 +491,46 @@ async fn arguments_that_are_not_json_are_passed_on_and_sent_back_as_written() {
                 tool: Some("read_file".into()),
                 text: "b".into()
             }
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_arguments_of_a_call_go_back_in_the_models_own_words() {
+    // The members are not in the order of their names, and one number is not
+    // written as the value it is.
+    let written = "{\"path\": \"b.txt\", \"from\":1e1}";
+    for way in WAYS {
+        let first = Respond::Message(ModelReply {
+            calls: vec![ScriptedCall {
+                tool: "read_file".into(),
+                input: Value::Null,
+                arguments_text: Some(written.into()),
+            }],
+            ..ModelReply::default()
+        });
+        let pair = pair(way, vec![first, message("Done.")], json!({})).await;
+        let mut ask = Ask::default();
+        let response = ask.send(&*pair.gateway).await.unwrap();
+        assert_eq!(
+            response.calls[0].input,
+            json!({ "from": 10.0, "path": "b.txt" }),
+            "{way:?}"
+        );
+
+        ask.context.push(said(&response, &["call-b"]));
+        ask.context.push(result("call-b", "read_file", "b"));
+        ask.send(&*pair.gateway).await.unwrap();
+        assert_clean(&pair.kit);
+        let view = pair.kit.recorded()[1].view(NameTable::same()).unwrap();
+        assert_eq!(
+            view.items[view.items.len() - 2],
+            Item::Call {
+                ordinal: 0,
+                tool: "read_file".into(),
+                arguments: written.into(),
+            },
+            "{way:?}"
         );
     }
 }

@@ -78,23 +78,23 @@ Run each from `runtime/core`.
 ```sh
 # The kit's own tests, and the coverage script as one of them. Needs no Deno.
 cargo test --locked -p harness-kit
-cargo test --locked -p harness-binary --test scenarios
+cargo test --locked --workspace --test scenarios
 
 # Every scenario of the first tier against a harness binary.
-cargo run -p harness-kit -- run --binary PATH
+cargo run --bin harness-kit -- run --binary PATH
 
 # The interruption sweep of the same scenarios, or of those named.
 # PATH is a build of the binary with the feature `faults`.
-cargo run -p harness-kit -- sweep --binary PATH [--delay MS] [--pause MS] [NAME...]
+cargo run --bin harness-kit -- sweep --binary PATH [--delay MS] [--pause MS] [NAME...]
 
 # Run a command and record when it started and exited, as the `runsc` wrapper.
-cargo run -p harness-kit -- wrap-runsc RECORD COMMAND [ARGUMENT...]
+cargo run --bin harness-kit -- wrap-runsc RECORD COMMAND [ARGUMENT...]
 
 # The coverage script, with its counts.
-cargo run -p harness-kit -- coverage
+cargo run --bin harness-kit -- coverage
 
 # Each scenario with its tier and whether it retains baseline behavior.
-cargo run -p harness-kit -- list
+cargo run --bin harness-kit -- list
 ```
 
 `HARNESS_KIT_DUMP=DIRECTORY` writes each request the gateway received and the
@@ -493,7 +493,7 @@ are the work of the packages that own them.
 
 ## The owed list
 
-`cargo run -p harness-kit -- coverage` reads the clauses of
+`cargo run --bin harness-kit -- coverage` reads the clauses of
 `docs/specs/agent-harness/`, the requirements of modules 26 to 28, the coverage
 table of module 29, and the scenarios. Each clause and requirement needs at
 least one of the following.

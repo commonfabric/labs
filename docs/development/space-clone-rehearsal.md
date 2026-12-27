@@ -5,6 +5,9 @@ writable copy. Keep the original deployment and its keys protected. Never
 run the copy against production connectors or allow clients to discover
 it as another server for the same deployment.
 
+This is for a pattern's new source. For a change to the runtime itself, read
+[Updating patterns and updating the runtime](../common/concepts/updating-patterns-and-the-runtime.md).
+
 ## Prepare the copy
 
 Use an authorized, consistent backup of the deployment. Include the

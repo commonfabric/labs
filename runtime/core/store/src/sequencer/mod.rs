@@ -8,6 +8,7 @@ mod overlay;
 pub mod text;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::{Deref, DerefMut},
 };
@@ -15,7 +16,7 @@ use std::{
 use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::binding::Row;
-use crate::schema::outcome::ReasonClass;
+use crate::schema::outcome::{ReasonClass, Unsupported};
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
@@ -33,9 +34,9 @@ use self::{
 };
 
 pub use change_index::{
-    ChangeWindow, IndexedChange, change_floor, read_change_range, read_changes,
+    ChangeWindow, IndexedChange, change_floor, index_change_floor, read_change_range, read_changes,
 };
-pub(crate) use change_index::{advance_floors, trim_changes};
+pub(crate) use change_index::{advance_floors, forget_redefined_indexes, trim_changes};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.
@@ -87,6 +88,12 @@ impl QueuedEvent {
             admitted_at_ms: event.admitted_at_ms,
             random_seed: event.random_seed,
         }
+    }
+
+    /// Returns the admission time in the unit of label deadlines, whole seconds
+    /// since the Unix epoch. A time before the epoch returns zero.
+    pub fn admitted_at_seconds(&self) -> u64 {
+        self.admitted_at_ms.max(0) as u64 / 1000
     }
 
     /// Counts queue bytes using fixed-width scalar, length, and optional tags.
@@ -357,6 +364,18 @@ pub struct BatchReport {
     pub rule_firings: Vec<RuleFiring>,
 }
 
+impl BatchReport {
+    /// Returns the report of a commit that its caller applies to its own
+    /// state. The sequencer records a commit above the page bound as refused
+    /// (STORE-83), and that is an error here.
+    pub fn require_accepted(self) -> Result<Self> {
+        if self.accepted == 0 {
+            return Err(Error::WalBudgetExceeded);
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BatchMode<'a> {
     Live,
@@ -377,6 +396,8 @@ pub struct SequencerState {
     durable: SpacePositions,
     coarse_time_ms: i64,
     needs_reopen: bool,
+    /// The fields that the log already named for a refused row.
+    unfit: RefCell<BTreeSet<(RelationKey, Option<u32>)>>,
 }
 
 enum State<'a> {
@@ -419,6 +440,7 @@ impl SequencerState {
             durable: SpacePositions::default(),
             coarse_time_ms: 0,
             needs_reopen: true,
+            unfit: RefCell::default(),
         }
     }
 
@@ -432,11 +454,23 @@ impl SequencerState {
             durable,
             coarse_time_ms,
             needs_reopen: false,
+            unfit: RefCell::default(),
         })
+    }
+
+    /// Returns the coarse time of the last durable batch, or zero at genesis.
+    pub fn coarse_time_ms(&self) -> i64 {
+        self.coarse_time_ms
     }
 
     pub(crate) fn durable(&self) -> &SpacePositions {
         &self.durable
+    }
+
+    /// The generation of the store and the number of its last batch, as this
+    /// state knows them.
+    pub fn last_batch(&self) -> (u64, u64) {
+        (self.durable.generation, self.durable.batch)
     }
 
     /// Moves the newer claim between two turns of the same space writer.
@@ -457,8 +491,14 @@ impl SequencerState {
     /// or a failed write of this one, makes it `false`. Each transaction
     /// still verifies the epoch before it writes (STORE-27).
     pub fn holds(&self, store: &Store) -> Result<bool> {
-        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
+        Ok(!self.needs_reopen && commit::holds_head(&store.db(), self.epoch, &self.durable)?)
     }
+}
+
+/// The generation of the store and the number of its last batch. Every commit
+/// of events raises the number, whoever writes it.
+pub fn last_batch(store: &Store) -> Result<(u64, u64)> {
+    commit::last_batch(&store.db())
 }
 
 impl<'a> Sequencer<'a> {
@@ -481,6 +521,10 @@ impl<'a> Sequencer<'a> {
 
     /// Provides access to durable snapshots and the binding's work counters.
     pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    pub(crate) fn store_mut(&mut self) -> &mut Store {
         self.store
     }
 
@@ -933,7 +977,9 @@ impl<'a> Sequencer<'a> {
                     crate::events::record_limit(writer, prepared.positions.batch, through)?;
                 }
                 if let Some(settle) = settlement.take() {
-                    settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
+                    commit::write_without_postings(writer, || {
+                        settle(writer, &mut prepared.events[0].0, &prepared.positions)
+                    })?;
                     if writer.space_changes.borrow().is_some() {
                         let bound = crate::log::meta(writer.db(), "ingress_bound")?;
                         writer.record_space_change(|| {
@@ -1122,7 +1168,17 @@ impl<'a> Sequencer<'a> {
                 derived: BTreeMap::new(),
             };
             let mut overlay = handler.run(&event, &mut view)?;
+            // A row that its table cannot hold costs the event. Later the
+            // sender's limits or the commit would fail, and with them the
+            // space. A replay repeats a commit that succeeded.
+            let unfit = match overlay.commit_decision.applied() {
+                true => {
+                    overlay::fit(&mut pending.rows.schemas, snapshot, &mut overlay.upserts)?.err()
+                }
+                false => None,
+            };
             if overlay.commit_decision.applied()
+                && unfit.is_none()
                 && let Some(limits) = overlay.sender_limits
                 && !snapshot.fits_sender(
                     limits,
@@ -1139,6 +1195,19 @@ impl<'a> Sequencer<'a> {
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
+            }
+            if overlay.commit_decision.applied()
+                && let Some(unfit) = unfit
+            {
+                if !matches!(mode, BatchMode::Live) {
+                    return Err(Error::Format(unfit.reason));
+                }
+                let mut logged = self.state.unfit.borrow_mut();
+                if logged.insert((unfit.relation, unfit.field)) {
+                    eprintln!("Refused event with a row that its table cannot hold: {unfit}");
+                }
+                let class = ReasonClass::Unsupported(Unsupported::Tables);
+                overlay.commit_decision.refuse(RefusalReason::class(class));
             }
             // The last event is always discarded on overflow. A singleton
             // bulk event therefore never copies its rows for recovery.
@@ -1204,11 +1273,17 @@ impl<'a> Sequencer<'a> {
         }
 
         if let Some(derive) = options.derive.as_deref_mut() {
-            let derived = derive.finish(&BatchView {
+            let mut derived = derive.finish(&BatchView {
                 snapshot,
                 changes: &pending.rows.changes,
             })?;
             let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
+            overlay::fit(
+                &mut pending.rows.schemas,
+                snapshot,
+                &mut derived.rows.upserts,
+            )?
+            .map_err(|unfit| Error::Format(unfit.reason))?;
             pending
                 .rows
                 .merge(snapshot, &self.state.durable, None, derived.rows)?;
@@ -1285,6 +1360,17 @@ fn decide(
         if !view.matches_guard(relation, &id, expected)? {
             return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
+    }
+    if view.base.snapshot().holds_foreign_file(
+        overlay
+            .upserts
+            .iter()
+            .map(|(relation, row)| (*relation, row)),
+        overlay.owned.iter().map(|write| &write.value.value),
+    )? {
+        return Ok(Some(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File,
+        ))));
     }
     Ok(checker
         .as_deref_mut()

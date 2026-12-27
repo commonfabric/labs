@@ -29,6 +29,22 @@ use commonfabric_core_workloads::topics::*;
 mod fixture;
 use fixture::*;
 
+mod statistics;
+use statistics::timing_statistics;
+
+#[test]
+fn timing_statistics_rank_unsorted_samples() {
+    let samples = (1..=300).rev().map(f64::from).collect::<Vec<_>>();
+    assert_eq!(
+        timing_statistics(&samples),
+        serde_json::json!({
+            "samples": 300, "min_ms": 1.0, "mean_ms": 150.5, "median_ms": 150.5,
+            "p75_ms": 225.0, "p95_ms": 285.0, "p99_ms": 297.0, "max_ms": 300.0,
+        })
+    );
+    assert_eq!(timing_statistics(&[3.0, 1.0, 2.0])["median_ms"], 2.0);
+}
+
 #[test]
 fn topics_plan_verifies() {
     let plan = plan();
@@ -498,7 +514,7 @@ fn t_view_74_activity_window_counts_are_independent_of_unrelated_history() {
         "{results:?}"
     );
     // Rewriting the window can move its last row across one leaf boundary.
-    for same_size in results.chunks_exact(3) {
+    for same_size in results.as_chunks::<3>().0 {
         assert!(
             same_size
                 .iter()

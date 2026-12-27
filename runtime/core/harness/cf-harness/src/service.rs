@@ -9,7 +9,7 @@
 //! holds no lock while it goes on.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -196,6 +196,14 @@ pub(crate) fn no_session() -> ProtocolError {
     )
 }
 
+/// The refusal to act on a child's session.
+pub(crate) fn child_session() -> ProtocolError {
+    caller(
+        Class::authority(),
+        "The session is a child, and its parent's run alone acts on it.",
+    )
+}
+
 /// Whether a caller whose own ceiling is `ceiling` may be sent something
 /// with the label `label`. The test is the kernel's (AGENT-3, RUN-10).
 fn cleared(label: &Label, ceiling: &Label) -> bool {
@@ -211,13 +219,19 @@ fn cleared(label: &Label, ceiling: &Label) -> bool {
 /// states a ceiling, such an event is tested by the conversation's label as
 /// it stood at the event, which T-RUN-6 needs: what the caller is sent does
 /// not depend on content above its ceiling.
+///
+/// The outcome of a tool call holds both. The label of the view says nothing
+/// about the tool and the input, which the model chose from the conversation.
+/// So such an event is tested by the conversation's label too.
 pub(crate) fn sent(event: &Event, ceiling: Option<&Label>) -> SentEvent {
     let shown = match (ceiling, &event.labels) {
         (None, _) => true,
-        (Some(ceiling), Some(labels)) => cleared(
-            labels.event.as_ref().unwrap_or(&labels.conversation),
-            ceiling,
-        ),
+        (Some(ceiling), Some(labels)) => {
+            let chosen = matches!(event.body, EventBody::ToolCallOutcome(_));
+            let conversation = &labels.conversation;
+            let own = labels.event.as_ref().unwrap_or(conversation);
+            cleared(own, ceiling) && (!chosen || cleared(conversation, ceiling))
+        }
         (Some(_), None) => false,
     };
     if shown {
@@ -262,6 +276,9 @@ impl Slot {
 pub struct Service {
     harness: Harness,
     store: Store,
+    /// The home that keeps acquired skills, and the work root whose sessions
+    /// acquired them.
+    skills: (PathBuf, PathBuf),
     retention: Option<crate::configuration::Retention>,
     surfaces: Arc<HeldCaptures>,
     profiles: Arc<NamedProfiles>,
@@ -335,12 +352,14 @@ impl Service {
         let work_root = home.work_root(configuration);
         let store = Store::open(&work_root, store_options)
             .map_err(|error| format!("The store cannot be opened: {error}."))?;
+        let work = work_root.canonicalize().map_err(|e| e.to_string())?;
+        let kept = home.path().canonicalize().map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
         let harness = Harness::new(Setup {
             store: store.clone(),
             providers: Arc::new(ConfiguredProviders {
-                work: work_root.canonicalize().map_err(|e| e.to_string())?,
-                home: home.path().canonicalize().map_err(|e| e.to_string())?,
+                work: work.clone(),
+                home: kept.clone(),
                 scripts: home.skill_scripts()?,
                 destinations: configuration.destinations.clone(),
             }),
@@ -355,6 +374,7 @@ impl Service {
         Ok(Arc::new(Self {
             harness,
             store,
+            skills: (kept, work),
             retention: configuration.retention.clone(),
             surfaces,
             profiles,
@@ -453,17 +473,10 @@ impl Service {
         if snapshot.parent.is_none() {
             return Ok((sent.profile, sent.child_profiles));
         }
-        let digests = |profile: &Profile| {
-            profile
-                .clone()
-                .map_secrets(|secret| harness_records::SecretDigest {
-                    digest: Digest::of(secret.value.as_bytes()),
-                })
-        };
         let own = sent
             .child_profiles
             .values()
-            .find(|profile| digests(profile) == snapshot.profile)
+            .find(|profile| harness_loop::made_from(&snapshot.profile, profile))
             .cloned();
         Ok((own, sent.child_profiles))
     }
@@ -637,10 +650,9 @@ impl Service {
 
     /// Resumes the runs that were in flight when the last process ended, or
     /// fails them with the class `interrupted` where the configuration says
-    /// so (RUN-25). `only` names the one session concerned, for `run`. A
-    /// child is resumed by its parent, and one whose parent has no run in
-    /// flight any more is ended as interrupted.
-    pub async fn resume(self: &Arc<Self>, only: Option<&SessionId>) -> Result<(), String> {
+    /// so (RUN-25). A child is resumed by its parent, and one whose parent has
+    /// no run in flight any more is ended as interrupted.
+    pub async fn resume(self: &Arc<Self>) -> Result<(), String> {
         let in_flight = self
             .store
             .sessions_in_flight()
@@ -650,7 +662,6 @@ impl Service {
         let mut resumed = JoinSet::new();
         for listed in &in_flight {
             if listed.parent.is_none()
-                && only.is_none_or(|only| *only == listed.id)
                 && !self
                     .worker_session(&listed.id)
                     .map_err(|error| error.message)?
@@ -669,7 +680,6 @@ impl Service {
         while resumed.join_next().await.is_some() {}
         for listed in &in_flight {
             if listed.parent.is_some()
-                && only.is_none()
                 && !self
                     .resumed_by_parent(&listed.id)
                     .map_err(|refused| refused.message)?
@@ -678,6 +688,38 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// Resumes the run in flight of one session, as [`Self::resume`] does, and
+    /// returns the session's state from before that. The terminal event of a
+    /// run in flight in that state is stored at or after its
+    /// `next_position`, even where the run ends at once. A run that stays in
+    /// flight with no task to carry it is refused with the reason, and so is
+    /// one whose log cannot be read. A child's run is left to its parent.
+    pub(crate) async fn resume_session(
+        self: &Arc<Self>,
+        session: &SessionId,
+    ) -> Refused<SessionState> {
+        let child = self.stored(session)?.snapshot.parent.is_some();
+        // The state of a log that cannot be read is an error. The restore
+        // still has to look at that log, and marks the session failed.
+        let state = self.state(session);
+        if child {
+            return state;
+        }
+        if let Err(refused) = self.resume_one(session).await {
+            let stored = self.stored(session)?;
+            if stored.in_flight || stored.status == SessionStatus::Failed {
+                return Err(ProtocolError {
+                    message: format!(
+                        "The run in flight of {session} was not resumed: {}",
+                        refused.message
+                    ),
+                    ..refused
+                });
+            }
+        }
+        state
     }
 
     async fn resume_one(self: &Arc<Self>, session: &SessionId) -> Refused<()> {
@@ -747,9 +789,11 @@ impl Service {
     //
 
     /// The session that started `session` as a child, where one did.
-    pub(crate) fn parent(&self, session: &SessionId) -> Option<SessionId> {
-        let stored = self.store.session(session).ok().flatten()?;
-        stored.snapshot.parent.map(|parent| parent.session)
+    pub(crate) fn parent(&self, session: &SessionId) -> Refused<Option<SessionId>> {
+        self.store.parent(session).map_err(|error| match error {
+            StoreError::UnknownSession(_) | StoreError::InvalidSessionId(_) => no_session(),
+            error => store_failed(error),
+        })
     }
 
     /// Only the worker may drive a request session, after checking the
@@ -785,20 +829,73 @@ impl Service {
                 lease.signal.supersede();
             }
         } else if self.stored(session)?.in_flight {
-            // A crash at any prefix leaves each remaining child with a
-            // parent in flight. Startup can never mistake it for an orphan.
-            let mut tree = vec![session.clone()];
-            let mut index = 0;
-            while index < tree.len() {
-                tree.extend(self.store.children(&tree[index]).map_err(store_failed)?);
-                index += 1;
-            }
-            for id in tree.iter().rev() {
+            for id in self.stored_tree(session)?.iter().rev() {
                 self.harness.supersede_stored(id).await.map_err(refusal)?;
             }
             eprintln!("cf-harness: the stored run of {session} was superseded.");
         }
         Ok(())
+    }
+
+    /// Cancels the run of a request that its requester canceled, waits for
+    /// the run's terminal state, and closes the session. `ours` says whether
+    /// no other worker has claimed the request since this one. Then a run in
+    /// flight at shutdown is restored to ask its providers about the calls it
+    /// had sent (AGENT-18). A run that is not ours, or that cannot be
+    /// restored, ends without opening any provider (RUN-27).
+    pub(crate) async fn cancel_request(
+        self: &Arc<Self>,
+        session: &SessionId,
+        ours: bool,
+    ) -> Refused<()> {
+        let slot = self.slot(session);
+        {
+            let _lifecycle = slot.lifecycle.lock().await;
+            if !*slot.running.borrow()
+                && self.harness.view(session).is_none()
+                && self.stored(session)?.in_flight
+            {
+                // The stored request makes the run end as canceled even
+                // where the restore is refused.
+                self.harness
+                    .request_stored_cancel(session)
+                    .await
+                    .map_err(refusal)?;
+                let restored = ours
+                    && match self.opened(session).await {
+                        Ok(()) => true,
+                        Err(refused) => {
+                            eprintln!(
+                                "cf-harness: the canceled run of {session} was not restored, \
+                                 so no provider was asked about its calls: {}",
+                                refused.message
+                            );
+                            false
+                        }
+                    };
+                if !restored {
+                    for id in self.stored_tree(session)?.iter().rev() {
+                        self.harness.cancel_stored(id).await.map_err(refusal)?;
+                    }
+                }
+            }
+        }
+        self.close(session).await?;
+        eprintln!("cf-harness: the run of {session} was canceled by its requester.");
+        Ok(())
+    }
+
+    /// A session and its descendants, each after its parent. Ending them in
+    /// reverse leaves each remaining child with a parent in flight after a
+    /// crash, so startup never mistakes it for an orphan.
+    fn stored_tree(&self, session: &SessionId) -> Refused<Vec<SessionId>> {
+        let mut tree = vec![session.clone()];
+        let mut index = 0;
+        while index < tree.len() {
+            tree.extend(self.store.children(&tree[index]).map_err(store_failed)?);
+            index += 1;
+        }
+        Ok(tree)
     }
 
     pub(crate) fn profile(&self, name: &ProfileName) -> Option<&Profile> {
@@ -1088,15 +1185,28 @@ impl Service {
         }))
     }
 
-    /// Every session of the store that `sees` admits.
-    pub(crate) fn list(&self, sees: impl Fn(&SessionId) -> bool) -> Refused<Vec<SessionSummary>> {
+    /// The sessions in `own` with their children, at any depth, or every
+    /// session where `own` is absent.
+    pub(crate) fn list(&self, own: Option<HashSet<SessionId>>) -> Refused<Vec<SessionSummary>> {
         let mut summaries = Vec::new();
+        let mut seen = own;
         for listed in self.store.sessions().map_err(store_failed)? {
-            if !sees(&listed.id) {
-                continue;
+            // A child is stored after its parent.
+            if let Some(seen) = &mut seen {
+                if listed.parent.is_some_and(|parent| seen.contains(&parent)) {
+                    seen.insert(listed.id.clone());
+                } else if !seen.contains(&listed.id) {
+                    continue;
+                }
             }
+            let profile = match self.store.profile_name(&listed.id) {
+                Ok(profile) => profile,
+                // It was removed in the meantime.
+                Err(StoreError::UnknownSession(_)) => continue,
+                Err(error) => return Err(store_failed(error)),
+            };
             summaries.push(SessionSummary {
-                profile: self.stored(&listed.id)?.snapshot.profile_name,
+                profile,
                 session: listed.id,
                 status: listed.status,
                 opened: listed.opened,

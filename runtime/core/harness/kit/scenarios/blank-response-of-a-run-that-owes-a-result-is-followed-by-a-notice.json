@@ -1,0 +1,122 @@
+{
+  "title": "A run that owes a result and gets a response with no text and no tool call tells the model so, names the tool that ends the run, and goes on",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "submit_result"
+      ],
+      "owes": [
+        {
+          "result": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "word"
+              ],
+              "properties": {
+                "word": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": ""
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "submit_result",
+                "input": {
+                  "result": {
+                    "word": "rye"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Return the word."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "lacks_text": [
+          "Host completion check"
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Return the word."
+              ]
+            }
+          },
+          {
+            "message": {
+              "role": "user",
+              "equals": "Host completion check: the last turn carried no words and no tool call. Call submit_result with the answer, or with why it cannot be given."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

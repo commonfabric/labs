@@ -1,6 +1,9 @@
 //! Decoded projections preserve edit order, missing fields and all nested labels.
 
-use crate::{Edit, Id, Label, Result, read::Packet};
+use crate::{
+    Edit, Id, Label, Result,
+    read::{FAILED_LIST, Packet},
+};
 use commonfabric_core_protocol::{
     describe::{Export, ExportKind, Type},
     outcome::Value,
@@ -84,6 +87,8 @@ pub struct TypedField {
     pub value: Option<TypedValue>,
     pub labels: Vec<Label>,
     pub wrapped: bool,
+    /// Why the column has no value.
+    pub reason: Option<commonfabric_core_ir::plan::UnavailableReason>,
     pub references: std::collections::BTreeMap<Id, u32>,
 }
 
@@ -117,20 +122,27 @@ pub struct TypedDelivery {
     pub changes: std::collections::BTreeMap<(u32, u32), Vec<TypedEdit>>,
 }
 
+/// Only the root group uses the export's schema. A query can project
+/// a backing view whose ID differs from its public query ID.
+pub(crate) fn row_schema(export: Option<&Export>, view: u32, group_slot: u32) -> Option<&Type> {
+    export
+        .filter(|e| group_slot == 0 && (e.id == view || e.kind == ExportKind::Query))
+        .and_then(|e| e.rows.as_ref())
+}
+
 impl TypedDelivery {
     pub(crate) fn decode(packet: Packet, export: Option<&Export>) -> Result<Self> {
         let projection =
             decode_projection(&packet.rows, packet.delta).ok_or("Invalid view projection")?;
         let mut changes = std::collections::BTreeMap::new();
         for ((view, group_slot), edits) in projection {
-            // A query projects its backing view under the public query's schema.
-            let schema = export
-                .filter(|e| group_slot == 0 && (e.id == view.0 || e.kind == ExportKind::Query))
-                .and_then(|e| e.rows.as_ref());
+            let schema = row_schema(export, view.0, group_slot);
             let mut group = Vec::new();
             for edit in edits {
                 group.push(match edit {
                     Edit::Existence(label) => TypedEdit::Existence(label),
+                    // Without rows the list would look empty.
+                    Edit::Reason(_) => return Err(FAILED_LIST.into()),
                     Edit::Place { id, at } => TypedEdit::Place {
                         id: *id.as_bytes(),
                         at,
@@ -167,6 +179,7 @@ impl TypedDelivery {
                                 value: field.value.map(TypedValue::try_from).transpose()?,
                                 labels: field.labels,
                                 wrapped: field.wrapped,
+                                reason: field.reason,
                                 references: field
                                     .references
                                     .into_iter()

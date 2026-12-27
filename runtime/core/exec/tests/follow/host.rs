@@ -851,6 +851,7 @@ fn t_follow_10_uses_existing_contracts_and_reference_resolution() {
         bound: &old,
         verbs: [VerbId(id)].into(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     };
     let broken = [contract(1)];

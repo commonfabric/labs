@@ -1,12 +1,12 @@
 {
-  "title": "A response that holds no text and no tool call is a failed attempt, and the same request is sent again",
+  "title": "In a run that no tool ends, a response that holds no text and no tool call is a failed attempt, and the same request is sent again",
   "tier": 1,
   "today": {
     "kept": false,
     "changed_by": [
       "AGENT-17"
     ],
-    "does": "Sends one further request that ends with a notice that the last turn carried no words and no tool call, where `finish_task` is offered, and fails the turn at once where it is not."
+    "does": "Fails the turn at once where neither `submit_result` nor `finish_task` is offered."
   },
   "checks": {
     "clauses": [],
@@ -18,7 +18,10 @@
     ]
   },
   "profile": {
-    "base": "base"
+    "base": "base",
+    "merge": {
+      "loop_tools": []
+    }
   },
   "gateway": {
     "format": "responses",

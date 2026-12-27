@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -47,10 +47,11 @@ fn build_server() -> PathBuf {
     build.args([
         "build",
         "--locked",
-        "-p",
-        "commonfabric-core-server",
-        "-p",
-        "commonfabric-core-compiler",
+        "--workspace",
+        "--bin",
+        "commonfabric-row-server",
+        "--bin",
+        "commonfabric-compiler",
     ]);
     if dir.ends_with("release") {
         build.arg("--release");
@@ -131,6 +132,20 @@ impl Server {
         Self::launch_mode(dir, deployment, "in-process")
     }
 
+    /// What `/health` returns.
+    fn health(&self) -> Value {
+        use std::io::{Read, Write};
+        let host = self.origin.strip_prefix("ws://").unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        let request = format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        serde_json::from_str(body).unwrap()
+    }
+
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
         Self::try_launch_mode(dir, deployment, mode).unwrap_or_else(|message| panic!("{message}"))
     }
@@ -181,8 +196,11 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Recovery logs each space that it cannot open before the server listens.
+        // Before the server listens, it logs each space that it cannot open,
+        // and each of its own patterns that it cannot update or read.
         while line.starts_with("Damaged space ")
+            || line.starts_with("Proposals release ")
+            || line.contains(" was not updated and keeps its installed version: ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -320,6 +338,19 @@ fn home_root_isolated() {
     install_home("isolated");
 }
 
+fn write_home_update(directory: &Path) {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    for (file, source) in &HOME_ROOT.request.modules {
+        let path = directory.join(file);
+        if file == "cards.tsx" {
+            fs::write(path, source.replace("14px", "15px")).unwrap();
+        } else {
+            fs::write(path, source).unwrap();
+        }
+    }
+}
+
 fn install_home(mode: &str) {
     let s = Server::with_mode(9, json!({}), mode);
     let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns");
@@ -404,16 +435,7 @@ fn install_home(mode: &str) {
 
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
-        let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts", "inbox.ts"] {
-            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
-        }
-        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
-        fs::write(
-            s.dir.path().join("cards.tsx"),
-            cards.replace("14px", "15px"),
-        )
-        .unwrap();
+        write_home_update(s.dir.path());
         let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
         let id = branch["branch"].to_string();
         let next = s.ok(&[
@@ -511,6 +533,31 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
 }
 
 #[test]
+fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
+    fs::write(s.dir.path().join("names.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let reply = s.ok(&[command, space, "names.tsx", "--first"]);
+        let notices = reply["diagnostics"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice["rule"] == "CLIENT-50"
+                    && notice["severity"] == "Notice"
+                    && notice["file"] == "names.tsx"
+                    && notice["line"] == 4
+            }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let s = Server::start();
     let (space, first) = release_fixture(&s);
@@ -556,6 +603,204 @@ fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let source = s.ok(&["source", &space, next["plan_hash"].as_str().unwrap()]);
     assert_eq!(source["modules"]["main.tsx"], edited);
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+#[test]
+fn a_save_that_got_no_answer_is_sent_again_and_gives_its_result() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let dir = s.dir.path();
+    let path = dir.join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let saved = s.ok(&save);
+    assert_eq!(saved["revision"], 2);
+    // The answer did not arrive: nothing on this side knows of the save.
+    let receipt = dir
+        .join("journal")
+        .join(saved["client_event_id"].as_str().unwrap())
+        .with_extension("receipt");
+    let forget_files = || {
+        fs::write(dir.join("lock"), first["lock"].as_str().unwrap()).unwrap();
+        fs::remove_file(dir.join("lock.revisions")).unwrap();
+    };
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let again = s.ok(&save);
+    for field in ["client_event_id", "revision", "plan_hash", "lock"] {
+        assert_eq!(again[field], saved[field], "{field}");
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+
+    // `cf outcome` stores the answer and leaves the lock as it was.
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let id = saved["client_event_id"].as_str().unwrap();
+    assert_eq!(s.ok(&["outcome", id])["status"], "committed");
+    assert_eq!(s.ok(&save)["client_event_id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+
+    // The stored answer also counts when the server can no longer be asked.
+    make_old(&receipt.with_extension("entry"));
+    forget_files();
+    assert_eq!(s.ok(&save)["client_event_id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+
+    // Other source, another caller's event and another person do not get it.
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let id = "77".repeat(32);
+    let named = [&["--event-id", &id], &save[..]].concat();
+    assert_eq!(s.run(1, &named, 26)["revision"], 2);
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    assert_eq!(s.run(2, &save, 26)["revision"], 2);
+    fs::write(&path, format!("{original}\n// List of cakes.\n")).unwrap();
+    assert_eq!(s.run(1, &save, 26)["revision"], 2);
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+#[test]
+fn a_save_refused_for_a_missing_right_succeeds_after_the_grant() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let refused = s.command(2, &save).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    assert_eq!(s.run(2, &save, 0)["revision"], 2);
+}
+
+/// The one journaled request that has no receipt.
+fn unanswered_entry(server: &Server) -> PathBuf {
+    let entries = fs::read_dir(server.dir.path().join("journal")).unwrap();
+    let mut entries = entries.map(|entry| entry.unwrap().path()).filter(|path| {
+        path.extension().is_some_and(|e| e == "entry") && !path.with_extension("receipt").exists()
+    });
+    let entry = entries.next().unwrap();
+    assert_eq!(entries.next(), None);
+    entry
+}
+
+#[test]
+fn a_save_without_an_answer_installs_once_if_the_server_never_got_it() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    // The server keeps nothing of a save that it refuses for a missing right.
+    let refused = s.command(2, &save).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    for file in fs::read_dir(s.dir.path().join("journal")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|e| e == "receipt")
+            && fs::read_to_string(&file).unwrap().contains("refused")
+        {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let entry = unanswered_entry(&s);
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    let saved = s.run(2, &save, 0);
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(
+        saved["client_event_id"],
+        entry.file_stem().unwrap().to_str().unwrap()
+    );
+}
+
+/// Moves a journaled request to a time that the server keeps nothing of.
+fn make_old(entry: &Path) {
+    // The time follows the header, the request with its length, and the event.
+    let mut bytes = fs::read(entry).unwrap();
+    let request = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let time = 8 + request + 32;
+    bytes[time..time + 8].copy_from_slice(&1_u64.to_le_bytes());
+    fs::write(entry, bytes).unwrap();
+}
+
+#[test]
+fn a_save_whose_answer_is_too_old_to_ask_for_is_a_new_one_and_says_so() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let saved = s.ok(&save);
+    let id = saved["client_event_id"].as_str().unwrap();
+    let entry = s.dir.path().join("journal").join(id);
+    fs::remove_file(entry.with_extension("receipt")).unwrap();
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    make_old(&entry.with_extension("entry"));
+
+    // It says so each time.
+    for _ in 0..2 {
+        let refused = s.run(1, &save, 26);
+        assert_ne!(refused["client_event_id"], id);
+        assert_eq!(refused["unanswered"], id);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("got no answer"), "{message}");
+    }
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+/// The server keeps a refusal over the revision, but not the revision that it
+/// had then.
+#[test]
+fn a_save_without_an_answer_that_was_refused_for_its_revision_gives_the_new_one() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let dir = s.dir.path();
+    let path = dir.join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::copy(dir.join("lock"), dir.join("theirs")).unwrap();
+    let save = |comment: &str, lock: &str, exit| {
+        fs::write(&path, format!("{original}\n// {comment}\n")).unwrap();
+        let args = [
+            "save",
+            &space,
+            "main.tsx",
+            "--revision",
+            "1",
+            "--lock",
+            lock,
+        ];
+        s.run(1, &args, exit)
+    };
+    assert_eq!(save("Theirs.", "theirs", 0)["revision"], 2);
+    let refused = save("Mine.", "lock", 26);
+    let id = refused["client_event_id"].as_str().unwrap();
+    let receipt = dir.join("journal").join(id).with_extension("receipt");
+    fs::remove_file(receipt).unwrap();
+    let again = save("Mine.", "lock", 26);
+    assert_eq!(again["revision"], 2);
+    assert_eq!(again["unanswered"], Value::Null);
+    assert_eq!(
+        again["message"],
+        "Revision mismatch. The installed source is unchanged."
+    );
 }
 
 /// Writes `main.tsx` in a working copy. `body` changes the handler and leaves
@@ -867,6 +1112,62 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
 }
 
 #[test]
+fn an_agent_delegation_lasts_30_days_by_default_and_ends_when_revoked() {
+    use commonfabric_core_identity::{Delegation, Kind};
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let agent = did(2);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ]);
+    let link = Delegation::decode(&fs::read(s.dir.path().join("agent.link")).unwrap()).unwrap();
+    assert_eq!(link.kind, Kind::ActsFor);
+    assert_eq!(link.expires, Some(link.not_before + 30 * 86_400_000));
+    let read = ["members", home, "--delegation", "agent.link"];
+    s.run(2, &read, 0);
+    s.ok(&["delegation", "revoke", home, &hex::encode(link.id)]);
+    let refused = s.command(2, &read).output().unwrap();
+    assert!(!refused.status.success());
+}
+
+#[test]
+fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
+    let s = Server::start();
+    let agent = did(2);
+    let authority = s.origin.strip_prefix("ws://").unwrap();
+    let home = &format!("cf://{authority}/{}", did(1));
+    let issue = [
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ];
+    // The home does not exist yet.
+    s.run(1, &issue, 11);
+    assert!(!s.dir.path().join("agent.link").exists());
+    assert_eq!(s.ok(&["create", "--home"])["address"], **home);
+    let end = (now() + 40 * 86_400_000).to_string();
+    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
+    let message = refused["message"].as_str().unwrap();
+    for part in ["40.0 days", "`acts_for_ms`", "30 days", "--expires"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!s.dir.path().join("agent.link").exists());
+    s.ok(&issue);
+    s.run(2, &["members", home, "--delegation", "agent.link"], 0);
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();
@@ -1115,8 +1416,12 @@ fn signed_directory_lifecycle() {
         ],
         11,
     );
+    let changes = format!("{space}/~space/changes");
+    assert_eq!(s.ok(&["read", &changes, "--count", "1"])["more"], true);
+    assert_eq!(s.ok(&["read", &changes])["more"], false);
     let revoked = || {
         let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["more"], false);
         assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
         listed["edits"]
             .as_array()
@@ -1593,7 +1898,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         "--hold-ms",
         "0",
     ]);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let view = s.ok(&["follows", space]);
     assert_eq!(field(&view, "17"), "staged");
     let staged_difference = field(&view, "19");
@@ -1660,7 +1968,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
     origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
     assert!(field(&observe("current"), "22").is_null());
     drop(origin);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -1693,7 +2004,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         "--hold-ms",
         "3600000",
     ]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"waiting":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
     s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
     s.ok(&["wake-followers", &source, lineage]);
@@ -1819,7 +2133,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         &json!(1.0)
     );
     s.ok(&["hand-over", &source, lineage, &did(2)]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"suspended":1})
+    );
     assert!(
         s.ok(&["follows", space])["edits"]
             .as_array()
@@ -1831,6 +2148,193 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     s._process.0.wait().unwrap();
     check_trust(&s, space, &saved, &other);
     inspect_upgrade(s, space, &next, 1);
+}
+
+/// Answers every request and reports its path.
+fn http_sink() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (seen, paths) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+            }
+            reader.read_exact(&mut [0; 3]).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            reader.get_mut().write_all(answer).unwrap();
+            let path = head.split(' ').nth(1).unwrap().to_owned();
+            if seen.send(path).is_err() {
+                return;
+            }
+        }
+    });
+    (address, paths)
+}
+
+/// The operator binds a sink to the only `fetch` of a pattern, and a
+/// replacement map pairs it with the one of the next pattern (FOLLOW-58). A
+/// later release of the next pattern has another `fetch` in front, which nobody
+/// bound to a sink.
+#[test]
+fn a_paired_sink_stays_with_its_call_in_a_later_release() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::{
+        binding::Store,
+        labels::{Grant, LabelStore},
+    };
+
+    let post = |to: &str| {
+        format!(
+            r#"if (to === "{to}") {{ fetch({{method: "POST", url: "/{to}", body: "one", sink: "delivery"}}); }}"#
+        )
+    };
+    let letter = |calls: &str| {
+        format!(
+            r#"import {{fetch, handler, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
+type State = {{sent: Default<string, "">}};
+const send = handler<{{to: string}}, State>(({{to}}, s) => {{ s.sent = to; {calls} }});
+export const Letter = pattern((s: PatternState<State>) => ({{send: send(s), sent: s.sent}}));"#
+        )
+    };
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let write = |s: &Server, name: &str, text: &str| {
+        fs::write(s.dir.path().join(name), text).unwrap();
+    };
+    write(&s, "letter.tsx", &letter(&post("save")));
+    let install = || {
+        let address = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+        let saved = s.ok(&["save", &address, "letter.tsx", "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap().to_owned();
+        s.ok(&["publish", &address, &lineage, "--audience", "everyone"]);
+        (address, saved, lineage)
+    };
+    let (source, saved, lineage) = install();
+    let (next, other, replacement) = install();
+    assert_ne!(lineage, replacement);
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    s.ok(&[
+        "follow",
+        &space,
+        &lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["wake-followers", &source, &lineage]);
+    let effect = |plan: &Value| {
+        let lock: Value = serde_json::from_str(plan["lock"].as_str().unwrap()).unwrap();
+        let active = lock["relations"]["active"].as_object().unwrap().clone();
+        let mut calls = active.into_iter().filter(|(k, _)| k.contains("/fetch"));
+        let (_, id) = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        id
+    };
+    let map = json!({"publisher":did(1),"number":1,"sinks":[[effect(&saved),effect(&other)]]});
+    s.ok(&[
+        "deprecate",
+        &source,
+        &lineage,
+        "--note",
+        "use successor",
+        "--replacement-source",
+        &next,
+        "--replacement-lineage",
+        &replacement,
+        "--replacement-map",
+        &map.to_string(),
+    ]);
+    s.ok(&["wake-followers", &source, &lineage]);
+    let app = s.ok(&["instantiate", &space, &replacement])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The operator binds the sink for the deprecated pattern only.
+    let mut s = s;
+    let host = s.origin.replace("ws://", "cf://");
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let (sink, grant) = ([8; 32], [9; 32]);
+    let (address, requests) = http_sink();
+    let origin = format!("http://{address}");
+    let config = s.dir.path().join("config.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["sinks"] = json!([{
+        "space": space.rsplit('/').next().unwrap(), "url": format!("{origin}/"),
+        "credential_file": s.dir.path().join("http.json"),
+        "sink_id": hex::encode(sink), "connector": {"http":{"methods":["POST"]}},
+        "timeout_ms": 30_000, "max_response_bytes": 4096, "idempotent": true,
+        "bindings": [{
+            "plan_hash": saved["plan_hash"], "effect": effect(&saved), "name": "delivery",
+            "site": hex::encode([10; 32]), "grant": hex::encode(grant), "lifetime_ms": 60_000
+        }]
+    }]);
+    fs::write(&config, settings.to_string()).unwrap();
+    let credential = json!({"origin":origin, "bearer":"token"}).to_string();
+    write(&s, "http.json", &credential);
+    let mut store = Store::open(s.database(&space)).unwrap();
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label::default())?;
+            tx.record_grant(Grant {
+                id: grant,
+                resource: sink,
+                kind: "send".into(),
+                grantee: Atom::User(did(1)),
+                deadline: None,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+    let s = Server::launch(s.dir, 9);
+    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let (next, app) = (local(&next), local(&app));
+
+    let send = |to: &str| {
+        let description = s.ok(&["describe", &app]);
+        let exports = description["exports"].as_array().unwrap();
+        let verb = exports.iter().find(|e| e["name"] == "send").unwrap();
+        let name = verb["event"]["record"][0]["name"].as_str().unwrap();
+        let event = json!({name:to}).to_string();
+        let output = s
+            .command(1, &["call", &format!("{app}/send"), &event])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        reply["status"].clone()
+    };
+    let sent = || requests.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(send("save"), "committed");
+    assert_eq!(sent().unwrap(), "/save");
+
+    write(&s, "letter.tsx", &letter(&(post("audit") + &post("save"))));
+    write(&s, "lock", other["lock"].as_str().unwrap());
+    let later = s.ok(&[
+        "save",
+        &next,
+        "letter.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    s.ok(&["publish", &next, &replacement, "--base", "1"]);
+    s.ok(&["wake-followers", &next, &replacement]);
+    assert_eq!(s.ok(&["describe", &app])["plan_hash"], later["plan_hash"]);
+    assert_eq!(send("audit"), "refused");
+    assert_eq!(send("save"), "committed");
+    assert_eq!(sent().unwrap(), "/save");
 }
 
 #[test]
@@ -2038,7 +2542,10 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     }
     let s = Server::launch(s.dir, 9);
     let space = local(&s, &space);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -2096,7 +2603,7 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
             ],
             4,
         );
-        assert_eq!(refusal["class"], "policy");
+        assert_eq!(refusal["class"], "session");
     }
     s.run(
         2,
@@ -2134,7 +2641,10 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         field(&s.ok(&["follows", space]), "14"),
         hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
     );
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
     scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
@@ -2529,6 +3039,14 @@ fn work(s: &Server, kind: &str, step: impl FnOnce()) -> Vec<Value> {
         .collect()
 }
 
+/// Waits until the work log has the line of every event that the space of
+/// `instance` has answered. The server writes that line when the event's turn
+/// ends, which can be after the answer. A read takes a later turn.
+fn logged(s: &Server, instance: &str) {
+    let (space, _) = instance.rsplit_once('/').unwrap();
+    s.ok(&["read", &format!("{space}/~space/lineages")]);
+}
+
 /// The rows the space's reader read for requests of one kind among the
 /// requests `step` made.
 fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
@@ -2577,7 +3095,10 @@ fn a_request_reads_only_the_relations_it_names() {
             &s.origin.replace("ws://", "cf://"),
         );
         let note = format!("at {size}");
-        let event = rows_read(&s, "event", || rename(&s, &app, &note));
+        let event = rows_read(&s, "event", || {
+            rename(&s, &app, &note);
+            logged(&s, &app);
+        });
         let mut value = Value::Null;
         let scalar = rows_read(&s, "subscribe", || value = read(&s, &app, "note"));
         assert_eq!(value, json!(note));
@@ -2773,6 +3294,78 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
 }
 
 #[test]
+fn named_batches_round_trip_and_keep_the_numeric_form_for_scripts() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Status = "open" | "closed";
+type Item = {title:string; status:Status};
+type State = {items:Default<Item[],[]>};
+const publish = handler<{rows:Item[]},State>(({rows},s)=>{
+  for(const item of rows) s.items.push({title:item.title,status:item.status});
+});
+export const Store=pattern((s:PatternState<State>)=>{
+    const rows=s.items.map(item=>({status:item.status,title:item.title}));
+    return {publish:publish(s),rows};
+});"#;
+    let (_, app, _) = install_newest(&s, source);
+    let publish = format!("{app}/publish");
+    let rows = format!("{app}/rows");
+    let missing = format!("{app}/missing");
+    for named in [false, true] {
+        let mut invalid = vec!["follow", &rows, "--count", "0"];
+        let mut unknown = vec!["follow", &missing];
+        if named {
+            invalid.push("--named");
+            unknown.push("--named");
+        }
+        s.run(1, &invalid, 2);
+        s.run(1, &unknown, 11);
+    }
+    let batch = json!({"rows":[{"title":"First","status":"open"}]});
+    assert_eq!(call(&s, &publish, batch.clone())["status"], "committed");
+    let fields = |named: bool| {
+        let mut args = vec!["read", &rows];
+        if named {
+            args.push("--named");
+        }
+        let result = s.ok(&args);
+        result["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    let first = fields(true);
+    assert_eq!(first, batch);
+    let numeric = fields(false);
+    assert_eq!(
+        numeric.as_object().unwrap().values().next().unwrap(),
+        &json!([{"0":1,"1":"First"}])
+    );
+    assert_eq!(call(&s, &publish, first)["status"], "committed");
+    assert_eq!(
+        call(&s, &publish, json!({"rows":[{"0":"closed","1":"Second"}]}))["status"],
+        "committed"
+    );
+    for invalid in [
+        json!({"title":"X","status":"open","0":"closed"}),
+        json!({"title":"X","status":"open","other":1}),
+        json!({"title":"X","status":"unknown"}),
+    ] {
+        let args = json!({"rows":[invalid]}).to_string();
+        assert_eq!(s.run(1, &["call", &publish, &args], 2)["status"], "usage");
+    }
+    assert_eq!(
+        fields(true)["rows"],
+        json!([
+            {"title":"First","status":"open"},{"title":"First","status":"open"},{"title":"Second","status":"closed"}
+        ])
+    );
+}
+
+#[test]
 fn special_numbers_survive_a_call_and_read_after_restart() {
     let s = Server::start();
     let source = NEWEST.replace(
@@ -2802,6 +3395,50 @@ fn special_numbers_survive_a_call_and_read_after_restart() {
     let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
     let reply = s.ok(&["read", &format!("{app}/numbers")]);
     assert_eq!(column(&reply), numbers);
+}
+
+#[test]
+fn a_read_gives_the_rows_beside_a_value_that_failed() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Note {text:string}
+type State = {notes:Default<Note[],[]>};
+const add = handler<{text:string},State>(({text},s)=>{ s.notes.push({text}); });
+const remove = handler<{note:Note},State>(({note},s)=>{ s.notes.remove(note); });
+const parsed = (text:string):string => JSON.parse(text);
+export const Notes = pattern((s:PatternState<State>)=>({
+  add:add(s),
+  remove:remove(s),
+  parsed:s.notes.map((note)=>parsed(note.text)),
+}));"#;
+    let (_, app, saved) = install_newest(&s, source);
+    for text in [r#""first""#, "not JSON", r#""third""#] {
+        let args = json!({ "text": text }).to_string();
+        s.ok(&["call", &format!("{app}/add"), &args]);
+    }
+    let reply = s.ok(&["read", &format!("{app}/parsed"), "--named"]);
+    assert_eq!(
+        column(&reply),
+        [json!("first"), json!(null), json!("third")]
+    );
+    let edits = reply["edits"].as_array().unwrap();
+    let reasons = edits.iter().filter_map(|edit| edit.get("unavailable"));
+    assert_eq!(reasons.collect::<Vec<_>>(), [&json!({"parsed":"error"})]);
+
+    // The server remembers the rows that it sent, so a call may name one of them.
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let row = json!({
+        "relation":lock["relations"]["active"]["entry#Notes.notes"],"address":reply["rows"][0]
+    });
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let read = session.ask(json!({"id":1,"op":"read","address":format!("{app}/parsed")}));
+    assert_eq!(read["rows"], reply["rows"]);
+    let removed = session.ask(json!({
+        "id":2,"op":"call","address":format!("{app}/remove"),"event":hex::encode([2; 32]),
+        "args":{"note":row}
+    }));
+    assert_eq!(removed["status"], "committed", "{removed}");
+    session.close();
 }
 
 #[test]
@@ -2876,6 +3513,613 @@ fn session_follows_parameterized_search_through_a_write() {
     assert_eq!(committed["id"], 5);
     assert_eq!(committed["reply"]["status"], "committed", "{committed}");
     assert!(!process.0.wait().unwrap().success());
+}
+
+/// A `cf session` process, with its input as a value so that a test can close it.
+struct Session {
+    process: Process,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+}
+
+impl Session {
+    fn start(s: &Server, origin: &str, flags: &[&str]) -> Self {
+        let mut process = Process(
+            s.command(1, &[&["session"], flags].concat())
+                .env("CF_SERVER", origin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        Self {
+            stdin: process.0.stdin.take(),
+            lines: BufReader::new(process.0.stdout.take().unwrap()).lines(),
+            process,
+        }
+    }
+
+    fn send(&mut self, message: Value) {
+        writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn receive(&mut self) -> Value {
+        serde_json::from_str(&self.lines.next().unwrap().unwrap()).unwrap()
+    }
+
+    /// Sends one request and returns its reply, with no other work in flight.
+    fn ask(&mut self, message: Value) -> Value {
+        let id = message["id"].clone();
+        self.send(message);
+        let line = self.receive();
+        assert_eq!(line["id"], id, "{line}");
+        assert!(line.get("failed").is_none(), "{line}");
+        line["reply"].clone()
+    }
+
+    fn fail(&mut self, message: Value) -> Value {
+        let id = message["id"].clone();
+        self.send(message);
+        let line = self.receive();
+        assert_eq!(line["id"], id, "{line}");
+        assert_eq!(line["failed"], true, "{line}");
+        line["reply"].clone()
+    }
+
+    fn close(mut self) {
+        self.stdin.take();
+        assert!(self.process.0.wait().unwrap().success());
+    }
+}
+
+/// Forwards connections to a server, and refuses or cuts them on request.
+struct Relay {
+    origin: String,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Drops what clients send, so that a request is never delivered.
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Receives a message for each piece that was dropped.
+    discarded: std::sync::mpsc::Receiver<()>,
+    streams: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Relay {
+    /// A server that admits this relay's address as a development origin.
+    fn start() -> (Server, Self) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = Server::deployed(9, json!({}));
+        let path = dir.path().join("config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["dev_origins"] = json!([format!("http://{}", listener.local_addr().unwrap())]);
+        fs::write(path, config.to_string()).unwrap();
+        let s = Server::launch(dir, 9);
+        let (report, discarded) = std::sync::mpsc::channel();
+        let relay = Self {
+            discarded,
+            origin: format!("ws://{}", listener.local_addr().unwrap()),
+            open: Default::default(),
+            discarding: Default::default(),
+            streams: Default::default(),
+        };
+        let target = s.origin.trim_start_matches("ws://").to_owned();
+        let (open, streams) = (relay.open.clone(), relay.streams.clone());
+        let discarding = relay.discarding.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let mut kept = streams.lock().unwrap();
+                if !open.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let server = std::net::TcpStream::connect(&target).unwrap();
+                for (from, to, sent) in [(&client, &server, true), (&server, &client, false)] {
+                    let (discarding, report) = (discarding.clone(), report.clone());
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let mut bytes = [0; 8192];
+                        while let Ok(n @ 1..) = from.read(&mut bytes) {
+                            let dropped =
+                                sent && discarding.load(std::sync::atomic::Ordering::SeqCst);
+                            if dropped {
+                                let _ = report.send(());
+                            } else if to.write_all(&bytes[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+                kept.extend([client, server]);
+            }
+        });
+        (s, relay)
+    }
+
+    fn admit(&self, open: bool) {
+        self.open.store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn discard(&self, discarding: bool) {
+        self.discarding
+            .store(discarding, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn cut(&self) {
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The same address, reached through this relay.
+    fn through(&self, s: &Server, address: &str) -> String {
+        address.replace(
+            s.origin.trim_start_matches("ws://"),
+            self.origin.trim_start_matches("ws://"),
+        )
+    }
+}
+
+#[test]
+fn a_session_installs_inspects_and_recovers_events_without_another_command() {
+    let s = Server::start();
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let event = |n: u8| hex::encode([n; 32]);
+
+    let bundle = session.ask(json!({"id":1,"op":"bundle","entry":s.dir.path().join("main.tsx")}));
+    assert_eq!(bundle["status"], "bundled", "{bundle}");
+    let created = session.ask(json!({"id":2,"op":"create","event":event(2)}));
+    assert_eq!(created["status"], "committed", "{created}");
+    let space = &created["address"];
+    let mut save = json!({
+        "id":3,"op":"save","space":space,"entry":bundle["entry"],"modules":bundle["modules"],
+        "check":true
+    });
+    let checked = session.ask(save.clone());
+    assert_eq!(checked["status"], "checked", "{checked}");
+    save["id"] = json!(4);
+    save["check"] = json!(false);
+    save["event"] = json!(event(4));
+    let saved = session.ask(save.clone());
+    assert_eq!(saved["status"], "committed", "{saved}");
+    let lineage = &saved["lineage"];
+
+    // An event ID in use is refused before anything is sent.
+    save["id"] = json!(5);
+    let used = session.fail(save);
+    assert_eq!(
+        (&used["journal"], &used["journaled"], &used["event"]),
+        (&json!("used"), &json!(true), &json!(event(4)))
+    );
+
+    let installed = session.ask(json!({"id":6,"op":"lineage","space":space,"lineage":lineage}));
+    assert_eq!(
+        installed,
+        json!({"status":"installed","plan_hash":saved["plan_hash"],"revision":1})
+    );
+    let absent = session.ask(json!({"id":7,"op":"lineage","space":space,"lineage":event(9)}));
+    assert_eq!(absent["status"], "not-installed");
+    let source =
+        session.ask(json!({"id":8,"op":"source","space":space,"plan_hash":saved["plan_hash"]}));
+    assert_eq!(source["modules"], bundle["modules"]);
+
+    // Only an instance of the lineage that a space was created with can be its root.
+    let rooted = session.ask(json!({"id":9,"op":"create","root":lineage,"event":event(9)}));
+    let home = rooted["address"].as_str().unwrap();
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    s.ok(&["save", home, "main.tsx", "--first", "--lock", "lock"]);
+    let instance = s.ok(&["instantiate", home, lineage.as_str().unwrap()])["instance"].clone();
+    let designated = session.ask(json!({
+        "id":10,"op":"set_root","space":home,"instance":instance,"event":event(8)
+    }));
+    assert_eq!(designated["status"], "committed", "{designated}");
+    let described = session.ask(json!({"id":11,"op":"describe","address":instance}));
+    assert_eq!(described["status"], "described");
+    let root = session.ask(json!({"id":12,"op":"resolve","address":format!("{home}/~root")}));
+    assert_eq!(root["address"], instance);
+
+    let count = format!("{}/count", instance.as_str().unwrap());
+    let plain = session.ask(json!({"id":13,"op":"read","address":count}));
+    let labeled =
+        session.ask(json!({"id":14,"op":"read","address":count,"labeled":true,"compact":true}));
+    assert!(plain["projection"].is_string() && labeled.get("projection").is_none());
+    let update = |reply: &Value| {
+        reply["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edit| edit["op"] == "update")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(update(&plain)["fields"], update(&labeled)["fields"]);
+    assert!(update(&labeled)["field_labels"].is_object());
+    assert!(update(&plain).get("field_labels").is_none());
+    let both =
+        session.fail(json!({"id":15,"op":"read","address":count,"labeled":true,"named":true}));
+    assert_eq!(both["status"], "usage");
+
+    let replayed = session.ask(json!({"id":16,"op":"replay","event":event(4)}));
+    assert_eq!(replayed["revision"], 1, "{replayed}");
+    let kept = session.ask(json!({"id":17,"op":"retire","event":event(4)}));
+    assert_eq!(kept["status"], "committed", "{kept}");
+    assert_eq!(
+        session.ask(json!({"id":18,"op":"pending"})),
+        json!({"status":"journal","entries":[]})
+    );
+    let cleared = session.ask(json!({"id":19,"op":"clear","event":event(4)}));
+    assert_eq!(cleared["status"], "cleared");
+    let unknown = session.fail(json!({"id":20,"op":"probe","event":event(4)}));
+    assert_eq!(unknown["journal"], "unknown", "{unknown}");
+    session.close();
+}
+
+#[test]
+fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge() {
+    let (s, relay) = Relay::start();
+    relay.admit(true);
+    let created = s.ok(&["create"]);
+    let space = relay.through(&s, created["address"].as_str().unwrap());
+    let mut session = Session::start(&s, &relay.origin, &[]);
+    let connected = session.ask(json!({"id":1,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
+    relay.discard(true);
+    let event = hex::encode([2; 32]);
+    session.send(json!({
+        "id":2,"op":"save","space":space,"entry":"main.tsx","event":event,
+        "modules":{"main.tsx":MAIN.replace("./api", "@commonfabric/pattern-language")}
+    }));
+    let entry = s.dir.path().join(format!("journal/{event}.entry"));
+    while !entry.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    relay.cut();
+    let lost = session.receive();
+    assert_eq!(lost["failed"], true, "{lost}");
+    assert_eq!(lost["reply"]["journaled"], true, "{lost}");
+    let connected = session.fail(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["status"], "unreachable", "{connected}");
+    session.close();
+
+    relay.discard(false);
+    let mut session = Session::start(&s, &relay.origin, &[]);
+    let pending = session.fail(json!({"id":1,"op":"clear","event":event}));
+    assert_eq!(pending["journal"], "pending", "{pending}");
+    for (id, confirmed, status) in [(2, false, "not-recorded"), (20, true, "retired")] {
+        session.send(json!({"id":id,"op":"retire","event":event}));
+        let asked = session.receive();
+        assert_eq!(asked["question"]["kind"], "retire", "{asked}");
+        assert_eq!(asked["question"]["terms"]["event"], event.as_str());
+        assert!(entry.exists());
+        // Another request cannot send the event while its fate is undecided.
+        let replay = session.fail(json!({"id":id + 10,"op":"replay","event":event}));
+        assert_eq!(replay["journal"], "used", "{replay}");
+        let challenge = &asked["question"]["challenge"];
+        let answer = json!({"id":id,"op":"answer","challenge":challenge,"confirmed":confirmed});
+        session.send(answer);
+        assert_eq!(session.receive()["reply"]["status"], status);
+        assert_eq!(entry.exists(), !confirmed);
+    }
+    session.close();
+}
+
+#[test]
+fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
+    let (s, relay) = Relay::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    append_item(&s, &app, "one");
+    let count = format!("{}/count", relay.through(&s, &app));
+    let space = relay.through(&s, &space);
+    // An entry that cannot be read concerns its own event alone.
+    let damaged = "61".repeat(32);
+    let journal = s.dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join(format!("{damaged}.entry")), "").unwrap();
+    let mut session = Session::start(&s, &relay.origin, &["--recover"]);
+    assert_eq!(
+        session.receive(),
+        json!({"id":0,"reply":{"status":"ready"}})
+    );
+
+    // Nothing can be sent yet, so a write is known not to have arrived.
+    let read = session.fail(json!({"id":1,"op":"read","address":count}));
+    assert_eq!(read["status"], "unreachable", "{read}");
+    let root = json!({
+        "id":2,"op":"set_root","space":space,"instance":app.rsplit(':').next(),
+        "event":"51".repeat(32)
+    });
+    let write = session.fail(root.clone());
+    assert_eq!(write["journaled"], false, "{write}");
+
+    relay.admit(true);
+    let connected = session.ask(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
+
+    // A follow that loses its connection before its first window is reopened
+    // without a request from the host.
+    relay.discard(true);
+    session.send(json!({"id":4,"op":"follow","address":count}));
+    relay
+        .discarded
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    relay.discard(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    let first = &line["reply"];
+    assert_eq!(first["status"], "first", "{first}");
+
+    // Asking whom the session acts as leaves the follow alone. A new
+    // connection interrupts it.
+    let kept = session.ask(json!({"id":5,"op":"connect","keep":true}));
+    assert_eq!(kept, connected);
+    session.send(json!({"id":6,"op":"connect"}));
+    let mut lines = [session.receive(), session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!(lines[0]["reply"]["status"], "interrupted", "{lines:?}");
+    assert_eq!(lines[1]["reply"]["edits"], first["edits"], "{lines:?}");
+    assert_eq!(lines[2]["reply"], connected, "{lines:?}");
+
+    // The connection comes back at once.
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["id"], 4);
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    assert_eq!(line["reply"]["error"]["status"], "unreachable", "{line}");
+    let again = session.receive();
+    assert_eq!(again["reply"]["edits"], first["edits"], "{again}");
+
+    // The connection stays away until the host asks for something.
+    relay.admit(false);
+    relay.cut();
+    let line = session.receive();
+    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
+    let read = session.fail(json!({"id":7,"op":"read","address":count}));
+    assert_eq!(read["status"], "unreachable", "{read}");
+    relay.admit(true);
+    session.send(json!({"id":9,"op":"read","address":count}));
+    let mut lines = [session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(9)));
+    for line in &lines {
+        assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
+    }
+    session.close();
+}
+
+#[test]
+fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, NEWEST);
+    let newest = format!("{app}/newest");
+    let mut session = Session::start(&s, &s.origin, &["--recover"]);
+    assert_eq!(session.receive()["reply"]["status"], "ready");
+    session.send(json!({"id":1,"op":"follow","address":newest,"compact":true}));
+    let first = session.receive();
+    assert_eq!(first["reply"]["status"], "first", "{first}");
+    assert_eq!(first["reply"]["plan_hash"], saved["plan_hash"], "{first}");
+
+    let mut lock = saved["lock"].as_str().unwrap().to_owned();
+    let mut upgrade = |revision: &str, more: &str| {
+        fs::write(s.dir.path().join("lock"), &lock).unwrap();
+        let next = NEWEST.replace(
+            "  count:s.items.length,",
+            &format!("  count:s.items.length,\n{more}"),
+        );
+        assert_ne!(next, NEWEST);
+        fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+        let saved = s.ok(&[
+            "save",
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            revision,
+        ]);
+        lock = saved["lock"].as_str().unwrap().to_owned();
+        let again = session.receive();
+        assert_eq!(again["id"], 1);
+        assert_eq!(again["reply"]["status"], "first", "{again}");
+        assert_eq!(again["reply"]["plan_hash"], saved["plan_hash"], "{again}");
+    };
+    upgrade("1", "  twice:s.items.length * 2,");
+    upgrade(
+        "2",
+        "  twice:s.items.length * 2,\n  thrice:s.items.length * 3,",
+    );
+
+    s.ok(&["remove", &space, &app]);
+    let ended = session.receive();
+    assert_eq!(ended["failed"], true, "{ended}");
+    assert_eq!(ended["reply"]["status"], "not-found", "{ended}");
+    assert_eq!(ended["reply"]["connected"], true, "{ended}");
+    session.close();
+}
+
+/// A server allows one session 64 subscriptions by default.
+#[test]
+fn a_session_follows_more_views_than_one_server_session_allows() {
+    const FOLLOWS: u64 = 100;
+    let s = Server::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = format!("{app}/count");
+    let mut session = Session::start(&s, &s.origin, &[]);
+    for id in 1..=FOLLOWS {
+        session.send(json!({"id":id,"op":"follow","address":count}));
+    }
+    for _ in 1..=FOLLOWS {
+        let line = session.receive();
+        assert_eq!(line["reply"]["status"], "first", "{line}");
+    }
+    session.ask(json!({"id":FOLLOWS + 1,"op":"read","address":count}));
+    append_item(&s, &app, "one");
+    let changed: std::collections::BTreeSet<_> = (1..=FOLLOWS)
+        .map(|_| {
+            let line = session.receive();
+            assert_eq!(line["reply"]["status"], "delta", "{line}");
+            line["id"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(changed.len() as u64, FOLLOWS);
+    session.close();
+}
+
+/// While the host reads nothing, output fills the pipe and the session stops.
+/// Every follow must still reach the newest state once the host reads again.
+#[test]
+fn follows_catch_up_after_the_host_stops_reading() {
+    const WRITES: u64 = 150;
+    let s = Server::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = format!("{app}/count");
+    let mut follower = Session::start(&s, &s.origin, &["--recover"]);
+    assert_eq!(follower.receive()["reply"]["status"], "ready");
+    for id in 1..=3 {
+        follower.send(json!({"id":id,"op":"follow","address":count,"labeled":true}));
+        assert_eq!(follower.receive()["reply"]["status"], "first");
+    }
+    let mut writer = Session::start(&s, &s.origin, &[]);
+    for id in 1..=WRITES {
+        let reply = writer.ask(json!({
+            "id":id,"op":"call","address":format!("{app}/add"),"args":{"title":"row"},
+            "event":format!("{id:064x}")
+        }));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    writer.close();
+    let newest = |line: &Value| {
+        line["reply"]["edits"].as_array().is_some_and(|edits| {
+            edits.iter().any(|edit| {
+                edit["fields"].as_object().is_some_and(|fields| {
+                    fields.values().any(|value| *value == json!(WRITES as f64))
+                })
+            })
+        })
+    };
+    // Read on another thread, so that a follow that stops fails the test.
+    let Session {
+        mut process,
+        stdin,
+        lines,
+    } = follower;
+    let (sender, deliveries) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            let _ = sender.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+    let mut behind = std::collections::BTreeSet::from([1, 2, 3]);
+    while !behind.is_empty() {
+        let line = deliveries
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .unwrap_or_else(|_| panic!("{behind:?} never reached the newest state"));
+        assert!(line.get("failed").is_none(), "{line}");
+        if newest(&line) {
+            behind.remove(&line["id"].as_u64().unwrap());
+        }
+    }
+    drop(stdin);
+    assert!(process.0.wait().unwrap().success());
+}
+
+#[test]
+fn recovery_requires_a_pinned_deployment() {
+    let s = Server::start();
+    let output = s
+        .command(1, &["session", "--recover"])
+        .env_remove("CF_DEPLOYMENT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let grant = format!("{}/grant", created["space_instance"].as_str().unwrap());
+    let subject = did(2)
+        .parse::<commonfabric_core_identity::MlDsa65Did>()
+        .unwrap();
+    let args = json!({"subject":hex::encode(subject.digest()),"role":1});
+    let call = |id: u64, op: &str| {
+        json!({
+            "id":id,"op":op,"address":grant,"args":args,"surface":"native",
+            "event":hex::encode([id as u8; 32])
+        })
+    };
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let refused = session.fail(call(1, "call_reviewed"));
+    assert_eq!(refused["status"], "usage", "{refused}");
+    session.close();
+
+    let mut session = Session::start(&s, &s.origin, &["--relay-review"]);
+    let plain = session.fail(call(2, "call"));
+    assert_eq!(plain["class"], "evidence", "{plain}");
+    assert_eq!(plain["journaled"], false, "{plain}");
+    let mut decide = |id: u64, answer: &dyn Fn(&Value) -> Value| {
+        session.send(call(id, "call_reviewed"));
+        let asked = session.receive();
+        assert_eq!(asked["id"], id, "{asked}");
+        assert_eq!(asked["question"]["kind"], "review", "{asked}");
+        assert!(asked["question"]["terms"].is_object(), "{asked}");
+        session.send(answer(&asked["question"]["challenge"]));
+        session.receive()["reply"]["status"].clone()
+    };
+    let wrong = "00".repeat(16);
+    for (id, answer) in [
+        (
+            3,
+            json!({"id":3,"op":"answer","challenge":wrong,"confirmed":true}),
+        ),
+        (4, json!({"id":4,"op":"answer","confirmed":true})),
+    ] {
+        assert_ne!(decide(id, &|_| answer.clone()), "committed");
+    }
+    assert_ne!(
+        decide(5, &|challenge| json!({
+            "id":5,"op":"answer","challenge":challenge,"confirmed":"true"
+        })),
+        "committed"
+    );
+    let status = decide(
+        6,
+        &|challenge| json!({"id":6,"op":"answer","challenge":challenge,"confirmed":true}),
+    );
+    assert_eq!(status, "committed");
+
+    // Closed input declines a question that is still open.
+    session.send(call(7, "call_reviewed"));
+    let asked = session.receive();
+    assert_eq!(asked["question"]["kind"], "review");
+    session.stdin.take();
+    let declined = session.receive();
+    assert_eq!(declined["id"], 7);
+    assert_ne!(declined["reply"]["status"], "committed", "{declined}");
+    session.close();
 }
 
 /// A literal search, an authored offset, and a second instance exercise
@@ -3026,6 +4270,156 @@ fn an_upgrade_that_adds_a_window_answers_as_the_whole_relation() {
     upgraded_window(&Server::checking_loads());
 }
 
+/// Each message refers to its text, and one can quote another.
+const ROOM: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Body { text:string }
+interface Message { body?:Body; quote?:Message }
+interface State { bodies:Default<Body[],[]>; messages:Default<Message[],[]> }
+const post = handler<{text:string;time:number},State>(({text,time},s)=>{
+  if (time < 0) throw new Error("No time.");
+  s.bodies.push({text});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.messages.push({body});
+});
+const repeat = handler<void,State>((_,s)=>{
+  const last = s.messages.at(-1);
+  if (last === undefined) throw new Error("No message.");
+  s.messages.push({body:last.body,quote:last});
+});
+export const Room = pattern((s:PatternState<State>)=>({
+  post:post(s),
+  repeat:repeat(s),
+  said:s.messages.map((m)=>m.body?.text ?? ""),
+}));
+"#;
+
+#[test]
+fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    takes_a_time("number");
+}
+
+/// The server then says that the author's own event wrote the time. The text
+/// from before has none, so nobody has to say who wrote it.
+#[test]
+fn an_entity_in_use_takes_an_optional_field_that_only_its_author_writes() {
+    takes_a_time("AuthoredByCurrentUser<WriteAuthorizedBy<number,typeof post>>");
+}
+
+/// Texts in a room that is in use get the time at which they were posted.
+fn takes_a_time(time: &str) {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let send = |verb: &str, arguments: Value| {
+        let reply = s.ok(&["call", &format!("{app}/{verb}"), &arguments.to_string()]);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    let read = |view: &str| column(&s.ok(&["read", &format!("{app}/{view}")]));
+    send("post", json!({"text":"First","time":1}));
+
+    let next = ROOM
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type WriteAuthorizedBy,",
+        )
+        .replace(
+            "{ text:string }",
+            &format!("{{ text:string; posted?:{time} }}"),
+        )
+        .replace("push({text})", "push({text,posted:time})")
+        .replace(
+            "  said:",
+            "  times:s.messages.map((m)=>m.body?.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    // The text from before has no time. The next one has its own, also where
+    // another message refers to it again.
+    assert_eq!(read("said"), [json!("First")]);
+    send("post", json!({"text":"Second","time":2}));
+    send("repeat", json!({}));
+    assert_eq!(
+        read("said"),
+        [json!("First"), json!("Second"), json!("Second")]
+    );
+    let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
+    assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
+/// A row from before takes a value in the new field, but only from the person
+/// whose authorship the field requires.
+#[test]
+fn an_old_row_takes_the_new_field_from_its_author_and_from_nobody_else() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let stamp = |person: u8, time: u32, code: i32| {
+        let arguments = json!({"text":"First","time":time}).to_string();
+        s.run(person, &["call", &format!("{app}/stamp"), &arguments], code)
+    };
+    let times = || {
+        let read = column(&s.ok(&["read", &format!("{app}/times")]));
+        read.iter().map(Value::as_f64).collect::<Vec<_>>()
+    };
+    let first = json!({"text":"First","time":1}).to_string();
+    s.ok(&["call", &format!("{app}/post"), &first]);
+    s.ok(&["grant", &space, &did(2), "writer", "--confirm-stdin"]);
+
+    let field = format!(
+        r#"{{ text:string; posted?:AuthoredByCurrentUser<RequiresIntegrity<WriteAuthorizedBy<number,typeof stamp>,readonly [{{kind:"authored-by";subject:"{}"}}]>> }}"#,
+        did(1)
+    );
+    let next = ROOM
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type RequiresIntegrity,type WriteAuthorizedBy,",
+        )
+        .replace("{ text:string }", &field)
+        .replace(
+            "const repeat = ",
+            r#"const stamp = handler<{text:string;time:number},State>(({text,time},s)=>{
+  const body = s.bodies.find((body)=>body.text === text);
+  if (body === undefined) throw new Error("No text.");
+  body.posted = time;
+});
+const repeat = "#,
+        )
+        .replace(
+            "  said:",
+            "  stamp:stamp(s),\n  times:s.bodies.map((body)=>body.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    let said = || column(&s.ok(&["read", &format!("{app}/said")]));
+    assert_eq!(said(), [json!("First")]);
+    assert_eq!(stamp(2, 5, 25)["class"], "policy");
+    assert_eq!(stamp(1, 6, 0)["status"], "committed");
+    assert_eq!(times(), [Some(6.0)]);
+    // The value that is there does not open the field to somebody else.
+    assert_eq!(stamp(2, 7, 25)["class"], "policy");
+    assert_eq!(times(), [Some(6.0)]);
+    assert_eq!(said(), [json!("First")]);
+}
+
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type Item = {key:string};
 type State = {items:Default<Item[],[]>};
@@ -3131,33 +4525,49 @@ export const Lists = pattern((s:PatternState<State>)=>({
     assert!(column(&s.ok(&["read", &format!("{app}/leftKeys")])).is_empty());
 }
 
+/// The rows of these collections have an owner or a writer, which a creation cannot
+/// name. An empty list has no rows. It is the default that the collection declares.
 #[test]
-fn a_private_collection_default_cannot_be_replaced_at_creation() {
-    let s = Server::start();
-    let source = APPENDED
+fn a_private_or_protected_collection_takes_an_empty_list_at_creation() {
+    let private = APPENDED
         .replace("type Default", "type Default, type PerUser")
         .replace(
             "items:Default<Item[],[]>",
             "items:PerUser<Default<Item[],[]>>",
         );
-    let (space, app, saved) = install_newest(&s, &source);
-    assert!(column(&s.ok(&["read", &format!("{app}/keys")])).is_empty());
-    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
-    let relation = lock["relations"]["active"]["entry#List.items"].to_string();
-    let field = lock["fields"][&relation]["active"]["key"].to_string();
-    for items in [json!([]), json!([{(field):"c"}])] {
-        let rejected = s.run(
-            1,
-            &[
-                "instantiate",
-                &space,
-                saved["lineage"].as_str().unwrap(),
-                "--bindings",
-                &json!({"items":items}).to_string(),
-            ],
-            4,
+    let protected = APPENDED
+        .replace(
+            "type Default",
+            "type Default, type AuthoredByCurrentUser, type WriteAuthorizedBy",
+        )
+        .replace(
+            "{key:string};\ntype State",
+            "{key:AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof fill>>};\ntype State",
         );
-        assert_eq!(rejected["class"], "invalid");
+    for source in [private, protected] {
+        let s = Server::start();
+        let (space, app, saved) = install_newest(&s, &source);
+        let keys = |app: &str| column(&s.ok(&["read", &format!("{app}/keys")]));
+        assert!(keys(&app).is_empty());
+        let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        let relation = lock["relations"]["active"]["entry#List.items"].to_string();
+        let field = lock["fields"][&relation]["active"]["key"].to_string();
+        let create = |items: Value, code| {
+            let bindings = json!({"items":items}).to_string();
+            let lineage = saved["lineage"].as_str().unwrap();
+            s.run(
+                1,
+                &["instantiate", &space, lineage, "--bindings", &bindings],
+                code,
+            )
+        };
+        let empty = create(json!([]), 0);
+        let empty = empty["instance"].as_str().unwrap();
+        assert!(keys(empty).is_empty());
+        let added = call(&s, &format!("{empty}/fill"), json!({"0":["c"]}));
+        assert_eq!(added["status"], "committed");
+        assert_eq!(keys(empty), ["c"]);
+        assert_eq!(create(json!([{(field):"c"}]), 4)["class"], "invalid");
     }
 }
 
@@ -3398,8 +4808,10 @@ fn an_append_reads_the_same_at_any_store_size_and_keeps_the_order() {
             stored.extend(next);
         }
         let last = vec![format!("at{size}")];
+        logged(&s, &address(&s));
         measured.push(rows_read(&s, "event", || {
-            committed(&s, "fill", json!({"0": last}))
+            committed(&s, "fill", json!({"0": last}));
+            logged(&s, &address(&s));
         }));
         stored.extend(last);
     }
@@ -3456,6 +4868,7 @@ fn a_checked_read_loads_every_relation_and_answers_the_same() {
     let rows = rows_read(&s, "event", || {
         let reply = call(&s, &format!("{app}/rename"), json!({"0":"checked"}));
         assert_eq!(reply["status"], "committed");
+        logged(&s, &app);
     });
     assert!(rows >= 1000, "the full handler projection read {rows} rows");
     assert_eq!(read("note"), "checked");
@@ -3485,10 +4898,12 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // header) on the writer for one event.
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
-        // The log is written in frames of a page and its 24-byte header.
-        // The first commit after a checkpoint emptied the log also writes
+        // The log is written in frames of a page and its 24-byte header, and
+        // each transaction writes the 32-byte record of how far the log is
+        // synced. The first one after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        let records = 32 * count("transactions");
+        let header = u64::from(count("bytes_written") % (4096 + 24) == records + 32);
         (
             count("rows_read"),
             count("pages_read"),
@@ -3502,16 +4917,16 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
             let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
             assert_eq!(reply["status"], "committed", "{reply}");
         }
-        // The first event after the fill loads the pages an event of this
-        // kind touches into the writer's cache.
-        rename(&format!("near {size}"));
         let events = work(&s, "event", || {
-            for n in 0..8 {
+            for n in 0..9 {
                 rename(&format!("{n} at {size}"));
             }
+            logged(&s, &app);
         });
-        assert_eq!(events.len(), 8, "{events:?}");
-        measured.push(events.iter().map(writer).collect::<Vec<_>>());
+        assert_eq!(events.len(), 9, "{events:?}");
+        // The first event after the fill loads the pages an event of this
+        // kind touches into the writer's cache.
+        measured.push(events[1..].iter().map(writer).collect::<Vec<_>>());
     }
     let stated = "(rows read, pages read, syncs, syncs of a new log's header) on the writer \
         for each of eight events at 500 rows, then at 3,000";
@@ -3527,13 +4942,15 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // its own. The event after it gives up the rest of its block and its
     // claim, so it syncs a reservation and a claim before its commit. The
     // event after that syncs once again.
-    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
     let events = work(&s, "event", || {
+        s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
         rename("after the grant");
         rename("and after that");
+        logged(&s, &app);
     });
-    let syncs = events.iter().map(|e| writer(e).2).collect::<Vec<_>>();
-    assert_eq!(syncs, [3, 1], "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
+    let renames = events[1..].iter().map(|e| writer(e).2);
+    assert_eq!(renames.collect::<Vec<_>>(), [3, 1], "{events:?}");
 }
 
 fn unified_server() -> Server {
@@ -3577,8 +4994,17 @@ fn unified_deployment() -> (TempDir, String) {
 }
 
 fn serve_unified(dir: TempDir, deployment: String, settings: &[(&str, &str)]) -> Server {
+    serve_program(env!("CARGO_BIN_EXE_cf").as_ref(), dir, deployment, settings)
+}
+
+fn serve_program(
+    program: &Path,
+    dir: TempDir,
+    deployment: String,
+    settings: &[(&str, &str)],
+) -> Server {
     let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_cf"))
+        Command::new(program)
             .arg("serve")
             .arg(dir.path())
             .env("CF_LISTEN", "127.0.0.1:0")
@@ -3599,6 +5025,26 @@ fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
     // A server that writes a program for its child has nowhere to put it.
     let missing = dir.path().join("missing");
     let s = serve_unified(dir, deployment, &[("TMPDIR", missing.to_str().unwrap())]);
+    assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
+}
+
+/// A build can replace the file of a server that still runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, deployment) = unified_deployment();
+    let built = Path::new(env!("CARGO_BIN_EXE_cf"));
+    // A link and not a copy: a process that another test starts while the copy is
+    // written would hold it open for writing, and Linux would refuse to run it. A
+    // link has to be on the file system of the build.
+    let release = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+    let program = release.path().join("cf");
+    fs::hard_link(built, &program).unwrap();
+    let s = serve_program(&program, dir, deployment, &[]);
+    fs::remove_file(&program).unwrap();
+    fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
 }
 
@@ -3863,7 +5309,7 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let file = |body: &str, rest: &str| {
         invoke(
             "file",
-            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+            json!({"rows":[{"author":"Ada","body":body,"continuation":[rest],"title":"Lunch"}]}),
         )
     };
     let first = file("Hello", " world");
@@ -3872,6 +5318,15 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let two = second["minted"][0].as_str().unwrap();
     let activity = format!("{app}/activity");
     let page = s.ok(&["read", &activity, "--count", "1"]);
+    let named = s.ok(&["read", &activity, "--count", "1", "--named"]);
+    assert_eq!(named["projection"], page["projection"]);
+    assert!(
+        named["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| edit["fields"]["title"] == "Lunch")
+    );
     let cursor = two.rsplit_once(':').unwrap().1;
     let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
     for (window, expected) in [(page, two), (next, one)] {
@@ -4103,10 +5558,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
     );
-    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
-        let text = fs::read_to_string(directory.join(file)).unwrap();
-        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
-    }
+    write_home_update(s.dir.path());
     // The deployment installed the bundled source in its catalog at startup.
     let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
     assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
@@ -4140,59 +5592,405 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bundled_home_without_a_publication_stays_owner_managed() {
-    use commonfabric_core_server::{
-        auth::Auth,
-        compile::{CompileConfig, CompileMode},
-        directory::CreationPolicy,
-        http::serve_directory,
-    };
+/// T-EFFECT-18. A Home that no longer follows the deployment stays on the
+/// release it has. The rules of the proposals hold there as well.
+#[test]
+fn an_earlier_release_of_the_proposals_keeps_their_rules() {
+    use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let base = home["address"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let lineage = &lock.lineage;
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    assert_ne!(source, PROPOSALS_SOURCE);
+    fs::write(s.dir.path().join("main.tsx"), source).unwrap();
+    fs::write(s.dir.path().join("main.lock"), lock.to_json().unwrap()).unwrap();
+    let save = ["save", &catalog, "main.tsx", "--lock", "main.lock"];
+    let earlier = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
+    s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
+    s.ok(&["wake-followers", &catalog, lineage]);
+    s.ok(&["unfollow", base, lineage]);
+    assert_ne!(earlier["plan_hash"], hex::encode(PROPOSALS.hash().0));
 
-    let dir = tempfile::tempdir().unwrap();
-    let public = dir.path().join("public");
-    fs::create_dir(&public).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("ws://{}", listener.local_addr().unwrap());
-    let (stop, done) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(serve_directory(
-        listener,
-        public,
-        Auth::new(SigningKey::from_seed(&[9; 32]), Default::default()).unwrap(),
-        dir.path().join("spaces"),
-        CreationPolicy {
-            creators: [(did(1), 1)].into(),
-            ..Default::default()
-        },
-        CompileConfig {
-            mode: CompileMode::InProcess,
-            ..Default::default()
-        },
-        async {
-            let _ = done.await;
-        },
-    ));
-    let call = |args: &[&str]| {
-        let result = Command::new(env!("CARGO_BIN_EXE_cf"))
-            .current_dir(dir.path())
+    let host = s.origin.replace("ws://", "cf://");
+    let deployment = s.database(&catalog);
+    drop(s._process);
+    let mut dir = s.dir;
+    // At startup the server publishes its own plan as the next release. The
+    // Home has its own copy of the earlier plan, so it still runs after the
+    // deployment has lost the lock, and then the plan. The server then refuses
+    // every verb.
+    for (n, damage) in [
+        "",
+        "UPDATE plans SET has_files=0 WHERE hash=?",
+        "DELETE FROM plans WHERE hash=?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !damage.is_empty() {
+            let db = rusqlite::Connection::open(&deployment).unwrap();
+            let plan = hex::decode(earlier["plan_hash"].as_str().unwrap()).unwrap();
+            assert_eq!(db.execute(damage, [plan]).unwrap(), 1);
+        }
+        let s = Server::launch(dir, 9);
+        let local = |a: &Value| {
+            a.as_str()
+                .unwrap()
+                .replace(&host, &s.origin.replace("ws://", "cf://"))
+        };
+        let (base, inbox) = (local(&home["address"]), local(&home["proposals"]));
+        let description = s.ok(&["describe", &inbox]);
+        assert_eq!(description["plan_hash"], earlier["plan_hash"]);
+        for export in description["exports"].as_array().unwrap() {
+            let decision = ["approve", "reject", "expire"].map(Value::from);
+            let decides = n == 0 && decision.contains(&export["name"]);
+            assert_eq!(export["needs_person"], decides, "{n}");
+        }
+
+        let (expires, link) = ((now() + 50_000).to_string(), format!("link-{n}"));
+        s.ok(&[
+            "delegation",
+            "issue",
+            &base,
+            &did(2),
+            "--acts-for",
+            "--expires",
+            &expires,
+            "--out",
+            &link,
+        ]);
+        let agent = |verb: &str, args: Value, code| {
+            let verb = format!("{inbox}/{verb}");
+            let args = args.to_string();
+            s.run(2, &["call", &verb, &args, "--delegation", &link], code)
+        };
+        let offer = |delegate: u8| {
+            json!({
+                "proposalId":"order-1", "target":"bakery", "verb":"order", "args":"{}",
+                "summary":"Order", "delegate":did(delegate)
+            })
+        };
+        assert_eq!(agent("propose", offer(3), 4)["class"], "unsupported");
+        if n == 0 {
+            assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
+        } else {
+            assert_eq!(agent("propose", offer(2), 4)["class"], "unsupported", "{n}");
+        }
+        let decision = json!({"proposalId":"order-1","settlement":"receipt"});
+        let (class, code) = if n == 0 {
+            ("evidence", 27)
+        } else {
+            ("unsupported", 4)
+        };
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], class, "{n}");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
+        let refused = s.run(1, &["call", approve[0], approve[1]], code);
+        assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
+}
+
+/// FOLLOW-3. The deployment has versions of Home and Proposals that this
+/// server's own cannot replace, because each has another name for a handler.
+/// Both stay in use.
+#[test]
+fn a_server_starts_where_the_updates_of_its_own_patterns_are_refused() {
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let catalog = home["address"].as_str().unwrap().replace(&did(1), &did(9));
+    let mut installed = vec![];
+    for (name, pattern, rename, edits) in [
+        (
+            "home",
+            &*HOME_ROOT,
+            "handlers:model.ts#setUrl=model.ts#changeUrl",
+            [("setUrl", "changeUrl"), ("14px", "13px")],
+        ),
+        (
+            "proposals",
+            &*PROPOSALS,
+            "handlers:entry#expire=entry#withdraw",
+            [
+                ("const expire =", "const withdraw ="),
+                ("expire: expire(state)", "expire: withdraw(state)"),
+            ],
+        ),
+    ] {
+        let dir = s.dir.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        for (file, text) in &pattern.request.modules {
+            let text = edits
+                .iter()
+                .fold(text.clone(), |t, (from, to)| t.replace(from, to));
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let lock = &pattern.compiled.updated_lock;
+        let (entry, locked) = (format!("{name}/main.tsx"), format!("{name}/main.lock"));
+        fs::write(s.dir.path().join(&locked), lock.to_json().unwrap()).unwrap();
+        let save = ["save", &catalog, &entry, "--lock", &locked, "--update-lock"];
+        let changes = ["--revision", "1", "--rename", rename];
+        let saved = s.run(9, &[&save[..], &changes].concat(), 0);
+        let publish = ["publish", &catalog, &lock.lineage, "--offer-source"];
+        s.run(9, &publish, 0);
+        s.ok(&["wake-followers", &catalog, &lock.lineage]);
+        installed.push(saved["plan_hash"].clone());
+    }
+    assert_ne!(installed[0], hex::encode(HOME_ROOT.hash().0));
+
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let mut dir = s.dir;
+    for n in 0..2 {
+        let s = Server::launch(dir, 9);
+        let refused = json!({"Home":"compile", "Proposals":"compile"});
+        let spaces = json!({"waiting":0, "damaged":0});
+        assert_eq!(
+            s.health(),
+            json!({"status":"ready", "spaces":spaces, "refused_updates":refused})
+        );
+        let local = |a: &Value| {
+            let origin = s.origin.replace("ws://", "cf://");
+            a.as_str().unwrap().replace(&host, &origin)
+        };
+        let call = |target: String, args: Value, code| {
+            s.run(1, &["call", &target, &args.to_string()], code)
+        };
+        let root = format!("{}/~root", local(&home["address"]));
+        let resolved = s.ok(&["resolve", &root]);
+        assert_eq!(resolved["target"]["plan_hash"], installed[0]);
+        let id = format!("order-{n}");
+        let run = json!({"requestId":id, "space":did(1), "queue":"queue", "status":"pending"});
+        call(format!("{root}/announceAgent"), run, 0);
+        let runs = s.ok(&["read", &format!("{root}/agentRuns")]).to_string();
+        for id in (0..=n).map(|n| format!("order-{n}")) {
+            let text: Vec<_> = id.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(runs.contains(&hex::encode(text)), "{id} {runs}");
+        }
+
+        let inbox = local(&home["proposals"]);
+        let described = s.ok(&["describe", &inbox]);
+        assert_eq!(described["plan_hash"], installed[1]);
+        let offer = json!({
+            "proposalId":id, "target":"bakery", "verb":"order", "args":"{}",
+            "summary":"Order", "delegate":did(1)
+        });
+        call(format!("{inbox}/propose"), offer, 0);
+        // A decision needs a gesture, which this call does not have.
+        let decision = json!({"proposalId":id, "settlement":"receipt"});
+        let refused = call(format!("{inbox}/approve"), decision, 27);
+        assert_eq!(refused["class"], "evidence");
+        drop(s._process);
+        dir = s.dir;
+    }
+}
+
+/// A server in this process, for tests that need what a separate one hides.
+struct Local {
+    dir: TempDir,
+    origin: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+impl Local {
+    async fn start(creators: impl IntoIterator<Item = u8>) -> Self {
+        use commonfabric_core_server::{
+            auth::Auth,
+            compile::{CompileConfig, CompileMode},
+            directory::CreationPolicy,
+            http::serve_directory,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        fs::create_dir(&public).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            Auth::new(SigningKey::from_seed(&[9; 32]), Default::default()).unwrap(),
+            dir.path().join("spaces"),
+            CreationPolicy {
+                creators: creators.into_iter().map(|seed| (did(seed), 1)).collect(),
+                ..Default::default()
+            },
+            CompileConfig {
+                mode: CompileMode::InProcess,
+                ..Default::default()
+            },
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self {
+            dir,
+            origin,
+            stop,
+            task,
+        }
+    }
+
+    fn run(&self, seed: u8, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_cf"))
+            .current_dir(self.dir.path())
             .env_remove("CF_KEY_FILE")
-            .env("CF_SEED", hex::encode([1; 32]))
-            .env("CF_SERVER", &origin)
+            .env("CF_SEED", hex::encode([seed; 32]))
+            .env("CF_SERVER", &self.origin)
             .env("CF_DEPLOYMENT", did(9))
-            .env("CF_JOURNAL", dir.path().join("journal"))
+            .env("CF_JOURNAL", self.dir.path().join("journal"))
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn ok(&self, seed: u8, args: &[&str]) -> Value {
+        let result = self.run(seed, args);
         assert!(result.status.success(), "{result:?}");
-        serde_json::from_slice::<Value>(&result.stdout).unwrap()
-    };
-    let home = call(&["home", "create"]);
+        serde_json::from_slice(&result.stdout).unwrap()
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_home_without_a_publication_stays_owner_managed() {
+    let s = Local::start([1]).await;
+    let home = s.ok(1, &["home", "create"]);
     assert_eq!(home["status"], "committed");
     let base = home["address"].as_str().unwrap();
-    assert_eq!(call(&["follows", base])["edits"], json!([]));
-    assert_eq!(call(&["home", "setup"])["instance"], home["instance"]);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    assert_eq!(s.ok(1, &["follows", base])["edits"], json!([]));
+    assert_eq!(s.ok(1, &["home", "setup"])["instance"], home["instance"]);
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_setup_accepts_what_the_servers_compiler_makes_of_the_same_source() {
+    use commonfabric_core_compiler::{CompileResponse, LockMode, compile_in_process};
+    use commonfabric_core_ir::plan::{Constant, ExecutablePlan, Literal};
+    use commonfabric_core_server::{
+        directory::system::{PROPOSALS, PROPOSALS_SOURCE},
+        source::other_compiler,
+    };
+
+    fn reword(from: &'static str, to: &'static str) -> impl Fn(&mut ExecutablePlan) {
+        move |plan| {
+            let before = plan.clone();
+            for constant in &mut plan.constants {
+                if let Constant::Value {
+                    value: Literal::String { value },
+                    ..
+                } = constant
+                    && *value == from.into()
+                {
+                    *value = to.into();
+                }
+            }
+            assert_ne!(*plan, before);
+        }
+    }
+
+    let source = r#"import {pattern,type Default,type PatternState,type Principal} from "@commonfabric/pattern-language";
+export const Home=pattern((s:PatternState<{owner:Principal;title:Default<string,"">}>)=>({title:s.title,greeting:"hello"}));"#;
+    let plan = match compile_in_process(&commonfabric_core_compiler::CompileRequest {
+        entry: "home.tsx".into(),
+        modules: [("home.tsx".into(), source.into())].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+        edits: Default::default(),
+    }) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan,
+        other => panic!("{other:?}"),
+    };
+    let lineage = plan.updated_lock.lineage.as_str();
+    let proposals = PROPOSALS.compiled.updated_lock.lineage.as_str();
+
+    let s = Local::start([1, 2, 3, 4]).await;
+    let write = |name: &str, text: &str| fs::write(s.dir.path().join(name), text).unwrap();
+    let lock = plan.updated_lock.to_json().unwrap();
+    write("home.tsx", source);
+    other_compiler::select(lineage, "other", reword("hello", "good day"));
+    other_compiler::select(proposals, "other", reword("pending", "waiting"));
+    let setup = ["home", "create", "home.tsx", "--lock", "home.lock"];
+    let installed = |seed: u8, home: &Value| {
+        let base = home["address"].as_str().unwrap();
+        let root = s.ok(seed, &["resolve", &format!("{base}/~root")]);
+        assert_eq!(root["target"]["lineage"], lineage);
+        assert_eq!(root["address"], home["instance"]);
+        assert_ne!(root["target"]["plan_hash"], hex::encode(plan.plan_hash));
+        assert!(home["proposals"].is_string());
+    };
+
+    // A first setup, and a second one that finds the finished home.
+    let home = s.ok(1, &setup);
+    assert_eq!(home["status"], "committed");
+    installed(1, &home);
+    assert_eq!(
+        fs::read_to_string(s.dir.path().join("home.lock")).unwrap(),
+        lock
+    );
+    let again = s.ok(1, &setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
+
+    // A setup that stopped after it had saved the root.
+    let save = |seed: u8, entry: &str, lock: &str| {
+        let home = s.ok(seed, &["create", "--home", "--root", lineage]);
+        let base = home["address"].as_str().unwrap();
+        let args = ["save", base, entry, "--first", "--lock", lock];
+        assert_eq!(s.ok(seed, &args)["status"], "committed");
+    };
+    save(2, "home.tsx", "home.lock");
+    installed(2, &s.ok(2, &setup));
+
+    // Other source under the same identities is still refused.
+    let refused = |seed: u8, message: &str| {
+        let result = s.run(seed, &setup);
+        assert!(!result.status.success());
+        let text = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+        assert!(text.contains(message), "{text}");
+    };
+    fs::create_dir(s.dir.path().join("changed")).unwrap();
+    write(
+        "changed/home.tsx",
+        &source.replace("s.title,", "s.title+\"!\","),
+    );
+    write("changed/home.lock", &lock);
+    save(3, "changed/home.tsx", "changed/home.lock");
+    refused(3, "Installed root differs from the local source");
+
+    write(
+        "changed/main.tsx",
+        &PROPOSALS_SOURCE.replace("Agent proposals", "Proposals"),
+    );
+    write(
+        "changed/main.lock",
+        &PROPOSALS.compiled.updated_lock.to_json().unwrap(),
+    );
+    save(4, "changed/main.tsx", "changed/main.lock");
+    refused(
+        4,
+        "Installed proposals pattern differs from the bundled source",
+    );
+
+    other_compiler::clear(lineage);
+    other_compiler::clear(proposals);
+    s.stop().await;
 }
 
 #[test]
@@ -4596,7 +6394,10 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
     let s = Server::launch(s.dir, 9);
     let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
     let space = local(space);
-    s.ok(&["wake-followers", &local(source), lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &local(source), lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
     s.ok(&[
         "apply",

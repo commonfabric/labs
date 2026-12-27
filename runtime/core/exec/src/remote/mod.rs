@@ -178,6 +178,7 @@ impl RemoteField {
         // the full factored expressions before exposing any of the decoded data.
         let field = client::views::Field {
             wrapped: self.wrapped,
+            reason: None,
             value: self.value.clone(),
             references: self
                 .references

@@ -4,10 +4,38 @@ use commonfabric_core_ir::plan::PlanTable;
 use commonfabric_core_oplib::text::Text;
 
 use super::{
-    Value,
+    BlobRef, Upload, Value,
     key::{Kind, encode},
     packed::Layout,
 };
+
+/// CLIENT-46: an outcome has the same layout with and without places.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn the_log_keeps_the_place_of_a_row_in_the_number_of_its_ordinal() {
+    use super::{outcome::Minted, projection::Place};
+    let place = Some(Place::new([0x11; 32]));
+    let row = |ordinal, place| Minted {
+        site: [1; 32],
+        ordinal,
+        place,
+        id: [2; 32],
+    };
+    for (ordinal, place, number, read) in [
+        (5, None, 5, None),
+        (5, place, 0x9111_1111_1100_0005_u64, place),
+        // The number has no room for a place beside this ordinal.
+        (1 << 24, place, 1 << 24, None),
+    ] {
+        let bytes = rmp_serde::to_vec(&row(ordinal, place)).unwrap();
+        let plain = rmp_serde::to_vec(&([1u8; 32], number, [2u8; 32])).unwrap();
+        assert_eq!(bytes, plain);
+        let decoded: Minted = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, row(ordinal, read));
+        let report = serde_json::to_value(row(ordinal, place)).unwrap();
+        assert_eq!(report["ordinal"], ordinal);
+    }
+}
 
 #[test]
 fn t_store_17_packed_codec_rejects_wrong_fields_and_corrupt_offsets() {
@@ -229,6 +257,26 @@ fn compound_keys_rows_and_external_values_match_the_serde_wire_format() {
 }
 
 #[test]
+fn keys_of_a_nullable_number_compare_the_two_zeros_as_equal() {
+    let nullable = |tag, value| Value::Union(tag, Some(Box::new(value)));
+    let number = |number| nullable(1, Value::number(number));
+    let null = nullable(0, Value::Unit);
+    let [negative, zero, one, nan] = [-0.0, 0.0, 1.0, f64::NAN].map(number);
+    for descending in [false, true] {
+        let key = |value| encode(Kind::Compound, value, descending).unwrap();
+        assert_eq!(key(Some(&negative)), key(Some(&zero)));
+        let values = [None, Some(&null), Some(&zero), Some(&one), Some(&nan)];
+        let keys = values.map(key);
+        let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len());
+    }
+    // The column keeps the sign.
+    let stored = Kind::Compound.store(&negative).unwrap();
+    assert_eq!(Kind::Compound.load(&stored).unwrap(), negative);
+    assert_ne!(stored, Kind::Compound.store(&zero).unwrap());
+}
+
+#[test]
 fn compound_values_preserve_messagepack_length_boundaries() {
     for len in [0, 15, 16, 65536] {
         let value = Value::Record((0..len).map(|field| (field, Value::Unit)).collect());
@@ -308,4 +356,35 @@ fn compound_depth_counts_values_and_excludes_presence_tags() {
             .load(&rmp_serde::to_vec(&deeper).unwrap())
             .is_err()
     );
+}
+
+#[test]
+fn an_upload_keeps_its_stored_form_and_a_picture_from_an_address_adds_one_item() {
+    let file = |from_address| {
+        Value::Blob(Box::new(BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 3,
+            upload: Some(Box::new(Upload {
+                id: [4; 32],
+                received_at: 5,
+                from_address,
+            })),
+        }))
+    };
+    let [upload, picture] = [false, true].map(|from_address| {
+        let value = file(from_address);
+        let bytes = rmp_serde::to_vec(&value).unwrap();
+        assert_eq!(Kind::Compound.store(&value).unwrap(), bytes);
+        assert_eq!(Kind::Compound.load(&bytes).unwrap(), value);
+        assert_eq!(rmp_serde::from_slice::<Value>(&bytes).unwrap(), value);
+        bytes
+    });
+    // The last items are the list of the evidence, its identifier and its time.
+    let evidence = upload.len() - (1 + 3 + 32 + 1);
+    assert_eq!(upload[evidence], 0x92);
+    assert_eq!(picture[evidence], 0x93);
+    assert_eq!(upload[evidence + 1..], picture[evidence + 1..upload.len()]);
+    assert_eq!(picture[upload.len()..], [0xc3]);
 }

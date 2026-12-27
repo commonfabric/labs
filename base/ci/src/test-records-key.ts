@@ -40,11 +40,13 @@ import { exists } from "@std/fs";
 import { dirname, join } from "@std/path";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
+  clockSkew,
   defaultSpoolRoot,
   type Environment,
   importRsaSigningKey,
   readEnv,
   RECORDS_KEY_FILE_VARIABLE,
+  refusesKey,
   saAssertion,
   STORE_WRITE_SCOPE,
 } from "@commonfabric/test-support/records";
@@ -256,17 +258,11 @@ async function github(
  * @throws KeyToolError when the clock is off by more than five minutes.
  */
 function requireClock(response: Response, asked: number): void {
-  const date = response.headers.get("date");
-  if (date === null) return;
-  // Reading the answer can come long after it was sent, where the machine
-  // slept in between, so only a clock ahead when it asked is fast.
-  const sent = Date.parse(date);
-  const fast = Math.round((asked - sent) / 60_000);
-  const slow = Math.round((sent - Date.now()) / 60_000);
-  if (Math.max(fast, slow) <= 5) return;
+  const skew = clockSkew(response, asked);
+  if (skew === 0) return;
   throw new KeyToolError(
-    `This machine's clock is ${Math.max(fast, slow)} minutes ` +
-      `${fast > slow ? "fast" : "slow"}. Set it, then run this command again.`,
+    `This machine's clock is ${Math.abs(skew)} minutes ` +
+      `${skew > 0 ? "fast" : "slow"}. Set it, then run this command again.`,
   );
 }
 
@@ -801,9 +797,7 @@ async function keyStanding(
   // A key that has been revoked, or an account that has been disabled,
   // is refused; anything else is the endpoint having a bad day.
   return {
-    works: response.status === 400 || response.status === 401
-      ? false
-      : undefined,
+    works: refusesKey(response.status, answer) ? false : undefined,
     reason: `HTTP ${response.status} ${answer.slice(0, 200)}`.trim(),
   };
 }

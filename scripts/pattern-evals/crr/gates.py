@@ -35,8 +35,7 @@ def binaries(labs, target, dry=False):
     """Never run the checkout's cargo-building bin/cf shell shim."""
     core = labs / "runtime/core"
     tools = {}
-    for var, package, name in (("CF_BIN", "cf", "cf"),
-                               ("COMPILER_BIN", "compiler", "commonfabric-compiler")):
+    for var, name in (("CF_BIN", "cf"), ("COMPILER_BIN", "commonfabric-compiler")):
         binary = core / "target/debug" / name
         fallback = labs / "bin/cf"
         if os.getenv(var):
@@ -50,7 +49,7 @@ def binaries(labs, target, dry=False):
         if not binary.is_file() and not os.getenv(var):
             binary = target / "debug" / name
             if not binary.exists():
-                build = execute(["cargo", "build", "--locked", "-p", f"commonfabric-core-{package}",
+                build = execute(["cargo", "build", "--locked", "--workspace",
                                  "--bin", name, "--target-dir", target], core, dry=dry)
                 if not dry and not build["passed"]:
                     raise RuntimeError(build.get("error") or build["stderr"][-2000:])
@@ -148,14 +147,20 @@ DIAGNOSTIC = re.compile(r"^(.+?):(\d+):(\d+)\s+\[([^\]]+)\]\s*(.*)")
 
 
 def parse_diagnostics(text, *, unexpected=None):
+    """Read the errors. A successful build can also print notices."""
     diagnostics = []
+    notice = False
     for line in text.splitlines():
         line = line.removeprefix("commonfabric-compiler: ")
+        continues = line[:1].isspace()
+        notice = line.startswith("notice: ") or notice and continues
         match = DIAGNOSTIC.match(line)
+        if notice:
+            continue
         if match:
             file, row, col, rule, msg = match.groups()
             diagnostics.append(dict(file=file, line=int(row), column=int(col), rule=rule, message=msg))
-        elif diagnostics and line[:1].isspace():
+        elif diagnostics and continues:
             diagnostics[-1]["message"] += "\n" + line
         elif line.strip() and unexpected is not None:
             unexpected.append(line)

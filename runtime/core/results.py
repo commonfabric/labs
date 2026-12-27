@@ -158,8 +158,8 @@ PLAN_LABELS = {
         "Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, "
         "ordered by a field of the interface",
     "Adding a topic of a plan the space does not hold":
-        "Adding a topic of a plan the space does not hold, where the process holds the verified "
-        "plan by its hash, through the shape check and the durable commit",
+        "Adding a topic of a plan that no topic of the board uses yet, where the space holds the "
+        "verified plan by its hash, through the shape check and the durable commit",
     "Shared edit of a topic of a plan the second viewer's client does not hold":
         "Shared edit of a topic of a plan the second viewer's client does not hold, from the "
         "author's gesture to the second viewer seeing the board's row change",
@@ -919,7 +919,7 @@ def main(argv=None):
                         help="Full Git commit hash of main pinned for the control measurements.")
     parser.add_argument("--sqlite-vectors", choices=["vec0", "ordinary"], default="vec0")
     parser.add_argument("--smoke", "--floors-only", dest="smoke", action="store_true",
-                        help="Check local floors, including dirty or unstamped builds, outside publication.")
+                        help="Check local floors, including dirty or unrecorded revisions, outside publication.")
     parser.add_argument("--check-targets", action="store_true")
     args = parser.parse_args(argv)
     if args.check_matched and (args.floor or args.control or args.figures or args.run_floor

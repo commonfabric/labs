@@ -51,7 +51,11 @@ async function authenticate(device: DeviceIdentity) {
 
 /** Wires the shell session to the renderer's binary transport and Wasm core. */
 async function runtime() {
-  const device = await DeviceIdentity.restore(localStorage);
+  const device = await DeviceIdentity.restore(
+    localStorage,
+    undefined,
+    identity,
+  );
   if (!device) throw new Error("Missing linked device");
   const { address } = readLocation(new URL(location.href));
   let session: RowSession;
@@ -167,17 +171,23 @@ const boot = bootRowShell({
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        identity,
         BigInt(Date.now() + 120000),
         (verb, bytes) => globalThis.recordLink(verb, bytes.toBase64()),
       );
-      await using connection = await authenticate(device);
-      const target = await redeem(
-        connection.socket,
-        spaceOf(request.address),
-        request,
-      );
-      // Exercise the new member's access while the directory still owns the space.
-      await resolveRoot(connection.socket, target);
+      // The oldest supported WebKit lacks `await using`.
+      const connection = await authenticate(device);
+      try {
+        const target = await redeem(
+          connection.socket,
+          spaceOf(request.address),
+          request,
+        );
+        // Exercise the new member's access while the directory still owns the space.
+        await resolveRoot(connection.socket, target);
+      } finally {
+        await connection[Symbol.asyncDispose]();
+      }
     } catch (error) {
       console.error(error);
       throw error;

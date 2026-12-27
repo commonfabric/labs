@@ -2913,7 +2913,6 @@ interface CFSpaceCreateElement extends CFHTMLElement {}
 interface CFSpaceLinkElement extends CFHTMLElement {}
 interface CFLoaderElement extends CFHTMLElement {}
 interface CFInputElement extends CFHTMLElement {}
-interface CFLinkPreviewElement extends CFHTMLElement {}
 interface CFTextAreaElement extends CFHTMLElement {}
 interface CFFileInputElement extends CFHTMLElement {}
 interface CFFileElement extends CFHTMLElement {}
@@ -2952,6 +2951,8 @@ interface CFAlertElement extends CFHTMLElement {}
 interface CFVStackElement extends CFHTMLElement {}
 interface CFMessageInputElement extends CFHTMLElement {}
 interface CFSubmitInputElement extends CFHTMLElement {}
+interface CFPersonInputElement extends CFHTMLElement {}
+interface CFPeopleElement extends CFHTMLElement {}
 interface CFPatternInstallElement extends CFHTMLElement {}
 interface CFToolbarElement extends CFHTMLElement {}
 interface CFKbdElement extends CFHTMLElement {}
@@ -3370,6 +3371,18 @@ interface CFMessageInputAttributes<T> extends CFHTMLAttributes<T> {
   "oncf-send"?: EventHandler<{ message: string }>;
 }
 
+/** A finder for one person; compiled views declare its row properties. */
+interface CFPersonInputAttributes<T> extends CFHTMLAttributes<T> {
+  "placeholder"?: string;
+  "allowAddress"?: boolean;
+  "includeSelf"?: boolean;
+}
+
+/** A group of people as a row of faces; compiled views declare its lists. */
+interface CFPeopleAttributes<T> extends CFHTMLAttributes<T> {
+  "max"?: number;
+}
+
 interface CFSubmitInputAttributes<T> extends CFHTMLAttributes<T> {
   "placeholder"?: string;
   "buttonText"?: string;
@@ -3670,7 +3683,6 @@ interface CFCFCAuthorshipAttributes<T> extends CFHTMLAttributes<T> {
   "value"?: unknown;
   "author"?: unknown;
   "authorName"?: unknown;
-  "avatar"?: unknown;
   "badgePlacement"?: "start" | "end";
   "data-badge-placement"?: "start" | "end";
   "kind"?: string;
@@ -3848,10 +3860,6 @@ interface CFInputAttributes<T> extends CFHTMLAttributes<T> {
   "oncf-keydown"?: any;
   "oncf-submit"?: any;
   "oncf-invalid"?: any;
-}
-
-interface CFLinkPreviewAttributes<T> extends CFHTMLAttributes<T> {
-  "url"?: CellLike<string> | string;
 }
 
 interface CFTextAreaAttributes<T> extends CFHTMLAttributes<T> {
@@ -5235,10 +5243,6 @@ declare global {
         CFInputAttributes<CFInputElement>,
         CFInputElement
       >;
-      "cf-link-preview": CFDOM.DetailedHTMLProps<
-        CFLinkPreviewAttributes<CFLinkPreviewElement>,
-        CFLinkPreviewElement
-      >;
       "cf-textarea": CFDOM.DetailedHTMLProps<
         CFTextAreaAttributes<CFTextAreaElement>,
         CFTextAreaElement
@@ -5350,6 +5354,14 @@ declare global {
       "cf-submit-input": CFDOM.DetailedHTMLProps<
         CFSubmitInputAttributes<CFSubmitInputElement>,
         CFSubmitInputElement
+      >;
+      "cf-person-input": CFDOM.DetailedHTMLProps<
+        CFPersonInputAttributes<CFPersonInputElement>,
+        CFPersonInputElement
+      >;
+      "cf-people": CFDOM.DetailedHTMLProps<
+        CFPeopleAttributes<CFPeopleElement>,
+        CFPeopleElement
       >;
       "cf-pattern-install": CFDOM.DetailedHTMLProps<
         CFPatternInstallAttributes<CFPatternInstallElement>,

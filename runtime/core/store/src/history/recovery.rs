@@ -48,6 +48,8 @@ pub fn recover(store: &mut Store, target: u64, input: Input) -> Result<RecoveryR
 }
 
 /// Commits the history operation and its released result as one client event.
+/// A recovery can change every row of the space, and the postings would count
+/// against the bound of its one commit. The commit unpublishes the indexes.
 pub fn recover_event(
     store: &mut Store,
     target: u64,
@@ -65,7 +67,7 @@ pub fn recover_event(
         author: None,
     };
     let (overlay, policy, report) = prepare(store, target, input)?;
-    super::commit_event(store, event, overlay, policy, release(&report))?;
+    super::commit_event(store, event, overlay, policy, None, release(&report))?;
     Ok(report)
 }
 
@@ -119,7 +121,7 @@ pub(super) fn restore(
             for live in snapshot.scan_relation(relation)? {
                 if rows.get(&live.id).is_none_or(expired) {
                     if let Some((policy, input)) = &mut owner {
-                        policy.delete(relation, &live, &author(*input))?;
+                        policy.delete(store, relation, &live, &author(*input))?;
                     }
                     overlay.deletes.push((relation, live.id));
                 }
@@ -138,6 +140,7 @@ pub(super) fn restore(
                 if let Some((policy, input)) = &mut owner {
                     let live = snapshot.get(relation, &id)?;
                     policy.prepare(
+                        store,
                         relation,
                         &mut row,
                         live.as_ref(),

@@ -7,6 +7,7 @@
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -88,6 +89,7 @@ fn the_command_line_gives_the_shared_vectors_phrases() {
             hex::decode(encoding["seed"].as_str().unwrap()).unwrap(),
         )
         .unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         let shown = answer(&cf(
             &["recovery-phrase", "--key", key.to_str().unwrap()],
             b"",

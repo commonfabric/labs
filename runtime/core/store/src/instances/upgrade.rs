@@ -304,7 +304,8 @@ impl Writer<'_> {
     /// Advances authenticated addresses, their one-shot capture records and
     /// the instances themselves in the plan publication transaction.
     pub fn advance_instances(&self, plan: &ExecutablePlan, hash: PlanHash) -> Result<()> {
-        self.reset_superseded_text(plan.header.lineage, hash)?;
+        // Writes under this executable can skip the postings of another.
+        self.reset_text(plan.header.lineage, |site| Ok(!site.starts_with(&hash.0)))?;
         self.write_op(|db| {
             if db
                 .query(

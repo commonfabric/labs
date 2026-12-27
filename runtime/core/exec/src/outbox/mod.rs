@@ -42,7 +42,8 @@ pub struct SinkSpec {
     pub idempotent: bool,
     pub max_retries: u32,
 
-    /// Maximum encoded response size across all chunks, including the final frame.
+    /// Maximum size of the encoded response. Chunks that only preview it have
+    /// the same limit of their own.
     pub max_response_bytes: usize,
 }
 
@@ -266,7 +267,11 @@ impl OutboxCheck<'_> {
             if let Some(other) = options.check.as_deref_mut() {
                 other.check(event, view, overlay)?;
             }
-            bindings.borrow_mut().extend(staged.take());
+            let actor = PrincipalId(event.principal);
+            let requests = staged.take();
+            if !requests.is_empty() {
+                bindings.borrow_mut().push((event.ingress, actor, requests));
+            }
             Ok(())
         };
         let plane = options.write_plane.take();
@@ -283,8 +288,15 @@ impl OutboxCheck<'_> {
                     } else if !records.is_empty() {
                         return Err(Error::Format("Missing plane writer"));
                     }
-                    for (key, time, repeatable, binding) in committed.take() {
-                        bind(writer, batch, key, time, repeatable, &binding)?;
+                    for (ingress, actor, requests) in committed.take() {
+                        // The sequencer can refuse a checked event when the
+                        // batch exceeds its page bound.
+                        if writer.applied_batch(ingress, actor)?.is_none() {
+                            continue;
+                        }
+                        for (key, time, repeatable, binding) in requests {
+                            bind(writer, batch, key, time, repeatable, &binding)?;
+                        }
                     }
                     Ok(())
                 })),

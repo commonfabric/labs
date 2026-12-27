@@ -2,6 +2,7 @@ export type {
   AddIntegrity,
   AnyOf,
   AuthoredByCurrentUser,
+  AuthoredForCurrentUser,
   Cfc,
   CfcAtom,
   CfcAtomObject,

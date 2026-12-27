@@ -261,6 +261,7 @@ fn space_fds(path: &Path) -> usize {
         path.to_owned(),
         sidecar(path, "-wal"),
         sidecar(path, "-shm"),
+        sidecar(path, "-synced"),
     ];
     #[cfg(target_os = "macos")]
     let fd_dir = "/dev/fd";

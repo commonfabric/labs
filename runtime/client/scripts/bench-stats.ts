@@ -307,7 +307,7 @@ export interface Sample {
 export type Samples = Record<string, Sample | Sample[]>;
 
 /** The smallest, mean, upper-quartile (nearest rank) and largest time. */
-function spread(ms: number[]) {
+export function spread(ms: number[]) {
   const sorted = ms.toSorted((a, b) => a - b);
   return {
     minMs: sorted[0],

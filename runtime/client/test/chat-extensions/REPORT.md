@@ -18,7 +18,7 @@ no signing keys.
 Build the worktree's debug binary and matching assets from the repository root.
 
 ```sh
-(cd runtime/core && cargo build -p commonfabric-core-cf)
+(cd runtime/core && cargo build --locked --bin cf)
 deno task row-assets
 deno test -A --frozen runtime/client/test/chat-extensions/
 ```

@@ -18,12 +18,12 @@ use commonfabric_core_protocol::protocol::{
 };
 use commonfabric_core_protocol::{
     administration::on_branch,
-    describe::{Describe, Described, Export, ExportKind, row_binding},
+    describe::{Describe, Described, Export, ExportKind, Type, row_binding},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
 };
 
 use crate::{
-    Address, Client, Entity, Failure, Id, Json, Result, at, json,
+    Address, Client, Entity, Failure, Id, Json, Label, Result, at, json,
     retry::{BusyKind, busy_after},
     space, usage, values,
 };
@@ -239,6 +239,25 @@ impl Client {
         Ok(self.description(address).await?.2)
     }
 
+    /// The label of what the space of `address` governs because it has no
+    /// label of its own: public where everyone may read the space, and
+    /// confidential to its readers otherwise (D38). Membership can change
+    /// under one plan, so this asks the server each time.
+    pub async fn space_label(&mut self, address: &Address) -> Result<Label> {
+        let base = at(address, Entity::SpaceInstance, vec![])?;
+        let described = self
+            .outage(BusyKind::Read)
+            .retrying(async || {
+                let (base, instance, _) = self.lookup(&base).await?;
+                self.interface(&base, instance, None).await
+            })
+            .await?;
+        Ok(described
+            .existence
+            .ok_or("The server does not state the label of the space")?
+            .label)
+    }
+
     pub async fn describe(&mut self, address: &Address) -> Result<Json> {
         let (address, instance, d) = self.description(address).await?;
         let exports = d
@@ -356,6 +375,12 @@ impl Client {
 
     pub async fn read(&mut self, address: &Address, options: Read) -> Result<Json> {
         Ok(self.read_labeled(address, options).await?.json)
+    }
+
+    /// Reads a window using declared field names and literal union values.
+    pub async fn read_named(&self, address: &Address, options: Read) -> Result<Json> {
+        let mut handle = self.open_view(address, options, true).await?;
+        handle.next_named().await
     }
 
     /// Reads a single window with decoded kernel labels. Waits out `busy`
@@ -502,6 +527,7 @@ impl Client {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let bytes = request.encode_scoped(
             &ReadOptions {
@@ -556,8 +582,7 @@ impl Client {
         address: &Address,
         options: Read,
     ) -> ClientResult<TypedDelivery> {
-        self.outage(BusyKind::Read)
-            .retrying(|| self.read_handle(address, options.clone(), true))
+        self.open_view(address, options, true)
             .await
             .map_err(ClientError::classify)?
             .next()
@@ -572,10 +597,43 @@ impl Client {
         address: &Address,
         options: Read,
     ) -> ClientResult<FollowHandle> {
-        self.outage(BusyKind::Follow)
-            .retrying(|| self.read_handle(address, options.clone(), false))
+        self.open_follow(address, options)
             .await
             .map_err(ClientError::classify)
+    }
+
+    async fn open_follow(&self, address: &Address, options: Read) -> Result<FollowHandle> {
+        self.open_view(address, options, false).await
+    }
+
+    /// Opens a view for one baseline or for all its changes.
+    pub(crate) async fn open_view(
+        &self,
+        address: &Address,
+        options: Read,
+        once: bool,
+    ) -> Result<FollowHandle> {
+        let kind = if once {
+            BusyKind::Read
+        } else {
+            BusyKind::Follow
+        };
+        self.outage(kind)
+            .retrying(|| self.read_handle(address, options.clone(), once))
+            .await
+    }
+
+    /// Streams the same edits as follow, using the subscription's field names.
+    pub async fn follow_named(
+        self,
+        address: &Address,
+        options: Read,
+        mut emit: impl FnMut(Json) -> Result<()>,
+    ) -> Result<()> {
+        let mut stream = self.open_follow(address, options).await?;
+        loop {
+            emit(stream.next_named().await?)?;
+        }
     }
 
     /// Streams the baseline and all subsequent changes to a JSON callback.
@@ -596,10 +654,7 @@ impl Client {
         options: Read,
         mut emit: impl FnMut(Delivery) -> Result<()>,
     ) -> Result<()> {
-        let mut stream = self
-            .outage(BusyKind::Follow)
-            .retrying(|| self.read_handle(address, options.clone(), false))
-            .await?;
+        let mut stream = self.open_follow(address, options).await?;
         loop {
             emit(stream.labeled().await?)?;
         }
@@ -626,9 +681,49 @@ pub struct FollowHandle {
 }
 
 impl FollowHandle {
+    /// The description of the export, once it has arrived. It has the names and
+    /// numbers of the fields. A delivery under another plan is an error.
+    pub fn export(&self) -> Option<&Export> {
+        self.export.as_ref()
+    }
+
+    /// The plan that the instance had when the view was opened. A delivery
+    /// under another plan is an error.
+    pub fn plan(&self) -> Option<Id> {
+        self.plan.map(|plan| plan.0)
+    }
+
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
+        Ok(self.next_window().await?.0)
+    }
+
+    /// Also reports whether the view has rows after the window.
+    pub(crate) async fn next_window(&mut self) -> ClientResult<(TypedDelivery, bool)> {
         let packet = self.packet().await.map_err(ClientError::classify)?;
+        let more = packet.binding.is_some_and(|binding| binding.has_more);
+        let export = self.packet_export(&packet)?;
+        let delivery = TypedDelivery::decode(packet, export).map_err(ClientError::classify)?;
+        Ok((delivery, more))
+    }
+
+    /// Renders a baseline or delta using the interface of this subscription.
+    async fn next_named(&mut self) -> Result<Json> {
+        let packet = self.packet().await?;
+        // A directory row lookup returns the owning instance's columns
+        // and plan. The opaque record placeholder describes none of them.
+        let export = if matches!(self.export.as_ref().and_then(|e| e.rows.as_ref()), Some(Type::Record(fields))
+            if matches!(fields.as_slice(),[field] if matches!(&field.ty,Type::Scalar(kind) if kind=="record")))
+        {
+            None
+        } else {
+            self.packet_export(&packet)
+                .map_err(|_| Failure(json!({"status":"plan-changed"})))?
+        };
+        Ok(delivery(&self.address, self.id, self.plan, &packet, export)?.json)
+    }
+
+    fn packet_export(&self, packet: &Packet) -> ClientResult<Option<&Export>> {
         // A plan can change between resolution and subscription, or while
         // following. Never name a field using a different plan's interface.
         if let Some(plan) = self.plan
@@ -641,11 +736,10 @@ impl FollowHandle {
                 message: "Plan changed. Reopen the subscription.".into(),
             });
         }
-        let export = self
+        Ok(self
             .export
             .as_ref()
-            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id));
-        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id)))
     }
 
     /// Waits for the socket task to send the unsubscribe. The protocol has no acknowledgment.
@@ -658,15 +752,7 @@ impl FollowHandle {
 
     async fn labeled(&mut self) -> Result<Delivery> {
         let packet = self.packet().await?;
-        delivery(
-            &self.address,
-            self.id,
-            &packet.rows,
-            packet.delta,
-            packet.positions,
-            packet.generation,
-            &packet.dictionaries,
-        )
+        delivery(&self.address, self.id, self.plan, &packet, None)
     }
 
     /// The next delivery. When the deployment ends the subscription as
@@ -808,35 +894,69 @@ fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
     Ok(terms)
 }
 
+/// A reason belongs to a page, and this client does not ask for one.
+pub(crate) const FAILED_LIST: &str = "A list of this view is not available";
+
 /// Keeps the order of placements, removals and partial field updates on the wire.
-fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
+fn edits(
+    address: &Address,
+    changes: &Changes<Field>,
+    export: Option<&Export>,
+) -> Result<Vec<Json>> {
     let mut edits = Vec::new();
+    let mut names = values::NameBudget::default();
     for ((view, slot), changes) in changes {
         for change in changes {
             let (id, mut item) = match change {
                 Edit::Existence(_) => continue,
+                Edit::Reason(_) => return Err(FAILED_LIST.into()),
                 Edit::Remove(id) => (id, json!({"op":"remove"})),
                 Edit::Place { id, at } => (id, json!({"op":"place","at":at})),
-                Edit::Update { id, fields, .. } => {
+                Edit::Update {
+                    id,
+                    fields,
+                    support,
+                    ..
+                } => {
+                    let schema = if support.is_none() {
+                        crate::typed::row_schema(export, view.0, *slot)
+                    } else {
+                        None
+                    };
                     let mut decoded = serde_json::Map::new();
                     let mut removed = Vec::new();
+                    let mut unavailable = serde_json::Map::new();
+                    let mut seen = BTreeSet::new();
                     for (key, field) in fields {
+                        let (name, ty) = names.column(schema, *key)?;
+                        if schema.is_some() && !seen.insert(name.clone()) {
+                            return Err("Ambiguous field name".into());
+                        }
                         if let Some(field) = field {
+                            if let Some(reason) = field.reason {
+                                let reason = format!("{reason:?}").to_lowercase();
+                                unavailable.insert(name.clone(), json!(reason));
+                            }
                             let value = field
                                 .value
                                 .as_ref()
-                                .map(|v| values::output(v, address))
+                                .map(|v| names.output_as(v, address, ty))
                                 .transpose()?
                                 .unwrap_or_default();
-                            decoded.insert(key.to_string(), value);
+                            decoded.insert(name, value);
                         } else {
-                            removed.push(key);
+                            removed.push(if ty.is_some() {
+                                json!(name)
+                            } else {
+                                json!(key)
+                            });
                         }
                     }
-                    (
-                        id,
-                        json!({"op":"update","fields":decoded,"removed":removed}),
-                    )
+                    let mut item = json!({"op":"update","fields":decoded,"removed":removed});
+                    if !unavailable.is_empty() {
+                        item["unavailable"] = unavailable.into();
+                    }
+                    (id, item)
                 }
             };
             item["address"] = json!(at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string());
@@ -851,12 +971,15 @@ fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
 fn delivery(
     address: &Address,
     sub_id: u32,
-    bytes: &[u8],
-    delta: bool,
-    positions: commonfabric_core_protocol::protocol::Positions,
-    generation: Option<u64>,
-    dictionaries: &Dictionaries,
+    resolved: Option<PlanHash>,
+    packet: &Packet,
+    export: Option<&Export>,
 ) -> Result<Delivery> {
+    let bytes = &packet.rows;
+    let delta = packet.delta;
+    let positions = &packet.positions;
+    let generation = packet.generation;
+    let dictionaries = &packet.dictionaries;
     let changes = decode_projection(bytes, delta).ok_or("Invalid view projection")?;
     let mut seen = BTreeSet::new();
     let rows = released_rows(bytes, delta)
@@ -865,14 +988,194 @@ fn delivery(
         .filter(|id| seen.insert(*id))
         .map(|id| Ok(at(address, Entity::Row(id), vec![])?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    let json = json!({
+    let mut json = json!({
         "status": if delta { "delta" } else { "first" },
         "sub_id": sub_id,
         "address": address.to_string(), "position": positions.space,
         "user_position": positions.user, "generation": generation, "rows": rows,
-        "edits": edits(address, &changes)?,
+        "edits": edits(address, &changes, export)?,
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)
     });
+    // The rows end at the window's count, which is easily taken for the
+    // whole view.
+    if let Some(binding) = &packet.binding {
+        json["more"] = binding.has_more.into();
+    }
+    // Field numbers are those of this plan alone. A window without a binding
+    // is of the plan that the address was resolved with.
+    if let Some(plan) = packet.binding.map(|binding| binding.plan_hash).or(resolved) {
+        json["plan_hash"] = hex::encode(plan.0).into();
+    }
     Ok(Delivery { json, changes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::MlDsa65Did;
+    use commonfabric_core_ir::plan::{RelationId, UnavailableReason, ViewId, WorkCounts};
+    use commonfabric_core_protocol::{describe, outcome::Value, payload::id_from_bytes};
+
+    const VIEW: u32 = 4;
+
+    fn export(names: [&str; 2]) -> Export {
+        let field = |id, name: &str| describe::Field {
+            id,
+            name: name.into(),
+            optional: true,
+            label: String::new(),
+            ty: Type::Scalar("string".into()),
+        };
+        Export {
+            id: VIEW,
+            name: "entries".into(),
+            kind: ExportKind::View,
+            description: None,
+            parameters: vec![],
+            rows: Some(Type::Record(vec![field(7, names[0]), field(9, names[1])])),
+            event: None,
+            result: None,
+            effects: vec![],
+            requirements: vec![],
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: true,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+            needs_person: false,
+            callable: None,
+        }
+    }
+
+    fn update(support: Option<RelationId>) -> Edit<Field> {
+        let text = Field {
+            wrapped: false,
+            reason: None,
+            value: Some(Value::Text(b"Soup".to_vec())),
+            labels: Default::default(),
+            references: Default::default(),
+        };
+        Edit::Update {
+            support,
+            id: id_from_bytes(&[2; 32]),
+            label: None,
+            fields: [(7, Some(text)), (9, None)].into(),
+        }
+    }
+
+    fn sent(slot: u32, edit: Edit<Field>, export: Option<&Export>) -> Result<Json> {
+        let space = MlDsa65Did::from_digest([1; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{}", space.as_str()), None)?;
+        let changes = [((ViewId(VIEW), slot), vec![edit])].into();
+        let mut edits = edits(&base, &changes, export)?;
+        assert_eq!(edits.len(), 1);
+        Ok(edits.remove(0))
+    }
+
+    #[test]
+    fn an_update_names_only_the_fields_its_export_declares() -> Result<()> {
+        let entries = export(["title", "note"]);
+        let named = json!([{"title": "Soup"}, ["note"]]);
+        let numbered = json!([{"7": "Soup"}, [9]]);
+        let other = Export {
+            id: VIEW + 1,
+            ..entries.clone()
+        };
+        // A query sends the rows of a view with another ID.
+        let query = Export {
+            kind: ExportKind::Query,
+            ..other.clone()
+        };
+        for (slot, support, export, expected) in [
+            (0, None, Some(&entries), &named),
+            (0, None, Some(&query), &named),
+            (0, None, Some(&other), &numbered),
+            (0, None, None, &numbered),
+            (1, None, Some(&entries), &numbered),
+            (0, Some(RelationId(3)), Some(&entries), &numbered),
+        ] {
+            let edit = sent(slot, update(support), export)?;
+            assert_eq!(edit["op"], "update");
+            assert_eq!(&json!([edit["fields"], edit["removed"]]), expected);
+        }
+
+        let repeated = export(["title", "title"]);
+        assert!(sent(0, update(None), Some(&repeated)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_value_gives_its_reason_under_the_name_of_its_field() -> Result<()> {
+        let mut failed = update(None);
+        if let Edit::Update { fields, .. } = &mut failed {
+            let field = fields.get_mut(&7).unwrap().as_mut().unwrap();
+            (field.value, field.reason) = (None, Some(UnavailableReason::Error));
+        }
+        for (export, name) in [(Some(export(["title", "note"])), "title"), (None, "7")] {
+            let edit = sent(0, failed.clone(), export.as_ref())?;
+            assert_eq!(edit["fields"], json!({(name): null}));
+            assert_eq!(edit["unavailable"], json!({(name): "error"}));
+            // An absent field is only removed.
+            assert_eq!(edit["removed"].as_array().map(Vec::len), Some(1));
+        }
+        assert_eq!(sent(0, update(None), None)?.get("unavailable"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_names_the_row_that_it_moves_or_removes() -> Result<()> {
+        let id = id_from_bytes(&[2; 32]);
+        let placed = sent(0, Edit::Place { id, at: 3 }, None)?;
+        assert_eq!((&placed["op"], &placed["at"]), (&json!("place"), &json!(3)));
+        let removed = sent(0, Edit::Remove(id), None)?;
+        assert_eq!(removed["op"], "remove");
+        for edit in [placed, removed] {
+            let row = format!("cfrow1:{}", hex::encode([2; 32]));
+            assert!(edit["address"].as_str().unwrap().ends_with(&row));
+        }
+        Ok(())
+    }
+
+    // VIEW-79. A list without a reason would look as if it had no rows.
+    #[test]
+    fn a_window_without_a_binding_names_the_plan_its_address_was_resolved_with() -> Result<()> {
+        let space = MlDsa65Did::from_digest([1; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{}", space.as_str()), None)?;
+        let packet = Packet {
+            binding: None,
+            rows: [0u32; 2].map(u32::to_le_bytes).concat(),
+            delta: false,
+            positions: Default::default(),
+            generation: None,
+            dictionaries: Default::default(),
+        };
+        let window = delivery(&base, 1, Some(PlanHash([7; 32])), &packet, None)?;
+        assert_eq!(window.json["plan_hash"], "07".repeat(32));
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_that_failed_is_an_error_and_not_an_empty_list() {
+        let reason = Edit::Reason(Some(UnavailableReason::Error));
+        assert_eq!(sent(0, reason, None).unwrap_err().to_string(), FAILED_LIST);
+
+        // One view with one edit: its tag, that it has a reason, and the reason.
+        let [one, view, slot] = [1u32, VIEW, 0].map(u32::to_le_bytes);
+        let baseline = 0u32.to_le_bytes();
+        let edit = [5, 1, 3];
+        let packet = Packet {
+            binding: None,
+            rows: [&baseline[..], &one, &view, &slot, &one, &edit].concat(),
+            delta: false,
+            positions: Default::default(),
+            generation: None,
+            dictionaries: Default::default(),
+        };
+        let typed = crate::typed::TypedDelivery::decode(packet, None);
+        assert_eq!(typed.unwrap_err().to_string(), FAILED_LIST);
+    }
 }

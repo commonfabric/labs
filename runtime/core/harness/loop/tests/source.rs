@@ -108,6 +108,7 @@ fn t_agent_1_the_manifest_lists_the_records_the_store_and_the_kernel_and_no_prov
             "commonfabric-core-kernel",
             "harness-records",
             "harness-store",
+            "regex-lite",
             "serde",
             "serde_json",
             "tokio",
@@ -126,8 +127,7 @@ fn t_agent_1_the_source_holds_no_tool_name() {
     // tools of the loop are named in the records crate (AGENT-16), so the
     // source holds none of their names either.
     //
-    // The member of a `submit_result` input that the profile's schema is
-    // put in place of.
+    // The member of a `submit_result` input that holds the result.
     const INPUT_MEMBERS: &[&str] = &["result"];
     // The words of JSON Schema the check of an input reads.
     const SCHEMA_WORDS: &[&str] = &[
@@ -161,6 +161,7 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "maxItems",
         "minLength",
         "maxLength",
+        "pattern",
         "exclusiveMinimum",
         "exclusiveMaximum",
         "anyOf",

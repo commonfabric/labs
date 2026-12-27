@@ -1,12 +1,16 @@
 //! Reuses a leading filter over a fixed source within one Project operator.
 
 use super::*;
-use std::cell::OnceCell;
+
+/// How many results are saved. A row with a further control label runs the
+/// filter again.
+const MAX_ENTRIES: usize = 8;
 
 /// The caller holds the source arrays, arguments, session and world fixed.
-/// Only the last parameter (the projected row) changes between executions.
+/// Only the last parameter (the projected row) changes between executions,
+/// and with it the control label. One result is saved for each such label.
 #[derive(Clone, Default)]
-pub(crate) struct Projection(Rc<OnceCell<Filter>>);
+pub(crate) struct Projection(Rc<RefCell<Vec<Filter>>>);
 
 struct Filter {
     entry: TimedLabel,
@@ -68,14 +72,15 @@ impl Projection {
     }
 
     pub(super) fn resume(&self, vm: &mut Machine<'_, '_, '_>, root: &mut Frame<'_>) -> Step<()> {
-        let Some(saved) = self.0.get() else {
+        let entries = self.0.borrow();
+        // A new control label or a short fuel budget must execute normally
+        // so even the first fault has exactly the observations it would have had.
+        let saved = entries
+            .iter()
+            .find(|saved| vm.branch.as_ref() == Some(&saved.entry));
+        let Some(saved) = saved.filter(|saved| vm.fuel.remaining() >= saved.spent) else {
             return Ok(());
         };
-        // A changed control label or short fuel budget must execute normally
-        // so even the first fault has exactly the observations it would have had.
-        if vm.branch.as_ref() != Some(&saved.entry) || vm.fuel.remaining() < saved.spent {
-            return Ok(());
-        }
         vm.charge(saved.spent)?;
         vm.allocated = saved.allocated;
         vm.branch.clone_from(&saved.branch);
@@ -102,6 +107,10 @@ impl Projection {
         entry: TimedLabel,
         fuel: u64,
     ) {
+        let mut entries = self.0.borrow_mut();
+        if entries.len() == MAX_ENTRIES || entries.iter().any(|saved| saved.entry == entry) {
+            return;
+        }
         let [seed, len, zero, result] = &root.slots[root.block.parameters.len()..] else {
             return;
         };
@@ -123,7 +132,7 @@ impl Projection {
         }
         // Copy the items, never the live cell. An extra strong reference to
         // the array would change copy-on-write fuel on a later push.
-        let _ = self.0.set(Filter {
+        entries.push(Filter {
             entry,
             branch: vm.branch.clone(),
             observed: vm.fuel_label.clone(),

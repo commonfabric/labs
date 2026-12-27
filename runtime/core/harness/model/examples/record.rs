@@ -5,7 +5,7 @@
 //! is billed for it. No test runs it. A person runs it by hand:
 //!
 //! ```text
-//! cargo run -p harness-model --example record -- \
+//! cargo run --example record -- \
 //!     --configuration gateways.json \
 //!     --credentials ~/.config/harness/credentials.json \
 //!     --request recordings/responses/message.json \
@@ -209,6 +209,7 @@ mod record {
                     },
                     model: &request.model,
                     instructions: request.instructions.as_deref(),
+                    owed_result: None,
                     tools: &tools,
                     context: &context,
                     attribution: &request.attribution,

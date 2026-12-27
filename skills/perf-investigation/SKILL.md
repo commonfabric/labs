@@ -49,10 +49,11 @@ caller, and asking the runtime for less.
 ## A rise the dashboard reports
 
 For Deno `deno bench` suites (`base/collections`, `base/js-values`,
-`dashboard`), the team dashboard ingests the `bench-results` artifact and
-exposes `/bench/tiles.json` and `/bench/steps.json` (`dashboard/README.md`,
-"Benchmark data as JSON"). Read those before downloading GitHub artifacts.
-Compiled-row CI benchmark runs upload a separate `compiled-row-bench-results`
+`dashboard`), the Topics page and the Topics engine, the team dashboard ingests
+the `bench-results` artifact and exposes `/bench/tiles.json` and
+`/bench/steps.json` (`dashboard/README.md`, "Benchmark data as JSON"). Read
+those before downloading GitHub artifacts. The same runs upload every Topics
+engine timing, with its rows, pages and syncs, in a `compiled-row-bench-results`
 (`topics-figures.jsonl`) artifact that the dashboard does not ingest
 (`docs/development/BENCHMARKS.md`). Once the regression window is narrowed to a
 few commits, use the instruments below.
@@ -80,26 +81,32 @@ launcher builds a debug binary. For comparable timings use the release
 
 Each line names the request (`subscribe`, `window`, `event`, `other`), reader
 work (`rows_read`, `rows_decoded`, `pages_read`) and `writer` work (`rows_read`,
-`pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`). Wall time
-in `micros` starts with the space `Turn` already held and includes wake. Waiting
-for the space mutex and queueing in `lookup_pool` both precede it
-(`runtime/core/server/src/session/socket.rs`). Compare wire latency against
-`micros` at fixed RTT and payload size as concurrency rises. A growing gap
-exposes queueing alongside transport and client overhead. Compare one hot space
-with many independent spaces to distinguish the mutex from the pool. For engine
-requests, the wait for the space's assigned `row-engine` worker falls inside
-`micros`. Profile those threads separately from the `row-directory` workers
-sampled by `load.py`.
+`pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`).
+`projections` counts how often `project_with()` collected the rows of an
+instance. It does not grow with the pages that other people have open. When it
+grows with the cards of a page, a press does work for cards that it does not
+touch. `runtime/core/server/tests/support/work_of_a_press.rs` compares such
+growth with accepted numbers. Wall time in `micros` starts with the space `Turn`
+already held and includes wake. Waiting for the space mutex and queueing in
+`lookup_pool` both precede it (`runtime/core/server/src/session/socket.rs`).
+Compare wire latency against `micros` at fixed RTT and payload size as
+concurrency rises. A growing gap exposes queueing alongside transport and client
+overhead. Compare one hot space with many independent spaces to distinguish the
+mutex from the pool. For engine requests, the wait for the space's assigned
+`row-engine` worker falls inside `micros`. Profile those threads separately from
+the `row-directory` workers sampled by `load.py`.
 
 **2. Load-narrowing soundness check (`CF_CHECK_LOADS`).** Implemented in
 `runtime/core/server/src/exec_core/cursor.rs`,
 `runtime/core/server/src/exec_core/window.rs`,
-`runtime/core/server/src/exec_core/projection.rs`, and
-`runtime/core/server/src/directory/application/event.rs`. Setting
-`CF_CHECK_LOADS` to any value runs narrowed view reads, checked projections, and
-event handlers a second time against all relations of the instance and panics if
-rows, labels, positions, dependencies, or bounds diverge. Use it in tests after
-narrowing loads or adding indexes. Leave it unset while collecting timings.
+`runtime/core/server/src/exec_core/projection.rs`,
+`runtime/core/server/src/directory/application/event.rs`, and
+`runtime/core/server/src/directory/application/event/issues.rs`. Setting
+`CF_CHECK_LOADS` to any value runs narrowed view reads, checked projections,
+event handlers and the trigger queries of rules a second time against all
+relations of the instance and panics if rows, labels, positions, dependencies,
+bounds, or events diverge. Use it in tests after narrowing loads or adding
+indexes. Leave it unset while collecting timings.
 
 **3. Native Rust release workloads and floors (`runtime/core/`).** Isolate
 server, store, search, and executor scaling without browser variance
@@ -125,9 +132,10 @@ server, store, search, and executor scaling without browser variance
 - **Topics scale & server figures**: `runtime/core/workloads/topics/README.md`
   (`cargo test --release --locked -p commonfabric-core-workloads --test
   topics-figures -- --measure`).
-  Reports `median_ms` and `p95_ms` beside exact binding `rows_read`,
-  `rows_decoded`, `pages_read`, `bytes_read`, `syncs`, `full_syncs`, and
-  `sqlite_read_steps` across 100 / 1,000 / 10,000 topics and unrelated history.
+  Reports `median_ms`, `p95_ms` and other timing statistics beside exact binding
+  `rows_read`, `rows_decoded`, `pages_read`, `bytes_read`, `syncs`,
+  `full_syncs`, and `sqlite_read_steps` across 100 / 1,000 / 10,000 topics and
+  unrelated history.
 - **Large mirrored store (1k–1M rows)**: `runtime/core/workloads/mail/README.md`
   (`target/release/examples/mail-store
   --work DIR --sizes ... --floor`, plus

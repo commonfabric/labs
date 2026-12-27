@@ -27,7 +27,9 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod parts;
 mod presence;
+mod rules;
 mod setup;
 mod value;
 
@@ -154,6 +156,7 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                 batch_log: vec![],
             };
             let mut current = None;
+            let mut ended = false;
             let mut execute = || -> Result<()> {
                 let temp = dump_dir
                     .map(|dir| {
@@ -173,7 +176,18 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                 }
                 let run = test.steps.iter().try_for_each(|step| {
                     current = Some(step);
-                    runner.step(&step.action)
+                    runner.step(&step.action).map_err(|detail| {
+                        let notes = std::mem::take(&mut runner.rules.notes);
+                        [detail]
+                            .into_iter()
+                            .chain(notes)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                });
+                let run = run.and_then(|()| {
+                    ended = true;
+                    runner.check_styles()
                 });
                 result.batch_log = runner
                     .store
@@ -202,7 +216,11 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                         file: plan.file.clone(),
                         line: current.map_or(1, |s| s.line),
                         column: current.map_or(1, |s| s.column),
-                        step: current.map_or_else(|| "setup".into(), |s| s.source.clone()),
+                        step: match current {
+                            _ if ended => "the end of the test".into(),
+                            Some(step) => step.source.clone(),
+                            None => "setup".into(),
+                        },
                         detail,
                     })
                 }
@@ -229,7 +247,7 @@ struct SessionRow {
 
 struct Instance<'a> {
     source: &'a Pattern,
-    plan: InstalledPlan,
+    plan: std::rc::Rc<InstalledPlan>,
     children: children::Children,
     id: [u8; 32],
     creator: Text,
@@ -247,6 +265,7 @@ struct Runner<'a> {
     instances: Vec<Instance<'a>>,
     store: effects::Writer,
     effects: effects::Effects,
+    rules: rules::Rules,
     labels: LabelDictionary,
     public: u32,
     seed: [u8; 32],
@@ -302,13 +321,21 @@ impl Runner<'_> {
     }
 
     fn step(&mut self, action: &Action) -> Result<()> {
+        self.rules.begin_step();
         match action {
             Action::Mock(s, r) => {
                 self.effects.mock(s, r.clone());
                 Ok(())
             }
             Action::Wait(ms) => {
-                self.time = self.time.checked_add(*ms).ok_or("clock overflow")?;
+                let end = self.time.checked_add(*ms).ok_or("clock overflow")?;
+                while let Some(due) = self.rules.next_due(end) {
+                    self.time = due;
+                    self.expire_presence();
+                    self.settle()?;
+                    self.send_held()?;
+                }
+                self.time = end;
                 self.expire_presence();
                 self.settle()
             }
@@ -361,7 +388,12 @@ impl Runner<'_> {
                         target.instance,
                         handler,
                         arg,
-                        review.as_ref().map(gesture::Surface::Named),
+                        match &review {
+                            Some(review) => {
+                                execution::Cause::Reviewed(gesture::Surface::Named(review))
+                            }
+                            None => execution::Cause::Verb,
+                        },
                     )?
                 };
                 match (outcome, &result) {

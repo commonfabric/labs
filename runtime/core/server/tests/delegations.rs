@@ -89,7 +89,16 @@ fn id(n: u8) -> PrincipalId {
 }
 
 fn issue(a: u8, b: u8, kind: Kind, scope: Scope, start: u64, end: Option<u64>) -> Delegation {
-    Delegation::issue(&key(a), did(b), kind, scope, start, end).unwrap()
+    Delegation::issue(
+        &key(a),
+        did(b),
+        end.is_some().then(|| did(99)),
+        kind,
+        scope,
+        start,
+        end,
+    )
+    .unwrap()
 }
 
 fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]) -> Open {
@@ -169,6 +178,61 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     }
 }
 
+/// T-IDENT-18. Every delegation that `open` presents names the server it is
+/// presented to. A control statement names none.
+#[test]
+fn t_ident_18_a_session_takes_only_delegations_for_its_server() {
+    let policy = policy();
+    let on = |server: Option<u8>, a: u8, b: u8, end| {
+        Delegation::issue(
+            &key(a),
+            did(b),
+            server.map(did),
+            Kind::Represents,
+            Scope::ALL,
+            10,
+            end,
+        )
+        .unwrap()
+    };
+    let accepts = |server: u8, links: &[Delegation]| {
+        let signer = [2, 3, 4]
+            .into_iter()
+            .find(|n| links.last().unwrap().delegate == did(*n))
+            .unwrap();
+        let request = open(signer, links, None, b"nonce");
+        verify_open(&key(server), &request, b"nonce", Some(&policy), 20).is_ok()
+    };
+    let end = Some(1000);
+    let first = on(Some(99), 1, 2, end);
+    assert!(accepts(99, std::slice::from_ref(&first)));
+    assert!(!accepts(98, std::slice::from_ref(&first)));
+
+    // The delegate issues a delegation of its own that names another server.
+    let onward = on(Some(98), 2, 3, end);
+    for server in [98, 99] {
+        assert!(!accepts(server, &[first.clone(), onward.clone()]));
+    }
+    assert!(accepts(99, &[first.clone(), on(Some(99), 2, 3, end)]));
+
+    // A control statement holds on both. The link after it holds on one.
+    let control = on(None, 1, 2, None);
+    let device = on(Some(99), 2, 3, end);
+    assert!(accepts(98, std::slice::from_ref(&control)));
+    assert!(accepts(99, &[control.clone(), device.clone()]));
+    assert!(!accepts(98, &[control, device]));
+
+    // The issuer signed a statement that expires and names no server.
+    let mut unbound = first;
+    unbound.server = None;
+    unbound.signature = key(1)
+        .try_sign_cose(&unbound.signing_bytes().unwrap())
+        .unwrap()
+        .to_vec();
+    unbound.verify(20).unwrap();
+    assert!(!accepts(99, &[unbound]));
+}
+
 /// Reads the fixture that the row client's session test reads.
 #[test]
 fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
@@ -228,13 +292,17 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
     let mut uneven = delegated.clone();
     uneven.keys = vec![vec![0; 1951], vec![1; 1953]];
     assert!(Control::Open(uneven).encode().is_none());
-    let session = verify_open(&key(99), &delegated, &challenge, Some(&policy), time).unwrap();
+    // The delegation names the server that sent the challenge.
+    let host = key(3);
+    assert_eq!(host.did().as_str(), text("identity"));
+    let session = verify_open(&host, &delegated, &challenge, Some(&policy), time).unwrap();
+    assert!(verify_open(&key(99), &delegated, &challenge, Some(&policy), time).is_err());
     assert_eq!(session.principal(), person.did());
     assert_eq!(session.principal().as_str(), text("principal"));
     for name in ["missingKey", "unknownKey"] {
         let refused = open(&v[name]);
         assert!(
-            verify_open(&key(99), &refused, &challenge, Some(&policy), time).is_err(),
+            verify_open(&host, &refused, &challenge, Some(&policy), time).is_err(),
             "{name}"
         );
     }
@@ -370,11 +438,15 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
         session.event(1, &space, &home(id(2)), &event()),
         Err(ReasonClass::NotFound)
     );
+    let owners = Event {
+        requires: Role::Owner,
+        ..event()
+    };
+    assert_eq!(
+        session.event(1, &space, &members, &owners),
+        Err(ReasonClass::Role(Role::Owner))
+    );
     for denied in [
-        Event {
-            requires: Role::Owner,
-            ..event()
-        },
         Event {
             export: "other",
             ..event()
@@ -386,7 +458,7 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
     ] {
         assert_eq!(
             session.event(1, &space, &members, &denied),
-            Err(ReasonClass::Policy)
+            Err(ReasonClass::SCOPE)
         );
     }
 }
@@ -424,7 +496,7 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
                 reviewed: true,
                 ..event()
             }),
-            Err(ReasonClass::Policy)
+            Err(ReasonClass::Evidence)
         );
     }
     assert!(
@@ -458,8 +530,16 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
         ..Scope::ALL
     };
     let person = verify_open(&key(99), &open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
-    assert!(visible(&person, 1));
+    // The home's only reader is its owner, which this bound does not name.
+    assert!(!visible(&person, 1));
     assert!(!visible(&person, 3));
+    let own = Scope {
+        role: Ceiling::Reader,
+        reads: Some(vec![did(1)]),
+        ..Scope::ALL
+    };
+    let own = verify_open(&key(99), &open(1, &[], Some(own), b"c"), b"c", None, 1).unwrap();
+    assert!(visible(&own, 1));
     let home = home(id(1));
     let secret = Label {
         confidentiality: vec![vec![Atom::User(did(1).to_string())]],
@@ -472,7 +552,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
     );
     assert_eq!(
         person.event(1, &did(1), &home, &event()),
-        Err(ReasonClass::Policy)
+        Err(ReasonClass::SCOPE)
     );
 }
 
@@ -487,7 +567,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         let session = verify_open(&key(99), &m, b"c", Some(&policy), 10).unwrap();
         let check = |time| session.event(time, &did(8), &members, &event());
         assert_eq!(check(10), Ok(None));
-        assert_eq!(check(100), Err(ReasonClass::Policy));
+        assert_eq!(check(100), Err(ReasonClass::ENDED));
         assert_eq!(session.live(100), Err(Closing::Authority));
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("events.sqlite")).unwrap();
@@ -528,7 +608,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
                 } else {
                     match check(10) {
                         Ok(None) => b"committed",
-                        Err(ReasonClass::Policy) => b"policy",
+                        Err(ReasonClass::ENDED) => b"ended",
                         other => panic!("Unexpected result {other:?}"),
                     }
                 };
@@ -543,13 +623,9 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         let Admission::Redelivery { outcome, .. } = submit(&mut journal, 1) else {
             panic!()
         };
-        let expected: &[u8] = if revoke_first {
-            b"policy"
-        } else {
-            b"committed"
-        };
+        let expected: &[u8] = if revoke_first { b"ended" } else { b"committed" };
         assert_eq!(outcome, expected);
-        assert_eq!(check(11), Err(ReasonClass::Policy));
+        assert_eq!(check(11), Err(ReasonClass::ENDED));
         assert!(verify_open(&key(99), &m, b"c", Some(&policy), 11).is_err());
     }
 }

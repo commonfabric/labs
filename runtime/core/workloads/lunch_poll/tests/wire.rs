@@ -134,6 +134,7 @@ impl Service {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let socket = self.socket(viewer).await;
         socket
@@ -301,6 +302,10 @@ impl Subject {
     }
     pub fn reopened_fixture(mut self) -> Self {
         self.seed.reopen_after_seed = true;
+        self
+    }
+    pub fn restarting_wal(mut self) -> Self {
+        self.seed.restart_wal = true;
         self
     }
     fn release(&mut self) {

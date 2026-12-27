@@ -322,8 +322,11 @@ pub fn command(path: &Path, place: &Place, name: &str) -> Command {
                 place.home.join("configuration.json"),
             );
     }
-    if let Some(directory) = std::env::var_os("TMPDIR") {
-        command.env("TMPDIR", directory);
+    // `LLVM_PROFILE_FILE` is where an instrumented binary writes its coverage.
+    for key in ["TMPDIR", "LLVM_PROFILE_FILE"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
     }
     command
 }

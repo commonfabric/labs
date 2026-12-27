@@ -103,8 +103,10 @@ import {
   type SelectionReason,
   suiteCharge,
   suiteLoad,
+  type SuiteShape,
   testsOf,
   unholdableSuites,
+  unitPrices,
 } from "./test-selection/plan.ts";
 import {
   type Census,
@@ -715,6 +717,13 @@ export interface Batch {
   projected: number;
 
   /**
+   * What one run of each unit is priced at, by `unitPrices()`, which is
+   * what the lane records the passes it made as priced at: what the suite's
+   * correction is fitted against. Absent, it records no price.
+   */
+  prices?: ReadonlyMap<Unit, number>;
+
+  /**
    * Every identity the manifest holds in the batch's units, as
    * `knownKey()` names it. A test holding others is recorded on every run
    * where it is one of these, and otherwise only when it fails on its own
@@ -819,6 +828,45 @@ export function unitsForRun(
 }
 
 /**
+ * What the packer charges a batch of `suite` for the lane's `selections` of
+ * it, and what one run of each of its units is priced at.
+ */
+function chargeOf(
+  manifest: Manifest,
+  suite: string,
+  selections: readonly Pick<Selection, "entry" | "repeats">[],
+): Pick<Batch, "projected" | "prices"> {
+  const own = selections.filter(({ entry }) => entry.suite === suite);
+  return {
+    projected: suiteCharge(manifest, suite, own),
+    prices: unitPrices(manifest, suite, own),
+  };
+}
+
+/**
+ * What the passes `executions` of a batch whose units are priced at
+ * `prices` are charged by: each pass whole, as it was asked to run.
+ */
+export function shapeOf(
+  executions: readonly Pick<Execution, "units">[],
+  prices: ReadonlyMap<Unit, number>,
+): SuiteShape {
+  const priced = executions.map(({ units }) =>
+    units.map((unit) => {
+      const price = prices.get(unit);
+      if (price === undefined) throw new Error(`${unit} has no price`);
+      return price;
+    })
+  );
+  return {
+    passes: executions.length,
+    units: priced.reduce((sum, pass) => sum + pass.length, 0),
+    tests: priced.flat().reduce((sum, price) => sum + price, 0),
+    floor: priced.reduce((sum, pass) => sum + maxOf([0, ...pass]), 0),
+  };
+}
+
+/**
  * Turns a lane's selections into batches. A unit runs once carrying the
  * skip list of everything inside it that was not selected and encloses
  * nothing that was, so choosing one test out of a file leaves its
@@ -897,11 +945,7 @@ export function batchesOf(
       suite,
       units: [],
       runs: new Map(),
-      projected: suiteCharge(
-        manifest,
-        suiteId,
-        selections.filter(({ entry }) => entry.suite === suiteId),
-      ),
+      ...chargeOf(manifest, suiteId, selections),
       known: suiteKnows,
       holds: suiteHolds,
       ...(askers.has(suiteId) ? { askers: askers.get(suiteId)! } : {}),
@@ -1367,7 +1411,12 @@ export async function runBatch(
   // reader taking the batch's records as one list cannot tell a pass that
   // ran from one that stopped part way.
   const executions: Execution[] = [];
+  // The passes that started a command, which a stop can leave short of
+  // every pass the batch set up.
+  const began = new Set<Execution>();
   let ok = true;
+  // Whether a command failed by itself, as a stop does not make one fail.
+  let failed = false;
   let seconds = 0;
   // Executions that ended badly having recorded no failure of their own,
   // which is a failure somewhere the records cannot see: a runner that
@@ -1380,8 +1429,6 @@ export async function runBatch(
   // batch's records as one list cannot tell that from a batch where
   // every execution ran.
   let unexplained = 0;
-  // How many times a pass opened a unit, over every pass.
-  let opened = 0;
   // Seconds the records the suite places in a unit took, and what the
   // units' hooks took, over every pass.
   let ran = 0;
@@ -1400,7 +1447,6 @@ export async function runBatch(
     const outputDir = path.join(workDir, `${batch.suite.id}-${run}`);
     const batchSpool = path.join(outputDir, "spool");
     await Deno.mkdir(batchSpool, { recursive: true });
-    opened += requests.length;
     // The tests a unit's skip list named for the plan, by unit and name.
     // Each is a test the plan gave another lane, or none, or one the
     // manifest does not hold that the first pass ran already, so the skip
@@ -1435,6 +1481,7 @@ export async function runBatch(
     });
     for (const invocation of invocations) {
       if (stop.signal !== undefined) break;
+      began.add(execution);
       const { results } = invocation;
       const outcome = await runInvocation(invocation, {
         ...env,
@@ -1448,6 +1495,7 @@ export async function runBatch(
       }, stop);
       seconds += outcome.seconds;
       if (!outcome.ok) ok = false;
+      if (!outcome.ok && !outcome.stopped) failed = true;
       // A command a stop cut short neither passed nor failed its check. One
       // that exited by itself did, whenever the stop arrived.
       if (invocation.exitStatus !== undefined && !outcome.stopped) {
@@ -1539,25 +1587,51 @@ export async function runBatch(
       settleRepeats(batch, execution, outcomes, settledAskers, settledUnits);
     }
   }
-  // A batch that stopped part way measured only the part it ran, and the
-  // cost fit reads only a passing batch's measurements.
+  // A batch that stopped part way measured only the part it ran, so its
+  // figures fail. The cost fit reads them as a bound, and only where the
+  // floor written beside them below passes.
   if (stop.signal !== undefined) ok = false;
   const measured = coverage !== undefined;
+  // A pass the stop came before is no pass the batch made.
+  const made = stop.signal === undefined
+    ? executions
+    : executions.filter((execution) => began.has(execution));
   const figures: [BatchMeasurementKind, number][] = [
     ["spent", seconds * 1000],
     ["ran", ran * 1000],
-    ["units", opened],
-    ["passes", executions.length],
+    ["units", made.reduce((sum, { units }) => sum + units.length, 0)],
+    ["passes", made.length],
     ["projected", batch.projected * 1000],
   ];
+  // What the passes it made are priced at, each pass whole, which is what
+  // the packer multiplies a suite's correction by and so what the
+  // correction is fitted against: what the tests took is a different
+  // figure where the prices take no account of something, such as
+  // coverage, that slows them.
+  const shape = batch.prices === undefined || made.length === 0
+    ? undefined
+    : shapeOf(made, batch.prices);
+  if (shape !== undefined) figures.push(["priced", shape.tests * 1000]);
+  // A batch the stop cut short says something all the same: the passes it
+  // made, the one cut short counted whole, take at least as long as the
+  // batch had run. Its own figures fail, since they describe only the part
+  // it ran, and one more says that they bound the passes it made from
+  // below, with the floor their longest units set. That one passes only
+  // where no command failed by itself, since a batch that waited out a
+  // failing test says nothing of what running the suite costs. A command
+  // the stop killed failed for the stop, and what its records say then is
+  // unfinished: a file's own hooks are recorded as failed until they end.
+  const stopped = shape !== undefined && stop.signal !== undefined;
   spoolRecords(spool, [
     ...records,
     // What the batch spent, what its tests took between them, how many
-    // times its passes opened a unit, and how many passes it made. The
-    // publisher fits a suite's cost beyond its tests from the four
-    // together. The fifth, what the packer charged the lane for the
-    // batch, is not fitted from: set beside the first, it says how far
-    // the fit the lane was packed by was out.
+    // times its passes opened a unit, how many passes it made, what the
+    // packer charged the lane for the batch, and, where it made a pass and
+    // the packer priced its units, what it priced its passes' tests at. The publisher fits a
+    // suite's cost from what it spent, its units, its passes and its
+    // priced tests, or what its tests took where it says no price. What
+    // the packer charged is not fitted from: set beside what it spent, it
+    // says how far the fit the lane was packed by was out.
     //
     // The tests' own time is summed here rather than read back from the
     // records, because a reader has no way to tell which of a report's
@@ -1576,6 +1650,15 @@ export async function runBatch(
         ok,
       )
     ),
+    ...(stopped
+      ? [
+        measurementRecord(
+          batchMeasurementName(batch.suite.id, measured, "stoppedFloor"),
+          shape.floor * 1000,
+          !failed,
+        ),
+      ]
+      : []),
     ...hooks.map(({ unit, seconds }) =>
       timingRecord(
         hooksMeasurementName(batch.suite.id, measured, unit),

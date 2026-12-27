@@ -10,8 +10,7 @@
 
 use std::{collections::BTreeMap, error::Error, fmt};
 
-use sha2::{Digest, Sha256};
-
+pub use crate::identity::content_hash;
 use crate::integer;
 
 const MAGIC: &[u8] = b"CFSB\x02";
@@ -46,11 +45,6 @@ impl fmt::Display for BundleError {
 }
 
 impl Error for BundleError {}
-
-/// Computes a blob address over the exact bytes supplied.
-pub fn content_hash(bytes: &[u8]) -> Hash {
-    Sha256::digest(bytes).into()
-}
 
 /// Checks a bundle-relative module specifier without filesystem normalization.
 pub fn valid_path(path: &str) -> bool {

@@ -111,11 +111,15 @@ export default pattern((s:PatternState<State>)=>({
 
 const EDITOR: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">};
+type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">;
+ notes:Default<{key:string;at:{day:number}}[],[]>;found:Default<string,"">};
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const find=handler<{value:string},Pick<State,"notes"|"found">>(({value},s)=>{
+ s.found=s.notes.find(n=>n.key===value)===undefined?"nothing":value;
+});
 export const Board=pattern((s:PatternState<State>)=>({
- send:send(s),saved:s.saved,edit:edit(s),title:s.title,
+ send:send(s),saved:s.saved,edit:edit(s),title:s.title,find:find(s),
  [UI]:<div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}</div>
 }));
 "#;
@@ -308,7 +312,7 @@ fn reviewed_with_card(
             Stored::text(&"Ada".into()),
             Stored::text(&card.into()),
             Stored::text(&"Owner".into()),
-            Stored::Opaque(vec![]),
+            Stored::Opaque(b"https://example.com".to_vec()),
         ] {
             assert!(fields.contains(&&Some(v)));
         }
@@ -611,13 +615,6 @@ async fn scale(
     assert!(w.materialized > 0 && w.materialized < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
-    let event = log
-        .lines()
-        .rev()
-        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
-        .find(|v| v["request"] == "event")
-        .unwrap();
     let mut peer = server.connect(2).await;
     let mut leave = signed(
         &mut peer,
@@ -627,6 +624,16 @@ async fn scale(
         2,
     )
     .await;
+    // The server writes the line of the reviewed event when the event's turn
+    // ends, which can be after the answer. The review of the next event took a
+    // later turn of the space.
+    let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
+    let event = log
+        .lines()
+        .rev()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .find(|v| v["request"] == "event")
+        .unwrap();
     let created = now() + 30_000;
     leave.created_at_ms = created as f64;
     measure::start();
@@ -974,6 +981,7 @@ async fn exercise_burst(
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let ServerMessage::First(f) =
             ServerMessage::decode(&exchange(&mut browser, request.encode().unwrap()).await)
@@ -1245,7 +1253,11 @@ async fn exercise_burst(
                         created_at_ms: now(),
                         branch: None,
                         action: wire::Action::Event(Box::new(wire::Event {
-                            target: target.clone(),
+                            // It looks up a row through an index.
+                            target: wire::Target {
+                                handler: lock.exports.active["verb:entry#Board.find"],
+                                ..target.clone()
+                            },
                             plan_hash: hash,
                             arguments: args("Ordinary"),
                             authority: wire::Authority::Ordinary,
@@ -1438,12 +1450,9 @@ async fn t_tgt_15_viewer_class_memory_bound() {
                 }
             }
         }
-        assert!(
-            values
-                .iter()
-                .flat_map(|(_, fields)| fields.values())
-                .any(|v| v == &commonfabric_core_store::schema::Value::text(&"same".into()))
-        );
+        // Nobody wrote the control, so everyone reads its default and the
+        // store holds no row of it (DATA-23).
+        assert!(values.is_empty(), "{values:?}");
         let current = (root.plan, values);
         assert_eq!(&current, controls.get_or_insert_with(|| current.clone()));
     }
@@ -1464,6 +1473,7 @@ async fn t_tgt_15_viewer_class_memory_bound() {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap();
@@ -1908,6 +1918,7 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
     let grant = ReadDelegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![key(1).did().clone()]),
@@ -1948,6 +1959,7 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
     let local = ReadDelegation::issue(
         &key(1),
         key(3).did().clone(),
+        Some(key(99).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![key(7).did().clone()]),

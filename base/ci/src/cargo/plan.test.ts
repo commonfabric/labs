@@ -5,12 +5,11 @@ import { type CargoPlan, parsePlan } from "./plan.ts";
 const PLAN: CargoPlan = {
   root: "/repository",
   workspace: "/repository/runtime/core",
-  packages: ["sums"],
   cargoArgs: ["--locked"],
   features: ["search"],
   env: { CARGO_PROFILE_DEV_DEBUG: "0" },
   builds: [{
-    args: ["-p", "tools", "--bin", "helper"],
+    bins: ["helper"],
     units: ["runtime/core/sums/src/lib.rs"],
   }],
   prepares: [{ program: "deno", args: ["run", "fixtures.ts"] }],
@@ -44,7 +43,7 @@ describe("parsePlan()", () => {
     );
     expect(() => parsePlan(JSON.stringify({ ...PLAN, prepares: [["deno"]] })))
       .toThrow("has a preparation it does not describe");
-    expect(() => parsePlan(JSON.stringify({ ...PLAN, builds: [["-p"]] })))
+    expect(() => parsePlan(JSON.stringify({ ...PLAN, builds: [["helper"]] })))
       .toThrow("has a build step it does not describe");
   });
 

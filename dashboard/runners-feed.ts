@@ -13,7 +13,9 @@
  * the server's tick while a page is open, but at most every five minutes.
  * The runners are read when a page opens, at most twice a minute, and on the
  * server's tick while a page is open, every five minutes, since no delivery
- * says when a runner comes, goes, or loses its connection.
+ * says when a runner comes, goes, loses its connection, or has its labels
+ * changed. A tool that changes them can say so, and they are read again then,
+ * or, while no reader can see a page, when one next can.
  * The feed remembers the labels of its own each runner had, so that a runner
  * whose labels are taken away, as a machine's are to take it out of service,
  * is shown where it was, out of service.
@@ -275,8 +277,11 @@ export class RunnersFeed {
   #labels: RunnerLabels = { at: -Infinity, labels: new Map(), missed: new Set() };
   #labelsFile: CacheFile<RunnerLabels> | undefined;
   #larger: readonly LargerRunner[] = [];
-  #runnersReadAt = -Infinity;
-  #readingRunners: Promise<void> | undefined;
+  /** How many times the feed has been told that the runners changed. */
+  #runnerChanges = 0;
+  /** When the last read of the runners ended, and how many changes it had been told of when it started. */
+  #runnersRead = { at: -Infinity, changes: -1 };
+  #readingRunners: { readonly changes: number; readonly done: Promise<void> } | undefined;
   /** The requests to GitHub's API that failed, with when, the oldest first. */
   #failures: { readonly at: number; readonly what: string }[] = [];
   /** The trouble every open page was last told of, as JSON. */
@@ -648,14 +653,36 @@ export class RunnersFeed {
   }
 
   /**
-   * Helper for `serve()` and `tick()`, which reads the runners unless they
-   * were read within `reuse` or are being read, and sends every page what it
-   * read. A list that cannot be read is kept as it was.
+   * Notes that the organization's runners changed in a way no delivery tells
+   * of, as when a tool gives a runner other labels, and, while a reader can
+   * see a page, reads them again once any read that started before this call
+   * is done. While none can, the next page a reader sees has them read.
+   * Resolves once that read is done.
+   */
+  runnersChanged(): Promise<void> {
+    this.#runnerChanges++;
+    if (!this.#watched) return Promise.resolve();
+    return this.#readRunners(RUNNERS_REUSE_MS);
+  }
+
+  /**
+   * Helper for `serve()`, `tick()` and `runnersChanged()`, which reads the
+   * runners unless a read that started after the last change it was told of
+   * ended within `reuse` or is under way, and sends every page what it read.
+   * A read under way that started before that change is followed by another
+   * while a reader can see a page. A list that cannot be read is kept as it
+   * was.
    */
   #readRunners(reuse: number): Promise<void> {
-    if (this.#readingRunners) return this.#readingRunners;
-    if (Date.now() - this.#runnersReadAt < reuse) return Promise.resolve();
-    this.#readingRunners = (async () => {
+    const changes = this.#runnerChanges;
+    const reading = this.#readingRunners;
+    if (reading) {
+      if (reading.changes === changes) return reading.done;
+      const next = () => this.#watched ? this.#readRunners(reuse) : undefined;
+      return reading.done.then(next, next);
+    }
+    if (this.#runnersRead.changes === changes && Date.now() - this.#runnersRead.at < reuse) return Promise.resolve();
+    const done = (async () => {
       const problems: string[] = [];
       const read = async <T>(
         what: string,
@@ -679,13 +706,14 @@ export class RunnersFeed {
       this.#runners = runners;
       this.#larger = larger;
       this.#fail(problems);
-      this.#runnersReadAt = Date.now();
+      this.#runnersRead = { at: Date.now(), changes };
       this.#broadcast({ type: "runners", runners, larger });
       this.#tellTrouble();
     })().finally(() => {
       this.#readingRunners = undefined;
     });
-    return this.#readingRunners;
+    this.#readingRunners = { changes, done };
+    return done;
   }
 
   /**

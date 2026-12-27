@@ -52,8 +52,8 @@ pub(super) fn measure(run: &Run) -> Result<()> {
     }
     (run.emit)(json!({
         "floor": "F42",
-        "revision": env!("CF_FLOORS_REVISION"),
-        "dirty": env!("CF_FLOORS_DIRTY") != "false",
+        "revision": run.checkout.revision,
+        "dirty": run.checkout.dirty,
         "count": 1, "arenaBytes": allocated, "residentBytes": resident,
         "counts": {"viewerClasses": CLASSES, "sharedRows": ROWS, "windowRows": WINDOW, "bindings": bindings.len()},
         "naiveCheck": true,

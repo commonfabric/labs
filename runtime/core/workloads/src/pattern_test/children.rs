@@ -3,15 +3,16 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Reference,
-    runtime::{Destination, Staged},
+    Reference, VerifiedPlan,
+    runtime::{Change, Destination, Staged},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_server::{
     directory::Child,
-    exec_core::composition::{Declaration, Frame, Lock, State},
+    exec_core::composition::{Declaration, Lock, ReferenceSite, SpaceAccess, State},
 };
 use commonfabric_core_store::labels::LabelStore;
+use std::rc::Rc;
 
 pub(super) struct Created {
     provider: usize,
@@ -19,7 +20,7 @@ pub(super) struct Created {
 }
 
 pub(super) struct Children {
-    imports: Vec<InstalledPlan>,
+    imports: Vec<Rc<InstalledPlan>>,
     lock: Lock,
     committed: Map<Id, Created>,
 }
@@ -28,7 +29,7 @@ impl Children {
     pub(super) fn new(source: &Pattern, imports: Vec<InstalledPlan>) -> Result<Self> {
         let lock = Lock::parse(std::str::from_utf8(&source.lock).map_err(debug)?).map_err(debug)?;
         Ok(Self {
-            imports,
+            imports: imports.into_iter().map(Rc::new).collect(),
             lock,
             committed: Map::new(),
         })
@@ -38,12 +39,34 @@ impl Children {
         self.committed.is_empty()
     }
 
+    /// Whether the new instance's plan has a rule that sends events.
+    pub(super) fn sends_events(&self, child: &Created) -> bool {
+        let plan = self.imports[child.provider].verified();
+        let mut rules = plan.rules.values();
+        rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+    }
+
     pub(super) fn insert(&mut self, child: Created) {
         self.committed.insert(child.state.id, child);
     }
 }
 
 impl Instance<'_> {
+    /// Returns the name and the plan of a pattern that this one applies or
+    /// creates.
+    pub(super) fn linked(&self, hash: PlanHash) -> Option<(String, VerifiedPlan<'_>)> {
+        let mut imports = self.children.imports.iter();
+        let place = imports.position(|plan| plan.verified().hash() == hash)?;
+        let root = &self.source.plans[place].root;
+        // A default export has no name of its own.
+        let name = match root.rsplit_once('#') {
+            Some((module, "default")) => module,
+            Some((_, name)) => name,
+            None => root,
+        };
+        Some((name.into(), self.children.imports[place].verified()))
+    }
+
     pub(super) fn declaration(&self, index: usize) -> Result<Declaration<'_>> {
         Ok(Declaration {
             plan: self
@@ -62,7 +85,7 @@ impl Instance<'_> {
         entry: &Staged,
         world: &World,
         labels: &LabelDictionary,
-        store: &Store,
+        store: &mut Store,
     ) -> Result<(Child, Created)> {
         let parent = self.declaration(self.children.imports.len())?;
         let Destination::Instance(site) = entry.destination else {
@@ -83,14 +106,30 @@ impl Instance<'_> {
             .iter()
             .position(|plan| plan.verified().hash() == hash)
             .ok_or("missing child plan")?;
+        let mut classes = LabelStore::open(store).map_err(debug)?;
+        // The new instance can keep a label that the space has not stored yet,
+        // such as the author of a text that a person just typed.
+        if let Change::CreateInstance { target, .. } = &entry.change
+            && let Value::Reference(Reference::Pattern { bindings, .. }) = &*target.value
+        {
+            for argument in bindings.values() {
+                let label = labels.resolve(&argument.label).map_err(debug)?;
+                if labels.is_public(&argument.label) && classes.find_class(label).is_none() {
+                    classes
+                        .write(store, |tx| tx.intern_class_shape(label))
+                        .map_err(debug)?;
+                }
+            }
+        }
         let (pending, state) = Child::linked(
             &parent,
             &self.declaration(provider)?,
             self.id,
             entry,
             world,
+            &store.space_identity().map_err(debug)?,
             labels,
-            &LabelStore::open(store).map_err(debug)?,
+            |label| classes.find_class(labels.resolve(label).ok()?),
         )
         .map_err(debug)?;
         Ok((pending, Created { provider, state }))
@@ -106,18 +145,10 @@ impl Instance<'_> {
         if self.children.committed.is_empty() {
             return Ok(());
         }
+        let access = SpaceAccess::new(policy.viewer_role, false).ok_or("missing role")?;
         let parent = self.declaration(self.children.imports.len())?;
-        let mut host = Frame::directory(
-            parent.plan.hash(),
-            Id::from_bytes(self.id),
-            actor.clone(),
-            snap.session.clone(),
-            std::mem::take(&mut snap.world),
-            0,
-        );
-        let mut counters = Default::default();
         let mut edges = vec![];
-        for (key, row) in &host.world.rows {
+        for (key, row) in &snap.world.rows {
             for (&field, value) in &row.fields {
                 let ty = parent.plan.relations[&key.relation].fields[&field].ty.ty;
                 if let TypeDef::Reference {
@@ -126,43 +157,40 @@ impl Instance<'_> {
                     && let Value::Reference(Reference::Handle(id)) = *value.value
                     && let Some(child) = self.children.committed.get(&id)
                 {
-                    edges.push((key.clone(), field, interface, child));
+                    edges.push((interface, child));
                 }
             }
         }
-        for (key, field, interface, child) in edges {
+        for (interface, child) in edges {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
+                .clone()
+                .with_lent_rows(&snap.world)
                 .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
-            if let Some(role) = policy.viewer_role {
-                host.world.instance_roles.insert(
-                    child.state.id,
-                    (actor.principal.as_str().into(), role, labels.public()),
-                );
-            }
-            for (&export, required) in &parent.plan.interface.requires[&interface].outputs {
-                let name = text(&required.name.current);
-                let Ok(value) =
-                    frame.export(&provider, &snap.identity, labels, &name, &mut counters)
-                else {
-                    let row = &host.world.rows[&key];
-                    let mark = labels
-                        .join_ids(&row.existence, &row.fields[&field].label)
-                        .map_err(debug)?;
-                    let slot = (child.state.id, interface, Some(export));
-                    host.world.member_values.remove(&slot);
-                    host.world
-                        .member_unavailable
-                        .insert(slot, Datum::new(Value::Bool(true), mark));
-                    continue;
-                };
-                host.project(&parent, &key, field, &provider, &value, labels)
-                    .map_err(debug)?;
-            }
+            let site = ReferenceSite {
+                selected: None,
+                handle: child.state.id,
+                interface,
+                access,
+                audience: labels.public(),
+                path: Default::default(),
+            };
+            frame
+                .project_reference(
+                    &parent.plan,
+                    site,
+                    &provider,
+                    || self.children.imports[child.provider].clone(),
+                    &snap.identity,
+                    labels,
+                    None,
+                    &mut snap.world,
+                    &snap.session,
+                )
+                .map_err(debug)?;
         }
-        snap.world = host.world;
         Ok(())
     }
 }

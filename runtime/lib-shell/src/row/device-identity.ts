@@ -27,20 +27,27 @@ import {
   sessionAnchor,
 } from "../../../client/src/trusted/interaction.ts";
 import type { EngineSession } from "../../../client/src/driver/engine.ts";
-import { RowDriver, RowUnavailable } from "../../../client/src/driver/mod.ts";
+import {
+  DirectoryBusy,
+  RowDriver,
+  RowUnavailable,
+} from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
   detachDelegation,
+  DeviceKey,
   didFromDigest,
   encodeDelegation,
   encodeRevocation,
   encodeScope,
   fullScope,
+  holdsOn,
   issueDelegation,
   parseDid,
   proveOpen,
   proveRenewal,
   type Scope,
+  type SessionKey,
   SigningKey,
   signRevocation,
   verifyChain,
@@ -59,6 +66,21 @@ import { signingKeyFromSeed } from "./recovery-phrase.ts";
 /** Default lifetime of browser device and profile read grants. */
 export const browserGrantLifetimeMs = 30n * 86_400_000n;
 
+/**
+ * Longest lifetime of a device delegation where the browser cannot hold the
+ * device's key and stores a seed, which a script of the origin can copy.
+ */
+const seedGrantLifetimeMs = 7n * 86_400_000n;
+
+/**
+ * What a device may do for its person: everything but delegate further, so
+ * that nobody who signs with the device's key can pass its access on.
+ */
+export const deviceScope: Scope = Object.freeze({
+  ...fullScope,
+  further: false,
+});
+
 /** Converts an authenticated space or principal DID to its wire digest. */
 export function spaceDigest(did: string) {
   const bytes = parseDid(did);
@@ -66,7 +88,7 @@ export function spaceDigest(did: string) {
   return bytes.toHex();
 }
 
-export { didFromDigest, RowDriver, RowUnavailable };
+export { didFromDigest, DirectoryBusy, RowDriver, RowUnavailable };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
 export function newSpace(principal: string, root?: string) {
@@ -94,7 +116,18 @@ export async function readKeyFile(file: File) {
   return signingKeyFromSeed(new Uint8Array(await file.arrayBuffer()));
 }
 
-const storageKey = "cf.row.device.v1";
+/**
+ * Where the page stores a device with a seed. Builds from before the browser
+ * held keys read only this key, and stop at a record without a seed.
+ */
+const seedKey = "cf.row.device.v1";
+
+/**
+ * Where the page stores a device whose key the browser holds. `placeholder()`
+ * is then under `seedKey`.
+ */
+const heldKey = "cf.row.device.v2";
+const deviceKeys = [seedKey, heldKey] as const;
 const actions = {
   1: "Grant",
   2: "Revoke",
@@ -105,6 +138,133 @@ const actions = {
 const utf8 = new TextEncoder();
 
 type StoragePort = Pick<Storage, "getItem" | "removeItem">;
+
+/** The part of a stored device that holds its key. */
+type StoredKey = { deviceKey: DeviceKey["record"] } | { deviceSeed: Bytes };
+
+/**
+ * Makes a device's key. The browser holds it where it can, and otherwise the
+ * page stores its seed.
+ */
+async function newDeviceKey(): Promise<{ key: SessionKey; stored: StoredKey }> {
+  const held = await DeviceKey.generate();
+  if (held) return { key: held, stored: { deviceKey: held.record } };
+  const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+  return { key: new SigningKey(deviceSeed), stored: { deviceSeed } };
+}
+
+/**
+ * Reads the key of a stored device. A saved seed becomes a key the browser
+ * holds, under the same identifier, where the browser can hold it.
+ *
+ * @returns The key, what to store for it, and the seed it was read from.
+ */
+async function restoreDeviceKey(
+  { deviceKey, deviceSeed }: Record<string, unknown>,
+): Promise<{ key: SessionKey; stored: StoredKey; seed?: Bytes }> {
+  if (deviceKey !== undefined) {
+    const key = DeviceKey.restore(deviceKey);
+    return { key, stored: { deviceKey: key.record } };
+  }
+  if (!recordBytes(deviceSeed) || deviceSeed.length !== 32) {
+    throw new Error("Invalid stored device");
+  }
+  const held = await DeviceKey.fromSeed(deviceSeed);
+  return held
+    ? { key: held, stored: { deviceKey: held.record }, seed: deviceSeed }
+    : {
+      key: new SigningKey(deviceSeed),
+      stored: { deviceSeed },
+      seed: deviceSeed,
+    };
+}
+
+/**
+ * Makes the record that stands under `seedKey` for a device with a held key. A
+ * build that reads only `seedKey` finds an expired link there, so it asks the
+ * person to sign in. Where that build signs in or out, it replaces or removes
+ * this record, and the device with the held key counts no longer. The key and
+ * the link belong to nobody.
+ */
+function placeholder() {
+  const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+  return {
+    principal: "",
+    deviceSeed,
+    chain: [encodeDelegation(issueDelegation(new SigningKey(), {
+      kind: "represents",
+      delegate: new SigningKey(deviceSeed.slice()).did,
+      server: new SigningKey().did,
+      scope: deviceScope,
+      notBefore: 0n,
+      expires: 1n,
+    }))],
+    held: true,
+  };
+}
+
+/** Returns the stored device of the records under `deviceKeys`. */
+function storedDevice([record, held]: unknown[]) {
+  return isPlainObject(record) && record.held === true ? held : record;
+}
+
+/** Changes the stored device, wherever it is, while no other tab can. */
+async function updateDevice(
+  storage: StoragePort,
+  change: (device: unknown) => unknown,
+) {
+  await binaryRecords(storage).updateAll(deviceKeys, (records) => {
+    const device = storedDevice(records);
+    const next = change(device);
+    if (next === undefined) return [];
+    if (next === device) return records;
+    return isPlainObject(next) && "deviceKey" in next
+      ? [placeholder(), next]
+      : [next, undefined];
+  });
+}
+
+/**
+ * Changes the stored device where that is possible, and returns whether it
+ * was. A record that stays still opens the device, and the next load tries
+ * again.
+ */
+async function tryUpdateDevice(
+  storage: StoragePort,
+  change: (device: unknown) => unknown,
+) {
+  try {
+    await updateDevice(storage, change);
+    return true;
+  } catch (error) {
+    console.error("Could not replace the stored device", error);
+    return false;
+  }
+}
+
+/** Replaces the stored device, and any copy of an older build. */
+async function storeDevice(
+  storage: StoragePort,
+  device: { principal: string; chain: Bytes[] } & StoredKey,
+) {
+  await updateDevice(storage, () => device);
+  storage.removeItem(seedKey);
+}
+
+/** Whether `device` is a stored device whose link names the key `did`. */
+function namesKey(
+  device: unknown,
+  did: string,
+): device is Record<string, unknown> {
+  return isPlainObject(device) && Array.isArray(device.chain) &&
+    recordBytes(device.chain[0]) &&
+    decodeDelegation(device.chain[0]).delegate === did;
+}
+
+/** Erases the seed of a key that has been stored. */
+function eraseSeed(stored: StoredKey) {
+  if ("deviceSeed" in stored) stored.deviceSeed.fill(0);
+}
 
 /** Authenticator prompt scoped to a single issuance or revocation. */
 export type RootPrompt = () => Promise<SigningKey>;
@@ -127,28 +287,47 @@ export function hostProofBytes(
 }
 
 /**
+ * Longest lifetime of a delegation to `key`, or `undefined` where the browser
+ * holds the key and only the issuer bounds the lifetime.
+ */
+function longestLifetime(key: SessionKey) {
+  return key instanceof SigningKey ? seedGrantLifetimeMs : undefined;
+}
+
+/**
  * Checks every part of a `represents` statement for `key` that another
  * program signed, and returns it decoded.
  *
+ * @param scopes The scopes the statement may have.
  * @throws Error naming the first part that does not hold.
  */
 function hostStatement(
   statement: Bytes,
-  key: SigningKey,
+  key: SessionKey,
   principal: string,
-  scope: Scope,
+  scopes: readonly Scope[],
   time: bigint,
+  server?: string,
 ) {
   const link = decodeDelegation(statement);
   const { expires } = link;
+  const longest = longestLifetime(key);
+  const scope = encodeScope(link.scope).toHex();
   const problem = link.kind !== "represents"
     ? "is not a `represents` delegation"
     : link.delegate !== key.did
     ? "names another device key"
     : link.issuer !== principal || principal === key.did
     ? "is not from the expected principal"
-    : encodeScope(link.scope).toHex() !== encodeScope(scope).toHex()
+    : link.server === undefined
+    ? "names no server"
+    : server !== undefined && link.server !== server
+    ? "is for another server"
+    : !scopes.some((allowed) => encodeScope(allowed).toHex() === scope)
     ? "has another scope"
+    : longest !== undefined && expires !== undefined &&
+        expires - link.notBefore > longest
+    ? "lasts longer than 7 days for a key this browser cannot hold"
     : time < link.notBefore
     ? "is not valid yet"
     : expires !== undefined && time >= expires
@@ -165,8 +344,11 @@ function hostStatement(
 
 /** Choices a page states about the delegation it waits for. */
 export interface AcceptOptions {
-  /** The scope the host was asked for. It defaults to the full scope. */
+  /** The scope the host was asked for. It defaults to `deviceScope`. */
   scope?: Scope;
+
+  /** The identity of the deployment the page connects to, where it knows it. */
+  server?: string;
 
   /** The clock that tests the statement's times. */
   now?: () => bigint;
@@ -174,12 +356,20 @@ export interface AcceptOptions {
 
 /**
  * A key this page made for a host to delegate to. The host reads `did`, has
- * a `represents` statement signed for it wherever the person's key is, and
- * passes the statement to `accept`. `DeviceIdentity.request` makes one.
+ * a `represents` statement signed for it wherever the person's key is, which
+ * names the deployment the page connects to, and passes the statement to
+ * `accept`. `DeviceIdentity.request` makes one.
  */
 export interface DeviceRequest {
   /** The key's identifier, which the host names as the delegate. */
   readonly did: string;
+
+  /**
+   * Longest time from `notBefore` to `expires`, in milliseconds, that
+   * `accept` takes. It is `undefined` where the browser holds the key, and 7
+   * days where the page has to store a seed. It bounds renewals too.
+   */
+  readonly longestLifetimeMs?: bigint;
 
   /**
    * Verifies `statement` in full and stores the device with it, for
@@ -188,8 +378,9 @@ export interface DeviceRequest {
    * difference between its clock and the page's.
    *
    * @throws Error when the statement is not a current `represents`
-   * delegation from `principal` to this key with the expected scope, or when
-   * this request has already accepted one.
+   * delegation from `principal` to this key with the expected scope, when it
+   * lasts longer than `longestLifetimeMs`, when it names no server or another than the page connects to, or when this
+   * request has already accepted one.
    */
   accept(
     statement: Bytes,
@@ -212,8 +403,9 @@ export interface PersonaSession {
 
 /** Loads and verifies a single device link before using its key. */
 export class DeviceIdentity {
-  readonly #key: SigningKey;
+  readonly #key: SessionKey;
   readonly #principal: string;
+  readonly #server: string;
   readonly #persona?: PersonaSession;
   readonly #storage?: StoragePort;
   readonly #renewed = new Set<() => void>();
@@ -225,7 +417,7 @@ export class DeviceIdentity {
   #now: () => bigint;
 
   private constructor(
-    key: SigningKey,
+    key: SessionKey,
     statement: Bytes,
     principal: string,
     now: () => bigint,
@@ -235,7 +427,8 @@ export class DeviceIdentity {
     const link = decodeDelegation(statement);
     if (
       link.kind !== "represents" || link.expires === undefined ||
-      link.issuer !== principal || principal === key.did
+      link.server === undefined || link.issuer !== principal ||
+      principal === key.did
     ) throw new Error("Invalid device identity");
     let expires = link.expires;
     let readsForExpires: bigint | undefined;
@@ -256,6 +449,9 @@ export class DeviceIdentity {
       );
       if (persona.readsFor) {
         const grant = decodeDelegation(persona.readsFor);
+        if (!holdsOn(grant, link.server)) {
+          throw new Error("The persona's read grant is for another server");
+        }
         verifyReadsFor(
           authority,
           grant,
@@ -277,6 +473,7 @@ export class DeviceIdentity {
     this.#key = key;
     this.#statement = statement;
     this.#principal = principal;
+    this.#server = link.server;
     this.#persona = persona
       ? {
         principal: persona.principal,
@@ -302,6 +499,11 @@ export class DeviceIdentity {
     return this.#key.did;
   }
 
+  /** Identity of the one deployment that takes the device's statement. */
+  get server() {
+    return this.#server;
+  }
+
   /** When the current statement stops holding, in Unix milliseconds. */
   get expires() {
     return this.#expires;
@@ -315,10 +517,11 @@ export class DeviceIdentity {
   /**
    * Replaces the statement with a newer one before the current one expires.
    * The newer one must hold now, come from the same principal for this key
-   * with the same scope, and expire later. A session open under the old
-   * statement keeps it, and the server ends that session when the old
-   * statement expires, so every listener `onRenewed` registered is told to
-   * open its sessions again under the new one.
+   * and server with the same scope, and expire later. It may give up the
+   * permission to delegate further. A session open under
+   * the old statement keeps it, and the server ends that session when the
+   * old statement expires, so every listener `onRenewed` registered is told
+   * to open its sessions again under the new one.
    *
    * @throws Error when the current statement has expired or the new one
    * does not hold.
@@ -327,12 +530,13 @@ export class DeviceIdentity {
     const time = this.#now();
     if (time >= this.#expires) throw new Error("Device access expired");
     const copy = statement.slice();
-    const { expires } = hostStatement(
+    const { link, expires } = hostStatement(
       copy,
       this.#key,
       this.#principal,
-      this.#scope,
+      [this.#scope, { ...this.#scope, further: false }],
       time,
+      this.#server,
     );
     if (expires <= this.#expires) {
       throw new Error("The device delegation does not expire later");
@@ -346,8 +550,8 @@ export class DeviceIdentity {
         saved.expires < expires;
     };
     if (this.#storage) {
-      await binaryRecords(this.#storage).update(
-        storageKey,
+      await updateDevice(
+        this.#storage,
         (current) =>
           isPlainObject(current) && earlier(current)
             ? { ...current, chain: [copy] }
@@ -355,6 +559,7 @@ export class DeviceIdentity {
       );
     }
     if (expires <= this.#expires) return;
+    this.#scope = link.scope;
     this.#statement = copy;
     this.#expires = expires;
     for (const listener of [...this.#renewed]) listener();
@@ -370,6 +575,7 @@ export class DeviceIdentity {
 
   /** Applies a renewed device link received by the source root identity. */
   #applySourceRenewal(statement: Bytes, sourceExpires: bigint) {
+    this.#scope = decodeDelegation(statement).scope;
     this.#statement = statement.slice();
     this.#expires = this.#readsForExpires !== undefined &&
         this.#readsForExpires < sourceExpires
@@ -414,6 +620,7 @@ export class DeviceIdentity {
       return encodeDelegation(issueDelegation(key, {
         kind: "reads-for",
         delegate,
+        server: this.#server,
         notBefore,
         expires: notBefore + lifetimeMs,
         scope: {
@@ -443,19 +650,25 @@ export class DeviceIdentity {
     );
   }
 
-  /** Issues a signed open and checks the reply against its client nonce. */
-  open(
+  /**
+   * Issues a signed open and checks the reply against its client nonce.
+   * `started` is when the challenge arrived, on the page's clock.
+   */
+  async open(
     server: URL,
     identity: string,
     challenge: Challenge,
     core?: CoreSupport,
     understands: readonly Feature[] = ["base"],
     homeRoot?: string,
+    started = performance.now(),
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
     }
-    const started = performance.now();
+    if (identity !== this.#server) {
+      throw new Error("The device delegation is for another server");
+    }
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const expectedPrincipal = this.principal;
@@ -465,13 +678,17 @@ export class DeviceIdentity {
         : [this.#statement]).map(detachDelegation);
     const readsFor = this.#persona?.readsFor &&
       detachDelegation(this.#persona.readsFor);
-    const proof = proveOpen(this.#key, challenge, server.host);
+    const proof = await proveOpen(this.#key, challenge, server.host);
     const message: Open = {
       kind: "open",
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures([...understands, "release-session"]),
+      ...interactionFeatures(
+        [...understands, "release-session"],
+        undefined,
+        core,
+      ),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
       signature: proof,
@@ -530,10 +747,10 @@ export class DeviceIdentity {
   }
 
   /** Signs a deployment's single-use renewal challenge. */
-  renew(nonce: Bytes) {
+  async renew(nonce: Bytes) {
     return {
       kind: "renew" as const,
-      signature: proveRenewal(this.#key, nonce),
+      signature: await proveRenewal(this.#key, nonce),
     };
   }
 
@@ -546,9 +763,9 @@ export class DeviceIdentity {
     const copy = typeof target === "string" ? target : target.slice();
     const statement = await this.#withRoot(
       prompt,
-      () =>
+      async () =>
         encodeRevocation(
-          signRevocation(this.#key, this.#principal, copy, [
+          await signRevocation(this.#key, this.#principal, copy, [
             decodeDelegation(this.#statement),
           ], this.#now()),
         ),
@@ -601,6 +818,7 @@ export class DeviceIdentity {
       return encodeDelegation(issueDelegation(key, {
         kind: "acts-for",
         delegate,
+        server: this.#server,
         notBefore,
         expires: notBefore + lifetimeMs,
         scope: { spaces: [space], role: "reader", verbs: [], further: false },
@@ -670,7 +888,10 @@ export class DeviceIdentity {
   }
 
   /** Releases the transient signer before any public statement is recorded. */
-  async #withRoot(prompt: RootPrompt, sign: (key: SigningKey) => Bytes) {
+  async #withRoot(
+    prompt: RootPrompt,
+    sign: (key: SigningKey) => Bytes | Promise<Bytes>,
+  ) {
     const key = await prompt();
     if (key.did !== this.#principal) {
       throw new Error("Unexpected root identity");
@@ -681,20 +902,20 @@ export class DeviceIdentity {
   /**
    * Makes a key for a host to delegate to. The private key never leaves the
    * request or the device it accepts a statement for, and nothing is stored
-   * until a statement is accepted. The stored seed is readable by any script
-   * of the page's origin, as the shell's own is, so a host serves nothing
-   * untrusted from that origin.
+   * until a statement is accepted. Any script of the page's origin can sign
+   * with the stored key, and can copy it where the browser cannot hold it, so
+   * a host serves nothing untrusted from that origin.
    */
-  static request(storage: StoragePort): DeviceRequest {
-    const seed = crypto.getRandomValues(new Uint8Array(32));
-    const key = new SigningKey(seed);
+  static async request(storage: StoragePort): Promise<DeviceRequest> {
+    const { key, stored } = await newDeviceKey();
     let accepted = false;
     return {
       did: key.did,
+      longestLifetimeMs: longestLifetime(key),
       async accept(
         statement,
         principal,
-        { scope = fullScope, now = () => BigInt(Date.now()) } = {},
+        { scope = deviceScope, server, now = () => BigInt(Date.now()) } = {},
       ) {
         if (accepted) {
           throw new Error(
@@ -702,7 +923,7 @@ export class DeviceIdentity {
           );
         }
         const copy = statement.slice();
-        hostStatement(copy, key, principal, scope, now());
+        hostStatement(copy, key, principal, [scope], now(), server);
         accepted = true;
         try {
           const device = new DeviceIdentity(
@@ -712,27 +933,25 @@ export class DeviceIdentity {
             now,
             storage,
           );
-          await binaryRecords(storage).write(storageKey, {
-            principal,
-            deviceSeed: seed,
-            chain: [copy],
-          });
-          storage.removeItem(storageKey);
+          await storeDevice(storage, { principal, ...stored, chain: [copy] });
           return device;
         } finally {
-          seed.fill(0);
+          eraseSeed(stored);
         }
       },
     };
   }
 
   /**
-   * Stores the device seed and signed link after optional server enrollment.
+   * Stores the device key and signed link after optional server enrollment.
+   * The link names `server`, the identity of the deployment it is made for.
+   * Where the browser cannot hold the key, the link lasts at most 7 days.
    * Only the enrollment handshake carries the issuer's signed personal genesis.
    */
   static async link(
     storage: StoragePort,
     prompt: RootPrompt,
+    server: string,
     expiration: bigint | { lifetimeMs: bigint },
     record: RecordStatement,
     now = () => BigInt(Date.now()),
@@ -740,19 +959,24 @@ export class DeviceIdentity {
       open(device: DeviceIdentity): Promise<void>;
     },
   ) {
-    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const { key, stored } = await newDeviceKey();
     try {
-      const key = new SigningKey(seed);
       const root = await prompt();
       const notBefore = now();
+      const requested = typeof expiration === "bigint"
+        ? expiration
+        : notBefore + expiration.lifetimeMs;
+      const lifetime = longestLifetime(key);
+      const longest = lifetime && notBefore + lifetime;
       const link = issueDelegation(root, {
         delegate: key.did,
+        server,
         kind: "represents",
-        scope: fullScope,
+        scope: deviceScope,
         notBefore,
-        expires: typeof expiration === "bigint"
-          ? expiration
-          : notBefore + expiration.lifetimeMs,
+        expires: longest !== undefined && longest < requested
+          ? longest
+          : requested,
       });
       const statement = encodeDelegation(link);
       const device = new DeviceIdentity(
@@ -778,36 +1002,52 @@ export class DeviceIdentity {
         }
       }
       await record("record-delegation", statement.slice());
-      await binaryRecords(storage).write(storageKey, {
+      await storeDevice(storage, {
         principal: link.issuer,
-        deviceSeed: seed,
+        ...stored,
         chain: [statement],
       });
-      storage.removeItem(storageKey);
       return device;
     } finally {
-      seed.fill(0);
+      eraseSeed(stored);
     }
   }
 
-  /** Forgets both copies so a future restore cannot recreate the link. */
+  /** Forgets every copy so a future restore cannot recreate the link. */
   static async unlink(storage: StoragePort) {
-    storage.removeItem(storageKey);
-    await binaryRecords(storage).write(storageKey, undefined);
+    storage.removeItem(seedKey);
+    await updateDevice(storage, () => undefined);
   }
 
   /**
-   * Verifies the signed link before migrating a local storage record.
+   * Verifies the signed link before migrating a local storage record. A saved
+   * seed is replaced by its key where the browser can hold that, under the
+   * same identifier, so the link still holds. The device then moves away from
+   * where an older build looks for it, so that such a build asks the person to
+   * sign in.
    *
+   * @param server The identity of the deployment the page connects to, where
+   *   it knows it.
    * @returns The device, or `undefined` where no link is saved, the saved
-   *   link has expired, or its statement is not one this build reads. The
-   *   last is forgotten, so the host starts again with a new key.
+   *   link has expired or is for another server than `server`, or its
+   *   statement is not one a server takes. The last is forgotten, so the host
+   *   starts again with a new key.
    */
-  static async restore(storage: StoragePort, now = () => BigInt(Date.now())) {
-    const records = binaryRecords(storage);
-    const saved = await records.read(storageKey);
-    const text = storage.getItem(storageKey);
-    if (saved === undefined && text === null) return;
+  static async restore(
+    storage: StoragePort,
+    now = () => BigInt(Date.now()),
+    server?: string,
+  ) {
+    const records = await binaryRecords(storage).readAll(deviceKeys);
+    const saved = storedDevice(records);
+    const text = storage.getItem(seedKey);
+    if (saved === undefined && text === null) {
+      // An older build signed out, which leaves the held key to erase.
+      if (records[1] !== undefined) {
+        await tryUpdateDevice(storage, (current) => current);
+      }
+      return;
+    }
     const data: unknown = saved === undefined ? JSON.parse(text!) : saved;
     if (
       !isPlainObject(data) || typeof data.principal !== "string" ||
@@ -818,46 +1058,57 @@ export class DeviceIdentity {
     const statement = saved === undefined && typeof data.chain[0] === "string"
       ? Uint8Array.fromBase64(data.chain[0])
       : data.chain[0];
-    const seed = saved === undefined && typeof data.deviceSeed === "string"
-      ? Uint8Array.fromHex(data.deviceSeed)
-      : data.deviceSeed;
-    if (
-      !recordBytes(seed) || seed.length !== 32 ||
-      !recordBytes(statement)
-    ) throw new Error("Invalid stored device");
+    if (!recordBytes(statement)) throw new Error("Invalid stored device");
+    const { key, stored, seed } = await restoreDeviceKey(
+      saved === undefined && typeof data.deviceSeed === "string"
+        ? { deviceSeed: Uint8Array.fromHex(data.deviceSeed) }
+        : data,
+    );
     try {
-      let expires;
+      let link;
       try {
-        ({ expires } = decodeDelegation(statement));
-      } catch {
-        // A build with another statement format saved this link. No server
-        // accepts it, and it never reads as expired.
+        link = decodeDelegation(statement);
+      } catch { /* A build with another statement format saved this link. */ }
+      if (!link || link.server === undefined) {
+        // No server accepts it, and it may not read as expired.
         await DeviceIdentity.unlink(storage);
         return;
       }
-      if (expires !== undefined && expires <= now()) {
-        if (text !== null) storage.removeItem(storageKey);
+      // Another tab can have linked the device again, renewed its link, or
+      // moved it.
+      const { did } = key;
+      const move = () =>
+        tryUpdateDevice(storage, (current) => {
+          if (current === undefined && saved === undefined) {
+            return { principal: data.principal, ...stored, chain: [statement] };
+          }
+          if (!namesKey(current, did)) return current;
+          const { deviceSeed: _, ...rest } = current;
+          return "deviceKey" in current ? rest : { ...rest, ...stored };
+        });
+      if (link.expires !== undefined && link.expires <= now()) {
+        if (text !== null) storage.removeItem(seedKey);
+        // An older build cannot read a held key, even one with an expired link.
+        if (saved === records[0] && "deviceKey" in data) await move();
         return;
       }
       const device = new DeviceIdentity(
-        new SigningKey(seed),
+        key,
         statement,
         data.principal,
         now,
         storage,
       );
-      if (saved === undefined) {
-        await records.update(storageKey, (current) =>
-          current ?? {
-            principal: data.principal,
-            deviceSeed: seed,
-            chain: [statement],
-          });
+      const moves = saved === undefined ||
+        saved === records[0] && "deviceKey" in stored;
+      if ((!moves || await move()) && text !== null) {
+        storage.removeItem(seedKey);
       }
-      if (text !== null) storage.removeItem(storageKey);
-      return device;
+      return server === undefined || link.server === server
+        ? device
+        : undefined;
     } finally {
-      seed.fill(0);
+      seed?.fill(0);
     }
   }
 }

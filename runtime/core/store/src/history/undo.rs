@@ -11,7 +11,7 @@ use crate::{
     log::{self, EventOutcome, Header, PriorRowChange, PriorRowState, RebuiltState},
     members::Role,
     schema::{Index, Value},
-    sequencer::{ChangeWindow, EventOverlay, read_changes},
+    sequencer::{ChangeWindow, DeriveHook, EventOverlay, read_changes},
 };
 
 use super::{
@@ -51,10 +51,13 @@ pub fn undo(store: &mut Store, target: u64, input: Input) -> Result<UndoReport> 
 }
 
 /// Commits the history operation and its released result as one client event.
+/// The hook writes the text index entries of the changed rows. Without one
+/// the commit unpublishes the indexes over their collections.
 pub fn undo_event(
     store: &mut Store,
     target: u64,
     event: &crate::space::SpaceEvent<'_>,
+    derive: Option<&mut dyn DeriveHook>,
     release: impl FnOnce(&UndoReport) -> crate::space::SpaceResult,
 ) -> Result<UndoReport> {
     let input = Input {
@@ -65,7 +68,7 @@ pub fn undo_event(
         author: None,
     };
     let (overlay, policy, report) = prepare(store, target, input)?;
-    super::commit_event(store, event, overlay, policy, release(&report))?;
+    super::commit_event(store, event, overlay, policy, derive, release(&report))?;
     Ok(report)
 }
 
@@ -160,6 +163,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     let mut row = prior.clone();
                     later.supply(&mut row);
                     policy.prepare(
+                        store,
                         relation,
                         &mut row,
                         current,
@@ -174,7 +178,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     if row.issuer.is_some_and(|issuer| issuer != input.actor.0) {
                         authorize(store, input.actor, Role::Owner)?;
                     }
-                    policy.delete(relation, row, &author(input))?;
+                    policy.delete(store, relation, row, &author(input))?;
                     overlay.deletes.push(key);
                 }
                 continue;
@@ -182,11 +186,16 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             let before = before.unwrap();
             let after = after.unwrap();
             let mut selected = BTreeSet::new();
+            let written = written.unwrap();
             let mut candidates = changed(before, after);
-            candidates.extend(written.unwrap());
-            // LIFE-18. A prior header lacks the labels of later columns.
-            // That absence does not mean the original event wrote them.
-            for field in candidates.into_iter().filter(|&id| !later.contains(id)) {
+            candidates.extend(&written);
+            // LIFE-18. A prior header lacks the labels of later columns, and
+            // the live row those of retired ones. That absence does not mean
+            // the original event wrote them.
+            candidates.retain(|id| {
+                !later.contains(*id) && (later.is_stored(*id) || written.contains(id))
+            });
+            for field in candidates {
                 let conflict = edit
                     .row
                     .into_iter()
@@ -200,7 +209,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     conflict,
                     valid
                         && !same(field, before, after)
-                        && current.is_some_and(|row| same(field, row, after)),
+                        && current.is_some_and(|row| same(field, row, after))
+                        // A retired column has lost a value that was new.
+                        && (later.is_stored(field) || before.fields.contains_key(&field)),
                 ) {
                     selected.insert(field);
                 }
@@ -215,6 +226,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 restore(&mut row.reference_labels, &before.reference_labels, field);
             }
             policy.prepare(
+                store,
                 relation,
                 &mut row,
                 current,

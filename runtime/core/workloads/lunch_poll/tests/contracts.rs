@@ -62,6 +62,7 @@ enum Mutation {
     SkipProbe,
     SplitReconnect,
     PrivateReconnectMark,
+    Syncs(u64),
 }
 
 struct MutantSubject {
@@ -88,7 +89,11 @@ impl LunchPollSubject for MutantSubject {
                 ..Default::default()
             });
         }
-        self.inner.submit_batch(requests)
+        let mut commit = self.inner.submit_batch(requests)?;
+        if let Mutation::Syncs(syncs) = self.mutation {
+            commit.syncs = syncs;
+        }
+        Ok(commit)
     }
 
     fn subscribe_tally(&mut self, viewer: Viewer) -> Result<(), SubjectError> {
@@ -227,6 +232,36 @@ fn a_hundred_votes_in_one_durable_batch_equal_sequential_commits() {
         assert_eq!(
             batch_equivalence(&mut subject(), &mut Oracle::new().unwrap()),
             Ok(())
+        );
+    }
+}
+
+#[test]
+fn a_wal_restart_in_one_subject_leaves_its_turns_equal() {
+    let restarting = || reference().restarting_wal();
+    assert_eq!(
+        paired_worlds(&mut restarting(), &mut reference(), Probe::EarlyReturn),
+        Ok(())
+    );
+    assert_eq!(
+        batch_equivalence(&mut restarting(), &mut Oracle::new().unwrap()),
+        Ok(())
+    );
+}
+
+#[test]
+fn batch_equivalence_rejects_a_batch_with_no_sync_or_more_than_two() {
+    for syncs in [0, 3] {
+        let mut subject = MutantSubject {
+            inner: reference(),
+            mutation: Mutation::Syncs(syncs),
+        };
+        assert_eq!(
+            batch_equivalence(&mut subject, &mut Oracle::new().unwrap()),
+            Err(Failure {
+                reason: "T-STORE-2 durable commit boundaries",
+                detail: format!("expected 1 or 2 syncs for one transaction, got {syncs}"),
+            })
         );
     }
 }

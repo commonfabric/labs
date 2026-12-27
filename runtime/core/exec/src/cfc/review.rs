@@ -41,8 +41,10 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// The browser signs the ECMAScript string of each displayed scalar.
 /// An absent value or an object cannot stand in for a displayed string.
-pub fn disclosure_text(mut value: &Datum) -> Option<String> {
+pub fn disclosure_text(plan: &ir::ExecutablePlan, ty: ir::TypeId, datum: &Datum) -> Option<String> {
     use commonfabric_core_oplib::{Fuel, numeric};
+    let shown = crate::render::displayed(plan, ty, datum)?;
+    let mut value = &shown;
     while let Value::Some(inner) = &*value.value {
         value = inner;
     }

@@ -235,10 +235,16 @@ pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
 }
 
 pub fn read_cause(read: &mut Reader) -> Result<schema::projection::AllocationCause> {
+    let event = identifier(read)?.to_vec();
+    let site = SiteId(read.fixed()?);
+    let (place, ordinal) = schema::projection::Place::split(read.u64()?);
     Ok(schema::projection::AllocationCause {
-        event: identifier(read)?.to_vec(),
-        site: SiteId(read.fixed()?),
-        ordinal: read.u64()?,
+        event,
+        creation: schema::projection::Creation {
+            site,
+            ordinal,
+            place,
+        },
     })
 }
 
@@ -254,9 +260,38 @@ use commonfabric_core_kernel::Label;
 pub use schema::projection::Edit;
 
 pub use schema::projection::Field;
+
+fn reason(input: &mut Reader) -> Result<UnavailableReason> {
+    Ok(match input.byte()? {
+        0 => UnavailableReason::Pending,
+        1 => UnavailableReason::Syncing,
+        2 => UnavailableReason::Refused,
+        3 => UnavailableReason::Error,
+        4 => UnavailableReason::Obsolete,
+        _ => return Err(Error::Encoding),
+    })
+}
+
+/// Reads whether an optional field wraps its value, and the value or the
+/// reason that it has none. A field with a reason has exactly one label.
+pub fn field_value(
+    input: &mut Reader,
+) -> Result<(bool, Option<UnavailableReason>, Option<schema::Value>)> {
+    let state = input.byte()?;
+    let (reason, value) = match state {
+        0 | 1 => (None, optional(input, |input| stored(input, 0))?),
+        2 => (Some(reason(input)?), None),
+        _ => return Err(Error::Encoding),
+    };
+    Ok((state == 1, reason, value))
+}
+
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
+    #[cfg(target_arch = "wasm32")]
+    let mut seen = commonfabric_core_kernel::index::Seen::default();
+    #[cfg(not(target_arch = "wasm32"))]
     let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
         let index = input.u32()? as usize;
@@ -279,6 +314,9 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
             if tag == 3 {
                 return Ok(Edit::Existence(label(r)?));
             }
+            if tag == 5 {
+                return Ok(Edit::Reason(optional(r, reason)?));
+            }
             let id = id_from_bytes(&r.fixed()?);
             Ok(match tag {
                 0 => Edit::Remove(id),
@@ -293,13 +331,11 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                     let fields = table(r, 5, |r| {
                         let key = r.u32()?;
                         let value = optional(r, |r| {
-                            let wrapped = match r.byte()? {
-                                0 => false,
-                                1 => true,
-                                _ => return Err(Error::Encoding),
-                            };
-                            let value = optional(r, |r| stored(r, 0))?;
+                            let (wrapped, reason, value) = field_value(r)?;
                             let labels = list(r, &mut label)?;
+                            if reason.is_some() && labels.len() != 1 {
+                                return Err(Error::Encoding);
+                            }
                             let mut previous = None;
                             let references = table(r, 36, |r| {
                                 let id = r.fixed::<32>()?;
@@ -311,6 +347,7 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                             })?;
                             Ok(F::from(Field {
                                 wrapped,
+                                reason,
                                 value,
                                 labels,
                                 references,

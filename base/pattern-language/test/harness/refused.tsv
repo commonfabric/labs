@@ -1,37 +1,19 @@
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	handler	fixture.tsx	1	Unresolved type	write a parameter type
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	view	fixture.tsx	1	Unresolved type	write a parameter type
-NullKeyword LiteralType UnionType ConditionalExpression	handler	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-NullKeyword LiteralType UnionType ConditionalExpression	view	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	handler	fixture.tsx	1	PLAN-61	use named record fields
-VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	view	fixture.tsx	1	PLAN-61	use named record fields
-ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	handler	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
-ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	view	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
-ObjectBindingPattern ArrayBindingPattern BindingElement	handler	fixture.tsx	1	PLAN-61	use a fixed binding
-ObjectBindingPattern ArrayBindingPattern BindingElement	view	fixture.tsx	1	PLAN-61	use a fixed binding
 ArrowFunction FunctionExpression CallExpression	handler	fixture.tsx	1	PLAN-61	use an inline or named array callback
 ArrowFunction FunctionExpression CallExpression	view	fixture.tsx	1	PLAN-61	use an inline or named array callback
-PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	view	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-QuestionDotToken	handler	fixture.tsx	2	PLAN-35	cannot capture `undefined` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-QuestionDotToken	view	fixture.tsx	2	PLAN-35	cannot capture `undefined` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
+PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	an assignment is a statement and not a value, write it on a line of its own
+PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	view	fixture.tsx	1	PLAN-61	an assignment is a statement and not a value, write it on a line of its own
 QuestionQuestionToken	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 QuestionQuestionToken	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 AmpersandAmpersandToken	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 AmpersandAmpersandToken	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 BarBarToken	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 BarBarToken	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
-QuestionQuestionEqualsToken	handler	main.tsx	5	Type error	Optional is not assignable to Number
-QuestionQuestionEqualsToken	view	main.tsx	5	Type error	Optional is not assignable to Number
 AmpersandAmpersandEqualsToken	handler	main.tsx	5	Type error	invalid unary operator
 AmpersandAmpersandEqualsToken	view	main.tsx	5	Type error	invalid unary operator
-BarBarEqualsToken	handler	fixture.tsx	3	PLAN-61	unsupported comparison
-BarBarEqualsToken	view	fixture.tsx	3	PLAN-61	unsupported comparison
 TypeOfExpression VoidExpression	handler	fixture.tsx	1	Type error	invalid unary operator
 TypeOfExpression VoidExpression	view	fixture.tsx	1	Type error	invalid unary operator
-IfStatement EmptyStatement	handler	fixture.tsx	1	PLAN-61	unsupported statement, use const, if, a call or a state assignment
-IfStatement EmptyStatement	view	fixture.tsx	1	PLAN-61	unsupported statement, use const, if, a call or a state assignment
-DoStatement WhileStatement ForStatement ContinueStatement BreakStatement ForOfStatement	handler	fixture.tsx	3	PLAN-61	unsupported statement, use const, if, a call or a state assignment
-DoStatement WhileStatement ForStatement ContinueStatement BreakStatement ForOfStatement	view	fixture.tsx	3	PLAN-61	unsupported statement, use const, if, a call or a state assignment
 SwitchStatement CaseBlock CaseClause DefaultClause	handler	fixture.tsx	6	Unresolved type	write a scalar, record or array type
 SwitchStatement CaseBlock CaseClause DefaultClause	view	fixture.tsx	6	Unresolved type	write a scalar, record or array type
 ArrayType TupleType OptionalType RestType NamedTupleMember TypeOperator	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
@@ -48,107 +30,13 @@ ImportDeclaration ImportClause NamespaceImport NamedImports ImportSpecifier Qual
 ImportDeclaration ImportClause NamespaceImport NamedImports ImportSpecifier QualifiedName ImportType	view	fixture.tsx	3	Unresolved type	write a scalar, record or array type
 ConstructorType ConstructSignature	handler	fixture.tsx	2	Unresolved type	write a scalar, record or array type
 ConstructorType ConstructSignature	view	fixture.tsx	2	Unresolved type	write a scalar, record or array type
-NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	handler	fixture.tsx	3	Unresolved type	object is outside LANG-100, write a record type or JSX.Element
-NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	view	fixture.tsx	3	Unresolved type	object is outside LANG-100, write a record type or JSX.Element
+NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	handler	fixture.tsx	2	Type error	Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.
+NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	view	fixture.tsx	2	Type error	Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.
 ReadonlyKeyword SymbolKeyword UniqueKeyword	handler	fixture.tsx	4	Unresolved type	write a scalar, record or array type
 ReadonlyKeyword SymbolKeyword UniqueKeyword	view	fixture.tsx	4	Unresolved type	write a scalar, record or array type
 AssertsKeyword	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 AssertsKeyword	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
-JsxSpreadAttribute	pattern	fixture.tsx	1	PLAN-61	name each JSX attribute
-Array.forEach	handler	fixture.tsx	1	PLAN-14	expected a stored row reference
-Array.forEach	view	fixture.tsx	1	PLAN-34	A record cannot be changed. Assign a new one, such as `{ ...record, field: value }`, to a `let`.
-Array.pop	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.pop	view	fixture.tsx	1	PLAN-61	write a state field
-Array.shift	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.shift	view	fixture.tsx	1	PLAN-61	write a state field
-Array.unshift	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.unshift	view	fixture.tsx	1	PLAN-61	write a state field
-Array.splice	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.splice	view	fixture.tsx	1	PLAN-61	write a state field
-Array.sort	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.sort	view	fixture.tsx	1	PLAN-61	write a state field
-Array.reverse	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.reverse	view	fixture.tsx	1	PLAN-61	write a state field
-Array.fill	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.fill	view	fixture.tsx	1	PLAN-61	write a state field
-ReadonlyArray.forEach	handler	fixture.tsx	1	PLAN-14	expected a stored row reference
-ReadonlyArray.forEach	view	fixture.tsx	1	PLAN-34	A record cannot be changed. Assign a new one, such as `{ ...record, field: value }`, to a `let`.
-String.at	handler	fixture.tsx	1	PLAN-61	unsupported string method at
-String.at	view	fixture.tsx	1	PLAN-61	unsupported string method at
-String.charAt	handler	fixture.tsx	1	PLAN-61	unsupported string method charAt
-String.charAt	view	fixture.tsx	1	PLAN-61	unsupported string method charAt
-String.charCodeAt	handler	fixture.tsx	1	PLAN-61	unsupported string method charCodeAt
-String.charCodeAt	view	fixture.tsx	1	PLAN-61	unsupported string method charCodeAt
-String.substring	handler	fixture.tsx	1	PLAN-61	unsupported string method substring
-String.substring	view	fixture.tsx	1	PLAN-61	unsupported string method substring
-String.concat	handler	fixture.tsx	1	PLAN-61	unsupported string method concat
-String.concat	view	fixture.tsx	1	PLAN-61	unsupported string method concat
-String.replaceAll	handler	fixture.tsx	1	PLAN-61	unsupported string method replaceAll
-String.replaceAll	view	fixture.tsx	1	PLAN-61	unsupported string method replaceAll
-String.match	handler	fixture.tsx	1	Unresolved type	write an element type for the empty array
-String.match	view	fixture.tsx	1	Unresolved type	write an element type for the empty array
-String.matchAll	handler	fixture.tsx	1	PLAN-61	unsupported string method matchAll
-String.matchAll	view	fixture.tsx	1	PLAN-61	unsupported string method matchAll
-String.search	handler	fixture.tsx	1	PLAN-61	unsupported string method search
-String.search	view	fixture.tsx	1	PLAN-61	unsupported string method search
-Number.toString	handler	fixture.tsx	1	PLAN-61	Unsupported method `.toString()` on `number`.
-Number.toString	view	fixture.tsx	1	PLAN-61	Unsupported method `.toString()` on `number`.
-NumberConstructor.isSafeInteger	handler	fixture.tsx	1	PLAN-61	unsupported comparison
-NumberConstructor.isSafeInteger	view	fixture.tsx	1	PLAN-61	unsupported comparison
-NumberConstructor.parseFloat	handler	fixture.tsx	1	PLAN-35	cannot capture `Number` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-NumberConstructor.parseFloat	view	fixture.tsx	1	PLAN-35	cannot capture `Number` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-NumberConstructor.parseInt	handler	fixture.tsx	1	PLAN-35	cannot capture `Number` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-NumberConstructor.parseInt	view	fixture.tsx	1	PLAN-35	cannot capture `Number` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-BigIntConstructor.asIntN	handler	fixture.tsx	1	PLAN-35	cannot capture `BigInt` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-BigIntConstructor.asIntN	view	fixture.tsx	1	PLAN-35	cannot capture `BigInt` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-Math.sign	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.sign	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.sqrt	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.sqrt	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.pow	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.pow	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.hypot	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.hypot	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.log	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.log	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.log2	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.log2	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.log10	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.log10	view	fixture.tsx	1	PLAN-61	unsupported math method
-Math.exp	handler	fixture.tsx	1	PLAN-61	unsupported math method
-Math.exp	view	fixture.tsx	1	PLAN-61	unsupported math method
-ObjectConstructor.assign	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.assign	view	main.tsx	7	Type error	A view or derived value cannot call a function that writes state. Move the call to a handler.
-ObjectConstructor.entries	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.entries	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.keys	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.keys	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.values	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.values	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-RegExp.exec	handler	fixture.tsx	1	Unresolved type	write an element type for the empty array
-RegExp.exec	view	fixture.tsx	1	Unresolved type	write an element type for the empty array
-RegExp.test	handler	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-RegExp.test	view	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-Map.get	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.get	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.set	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.set	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.has	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.has	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.delete	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.delete	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.size	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.size	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.entries	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.entries	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.keys	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.keys	view	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.values	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-Map.values	view	fixture.tsx	1	PLAN-61	unsupported constructor
-JSON.parse	handler	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-JSON.parse	view	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-JSON.stringify	handler	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-JSON.stringify	view	fixture.tsx	1	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
+JsxSpreadAttribute	pattern	fixture.tsx	2	PLAN-61	name each JSX attribute
 Collection.insertBefore	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.insertAfter	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.moveBefore	pattern	fixture.tsx	9	PLAN-61	write one value
@@ -156,15 +44,6 @@ Available Unavailable UnavailableReason unavailable isUnavailable isReady isPend
 Available Unavailable UnavailableReason unavailable isUnavailable isReady isPending isSyncing isRefused hasError isObsolete	view	fixture.tsx	6	PLAN-61	unsupported authoring call
 toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	handler	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
 toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	view	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
-primitive conversions	handler	fixture.tsx	1	PLAN-61	unexpected call
-primitive conversions	view	fixture.tsx	1	PLAN-61	unexpected call
-string iteration and UTF-16 indexing	handler	fixture.tsx	1	PLAN-61	expected an array
-string iteration and UTF-16 indexing	view	fixture.tsx	1	PLAN-61	expected an array
-map and set iteration	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-map and set iteration	view	fixture.tsx	1	PLAN-61	unsupported constructor
-constant RegExp construction	handler	fixture.tsx	1	PLAN-61	expected a regular expression literal
-constant RegExp construction	view	fixture.tsx	1	PLAN-61	expected a regular expression literal
-malformed typed JSON boundary	pattern	fixture.tsx	4	PLAN-35	cannot capture `JSON` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 branch program 1	handler	fixture.tsx	4	PLAN-61	expected a union
 branch program 1	view	fixture.tsx	4	PLAN-61	expected a union
 branch program 2	handler	fixture.tsx	4	PLAN-61	expected a union

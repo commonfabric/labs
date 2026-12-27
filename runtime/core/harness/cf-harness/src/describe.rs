@@ -48,7 +48,7 @@ pub fn capabilities() -> CapabilityDescription {
         methods: METHODS.iter().map(|method| method.name.into()).collect(),
         loop_tools: LoopTool::ALL
             .into_iter()
-            .map(|tool| tool.descriptor().name)
+            .map(|tool| tool.descriptor(&[]).name)
             .collect(),
         // The provider of tool endpoints is selected by an entry that names
         // an endpoint, and each other one by its name.
@@ -135,7 +135,7 @@ pub(crate) async fn describe(
             skills: child.profile.skills.clone(),
             limits: (&child.profile.limits).into(),
             return_schema: child.profile.owes.iter().find_map(|owed| match owed {
-                ProfileOwed::Result { schema } => Some(schema.clone()),
+                ProfileOwed::Result { schema, .. } => Some(schema.value().clone()),
                 ProfileOwed::Receipt { .. } => None,
             }),
         });

@@ -6,7 +6,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   didFromDigest,
   didFromPublicKey,
-  type SigningKey,
+  type SessionKey,
+  type Signs,
+  signWith,
   verifyCose,
 } from "../identity/mod.ts";
 import {
@@ -29,8 +31,9 @@ import type {
   OutcomeQuery,
   SavePattern,
 } from "../protocol/messages.ts";
+import type { ResultValue } from "../protocol/outcome.ts";
 import { projectionEdits } from "../protocol/rows.ts";
-import { decodeControl } from "../protocol/session.ts";
+import { type CoreSupport, decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
   if (!ok) throw new TypeError("Invalid interaction");
@@ -596,10 +599,15 @@ function unsigned(i: Interaction) {
   return w;
 }
 export function encodeSigned(i: Signed) {
-  const w = unsigned(i);
-  w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
-  return w.finishMessage();
+  return withSignature(unsigned(i), i.signature);
 }
+
+/** Ends a message that `unsigned()` wrote with its signature. */
+function withSignature(message: FrameWriter, signature: Bytes) {
+  message.bytes(fixed(signature, SIGNATURE_LENGTH));
+  return message.finishMessage();
+}
+
 function readAuthority(r: FrameReader): Event["authority"] {
   switch (r.u8()) {
     case 0:
@@ -773,17 +781,35 @@ export function signingPayload(
       return cat(start("cf-gesture-v2"), body, review(a, true));
   }
 }
-export function sign(
+export function sign<K extends SessionKey>(
   i: Interaction,
   anchor: Bytes,
-  key: SigningKey,
+  key: K,
   sealTarget?: Target,
-): Signed {
-  return {
-    ...i,
-    signature: key.signCose(signingPayload(i, anchor, sealTarget)),
-  };
+): Signs<K, Signed> {
+  return signWith(
+    key,
+    signingPayload(i, anchor, sealTarget),
+    (signature): Signed => ({ ...i, signature }),
+  );
 }
+
+/** Signs `i` for `binding` and returns the message that carries it. */
+function signMessage<K extends SessionKey>(
+  i: Interaction,
+  binding: Session,
+  key: K,
+): Signs<K, Bytes> {
+  // Written before the key answers, so that the message carries the bytes that
+  // were signed even where the caller reuses a buffer in the meantime.
+  const message = unsigned(i);
+  return signWith(
+    key,
+    signingPayload(i, binding.sessionAnchor),
+    (signature) => withSignature(message, signature),
+  );
+}
+
 export function verify(
   i: Signed,
   session: Session,
@@ -862,7 +888,10 @@ export function checkDelivery(
   delivery: {
     expected: Review;
     renderedAtMs: bigint;
-    validityMs: bigint;
+
+    /** Until when the action can commit (CLIENT-68). */
+    validUntilMs: bigint;
+
     actsFor: boolean;
   },
   evidence: Review,
@@ -873,9 +902,7 @@ export function checkDelivery(
     delivery.actsFor || nowMs < delivery.renderedAtMs ||
     !same(review(delivery.expected, true), review(evidence, true))
   ) return "invalid";
-  if (nowMs - delivery.renderedAtMs > delivery.validityMs) {
-    return "stale-render";
-  }
+  if (nowMs > delivery.validUntilMs) return "stale-render";
   return same(snapshotDigest(current), evidence.snapshotDigest) &&
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
@@ -890,7 +917,9 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "list-reason",
   "first-view",
+  "first-drawing",
   "d52",
   compactEvidence,
 ] as const;
@@ -898,13 +927,22 @@ export const understoodFeatures = [
 /** A feature a session of this client can list as understood. */
 export type Feature = typeof understoodFeatures[number];
 
-/** Requires compact reviewed evidence on every signed session (CONN-7). */
+/** Features that change what the server sends and that a browser core reads. */
+const coreFeatures: readonly Feature[] = ["mount-reuse", "list-reason"];
+
+/**
+ * Requires compact reviewed evidence on every signed session (CONN-7). A
+ * session with a browser core also understands every feature of the core, so a
+ * host that opens its own session leaves none of them out.
+ */
 export function interactionFeatures(
   understands: readonly Feature[],
   requires: readonly string[] = ["base"],
+  core?: CoreSupport,
 ) {
+  const features = core ? [...understands, ...coreFeatures] : understands;
   return {
-    understands: [...new Set([...understands, "d52", compactEvidence])],
+    understands: [...new Set([...features, "d52", compactEvidence])],
     requires: [...new Set([...requires, compactEvidence])],
   };
 }
@@ -927,9 +965,36 @@ export function checkedWelcome(
   return binding;
 }
 
+/** A literal keeps the tag that the hole's case names resolve. */
+interface ConfirmedColumn {
+  readonly labels: readonly Bytes[];
+  readonly scalar?: string | Bytes | { readonly literal: number };
+}
+
+/** Matches `disclosure_text()` in `exec/src/cfc/review.rs`. */
+function confirmedScalar(
+  value: ResultValue | undefined,
+): ConfirmedColumn["scalar"] {
+  switch (value?.kind) {
+    case "text":
+    case "int":
+    case "number":
+    case "bool":
+      return String(value.value);
+    case "opaque":
+      // A principal carries the DID as an opaque UTF-8 index key.
+      // Compare its bytes without a lossy text conversion.
+      return value.value.slice();
+    case "enum":
+      return { literal: value.value };
+    case "union":
+      return confirmedScalar(value.value);
+  }
+}
+
 interface ReviewRow {
   label?: Bytes;
-  columns: Map<number, { labels: readonly Bytes[]; scalar?: string | Bytes }>;
+  columns: Map<number, ConfirmedColumn>;
 }
 
 interface ReviewWindow {
@@ -961,20 +1026,11 @@ export class ReviewLabels {
         if (edit.label) row.label = edit.label.slice();
         for (const [column, field] of edit.fields) {
           if (field) {
-            // Match disclosure_text in exec/src/cfc/review.rs. A delivery
-            // can replace a scalar without changing any of its labels.
-            const value = field.value;
-            const scalar = value?.kind === "text" || value?.kind === "int" ||
-                value?.kind === "number" || value?.kind === "bool"
-              ? String(value.value)
-              // A principal carries the DID as an opaque UTF-8 index key.
-              // Compare its bytes without a lossy text conversion.
-              : value?.kind === "opaque"
-              ? value.value.slice()
-              : undefined;
+            // A delivery can replace a scalar without changing any of its
+            // labels, so keep both.
             row.columns.set(column, {
               labels: field.labels.map((label) => label.slice()),
-              scalar,
+              scalar: confirmedScalar(field.value),
             });
           } else row.columns.delete(column);
         }
@@ -990,6 +1046,7 @@ export class ReviewLabels {
       template: number;
       owningRow?: string;
       columns: ReadonlyMap<string, number>;
+      cases?: ReadonlyMap<string, ReadonlyMap<number, string>>;
       disclosed: Record<string, string>;
       planHash: string;
     },
@@ -1011,9 +1068,12 @@ export class ReviewLabels {
       if (shown === undefined) return;
       const value = text.encode(shown);
       if (source === "confirmed") {
-        const matches = field.scalar instanceof Uint8Array
-          ? same(field.scalar, value)
-          : field.scalar === shown;
+        const { scalar } = field;
+        const matches = scalar instanceof Uint8Array
+          ? same(scalar, value)
+          : (typeof scalar === "object"
+            ? target.cases?.get(name)?.get(scalar.literal)
+            : scalar) === shown;
         if (!matches) return;
       }
       const records = [window.label, row.label, ...field.labels];
@@ -1079,16 +1139,16 @@ export function templateEvidence(
 }
 
 /** Signs the logical invocation at send time, including after session replacement. */
-export function signInvocation(
+export function signInvocation<K extends SessionKey>(
   request: EventMessage,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   requestId: number,
   reviewedSpace: boolean | "terminal" = false,
   exported = false,
-) {
+): Signs<K, Bytes> {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
     didFromPublicKey(spaceId) !==
@@ -1108,7 +1168,7 @@ export function signInvocation(
     check(authority.kind === "review");
     r.end();
   }
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "event",
       spaceId,
@@ -1129,9 +1189,9 @@ export function signInvocation(
       dependencies: dependencyBytes(request.dependencies),
       authority,
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }
 
 /** Addresses the installation receipt independently of the source request ID. */
@@ -1150,14 +1210,14 @@ export function saveOutcomeQuery(
 }
 
 /** Signs the same source ABI fields consumed by the installation writer. */
-export function signSave(
+export function signSave<K extends SessionKey>(
   request: SavePattern,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   createdAtMs = BigInt(Date.now()),
-) {
+): Signs<K, Bytes> {
   if (
     request.check || !request.clientEventId ||
     didFromPublicKey(spaceId) !==
@@ -1167,7 +1227,7 @@ export function signSave(
   writeAdministration(request, fields);
   const field = (tag: number) =>
     fields.find(([id]) => id === tag)?.[1] ?? new Uint8Array();
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "save",
       requestId: request.requestId,
@@ -1187,7 +1247,7 @@ export function signSave(
         : undefined,
       condition: field(7),
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }

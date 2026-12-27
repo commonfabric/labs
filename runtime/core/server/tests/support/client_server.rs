@@ -18,12 +18,24 @@ pub(super) fn key(n: u8) -> SigningKey {
 
 pub(super) struct Server {
     pub(super) addr: SocketAddr,
+    deployment: u8,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
 }
 
 impl Server {
     pub(super) async fn start(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
+        Self::recording(dir, addr, deployment, false).await
+    }
+
+    /// Starts a server that records who wrote a delegate's events when
+    /// `delegates` is set.
+    pub(super) async fn recording(
+        dir: &Path,
+        addr: Option<SocketAddr>,
+        deployment: u8,
+        delegates: bool,
+    ) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let listener = TcpListener::bind(addr.unwrap_or(([127, 0, 0, 1], 0).into()))
@@ -41,6 +53,7 @@ impl Server {
                 max_file_bytes: 300_000,
                 max_pending_file_bytes: 500_000,
                 upload_lifetime_ms: 60_000,
+                record_delegate_authors: delegates,
                 ..Default::default()
             },
             CompileConfig {
@@ -51,7 +64,12 @@ impl Server {
                 let _ = done.await;
             },
         ));
-        Self { addr, stop, task }
+        Self {
+            addr,
+            deployment,
+            stop,
+            task,
+        }
     }
 
     pub(super) async fn stop(self) {
@@ -62,7 +80,7 @@ impl Server {
     pub(super) async fn connect(&self, journal: Journal, signer: u8) -> Client {
         Client::connect_with_config(
             &format!("ws://{}", self.addr),
-            credentials(signer),
+            credentials(signer, self.deployment),
             journal,
             None,
             ClientConfig::default(),
@@ -72,11 +90,12 @@ impl Server {
     }
 }
 
-pub(super) fn credentials(signer: u8) -> Arc<Credentials> {
+/// The credentials of `signer` for the server whose key is `deployment`.
+pub(super) fn credentials(signer: u8, deployment: u8) -> Arc<Credentials> {
     Arc::new(Credentials {
         signer: key(signer),
         chain: vec![],
         scope: None,
-        deployment: Some(key(99).did().clone()),
+        deployment: Some(key(deployment).did().clone()),
     })
 }

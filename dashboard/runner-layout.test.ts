@@ -646,6 +646,66 @@ describe("runner-layout", () => {
         expect(bottomOf(layout.heaps[0].rect)).toBe(bottomOf(b));
       });
 
+      it("puts the tallest boxes of places across every column, under the others, when that makes the pool shorter", () => {
+        const places = (id: string, count: number) =>
+          box({
+            id,
+            title: id,
+            slots: Array.from({ length: count }, (_, j) => slot(`${id}${j}`, null, { place: true })),
+          });
+        const layoutWith = (bPlaces: number) =>
+          layoutBoard(
+            board([pool({
+              id: "p",
+              kind: 3,
+              boxes: [places("a", 2), places("b", bPlaces), places("c", 2), places("d", 2)],
+            })]),
+            800,
+            600,
+            16,
+            measure,
+          );
+        const [smallA, smallB, smallC] = layoutWith(2).boxes;
+        const layout = layoutWith(120);
+        const [a, b, c, d] = layout.boxes;
+        // The boxes that were not under `b` stay where they were, and the one
+        // under it rises into its place.
+        expect(a).toEqual(smallA);
+        expect(c).toEqual(smallC);
+        expect(d).toEqual(smallB);
+        expect(b.x).toBe(a.x);
+        expect(rightOf(b)).toBe(800 - BOARD_INSET - 8);
+        expect(b.y).toBe(bottomOf(c) + 8);
+        expect(bottomOf(layout.heaps[0].rect)).toBe(bottomOf(b));
+        expect(layout.slots.filter((entry) => entry.slot.id.startsWith("b")).every((entry) =>
+          entry.rect.x >= b.x && rightOf(entry.rect) <= rightOf(b) && bottomOf(entry.rect) <= bottomOf(b)
+        )).toBe(true);
+      });
+
+      it("puts the boxes left in columns side by side when the tallest across leave a column empty", () => {
+        const places = (id: string, count: number) =>
+          box({
+            id,
+            title: id,
+            slots: Array.from({ length: count }, (_, j) => slot(`${id}${j}`, null, { place: true })),
+          });
+        const shared = pool({
+          id: "p",
+          kind: 3,
+          boxes: [places("a", 2), places("b", 120), places("c", 2), places("d", 120)],
+        });
+        const layout = layoutBoard(board([shared]), 800, 600, 16, measure);
+        const [a, b, c, d] = layout.boxes;
+        expect(c.x).toBe(rightOf(a) + 8);
+        expect(c.y).toBe(a.y);
+        for (const tall of [b, d]) {
+          expect(tall.x).toBe(a.x);
+          expect(rightOf(tall)).toBe(800 - BOARD_INSET - 8);
+        }
+        expect(b.y).toBe(bottomOf(a) + 8);
+        expect(d.y).toBe(bottomOf(b) + 8);
+      });
+
       it("puts boxes of runners that come and go that share a pool in columns", () => {
         const hosted = pool({
           id: "hosted",

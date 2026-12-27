@@ -1,4 +1,8 @@
-/* Observe SQLite I/O and bound WAL writes. */
+/* Observe SQLite I/O, bound WAL writes, and write in portions. */
+
+#ifdef __linux__
+#define _GNU_SOURCE /* sync_file_range */
+#endif
 
 #include <sqlite3.h>
 #include <stddef.h>
@@ -6,6 +10,7 @@
 #include <string.h>
 
 #if defined(__APPLE__) || defined(__linux__)
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -27,10 +32,26 @@ enum { UNIX_DIRSYNC = 0x08 };
 static int (*open_directory)(const char *, int *);
 #endif
 
+#ifdef __linux__
+/* STORE-92. A portion is at most this many places in the file or bytes. */
+enum { PORTION_PLACES = 32, PORTION_BYTES = 1 << 20 };
+
+typedef struct {
+    sqlite3_int64 start, end;
+} Place;
+
+uint64_t cf_store_commit_starts(void);
+void cf_store_commit_ends(uint64_t commit);
+void cf_store_log_portion(void);
+void cf_store_copy_starts(void);
+void cf_store_copy_ends(void);
+#endif
+
 typedef struct {
     sqlite3_file file;
     const sqlite3_io_methods *methods;
     int is_wal;
+    int has_written;
 #if CF_TEST_IO
     int entries;
     unsigned dirty_pages;
@@ -42,6 +63,8 @@ typedef struct {
     int wal_abort_unconfirmed;
     int wal_pad_commit;
     int wal_commit_reserved;
+    /* Of the database file. The start of SQLite's shared index of the log. */
+    void volatile *log_index;
     const char *path;
 #ifdef CF_MEASURE
     int passthrough;
@@ -49,6 +72,19 @@ typedef struct {
 #if defined(__APPLE__) || defined(__linux__)
     sqlite3_int64 last_synced_wal_size;
     sqlite3_int64 wal_write_end;
+    int wal_header_unsynced;
+    sqlite3_int64 wal_unsynced_commit;
+    int synced_fd;
+#endif
+#ifdef __linux__
+    sqlite3_int64 wal_portion_start;
+    /* Of the database file. A checkpoint is copying into it. */
+    int copying;
+    /* The places that checkpoints have written since the last portion or sync.
+     * A checkpoint that does not reach the end of the log ends without one. */
+    int place_count;
+    sqlite3_int64 place_bytes;
+    Place places[PORTION_PLACES];
 #endif
 } ObservedFile;
 
@@ -124,7 +160,15 @@ static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
 static _Thread_local uint64_t full_syncs;
 #if defined(__APPLE__) || defined(__linux__)
-enum { FAIL_COMMIT_SYNC = 1, FAIL_WAL_CLEANUP = 2, FAIL_WAL_CLEANUP_SYNC = 3 };
+enum {
+    FAIL_COMMIT_SYNC = 1,
+    FAIL_WAL_CLEANUP = 2,
+    FAIL_WAL_CLEANUP_SYNC = 3,
+    FAIL_SYNCED_RECORD = 4,
+    FAIL_PUBLICATION = 5,
+    FAIL_PORTION = 6,
+    FAIL_COPY = 7,
+};
 static _Thread_local int fail_fullfsync;
 
 void cf_store_fail_fullfsync(int fail) {
@@ -141,11 +185,42 @@ static sqlite3_file *underlying(sqlite3_file *file) {
         return ((ObservedFile *)file)->methods->x##name arguments;          \
     }
 
-FORWARD(Close, (sqlite3_file *file), (underlying(file)))
+static int Close(sqlite3_file *file) {
+    ObservedFile *observed = (ObservedFile *)file;
+#if defined(__APPLE__) || defined(__linux__)
+    if (observed->synced_fd >= 0) close(observed->synced_fd);
+    observed->synced_fd = -1;
+#endif
+    return observed->methods->xClose(underlying(file));
+}
+
+/* STORE-93. SQLite keeps the number of frames that are in the database file at
+ * byte 96 of its index, in the format that it documents. Reads take the pages of
+ * those frames from the database file, and the next checkpoint starts after
+ * them. SQLite's own recovery also starts with 0.
+ *
+ * Inside a checkpoint, the caller fails a write or sync before SQLite raises the
+ * number. So a frame was left to copy, and no writer could start the log again:
+ * that needs every frame copied, which only a checkpoint with a successful sync
+ * reaches. SQLite holds its checkpoint lock, under which alone the number rises,
+ * and the lock that keeps out readers of the database file alone. Other readers
+ * read the number once, when they start. With 0 they take every page of their
+ * snapshot that the log has from the log.
+ *
+ * Outside a checkpoint, only the log is written or synced, or a database without
+ * a log. Both have no index here. */
+static void forget_copied_frames(ObservedFile *file) {
+    enum { COPIED_FRAMES = 96 };
+    if (file->log_index != NULL)
+        *(uint32_t volatile *)((char volatile *)file->log_index + COPIED_FRAMES) = 0;
+}
+
 static int Truncate(sqlite3_file *file, sqlite3_int64 size) {
     /* A negative count marks a file mutation without a byte payload. */
     observe(file, 0, -1);
-    return ((ObservedFile *)file)->methods->xTruncate(underlying(file), size);
+    int result = ((ObservedFile *)file)->methods->xTruncate(underlying(file), size);
+    if (result != SQLITE_OK) forget_copied_frames((ObservedFile *)file);
+    return result;
 }
 FORWARD(FileSize, (sqlite3_file *file, sqlite3_int64 *size),
         (underlying(file), size))
@@ -153,16 +228,32 @@ FORWARD(Lock, (sqlite3_file *file, int flags), (underlying(file), flags))
 FORWARD(Unlock, (sqlite3_file *file, int flags), (underlying(file), flags))
 FORWARD(CheckReservedLock, (sqlite3_file *file, int *result),
         (underlying(file), result))
-FORWARD(FileControl, (sqlite3_file *file, int command, void *arg),
-        (underlying(file), command, arg))
+static int FileControl(sqlite3_file *file, int command, void *arg) {
+    ObservedFile *observed = (ObservedFile *)file;
+#ifdef __linux__
+    if (command == SQLITE_FCNTL_CKPT_START || command == SQLITE_FCNTL_CKPT_DONE)
+        observed->copying = command == SQLITE_FCNTL_CKPT_START;
+#endif
+    return observed->methods->xFileControl(underlying(file), command, arg);
+}
 FORWARD(SectorSize, (sqlite3_file *file), (underlying(file)))
 FORWARD(DeviceCharacteristics, (sqlite3_file *file), (underlying(file)))
-FORWARD(ShmMap,
-        (sqlite3_file *file, int page, int size, int extend, void volatile **result),
-        (underlying(file), page, size, extend, result))
+
+static int ShmMap(sqlite3_file *file, int page, int size, int extend, void volatile **result) {
+    ObservedFile *observed = (ObservedFile *)file;
+    int rc = observed->methods->xShmMap(underlying(file), page, size, extend, result);
+    if (rc == SQLITE_OK && page == 0) observed->log_index = *result;
+    return rc;
+}
+
+static int ShmUnmap(sqlite3_file *file, int remove) {
+    ObservedFile *observed = (ObservedFile *)file;
+    observed->log_index = NULL;
+    return observed->methods->xShmUnmap(underlying(file), remove);
+}
+
 FORWARD(ShmLock, (sqlite3_file *file, int offset, int size, int flags),
         (underlying(file), offset, size, flags))
-FORWARD(ShmUnmap, (sqlite3_file *file, int remove), (underlying(file), remove))
 
 static void ShmBarrier(sqlite3_file *file) {
     ((ObservedFile *)file)->methods->xShmBarrier(underlying(file));
@@ -213,6 +304,114 @@ static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
     return end - file->wal_first_frame > file->wal_limit_bytes;
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+/* Finds the first commit frame written since the last sync. SQLite repeats
+ * the frame when it pads a sector, and a sync can cut the last repeat. */
+static void note_commit(ObservedFile *file, const unsigned char *buffer,
+                        int size, sqlite3_int64 offset) {
+    if (offset == 0) {
+        file->wal_header_unsynced = 1;
+        file->wal_unsynced_commit = 0;
+    } else if (size == WAL_FRAME_HEADER_SIZE) {
+        // A connection without a guard can leave the commit of a transaction
+        // that failed before its sync.
+        if (offset <= file->wal_unsynced_commit) file->wal_unsynced_commit = 0;
+        if (file->wal_unsynced_commit == 0 &&
+            (buffer[4] || buffer[5] || buffer[6] || buffer[7])) {
+            file->wal_unsynced_commit = offset;
+        }
+    }
+}
+#endif
+
+static uint32_t big_endian(const unsigned char *bytes) {
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
+           (uint32_t)bytes[2] << 8 | bytes[3];
+}
+
+static void put_big_endian(unsigned char *bytes, uint32_t value) {
+    for (int i = 0; i < 4; i++) bytes[i] = (unsigned char)(value >> (24 - 8 * i));
+}
+
+/* Encodes the synced record (STORE-62): a mark, the WAL salts, the end of the
+ * synced frames, and a checksum computed like SQLite's WAL checksum. */
+void cf_store_encode_synced(const unsigned char salts[8], uint64_t end,
+                            unsigned char record[32]) {
+    memcpy(record, "cfsynced", 8);
+    memcpy(record + 8, salts, 8);
+    put_big_endian(record + 16, (uint32_t)(end >> 32));
+    put_big_endian(record + 20, (uint32_t)end);
+    uint32_t a = 0, b = 0;
+    for (int i = 0; i < 24; i += 8) {
+        a += big_endian(record + i) + b;
+        b += big_endian(record + i + 4) + a;
+    }
+    put_big_endian(record + 24, a);
+    put_big_endian(record + 28, b);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static int cut_wal(ObservedFile *file, sqlite3_int64 end);
+static int same_cycle(ObservedFile *file, const unsigned char *header);
+static int descriptor(ObservedFile *file);
+#endif
+
+#ifdef __linux__
+/* Hands the places to the disk and waits until they are written. This makes
+ * nothing durable. SQLite still syncs the file before it relies on them. */
+static int write_places(ObservedFile *file, const Place *places, int count) {
+    if (fail_fullfsync == FAIL_PORTION) return SQLITE_IOERR_WRITE;
+    int fd = descriptor(file);
+    int rc = 0;
+    for (int i = 0; rc == 0 && i < count; i++) {
+        rc = sync_file_range(fd, places[i].start, places[i].end - places[i].start,
+                             SYNC_FILE_RANGE_WRITE);
+    }
+    for (int i = 0; rc == 0 && i < count; i++) {
+        rc = sync_file_range(fd, places[i].start, places[i].end - places[i].start,
+                             SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                             SYNC_FILE_RANGE_WAIT_AFTER);
+    }
+    // A system without the call, or a sandbox that forbids it, leaves all the
+    // work to the sync. Any other error comes from the disk, also EINVAL,
+    // because the arguments are valid. The kernel reports it only once: the next
+    // sync of this descriptor would succeed.
+    return rc == 0 || errno == ENOSYS || errno == EPERM ? SQLITE_OK : SQLITE_IOERR_WRITE;
+}
+
+/* Without portions, the sync at the end of a checkpoint would give the disk all
+ * its pages at once, and a commit in another space would wait behind them. A
+ * checkpoint writes the pages in the order of the file. */
+static int copy_in_portions(ObservedFile *file, int size, sqlite3_int64 offset) {
+    if (file->place_count > 0 && file->places[file->place_count - 1].end == offset) {
+        file->places[file->place_count - 1].end += size;
+    } else {
+        file->places[file->place_count++] = (Place){offset, offset + size};
+    }
+    file->place_bytes += size;
+    if (file->place_count < PORTION_PLACES && file->place_bytes < PORTION_BYTES)
+        return SQLITE_OK;
+    cf_store_copy_starts();
+    int rc = write_places(file, file->places, file->place_count);
+    cf_store_copy_ends();
+    file->place_count = 0;
+    file->place_bytes = 0;
+    if (rc != SQLITE_OK) forget_copied_frames(file);
+    return rc;
+}
+
+/* A commit whose log is larger than one portion writes it before its sync. The
+ * frames after its commit mark are left to the sync, which discards the commit
+ * if the disk fails. */
+static int log_in_portions(ObservedFile *file) {
+    Place log = {file->wal_portion_start, file->wal_write_end};
+    if (log.end - log.start < PORTION_BYTES) return SQLITE_OK;
+    file->wal_portion_start = log.end;
+    cf_store_log_portion();
+    return write_places(file, &log, 1);
+}
+#endif
+
 static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64 offset) {
     ObservedFile *observed = (ObservedFile *)file;
     observe(file, 0, size);
@@ -225,31 +424,61 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
         return SQLITE_FULL;
     }
     sqlite3_file *inner = underlying(file);
-    if (observed->is_wal && offset == 0 && size == WAL_HEADER_SIZE) {
+    int starts_cycle = offset == 0 && size == WAL_HEADER_SIZE;
+    // A connection without a guard is checked only at its first write.
+    int starts_transaction = observed->wal_frame_size != 0
+        ? offset == observed->wal_first_frame : !observed->has_written;
+    if (observed->is_wal && (starts_cycle || starts_transaction)) {
         // A new header starts a cycle after SQLite has checkpointed the old
-        // one. Remove its frames before any offset can be partly overwritten.
+        // one. A transaction's first frame follows the last commit, and a
+        // transaction that failed can have left frames there. Remove the old
+        // frames before any offset can be partly overwritten. A commit mark
+        // above an old page would read as damage after a crash.
         sqlite3_int64 length = 0;
         int rc = observed->methods->xFileSize(inner, &length);
         if (rc != SQLITE_OK) return rc;
-        if (length != 0) {
-            rc = observed->methods->xTruncate(inner, 0);
+        if (length > offset) {
+#if defined(__APPLE__) || defined(__linux__)
+            // SQLite keeps the salts when the first transaction of a cycle
+            // failed. Otherwise the record still describes the old cycle.
+            rc = !starts_cycle || (length >= size && same_cycle(observed, buffer))
+                ? cut_wal(observed, offset)
+                : observed->methods->xTruncate(inner, offset);
+#else
+            rc = observed->methods->xTruncate(inner, offset);
+#endif
             if (rc != SQLITE_OK) return rc;
         }
+#if defined(__APPLE__) || defined(__linux__)
+        // A transaction that failed before its sync leaves its commit here.
+        observed->wal_unsynced_commit = 0;
+#endif
     }
     int result = observed->methods->xWrite(inner, buffer, size, offset);
+    if (result != SQLITE_OK) forget_copied_frames(observed);
     if (result == SQLITE_OK) {
+        observed->has_written = 1;
         bytes_written += (uint64_t)size;
 #if defined(__APPLE__) || defined(__linux__)
+        if (observed->is_wal) note_commit(observed, buffer, size, offset);
         if (observed->wal_frame_size != 0) {
             // The first write under the WAL writer lock gives the logical
             // end of the prior log. A restarted WAL begins at offset zero.
             if (observed->wal_write_end == 0) {
                 observed->last_synced_wal_size = offset;
+#ifdef __linux__
+                observed->wal_portion_start = offset;
+#endif
             }
             if (offset + size > observed->wal_write_end) {
                 observed->wal_write_end = offset + size;
             }
         }
+#endif
+#ifdef __linux__
+        if (observed->copying) return copy_in_portions(observed, size, offset);
+        if (observed->wal_frame_size != 0 && observed->wal_unsynced_commit == 0)
+            return log_in_portions(observed);
 #endif
     }
     return result;
@@ -262,6 +491,24 @@ static int persist(int fd) {
 #else
     return fsync(fd);
 #endif
+}
+
+/* Syncs the log. Large writes of other spaces let a writer pass whose log is
+ * one portion or less. Larger commits are large writes themselves. The size is
+ * known only for a transaction with a budget. The few others are small. */
+static int persist_log(ObservedFile *file, int fd) {
+#ifdef __linux__
+    if (file->has_written &&
+        (file->wal_frame_size == 0 ||
+         file->wal_write_end - file->last_synced_wal_size <= PORTION_BYTES)) {
+        uint64_t commit = cf_store_commit_starts();
+        int rc = persist(fd);
+        cf_store_commit_ends(commit);
+        return rc;
+    }
+#endif
+    (void)file;
+    return persist(fd);
 }
 
 static int sync_directory(ObservedFile *file, char *inner) {
@@ -301,7 +548,118 @@ static int discard_unsynced_wal(ObservedFile *file, int fd) {
     full_syncs++;
     return SQLITE_OK;
 }
+
+/* Returns -1 with errno set to ENOENT when no store has prepared a record. */
+static int open_synced(const ObservedFile *file) {
+    int stem = (int)strlen(file->path) - (int)strlen("-wal");
+    char *name = sqlite3_mprintf("%.*s-synced", stem, file->path);
+    if (name == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int fd = open(name, O_WRONLY | O_CLOEXEC);
+    int error = errno;
+    sqlite3_free(name);
+    errno = error;
+    return fd;
+}
+
+/* Opens the record for this connection's commits, if a store prepared one. */
+static int keep_synced_open(ObservedFile *file) {
+    if (file->synced_fd < 0) file->synced_fd = open_synced(file);
+    return file->synced_fd >= 0 || errno == ENOENT ? SQLITE_OK : SQLITE_CANTOPEN;
+}
+
+/* Writes the salts from the WAL header and the end of the synced frames. */
+static int write_record(ObservedFile *file, const unsigned char *header, uint64_t end) {
+    if (file->synced_fd < 0) return SQLITE_OK;
+    unsigned char record[32];
+    cf_store_encode_synced(header + 16, end, record);
+    if (pwrite(file->synced_fd, record, sizeof(record), 0) != sizeof(record))
+        return SQLITE_IOERR_WRITE;
+    bytes_written += sizeof(record);
+    return SQLITE_OK;
+}
+
+static int read_wal_header(ObservedFile *file, unsigned char header[WAL_FRAME_HEADER_SIZE]) {
+    return file->methods->xRead(underlying(&file->file), header, WAL_FRAME_HEADER_SIZE, 0);
+}
+
+static int same_cycle(ObservedFile *file, const unsigned char *header) {
+    unsigned char old[WAL_FRAME_HEADER_SIZE];
+    return read_wal_header(file, old) == SQLITE_OK &&
+           memcmp(old + 16, header + 16, 8) == 0;
+}
+
+/* Records the end of the commit whose sync just returned (STORE-62). The
+ * caller holds the WAL writer lock and SQLite has not published the commit, so
+ * no checkpoint copies a frame that the record leaves out. */
+static int record_commit(ObservedFile *file, sqlite3_int64 commit) {
+    if (fail_fullfsync == FAIL_SYNCED_RECORD) return SQLITE_IOERR_WRITE;
+    unsigned char header[WAL_FRAME_HEADER_SIZE];
+    int rc = read_wal_header(file, header);
+    if (rc != SQLITE_OK) return rc;
+    return write_record(file, header,
+                        (uint64_t)commit + WAL_FRAME_HEADER_SIZE + big_endian(header + 8));
+}
+
+static void count_sync(ObservedFile *file) {
+    (void)file;
+    observe(&file->file, 0, 0);
+    syncs++;
+    full_syncs++;
+#if CF_TEST_IO
+    process_syncs++;
 #endif
+}
+
+static int descriptor(ObservedFile *file) {
+    int fd;
+    memcpy(&fd, (char *)underlying(&file->file) + offsetof(UnixFilePrefix, fd), sizeof(fd));
+    return fd;
+}
+
+/* A checkpoint calls this after it has chosen its frames and before it copies
+ * them. The database file then never holds part of a commit that recovery
+ * could discard. */
+static int sync_record(ObservedFile *file) {
+    int fd = open_synced(file);
+    if (fd < 0) return errno == ENOENT ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+    int rc = persist(fd) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+    close(fd);
+    if (rc == SQLITE_OK) count_sync(file);
+    return rc;
+}
+
+/* Removes the frames that a failed transaction left after the last commit.
+ * SQLite can fail a transaction after its commit was synced and recorded, so
+ * the record steps back first. Both syncs come before the next transaction
+ * writes here. After a power loss, a record past the end of the log would read
+ * as a lost commit, and an old frame would read as proof that the commit
+ * before it was synced. */
+static int cut_wal(ObservedFile *file, sqlite3_int64 end) {
+    unsigned char header[WAL_FRAME_HEADER_SIZE];
+    int rc = read_wal_header(file, header);
+    if (rc == SQLITE_OK) rc = keep_synced_open(file);
+    if (rc == SQLITE_OK) rc = write_record(file, header, (uint64_t)end);
+    if (rc == SQLITE_OK) rc = sync_record(file);
+    if (rc == SQLITE_OK) rc = file->methods->xTruncate(underlying(&file->file), end);
+    if (rc != SQLITE_OK) return rc;
+    if (persist(descriptor(file)) != 0) return SQLITE_IOERR_FSYNC;
+    count_sync(file);
+    return SQLITE_OK;
+}
+#endif
+
+/* Whether a test fails the sync of the database file after a checkpoint. */
+static int fails_copy(const ObservedFile *file) {
+#if defined(__APPLE__) || defined(__linux__)
+    return fail_fullfsync == FAIL_COPY && !file->is_wal;
+#else
+    (void)file;
+    return 0;
+#endif
+}
 
 static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
@@ -315,15 +673,29 @@ static int Sync(sqlite3_file *file, int flags) {
 #if CF_TEST_IO
     process_syncs++;
 #endif
+#ifdef __linux__
+    observed->place_count = 0;
+    observed->place_bytes = 0;
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     // SQLite can request SQLITE_SYNC_NORMAL for a FULL synchronous WAL.
     if (full || observed->is_wal) {
         char *inner = (char *)underlying(file);
-        int fd;
-        memcpy(&fd, inner + offsetof(UnixFilePrefix, fd), sizeof(fd));
-        int rc = fail_fullfsync || persist(fd) != 0
-            ? SQLITE_IOERR_FSYNC : sync_directory(observed, inner);
+        int fd = descriptor(observed);
+        sqlite3_int64 commit = observed->wal_unsynced_commit;
+        int header_only = observed->wal_header_unsynced && commit == 0;
+        observed->wal_unsynced_commit = 0;
+        observed->wal_header_unsynced = 0;
+        int fail = (fail_fullfsync && fail_fullfsync < FAIL_SYNCED_RECORD) ||
+                   fails_copy(observed);
+        // Open the record first, so that a failure still discards the commit.
+        int rc = commit ? keep_synced_open(observed) : SQLITE_OK;
+        if (rc == SQLITE_OK) {
+            rc = fail || (observed->is_wal ? persist_log(observed, fd) : persist(fd)) != 0
+                ? SQLITE_IOERR_FSYNC : sync_directory(observed, inner);
+        }
         if (rc != SQLITE_OK) {
+            forget_copied_frames(observed);
             // A checkpoint sync can run on a connection that never wrote
             // these frames. Cleanup belongs to the writer holding the lock.
             if (observed->wal_frame_size != 0 &&
@@ -341,10 +713,21 @@ static int Sync(sqlite3_file *file, int flags) {
             observed->last_synced_wal_size = observed->wal_write_end;
         }
         full_syncs++;
-        return SQLITE_OK;
+        if (observed->is_wal && !header_only) {
+            rc = commit ? record_commit(observed, commit) : sync_record(observed);
+            if (rc != SQLITE_OK && commit && observed->wal_frame_size != 0) {
+                // The commit is on disk, so reopening the store recovers it.
+                observed->wal_abort_unconfirmed = 1;
+            }
+            // SQLite extends its shared memory after this sync, which can fail.
+            if (commit && fail_fullfsync == FAIL_PUBLICATION) return SQLITE_IOERR_SHMSIZE;
+        }
+        return rc;
     }
 #endif
-    int result = observed->methods->xSync(underlying(file), flags);
+    int result = fails_copy(observed) ? SQLITE_IOERR_FSYNC
+                                      : observed->methods->xSync(underlying(file), flags);
+    if (result != SQLITE_OK) forget_copied_frames(observed);
     if (result == SQLITE_OK && full) full_syncs++;
     return result;
 }
@@ -392,6 +775,9 @@ static sqlite3_io_methods reader_methods;
 static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int flags, int *actual) {
     (void)wrapper;
     memset(file, 0, sizeof(ObservedFile));
+#if defined(__APPLE__) || defined(__linux__)
+    ((ObservedFile *)file)->synced_fd = -1;
+#endif
     sqlite3_file *inner = underlying(file);
     int result = original_vfs->xOpen(original_vfs, path, inner, flags, actual);
     if (result == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) database_opens++;

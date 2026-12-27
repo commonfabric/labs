@@ -1,6 +1,6 @@
 //! The events that a rule's trigger query sends, and their identity. Issue
 //! identity excludes the payload, time, delivery and label class.
-use crate::{Datum, Refusal, Value, eval::order::Key};
+use crate::{Datum, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
     plan::{PlanTable, RuleId, SiteId},
@@ -8,9 +8,17 @@ use commonfabric_core_ir::{
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod reads;
+#[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use trigger::{Event, Failure, trigger};
+pub use reads::{Reads, markers, reads, reads_instance};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rows::RowSteps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use trigger::{Event, Failure, Sent, trigger};
 
 /// Each marker key selects one owning row and one event argument.
 type Events = PlanTable<Id, (Option<Id>, Datum)>;
@@ -30,14 +38,14 @@ impl Candidates {
     }
 }
 
-pub fn marker(
+pub(crate) fn marker(
     space: &SpaceIdentity,
     instance: Id,
     site: SiteId,
     owner: Option<Id>,
     user: Option<&[u8]>,
-    key: &Value,
-) -> Result<Id, Refusal> {
+    key: &Key<'_>,
+) -> Id {
     let source = mint(
         space,
         &Cause::Derived {
@@ -58,7 +66,7 @@ pub fn marker(
             },
         },
     );
-    Ok(Key::new(key)?.with(|key| {
+    key.with(|key| {
         mint(
             space,
             &Cause::Derived {
@@ -66,5 +74,5 @@ pub fn marker(
                 from: Derivation::SubKey { input, key },
             },
         )
-    }))
+    })
 }

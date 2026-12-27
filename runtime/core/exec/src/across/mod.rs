@@ -13,6 +13,10 @@ use crate::{
 mod read;
 #[cfg(not(target_arch = "wasm32"))]
 pub use read::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod page;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod receiver;
 
 /// Resolves DATA-34 once. A strict export can satisfy an optional reader.
 pub fn bind(reader: &Shape, source: &Shape) -> Result<FieldMap, Refusal> {
@@ -54,7 +58,16 @@ pub fn translate(
         .map_err(|_| Refusal::Refused)
 }
 
-/// Rebuilds a value without carrying over aliases, cursors, or nested foreign IDs.
+/// Whether no part of a value has a label that limits who can read it.
+pub fn unrestricted(value: &Datum, labels: &LabelDictionary) -> bool {
+    labels
+        .resolve(&value.label)
+        .is_ok_and(|label| label.confidentiality().is_empty() && label.exchange_units().is_empty())
+        && value.children().all(|child| unrestricted(child, labels))
+}
+
+/// Rebuilds a value without aliases, provider fields or nested foreign IDs.
+/// Only opaque occurrence IDs and their ordinal positions survive a transfer.
 pub fn transfer(
     value: &Datum,
     from: &LabelDictionary,
@@ -108,7 +121,19 @@ pub fn transfer_observing(
         if audience != &to.public() {
             label = to.observe(&label, audience).map_err(|_| Refusal::Refused)?;
         }
-        Ok(Datum::new(data, label))
+        let result = Datum::new(data, label);
+        // An opaque occurrence can follow the record. A cursor with provider
+        // fields or sort keys can contain dictionary-local labels.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cursor) = value.query_cursor()
+            && cursor.fields.is_empty()
+            && let crate::runtime::QueryOrder::Ordinal(position) = *cursor.input_order
+        {
+            let mut retained = result;
+            retained.set_occurrence(cursor.id, position);
+            return Ok(retained);
+        }
+        Ok(result)
     }
     visit(value, from, to, audience, 0, &mut 1_000_000)
 }

@@ -3,9 +3,15 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_identity::{
-    Delegation, IdentityError, Kind, PUBLIC_KEY_LEN, Revocation, Scope, SigningKey, Target,
+    Delegation, IdentityError, Kind, MlDsa65Did, PUBLIC_KEY_LEN, Revocation, Scope, SigningKey,
+    Target,
     releases::{SignedStatement, Statement, verify_statement},
 };
+
+/// The server that the delegations of these tests name.
+fn server() -> MlDsa65Did {
+    SigningKey::from_seed(&[99; 32]).did().clone()
+}
 
 /// Returns the statement `current`, which opens with `purpose`, as the
 /// earlier version stored it: under `earlier`, then the signer's key and a
@@ -20,15 +26,22 @@ fn stored_earlier(key: &SigningKey, current: &[u8], purpose: &[u8], earlier: &[u
 fn a_stored_delegation_of_the_earlier_version_verifies_and_keeps_its_bytes() {
     let issuer = SigningKey::from_seed(&[1; 32]);
     let device = SigningKey::from_seed(&[2; 32]);
-    let link = Delegation::issue(
+    let mut link = Delegation::issue(
         &issuer,
         device.did().clone(),
+        Some(server()),
         Kind::Represents,
         Scope::ALL,
         10,
         Some(20),
     )
     .unwrap();
+    // No statement of the earlier version names a server.
+    link.server = None;
+    link.signature = issuer
+        .try_sign(&link.to_be_signed().unwrap())
+        .unwrap()
+        .to_vec();
     let statement = link.signing_bytes().unwrap();
     let bytes = stored_earlier(
         &issuer,

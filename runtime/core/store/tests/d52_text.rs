@@ -322,6 +322,13 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
         .read(|s| {
             let ops = text::since(s, FIELD, 0)?.unwrap();
             assert_eq!(ops.len(), order.len());
+            // Every edit lists its row as changed. An anchor is no edit.
+            for batch in 1..=order.len() as u64 + 1 {
+                let log = read_batch(s, 0, batch)?.unwrap();
+                let edits = log.plane_records.iter().filter(|r| r.edits_text());
+                assert_eq!(edits.count(), usize::from(batch > 1));
+                assert_eq!(log.prior_rows[0].id, FIELD.row);
+            }
             let mut units = utf16("ab");
             let mut ties = 0;
             for op in &ops {

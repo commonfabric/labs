@@ -145,7 +145,7 @@ test("token exchange rejected: the status is reported, not swallowed into a toke
   const err = await assertRejects(
     () =>
       withFetch(
-        () => json({ error: "invalid_grant" }, 401),
+        () => json({ error: "invalid_client" }, 401),
         () => bigQuery("p", "SELECT 1", envWith({ GCP_SA_KEY: key })),
       ),
     Error,

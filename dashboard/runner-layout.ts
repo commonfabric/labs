@@ -253,17 +253,28 @@ export function layoutBoard(
       // The boxes: a machine's as wide as its slots, along a line, onto as
       // many lines as they need; boxes of places that share a pool in as
       // many columns as fit, each taking the next column in turn, one under
-      // another, so that one growing moves only those under it.
+      // another, so that one growing moves only those under it, apart from
+      // the tallest, which go across every column under the others, as many
+      // of them as make the pool shortest. A box growing can so move from
+      // its column to across them all, lifting those that were under it. The
+      // boxes left in columns keep the columns they had, unless taking the
+      // next in turn among themselves makes the pool shorter still, which
+      // moves those after the first that goes across to other columns.
       const boxesTop = headingY + POOL_HEADING + 4;
       const areaWidth = boxRight - boxX;
       const inner = BOX_PADDING * 2;
+      const itemsOf = (box: Box) => (box.slots?.length ?? 0) + box.jobs.length;
+      const itemCellOf = (box: Box) => box.slots === null ? cell : slotCell;
+      const perLineOf = (box: Box, boxWidth: number) =>
+        Math.max(1, Math.floor((boxWidth - inner + gap) / itemCellOf(box)));
+      const heightOf = (box: Box, boxWidth: number) =>
+        (box.title === "" ? 0 : BOX_HEADING) + inner - gap +
+        Math.max(1, Math.ceil(itemsOf(box) / perLineOf(box, boxWidth))) * itemCellOf(box);
+      const headingWidthOf = (box: Box) =>
+        box.title === "" ? 0 : measured(box.title, "detail") + measured(boxCount(box), "count") + 16;
       const columnar = pool.boxes.length > 1 &&
         pool.boxes.every((box) => box.slots?.every((slot) => slot.place) ?? true);
-      let widest = 0;
-      for (const box of pool.boxes) {
-        if (box.title === "") continue;
-        widest = Math.max(widest, measured(box.title, "detail") + measured(boxCount(box), "count") + 16 + inner);
-      }
+      const widest = pool.boxes.reduce((most, box) => Math.max(most, headingWidthOf(box) + inner), 0);
       // As many columns as fit at the biggest circles, whatever size they
       // are, so that smaller circles fit more to a line rather than more
       // columns.
@@ -281,52 +292,68 @@ export function layoutBoard(
         )
         : 1;
       const columnWidth = Math.floor((areaWidth - (columns - 1) * SPACING) / columns);
-      const columnBottoms = new Array<number>(columns).fill(boxesTop);
-      let x = boxX;
-      let lineY = boxesTop;
-      let lineHeight = 0;
-      let firstContent: number | undefined;
-      pool.boxes.forEach((box, index) => {
-        const heading = box.title === "" ? 0 : BOX_HEADING;
-        const count = boxCount(box);
-        const headingWidth = box.title === "" ? 0 : measured(box.title, "detail") + measured(count, "count") + 16;
-        let boxWidth: number;
-        let items: number;
-        let itemCell: number;
-        if (box.slots !== null) {
-          itemCell = slotCell;
-          items = box.slots.length + box.jobs.length;
-          // A box of places is as wide as its pool or its column, and grows
-          // only by lines, so that nothing beside it moves.
-          const places = box.slots.every((slot) => slot.place);
-          boxWidth = columnar
-            ? columnWidth
-            : places
+      const tallestFirst = pool.boxes.map((_, index) => index)
+        .sort((a, b) => heightOf(pool.boxes[b], columnWidth) - heightOf(pool.boxes[a], columnWidth));
+      // Returns where each box goes, in columns with the `across` tallest
+      // across every column under them, and where the last ends. When
+      // `packed`, the boxes in columns take the next in turn among
+      // themselves, and otherwise each the column it has when none spans.
+      const inColumns = (across: number, packed: boolean) => {
+        const spanning = new Set(tallestFirst.slice(0, across));
+        const frames: Rect[] = [];
+        const bottoms = new Array<number>(columns).fill(boxesTop);
+        let next = 0;
+        pool.boxes.forEach((box, index) => {
+          if (spanning.has(index)) return;
+          const column = (packed ? next++ : index) % columns;
+          const x = boxX + column * (columnWidth + SPACING);
+          frames[index] = rect(x, bottoms[column], columnWidth, heightOf(box, columnWidth));
+          bottoms[column] += frames[index].height + SPACING;
+        });
+        let bottom = bottoms.reduce((a, b) => Math.max(a, b));
+        pool.boxes.forEach((box, index) => {
+          if (!spanning.has(index)) return;
+          frames[index] = rect(boxX, bottom, areaWidth, heightOf(box, areaWidth));
+          bottom += frames[index].height + SPACING;
+        });
+        return { frames, bottom: bottom - SPACING };
+      };
+      // Returns where each box goes along lines, a line under another, and
+      // where the last line ends.
+      const alongLines = () => {
+        const frames: Rect[] = [];
+        let x = boxX;
+        let lineY = boxesTop;
+        let lineHeight = 0;
+        for (const box of pool.boxes) {
+          // A box of places is as wide as its pool, and grows only by lines,
+          // so that nothing beside it moves.
+          const boxWidth = box.slots === null || box.slots.every((slot) => slot.place)
             ? areaWidth
-            : Math.min(areaWidth, Math.max(items * slotCell - gap + inner, headingWidth + inner));
-        } else {
-          itemCell = cell;
-          items = box.jobs.length;
-          boxWidth = columnar ? columnWidth : areaWidth;
-        }
-        const perLine = Math.max(1, Math.floor((boxWidth - inner + gap) / itemCell));
-        const lines = Math.max(1, Math.ceil(items / perLine));
-        const boxHeight = heading + inner + lines * itemCell - gap;
-        let frame: Rect;
-        if (columnar) {
-          const column = index % columns;
-          frame = rect(boxX + column * (columnWidth + SPACING), columnBottoms[column], boxWidth, boxHeight);
-          columnBottoms[column] = frame.y + frame.height + SPACING;
-        } else {
+            : Math.min(areaWidth, Math.max(itemsOf(box) * slotCell - gap, headingWidthOf(box)) + inner);
           if (x > boxX && x + boxWidth > boxRight) {
             x = boxX;
             lineY += lineHeight + SPACING;
             lineHeight = 0;
           }
-          frame = rect(x, lineY, boxWidth, boxHeight);
+          const frame = rect(x, lineY, boxWidth, heightOf(box, boxWidth));
+          frames.push(frame);
           x += boxWidth + SPACING;
-          lineHeight = Math.max(lineHeight, boxHeight);
+          lineHeight = Math.max(lineHeight, frame.height);
         }
+        return { frames, bottom: lineY + lineHeight };
+      };
+      const { frames, bottom: boxesBottom } = columnar
+        ? Array.from({ length: pool.boxes.length + 1 }, (_, across) => across)
+          .flatMap((across) => [inColumns(across, false), inColumns(across, true)])
+          .reduce((best, candidate) => candidate.bottom < best.bottom ? candidate : best)
+        : alongLines();
+      pool.boxes.forEach((box, index) => {
+        const heading = box.title === "" ? 0 : BOX_HEADING;
+        const count = boxCount(box);
+        const frame = frames[index];
+        const perLine = perLineOf(box, frame.width);
+        const itemCell = itemCellOf(box);
         layout.boxes.push(frame);
         if (box.slots !== null && box.slots.length > 0 && boxOutOfService(box) === box.slots.length) {
           layout.outOfService.push(frame);
@@ -346,20 +373,20 @@ export function layoutBoard(
         }
         const contentX = frame.x + BOX_PADDING;
         const contentY = frame.y + heading + BOX_PADDING;
-        firstContent ??= contentY;
         const origin = (i: number) => ({
           x: contentX + (i % perLine) * itemCell,
           y: contentY + Math.floor(i / perLine) * itemCell,
         });
-        if (box.slots !== null) {
+        const slots = box.slots;
+        if (slots !== null) {
           const slotSize = size + 2 * rim;
-          box.slots.forEach((slot, i) => {
+          slots.forEach((slot, i) => {
             const at = origin(i);
             layout.slots.push({ slot, rect: rect(at.x, at.y, slotSize, slotSize) });
             if (slot.job) layout.tokens.set(slot.job.id, rect(at.x, at.y, slotSize, slotSize));
           });
           box.jobs.forEach((job, i) => {
-            const at = origin(box.slots!.length + i);
+            const at = origin(slots.length + i);
             layout.tokens.set(job.id, rect(at.x, at.y, slotSize, slotSize));
           });
         } else {
@@ -376,14 +403,11 @@ export function layoutBoard(
           }
         }
       });
-      const boxesBottom = columnar
-        ? columnBottoms.reduce((a, b) => Math.max(a, b), boxesTop) - SPACING
-        : lineY + lineHeight;
 
       // The queue: a heap of its jobs, as tall as the runners it feeds and
       // the pool's heading above them, up to the top of the pool, so that
       // however long it grows, nothing below it moves.
-      const laneBottom = Math.max(boxesBottom, (firstContent ?? boxesTop) + size);
+      const laneBottom = Math.max(boxesBottom, boxesTop + size);
       layout.heaps.push({
         pool: pool.id,
         rect: rect(laneX, y, laneWidth, laneBottom - y),

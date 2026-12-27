@@ -130,6 +130,415 @@
       "output": {
         "fault": "SyntaxError"
       }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        " \t\r\n[ ] ",
+        false
+      ],
+      "output": []
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        " []",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "﻿[]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\ud834\\udd1e\"]",
+        false
+      ],
+      "output": [
+        "\"\\/\b\f\n\r\tA𝄞"
+      ]
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[\"\\x41\"]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[\"\\u00g0\"]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[\"\n\"]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[\" \"]",
+        false
+      ],
+      "output": [
+        " "
+      ]
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "['a']",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[0.1,1E+2,1e-7,123456789012345678901234567890]",
+        false
+      ],
+      "output": [
+        {
+          "f64": "3fb999999999999a"
+        },
+        {
+          "f64": "4059000000000000"
+        },
+        {
+          "f64": "3e7ad7f29abcaf48"
+        },
+        {
+          "f64": "45f8ee90ff6c373e"
+        }
+      ]
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[1.]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[.5]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[+1]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[1e]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[-]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[NaN]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[nul]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[1 2]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[1,,2]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[1]]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[[1]",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "[] // end",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "{\"b\":1,\"a\":2,\"10\":3,\"9\":4,\"b\":5}",
+        true
+      ],
+      "output": {
+        "9": {
+          "f64": "4010000000000000"
+        },
+        "10": {
+          "f64": "4008000000000000"
+        },
+        "b": {
+          "f64": "4014000000000000"
+        },
+        "a": {
+          "f64": "4000000000000000"
+        }
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "{\"\":0,\"__proto__\":1,\"constructor\":2}",
+        true
+      ],
+      "output": {
+        "": {
+          "f64": "0000000000000000"
+        },
+        "__proto__": {
+          "f64": "3ff0000000000000"
+        },
+        "constructor": {
+          "f64": "4000000000000000"
+        }
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "{\"a\":1,}",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "{\"a\" 1}",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "{a:1}",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "{\"a\":1",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "parse typed",
+      "inputs": [
+        "",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "stringify",
+      "inputs": [
+        {
+          "utf16": [
+            34,
+            92,
+            47,
+            8,
+            12,
+            10,
+            13,
+            9,
+            0,
+            31,
+            127,
+            8232,
+            57343
+          ]
+        }
+      ],
+      "output": "\"\\\"\\\\/\\b\\f\\n\\r\\t\\u0000\\u001f \\udfff\""
+    },
+    {
+      "operation": "stringify",
+      "inputs": [
+        [
+          {
+            "f64": "7ff8000000000000"
+          },
+          {
+            "f64": "7ff0000000000000"
+          },
+          {
+            "f64": "444b1ae4d6e2ef50"
+          },
+          {
+            "f64": "3e7ad7f29abcaf48"
+          },
+          {
+            "kind": "undefined"
+          },
+          null,
+          true
+        ]
+      ],
+      "output": "[null,null,1e+21,1e-7,null,null,true]"
+    },
+    {
+      "operation": "stringify",
+      "inputs": [
+        {
+          "record": [
+            [
+              "1",
+              "x"
+            ],
+            [
+              "2",
+              {
+                "record": []
+              }
+            ],
+            [
+              "b",
+              {
+                "record": [
+                  [
+                    "é",
+                    []
+                  ],
+                  [
+                    "c",
+                    {
+                      "kind": "undefined"
+                    }
+                  ]
+                ]
+              }
+            ],
+            [
+              "a",
+              {
+                "kind": "undefined"
+              }
+            ]
+          ]
+        }
+      ],
+      "output": "{\"1\":\"x\",\"2\":{},\"b\":{\"é\":[]}}"
     }
   ]
 }

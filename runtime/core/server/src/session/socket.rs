@@ -4,16 +4,17 @@
 mod first_view;
 
 use super::*;
-use crate::directory::{DeliveryQueue, Peer};
+use crate::directory::{DeliveryQueue, Peer, SessionEnded};
 use crate::interconnect::{
-    GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader, WritePermit, read_frame,
-    write_frame,
+    ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
+    WritePermit, read_frame, write_frame,
 };
 use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
     lifecycle::{D52_COMPACT, Lease, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
+    resolve::RoutedSession,
 };
 use commonfabric_core_abi::administration::{self, Options};
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe, Described};
@@ -31,8 +32,21 @@ use futures_util::{
     future::{BoxFuture, MaybeDone, maybe_done},
 };
 use tokio::sync::{mpsc, watch};
-pub(super) async fn alive() -> Response {
-    Json(serde_json::json!({"status":"ready"})).into_response()
+
+/// Reports that the server runs, how many spaces it cannot open now, and each
+/// system pattern whose installed version stays in use because this server's
+/// update of it was refused.
+pub(super) async fn alive(State(state): State<Arc<HttpState>>) -> Response {
+    let shared = &state.directory.shared;
+    let (waiting, damaged) = shared.fenced_counts();
+    let mut body = serde_json::json!({
+        "status": "ready",
+        "spaces": {"waiting": waiting, "damaged": damaged},
+    });
+    if let Some(refused) = shared.policy.supplied.refused() {
+        body["refused_updates"] = serde_json::json!(refused);
+    }
+    Json(body).into_response()
 }
 
 /// The authority a session from these headers binds, for the session socket
@@ -48,12 +62,7 @@ pub(super) fn own_authority(state: &HttpState, headers: &HeaderMap) -> Option<St
 }
 
 fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<String> {
-    let deployment = &state.auth.deployment;
-    let expected = deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let expected = state.authority();
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let local = host == expected
         || state.address.ip().is_loopback()
@@ -249,7 +258,10 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.first_drawing, session::FIRST_DRAWING),
+            (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
+            (lease.parts, session::PARTS),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -397,6 +409,15 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn description_suffix_bytes(signed: bool) -> usize {
+    if signed {
+        // Field 16 carries the space key with a tag and a length.
+        1 + size_of::<u32>() + size_of::<commonfabric_core_identity::PublicKey>()
+    } else {
+        0
+    }
+}
+
 fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
     let count = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
     bytes[18..22].copy_from_slice(&(count + 1).to_le_bytes());
@@ -418,9 +439,22 @@ fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     })
 }
 
-struct Routing {
+/// The event of a reply that a session still gets when its authority has ended,
+/// and why it was refused. The log has `policy` for an event that the end of a
+/// session refused. No other reply leaves then.
+fn refused_at_end(reply: EventOutcome) -> Option<(Vec<u8>, ReasonClass)> {
+    let Outcome::Refused { reason } = reply.kind else {
+        return None;
+    };
+    let class = reason.class();
+    matches!(class, ReasonClass::ENDED | ReasonClass::Policy)
+        .then_some((reply.client_event_id, class))
+}
+
+/// A session's place in the directory, which it leaves when dropped.
+pub(crate) struct Routing {
     state: Arc<HttpState>,
-    peer: Arc<Peer>,
+    pub(crate) peer: Arc<Peer>,
     output: DeliveryQueue,
     /// What an interconnect stream's session may act on, and the gate's
     /// changes since it opened.
@@ -638,12 +672,16 @@ impl Routing {
                         .ok()?
                         .resolve(&event, r, now, auth.validity)
                 });
+                // A review is judged by the delivery it names. An act on a space
+                // names none, so the time that the device signed bounds it.
+                // Admission refuses a time too far ahead (CALL-6).
                 let stale = !recorded
-                    && event.evidence.is_some()
-                    && (now
-                        .checked_sub(event.created_at_ms as u64)
-                        .is_none_or(|age| age > auth.validity)
-                        || verified.review.is_some() && render.is_none());
+                    && if verified.review.is_some() {
+                        render.is_none()
+                    } else {
+                        event.evidence.is_some()
+                            && now.saturating_sub(event.created_at_ms as u64) > auth.validity
+                    };
                 if stale || error == Some(BurstError::Expired) {
                     use commonfabric_core_protocol::interaction::{Failure, Reason};
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
@@ -697,7 +735,7 @@ impl Routing {
                         signature: verified.signature,
                         seal: false,
                         paired,
-                        render_deadline: render.map(|r| r.at.saturating_add(auth.validity)),
+                        render_deadline: render.map(|r| r.until),
                     },
                 ));
                 Some((
@@ -731,42 +769,44 @@ impl Routing {
             Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern { .. })
         ) || matches!(&request, Request::View(crate::protocol::ClientMessage::Event(m), _)
                 if m.handler == commonfabric_core_exec::space_instance::SpaceVerbId::Merge as u32);
-        let (request, extensions, compiled) = if prepare
-            && let Some(turn) = directory.route(&peer, &request, permit.take()).await
-        {
-            let host = directory.clone();
-            let sender = peer.clone();
-            let compiler = state.compiler.clone();
-            let (request, extensions, work) = state
-                .lookup(move || {
-                    let work = host.prepare_source(turn, &sender, &request, &extensions, &compiler);
-                    (request, extensions, work)
-                })
-                .await
-                .map_err(|_| Closing::Restart)?;
-            let compiled = match work.map_err(|_| Closing::Restart)? {
-                Some(work) => work.finish(&state.compiler, &peer).await,
-                None => Default::default(),
+        let (request, extensions, compiled) =
+            if prepare && let Some(turn) = directory.route(&peer, &request, permit.take()).await {
+                let host = directory.clone();
+                let sender = peer.clone();
+                let (request, extensions, work) = state
+                    .lookup(move || {
+                        let work = host.prepare_source(turn, &sender, &request, &extensions);
+                        (request, extensions, work)
+                    })
+                    .await
+                    .map_err(|_| Closing::Restart)?;
+                let compiled = match work.map_err(|_| Closing::Restart)? {
+                    Some(work) => work.finish(&state.compiler, &peer).await,
+                    None => Default::default(),
+                };
+                // The snapshot's permit settled with its turn, so that a slow
+                // compilation does not hold up a seal.
+                permit = match Self::admit(state, &peer, scope, &request) {
+                    Ok(permit) => permit,
+                    Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+                };
+                (request, extensions, compiled)
+            } else {
+                (request, extensions, Default::default())
             };
-            // The snapshot's permit settled with its turn, so that a slow
-            // compilation does not hold up a seal.
-            permit = match Self::admit(state, &peer, scope, &request) {
-                Ok(permit) => permit,
-                Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
-            };
-            (request, extensions, compiled)
-        } else {
-            (request, extensions, Default::default())
-        };
-        if !prepare
-            && extensions.branch.is_none()
-            && matches!(&request, Request::View(ClientMessage::Event(_), _))
-        {
+        if queued(&request, &extensions) {
             return match directory
-                .enqueue(state, peer, (admission, permit), request, extensions)
+                .enqueue(
+                    &state.lookups,
+                    peer,
+                    (admission, permit),
+                    request,
+                    extensions,
+                )
                 .await
             {
                 Ok(()) => Ok(()),
+                Err(error) if error.is::<SessionEnded>() => Err(End::NotRun),
                 Err(error) => match error.downcast_ref::<GateRefusal>() {
                     Some(&refusal) => Err(refusal.into()),
                     None => Err(Closing::Restart.into()),
@@ -852,6 +892,15 @@ impl Routing {
     }
 }
 
+/// Whether [`Routing::dispatch`] puts `request` in the event queue of its
+/// space, which runs it even if the session no longer waits.
+fn queued(request: &Request, extensions: &Options) -> bool {
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    extensions.branch.is_none()
+        && matches!(request, Request::View(ClientMessage::Event(m), _)
+            if m.handler != SpaceVerbId::Merge as u32)
+}
+
 fn pattern_review(bytes: &[u8]) -> Option<Request> {
     let (review, instance, action) = Review::decode_pattern(bytes)?;
     Some(Request::PatternReview(review, instance, action))
@@ -864,6 +913,8 @@ enum End {
     Protocol,
     /// The gate refused a routed session's space.
     Refused(GateRefusal),
+    /// An admitted event did not run, because the session had ended already.
+    NotRun,
 }
 
 impl From<Closing> for End {
@@ -974,7 +1025,7 @@ struct Packet {
 
 // Publish the authenticated peer before the welcome makes its token
 // usable by the HTTP bootstrap route.
-fn register(
+pub(crate) fn register(
     state: &Arc<HttpState>,
     lease: &Lease,
     session: SpaceSession,
@@ -983,6 +1034,9 @@ fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.list_reason = lease.list_reason;
+    verified.parts = lease.parts;
+    verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
     if let Some(welcome) = &lease.interaction.welcome {
@@ -1374,10 +1428,43 @@ impl Edits {
             .await
             .map_err(|_| BurstError::Protocol)
     }
+
+    /// Clears what a request that has run no longer needs: its evidence, and
+    /// the burst whose edit it committed.
+    async fn dispatched(
+        &mut self,
+        routing: &Routing,
+        paired: Option<(u16, [u8; 16])>,
+    ) -> Result<(), End> {
+        let invocation = &routing.peer.verified.invocation;
+        invocation.lock().map_err(|_| Closing::Restart)?.take();
+        let Some((slot, id)) = paired else {
+            return Ok(());
+        };
+        let Some(event) = self.events.get(&slot).filter(|e| e.client_event_id == id) else {
+            return Ok(());
+        };
+        let state = &routing.state;
+        let actor = routing.peer.session.principal;
+        if state
+            .directory
+            .predecessor_settled(&state.lookups, actor, event, &id)
+            .await
+            .map_err(|_| Closing::Restart)?
+        {
+            self.chains.committed(slot);
+            let event = self.events.remove(&slot).unwrap();
+            Self::clear(routing, &event).await;
+        }
+        Ok(())
+    }
 }
 
 enum Lookup {
     Outcome(Result<(), End>),
+    /// An event has run, and its changes are sent. With the slot and the
+    /// identifier of the burst that was paired with it.
+    Event(Result<(), End>, Option<(u16, [u8; 16])>),
     Invocation(Result<Box<SignedLookup>, End>),
     Seal(Result<bool, BurstError>),
 }
@@ -1414,12 +1501,15 @@ async fn run(
     let mut burst_slots = BTreeMap::new();
     let mut edits = Edits::default();
     // Keep one request in flight. Delivery and burst deadlines stay live
-    // while maintenance holds the snapshot needed for its receipt.
+    // while maintenance holds the snapshot needed for its receipt, and while
+    // an event waits for its turn or its changes go to other sessions.
     let peer = routing.peer.clone();
     let mut pending: Option<MaybeDone<BoxFuture<'_, (Bytes, Lookup)>>> = None;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
     let mut waiting = None;
+    // The identifier of the event that `pending` runs.
+    let mut admitted = None;
     let relay = routing.peer.presence.get().cloned();
     let mut flush = tokio::time::interval(std::time::Duration::from_millis(
         lease
@@ -1480,10 +1570,7 @@ async fn run(
                     }
                     if let Err(reason) = lease.live() {
                         if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
-                            waiting = frame.outcomes.into_iter().find_map(|reply| {
-                                matches!(reply.kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy)
-                                    .then_some(reply.client_event_id)
-                            });
+                            waiting = frame.outcomes.into_iter().find_map(refused_at_end);
                         }
                         return Err(reason.into());
                     }
@@ -1513,6 +1600,17 @@ async fn run(
                     pending = None;
                     if let Some(Lookup::Outcome(result)) = lookup {
                         result?;
+                        continue;
+                    }
+                    if let Some(Lookup::Event(result, paired)) = lookup {
+                        let event = admitted.take();
+                        edits.sealing = None;
+                        if matches!(result, Err(End::NotRun)) {
+                            waiting = event;
+                            return Err(lease.live().err().unwrap_or(Closing::Restart).into());
+                        }
+                        result?;
+                        edits.dispatched(&routing, paired).await?;
                         continue;
                     }
                     #[cfg(feature = "measure")]
@@ -1556,7 +1654,7 @@ async fn run(
                             let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
                             let slot = burst.burst_slot;
                             let result = match lookup {
-                                Some(Lookup::Invocation(_) | Lookup::Outcome(_)) => return Err(End::Protocol),
+                                Some(Lookup::Invocation(_) | Lookup::Outcome(_) | Lookup::Event(..)) => return Err(End::Protocol),
                                 Some(Lookup::Seal(result)) => {
                                     edits.sealing = None;
                                     if matches!(result, Ok(true)) {
@@ -1641,7 +1739,7 @@ async fn run(
                             bytes
                         } else {
                             if let Request::View(ClientMessage::Event(event), _) = &request {
-                                waiting = Some(event.client_event_id.clone());
+                                waiting = Some((event.client_event_id.clone(), ReasonClass::ENDED));
                             }
                             lease.live()?;
                             if let Request::View(m,_) = &request {
@@ -1664,6 +1762,7 @@ async fn run(
                                 }
                                 _=>()
                             };
+                            let in_queue = queued(&request, &extensions);
                             let dispatch = Routing::dispatch(&peer, scope.as_deref(), &state, lease.token, request, extensions);
                             if bytes[5] == OUTCOME {
                                 pending = Some(maybe_done(Box::pin(async move {
@@ -1671,17 +1770,21 @@ async fn run(
                                 }) as BoxFuture<'_, _>));
                                 continue;
                             }
-                            dispatch.await?;
-                            routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
-
-                            if let Some((slot,id))=paired_slot
-                                && let Some(event)=edits.events.get(&slot)
-                                && event.client_event_id==id
-                                && state.directory.predecessor_settled(&state.lookups, routing.peer.session.principal,event,&event.client_event_id).await.map_err(|_|Closing::Restart)?{
-                                edits.chains.committed(slot);
-                                let event=edits.events.remove(&slot).unwrap();
-                                Edits::clear(&routing,&event).await;
+                            if in_queue {
+                                // The event can commit this burst, which must not expire meanwhile.
+                                edits.sealing = paired_slot.map(|(slot, _)| slot);
+                                let mut event = maybe_done(Box::pin(async move {
+                                    (bytes, Lookup::Event(dispatch.await, paired_slot))
+                                }) as BoxFuture<'_, _>);
+                                // One poll admits the event, before anything else can end the
+                                // session. Its answer then comes through the peer's queue.
+                                let _ = futures_util::poll!(&mut event);
+                                pending = Some(event);
+                                admitted = waiting.take();
+                                continue;
                             }
+                            dispatch.await?;
+                            edits.dispatched(&routing, paired_slot).await?;
                             waiting = None;
                             continue;
                         }
@@ -1709,6 +1812,16 @@ async fn run(
         }
     };
     let result = exchange.await;
+    // The server runs an admitted event only while its session is registered.
+    if admitted.is_some()
+        && let Some(event) = &mut pending
+    {
+        (&mut *event).await;
+        let ran = std::pin::Pin::new(event).take_output();
+        if matches!(ran, Some((_, Lookup::Event(Err(End::NotRun), _)))) {
+            waiting = admitted;
+        }
+    }
     drop(pending);
     for event in edits.events.values() {
         Edits::clear(&routing, event).await
@@ -1724,21 +1837,16 @@ async fn run(
         let mut ids = waiting.into_iter().collect::<Vec<_>>();
         while let Ok(bytes) = incoming.mailbox.try_recv() {
             if let Ok((ClientMessage::Event(event), _, _)) = ClientMessage::decode_scoped(&bytes) {
-                ids.push(event.client_event_id);
+                ids.push((event.client_event_id, ReasonClass::ENDED));
             }
         }
         while let Ok((bytes, _)) = routing.output.try_recv() {
             if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
-                for reply in frame.outcomes {
-                    if matches!(reply.kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy)
-                    {
-                        ids.push(reply.client_event_id);
-                    }
-                }
+                ids.extend(frame.outcomes.into_iter().filter_map(refused_at_end));
             }
         }
-        for id in ids {
-            let mut bytes = event_reply(&id, crate::queue::rejected(ReasonClass::Policy))
+        for (id, class) in ids {
+            let mut bytes = event_reply(&id, crate::queue::rejected(class))
                 .encode()
                 .ok()?;
             seq = seq.checked_add(1)?;
@@ -1779,6 +1887,7 @@ fn end_message(reason: End) -> Option<Vec<u8>> {
             .encode();
         }
         End::Session(c) => c,
+        End::NotRun => Closing::Restart,
         End::Protocol => Closing::Features,
         End::Refused(_) => Closing::Authority,
     })
@@ -1854,7 +1963,7 @@ async fn multiplex(
                 let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
                 write(socket, number, Some(limit), bytes).await?;
                 let (tx, rx) = mpsc::channel(32);
-                let inbox = first_view::Inbox::new(rx, first);
+                let inbox = first_view::Inbox::new(rx, first, lease.first_drawing);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
             }
@@ -1983,28 +2092,32 @@ async fn multiplex(
     result
 }
 
-/// Serves one interconnect stream as one session: the header's principal
-/// acting as itself, confined to the header's space, while `gate` admits
-/// that space at the header's epoch. A refusal is the stream's last frame.
-/// The router renews and ends the client's session, so a session that ends
-/// here for any other reason ends the stream without a CRAB `closing`.
+/// Serves one interconnect stream under a lease of its own: the header's
+/// principal acting as itself, confined to the header's space, while `gate`
+/// admits that space at the header's epoch. The stream shares the identifiers
+/// sent to its client with the other streams of the same routed session. A
+/// refusal is the stream's last frame. The router renews and ends the
+/// client's session, so a session that ends here for any other reason ends
+/// the stream without a CRAB `closing`. The exception is a session with a
+/// delegation whose revocation is on record, whether it is open or refused
+/// here: the router knows no revocations, so the stream's last frame is
+/// `closing(authority)`, on which the router ends the client's session for
+/// good.
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
     require_session_binding: bool,
-    router_identity: Option<String>,
+    router: Option<ConnectedRouter>,
     header: StreamOpenHeader,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
     let refused = quinn::VarInt::from_u32(REFUSED);
-    let authority = state
-        .auth
-        .deployment
-        .config
-        .authority
-        .clone()
-        .unwrap_or_else(|| state.address.to_string());
+    let routed_session = router
+        .as_ref()
+        .and_then(|router| RoutedSession::new(router, &header));
+    let router_identity = router.map(|router| router.name);
+    let authority = state.authority();
     let client_kind = match header.client_kind() {
         Ok(kind) => kind,
         Err(reason) => {
@@ -2033,6 +2146,7 @@ pub(super) async fn routed(
             return;
         }
     };
+    let opened_on = header.opened_on();
     let proof_check = header.check_binding_proof_for_authority(&authority);
     let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
@@ -2056,12 +2170,38 @@ pub(super) async fn routed(
         let _ = recv.stop(refused);
         return;
     }
+    // Only a proof that names the server its session opened on is evidence
+    // that another server accepts.
+    let evidence = opened_on
+        .as_ref()
+        .filter(|_| binding_proof_verified)
+        .and_then(|_| header.forwarded(&authority));
     let scope = Arc::new(Scope {
         space: header.space,
         epoch: header.target_epoch,
         gate,
         refused: Default::default(),
     });
+    // The last frame of a stream whose session has a revoked delegation. It
+    // is asked for again when the session is refused or ends, because either
+    // also happens while the records are unavailable or the gate is closed,
+    // and the client must then be free to try again.
+    let revocation = || {
+        let session = delegation.as_ref()?;
+        let policy = state.auth.deployment.config.delegations.as_ref()?;
+        let last = policy
+            .on_record(session)
+            .then(|| closing(Closing::Authority));
+        last?.encode().map(HostMsg::Crab)
+    };
+    let log_refused = |reason: &str| {
+        let router = router_identity.as_deref().unwrap_or("unknown");
+        let space = crate::auth::redacted_space(&scope.space.digest());
+        crate::auth::log_error(
+            "Refused routed interconnect stream",
+            format!("router={router} space={space} reason={reason} (authority={authority:?})"),
+        );
+    };
     // Subscribe between two checks, so that a refusal on either side of the
     // subscription is seen, and an unknown space gains no subscription.
     let admitted = scope.check().and_then(|()| {
@@ -2071,7 +2211,14 @@ pub(super) async fn routed(
     let changes = match admitted {
         Ok(changes) => changes,
         Err(refusal) => {
-            let _ = write_frame(&mut send, &HostMsg::Refused(refusal).encode()).await;
+            let last = match revocation() {
+                Some(last) => {
+                    log_refused("delegation revoked");
+                    last
+                }
+                None => HostMsg::Refused(refusal),
+            };
+            let _ = write_frame(&mut send, &last.encode()).await;
             let _ = send.finish();
             let _ = recv.stop(refused);
             return;
@@ -2088,6 +2235,7 @@ pub(super) async fn routed(
             &client_kind,
             &authority,
             router_identity.clone(),
+            opened_on.as_ref(),
             require_session_binding,
         )
         .ok()
@@ -2100,18 +2248,30 @@ pub(super) async fn routed(
             };
             let mut routing = register(&state, &lease, session, verified)?;
             routing.scope = Some((scope.clone(), changes));
+            if let Some(evidence) = evidence {
+                let remote = state.directory.shared.remote.as_ref();
+                routing.peer.lend(remote, evidence);
+            }
+            if let Some(session) = routed_session {
+                routing.peer.share_ids(state.routed_sessions.join(session));
+            }
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {
-        let router = router_identity.as_deref().unwrap_or("unknown");
-        let space = crate::auth::redacted_space(&scope.space.digest());
-        crate::auth::log_error(
-            "Refused routed interconnect stream",
-            format!(
-                "router={router} space={space} reason=failed to open or register routed session (authority={authority:?})"
-            ),
-        );
-        let _ = send.reset(refused);
+        let last = revocation();
+        log_refused(match last {
+            Some(_) => "delegation revoked",
+            None => "failed to open or register routed session",
+        });
+        let told = match last {
+            Some(last) => write_frame(&mut send, &last.encode()).await.is_ok(),
+            None => false,
+        };
+        let _ = if told {
+            send.finish()
+        } else {
+            send.reset(refused)
+        };
         let _ = recv.stop(refused);
         return;
     };
@@ -2123,7 +2283,7 @@ pub(super) async fn routed(
         lease,
         client_kind,
         routing,
-        first_view::Inbox::new(mailbox, None),
+        first_view::Inbox::new(mailbox, None, false),
         outgoing,
     ));
     let served = {
@@ -2141,16 +2301,21 @@ pub(super) async fn routed(
             }
         };
         let writer = {
-            let (send, packets, scope) = (&mut send, &mut packets, &scope);
+            let (send, packets, scope, revocation) = (&mut send, &mut packets, &scope, &revocation);
             async move {
                 while let Some(packet) = packets.recv().await {
-                    if packet.end.is_some() {
+                    let last = packet.end.is_some();
+                    let lost = matches!(packet.end, Some(End::Session(Closing::Authority)));
+                    if !last || lost && revocation().is_some() {
+                        write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
+                    }
+                    if last {
                         break;
                     }
-                    write_frame(send, &HostMsg::Crab(packet.bytes).encode()).await?;
                 }
                 if let Some(refusal) = scope.refused.get() {
-                    write_frame(send, &HostMsg::Refused(*refusal).encode()).await?;
+                    let last = revocation().unwrap_or(HostMsg::Refused(*refusal));
+                    write_frame(send, &last.encode()).await?;
                 }
                 std::io::Result::Ok(())
             }
@@ -2183,6 +2348,16 @@ pub(super) async fn routed(
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn only_signed_descriptions_need_room_for_the_space_key() {
+        let key = SigningKey::from_seed(&[7; 32]);
+        let mut bytes = vec![0; 22];
+        let start = bytes.len();
+        append_field(&mut bytes, 16, key.public_key());
+        assert_eq!(description_suffix_bytes(true), bytes.len() - start);
+        assert_eq!(description_suffix_bytes(false), 0);
+    }
 
     #[test]
     fn resolve_matches_normalized_authorities() {

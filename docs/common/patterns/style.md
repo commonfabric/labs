@@ -140,23 +140,50 @@ these limits:
 
 - Write `var(--name)` without a fallback. The host puts a theme around every
   pattern, so each published variable has a value.
-- `background`, `position`, `z-index`, `cursor` and `transition` accept literal
-  values only. For a themed fill use `background-color`.
+- `background`, `position`, `z-index`, `cursor`, `transition`, `transform` and
+  `transform-origin` take no variable. A value that the pattern computes, such
+  as `rotate(${s.turns * 45}deg)`, is fine. For a themed fill use
+  `background-color`.
 - A value given to `cf-theme` must be self-contained. An entry that holds a
   function that loads a resource, such as `url(...)`, a `;` or an escape is
   ignored. The enclosing theme supplies that entry, or the default theme where
   there is none.
 
-A `style` applies as a whole, so one refused declaration removes every
-declaration in the attribute. Where the refusal is reported depends on its cause:
+### Turn, move and scale
 
-- The compiler reports a declaration written out in the `style` itself that
-  breaks one of the first two limits, at its place in the source.
+`transform` takes up to eight of `translate`, `translateX`, `translateY`,
+`scale`, `scaleX`, `scaleY` and `rotate`, fixed or computed. A length is written
+as in `left`, and an angle in `deg`, `turn` or `rad`. `transform-origin` takes
+one or two keywords, lengths or percentages. Of two, write the horizontal one
+first, as in `left 20px`. Two keywords can have either order.
+
+```tsx
+<div style="transform:rotate(45deg);transition:transform 0.6s">handle</div>;
+```
+
+Let an angle grow past `360deg` to go on turning in the same direction. For a
+person who prefers reduced motion, the new position appears at once. A shape
+takes the attribute `transform` in the notation of
+[drawings](compiled.md#vector-graphics).
+
+### Refused declarations
+
+Where a refused declaration is reported depends on its cause:
+
+- The compiler reports a declaration that no style can hold, such as
+  `float: left` or one that breaks one of the first two limits, where constants
+  decide it: written out in the `style`, held in a constant outside the pattern,
+  or returned by a helper. It names the declaration and the place of the `style`
+  value.
+- `cf test` reports such a declaration when a stored or entered value decides
+  it, or a condition decides one part of it, as in
+  `` `float: ${s.wide ? "none" : "left"}` ``. It renders the view of each
+  instance that the test created, after the last step, and names the
+  declaration. On a server, the view shows nothing while it holds one.
 - The browser console reports a variable that is not available, under "Pattern
   rendering issues", with the refused `declaration`. For a computed style it
-  names the property and leaves out the value.
-- The server removes a computed style that breaks one of the first two limits.
-  Neither the compiler nor the browser reports it.
+  names the property and leaves out the value. A `style` applies as a whole, so
+  one unavailable variable removes every declaration in the attribute.
 
 ## Theme-First Workflow
 

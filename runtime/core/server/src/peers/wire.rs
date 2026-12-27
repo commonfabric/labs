@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 
 use super::{PeerError, PeerResult, disconnected, invalid};
@@ -580,6 +580,29 @@ mod tests {
             hex::encode(hmac(&key, &[b"Hi ", b"There"])),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+    }
+
+    // Computed independently with Node's ChaCha20-Poly1305 (RFC 8439) from
+    // the same traffic key, nonce, header and body.
+    #[test]
+    fn a_sealed_frame_is_standard_chacha20_poly1305_over_its_header() {
+        let sealed = "3a000000435250570503012a000000000000000262fa6cb9f83bea7e3ef9e9af\
+                      4a69e00d35ed67fcf921bd67bd3ec3b56a12572eb6590cb8d5433ba78817";
+        let frame = Frame {
+            kind: Kind::Stage,
+            reply: true,
+            id: 42,
+            body: b"private replication payload".to_vec(),
+        };
+        let mut output = vec![];
+        Traffic::new(&[1; 32], &[2; 32])
+            .seal(&frame, &mut output)
+            .unwrap();
+        assert_eq!(hex::encode(&output), sealed);
+        let opened = Traffic::new(&[1; 32], &[2; 32])
+            .verify(hex::decode(sealed).unwrap())
+            .unwrap();
+        assert_eq!(opened.body, frame.body);
     }
 
     #[test]

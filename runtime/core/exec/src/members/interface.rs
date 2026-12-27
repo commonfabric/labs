@@ -550,7 +550,11 @@ impl Projection {
         }
         let shape = |id| classes.class_shape(id).ok_or_else(denied);
         let world = evaluator.world;
-        let membership = crate::cfc::membership(world, relation, labels).map_err(|_| denied())?;
+        let key = crate::RowKey {
+            relation,
+            id: Id::from_bytes(source.row),
+        };
+        let membership = crate::cfc::row_membership(world, &key, labels).map_err(|_| denied())?;
         let mut existence =
             shape(row.existence)?.join(labels.resolve(&membership).map_err(|_| denied())?);
         let Some(current) = current else {
@@ -704,8 +708,8 @@ impl Projection {
                         pending.extend(part.children());
                     }
                     let label = class(labels, &label)?;
-                    if let Some(reason) = Unavailable::from_datum(value) {
-                        Err((label, reason.reason))
+                    if let Some(reason) = value.reason() {
+                        Err((label, reason.into()))
                     } else {
                         let value = crate::client::encode_field(plan, column.ty.ty, value)
                             .map_err(|_| Error::Format("Invalid exported field"))?;

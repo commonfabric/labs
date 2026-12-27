@@ -540,6 +540,349 @@ fn a_projection_keeps_a_hidden_value_separate_from_public_membership() {
     assert_eq!(views[0], views[1]);
 }
 
+/// Evaluates a query on its own, where each row keeps its own label.
+fn evaluate(fixture: &mut Fixture, plan: &ExecutablePlan, query: QueryId, fuel: u64) -> Run {
+    let library = BTreeMap::new();
+    let environment = Environment {
+        origin: Default::default(),
+        delegate: None,
+        world: &fixture.world,
+        clearance: &fixture.reader,
+        reader: None,
+        library: &library,
+        identity: &fixture.identity,
+        ingress: 1,
+    };
+    interpret_query(plan, query, vec![], &environment, &mut fixture.labels, fuel).unwrap()
+}
+
+/// Gives the first left row a hidden number, which decides whether the filter
+/// keeps the row.
+fn hide_first(fixture: &mut Fixture, number: i64) {
+    let mut order = fixture.world.row_order.iter();
+    let first = order.find(|(key, order)| key.relation == RELATION && order.0 == 0);
+    let key = first.unwrap().0.clone();
+    let value = fixture.hidden(Value::Int(number));
+    let row = fixture.world.rows.get_mut(&key).unwrap();
+    row.fields.insert(FIELD, value);
+}
+
+// T-LABEL-44
+#[test]
+fn a_query_gives_each_row_the_label_of_its_own_reads() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let Operator::Filter { predicate, .. } = plan.queries[&QueryId(2)].nodes[2].operator else {
+        panic!("expected a filter")
+    };
+    let mut projections = vec![];
+    for first in [false, true] {
+        let id = QueryId(plan.queries.len() as u32);
+        let mut query = plan.queries[&QueryId(2)].clone();
+        let project = Operator::Project {
+            from: edge(2, ROW),
+            sources: vec![],
+            arguments: vec![],
+            function: predicate,
+            filter: true,
+            first,
+        };
+        query.nodes.push(QueryNode {
+            row_type: ROW,
+            operator: project,
+        });
+        query.output = edge(3, ROW);
+        plan.queries.insert(id, query);
+        projections.push(id);
+    }
+    assert!(encode_executable(&plan).is_ok());
+    // Which rows are secret when the filter keeps the first row, and when it
+    // rejects it. The label of the whole result is the join of all rows read.
+    let own = [vec![true, false, false], vec![false, false]];
+    for (query, expected) in [
+        (QueryId(2), own.clone()),
+        (QueryId(3), own.clone()),
+        (projections[0], own),
+        // A later row depends on the rows before it.
+        (projections[1], [vec![true], vec![true]]),
+        // These steps look at all rows at once.
+        (QueryId(4), [vec![true; 2], vec![true; 2]]),
+        (QueryId(5), [vec![true], vec![true]]),
+        (QueryId(9), [vec![true], vec![true]]),
+    ] {
+        for (number, expected) in [5, -5].into_iter().zip(expected) {
+            hide_first(&mut fixture, number);
+            let result = evaluate(&mut fixture, &plan, query, 4096).result.unwrap();
+            let Value::Array(rows) = &*result.value else {
+                panic!("expected a row set")
+            };
+            let secret = |row: &Datum| row.label == fixture.secret;
+            let found: Vec<_> = rows.iter().map(secret).collect();
+            assert_eq!(found, expected, "{query:?} with {number}");
+            assert_eq!(result.label, fixture.secret, "{query:?} with {number}");
+        }
+    }
+}
+
+/// Adds what a function reads of all left rows, given as `rows`: the number of
+/// the first row, and how many rows there are.
+fn summarize(body: &mut Body, index: ConstantId, rows: ValueId) -> [ValueId; 2] {
+    let index = body.add(Operation::Constant { constant: index }, Some(NUMBER));
+    let get = Operation::ArrayGet {
+        array: rows,
+        index,
+        out_of_range: OutOfRange::Fault,
+    };
+    let row = body.add(get, Some(ROW));
+    let first = body.add(Operation::RowGet { row, field: FIELD }, Some(INT));
+    let count = body.add(Operation::ArrayLen { array: rows }, Some(INT));
+    [first, count]
+}
+
+// T-EFFECT-23
+/// No response is stored for the reference, so each request is pending. What
+/// the request holds decides which one it is.
+#[test]
+fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = RuleId(0);
+    plan.rules.insert(
+        rule,
+        RuleDef {
+            query: QueryId(2),
+            trigger: RuleTrigger::Demand { view: ViewId(0) },
+            handler: HandlerId(0),
+            principal: RulePrincipal::InstalledBy,
+            mode: RuleMode::LatestState,
+            budget: RuleBudget {
+                fuel: 100,
+                effects: 1,
+                interval_seconds: 1,
+            },
+        },
+    );
+    let pending = FieldType {
+        ty: BOOL,
+        optional: false,
+        requires_integrity: None,
+    };
+    let reply = add_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: BTreeMap::from([(1, pending)]),
+        },
+    );
+    let mut body = Body::new(&[ROW]);
+    let asked = body.add(
+        Operation::Request {
+            rule,
+            arguments: vec![],
+            owner: Some(v(0)),
+        },
+        Some(reply),
+    );
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(asked.0)),
+        reply,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let mut query = plan.queries[&QueryId(2)].clone();
+    query.nodes.truncate(1);
+    query.nodes.push(QueryNode {
+        row_type: reply,
+        operator: Operator::Map {
+            from: edge(0, ROW),
+            function,
+            sub_key: None,
+        },
+    });
+    query.output = edge(1, reply);
+    let asks = QueryId(plan.queries.len() as u32);
+    plan.queries.insert(asks, query);
+
+    let mut labels = vec![];
+    for hidden in [false, true] {
+        if hidden {
+            hide_first(&mut fixture, 5);
+        }
+        let run = evaluate(&mut fixture, &plan, asks, 4096);
+        let result = run.result.unwrap();
+        let Value::Array(rows) = &*result.value else {
+            panic!("expected a row set")
+        };
+        for row in rows.iter() {
+            let Value::Record(fields) = &*row.value else {
+                panic!("expected a reply")
+            };
+            assert_eq!(fields.keys().copied().collect::<Vec<_>>(), [1]);
+            assert_eq!(*fields[&1].value, Value::Bool(true));
+            labels.push((hidden, row.label == fixture.secret));
+        }
+    }
+    // The request reads all rows, so one hidden number hides each of them.
+    assert!(!labels.is_empty());
+    assert!(labels.iter().all(|(hidden, secret)| hidden == secret));
+}
+
+fn new_record(body: &mut Body, ty: TypeId, fields: &[(FieldId, ValueId)]) -> ValueId {
+    let field = |&(field, value): &(FieldId, ValueId)| RecordEntry {
+        field: field.0,
+        value,
+    };
+    let fields = fields.iter().map(field).collect();
+    body.add(Operation::RecordNew { fields }, Some(ty))
+}
+
+/// Adds a query over the left rows. Each row shows its own number beside what
+/// `summarize` reads. The arguments decide where the function gets that from.
+fn summarized(
+    plan: &mut ExecutablePlan,
+    row_type: TypeId,
+    function: FunctionId,
+    arguments: Vec<QueryArgument>,
+) -> QueryId {
+    let id = QueryId(plan.queries.len() as u32);
+    let mut query = plan.queries[&QueryId(2)].clone();
+    let output = query.nodes.len() as u32;
+    query.nodes.push(QueryNode {
+        row_type,
+        operator: Operator::Project {
+            from: edge(0, ROW),
+            sources: vec![edge(0, ROW)],
+            arguments,
+            function,
+            filter: false,
+            first: false,
+        },
+    });
+    query.output = edge(output, row_type);
+    plan.queries.insert(id, query);
+    id
+}
+
+#[test]
+fn a_shared_value_equals_the_value_that_a_row_calculates() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let pure = |plan: &mut ExecutablePlan, body: Body, value: ValueId, result| {
+        let body = body.finish(ret(value.0));
+        let kind = FunctionKind::Pure;
+        let effects = EffectSummary::default();
+        typed_function(plan, body, result, &[], kind, effects, BTreeSet::new())
+    };
+    let index = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: NUMBER,
+        value: Literal::Number {
+            value: Number::new(0.0),
+        },
+    });
+    let rows = add_type(&mut plan, TypeDef::Array { element: ROW });
+    let fields = [FIELD, COUNT, AMOUNT].map(|field| (field, required(INT)));
+    let row_type = TypeDef::Row {
+        fields: fields.into(),
+    };
+    let row_type = add_type(&mut plan, row_type);
+
+    // Each row calculates the values itself.
+    let mut body = Body::new(&[rows, ROW]);
+    let [first, count] = summarize(&mut body, index, v(0));
+    let get = |row| Operation::RowGet { row, field: FIELD };
+    let own = body.add(get(v(1)), Some(INT));
+    let fields = [(FIELD, first), (COUNT, count), (AMOUNT, own)];
+    let record = new_record(&mut body, row_type, &fields);
+    let function = pure(&mut plan, body, record, row_type);
+    let repeated = summarized(&mut plan, row_type, function, vec![]);
+
+    // One function calculates them, and each row receives them.
+    let mut body = Body::new(&[rows]);
+    let [first, count] = summarize(&mut body, index, v(0));
+    let fields = [(FIELD, first), (COUNT, count)];
+    let record = new_record(&mut body, row_type, &fields);
+    let function = pure(&mut plan, body, record, row_type);
+    let field = |field: FieldId| QueryArgument::Shared {
+        function,
+        field: field.0,
+    };
+    let mut body = Body::new(&[rows, INT, INT, ROW]);
+    let own = body.add(get(v(3)), Some(INT));
+    let fields = [(FIELD, v(1)), (COUNT, v(2)), (AMOUNT, own)];
+    let record = new_record(&mut body, row_type, &fields);
+    let row = pure(&mut plan, body, record, row_type);
+    let shared = summarized(&mut plan, row_type, row, vec![field(FIELD), field(COUNT)]);
+
+    hide_first(&mut fixture, 5);
+    let mut results = [repeated, shared].map(|query| {
+        let result = evaluate(&mut fixture, &plan, query, 4096).result.unwrap();
+        let Value::Array(rows) = &*result.value else {
+            panic!("expected a row set")
+        };
+        let rows = rows.iter().map(|row| {
+            let Value::Record(fields) = &*row.value else {
+                panic!("expected a record")
+            };
+            fields.clone()
+        });
+        rows.collect::<Vec<_>>()
+    });
+    let [repeated, shared] = &mut results;
+    assert_eq!(shared, repeated);
+    assert!(shared.len() > 1);
+    for row in shared {
+        assert_eq!(*row[&FIELD.0].value, Value::Int(5));
+        assert_eq!(row[&FIELD.0].label, fixture.secret);
+    }
+
+    // The interpreter refuses what the verifier does not let through.
+    let mut body = Body::new(&[rows]);
+    let [first, _] = summarize(&mut body, index, v(0));
+    let number = pure(&mut plan, body, first, INT);
+    let not_a_record = QueryArgument::Shared {
+        function: number,
+        field: 0,
+    };
+    let constant = QueryArgument::Constant { id: ConstantId(0) };
+    for arguments in [
+        vec![field(FIELD), field(FieldId(99))],
+        vec![field(FIELD), constant],
+        vec![not_a_record],
+    ] {
+        let query = summarized(&mut plan, row_type, row, arguments);
+        let result = evaluate(&mut fixture, &plan, query, 4096).result;
+        assert_eq!(result.unwrap_err().fault, RunFault::InvalidPlan);
+    }
+    let window = plan.queries.get_mut(&QueryId(9)).unwrap();
+    let Operator::Window { spec, .. } = &mut window.nodes[9].operator else {
+        panic!("expected a window")
+    };
+    spec.count = field(FIELD);
+    let result = evaluate(&mut fixture, &plan, QueryId(9), 4096).result;
+    assert_eq!(result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn a_query_that_stops_has_the_label_of_the_rows_read_before() {
+    let mut fixture = Fixture::new();
+    let (plan, _) = query_fixture(&mut fixture);
+    hide_first(&mut fixture, 5);
+    // The hidden number decided which rows the filter passes on, so a fault in
+    // the projection that follows is secret for the public rows as well.
+    let filtered = evaluate(&mut fixture, &plan, QueryId(2), 4096).fuel_used;
+    let projected = evaluate(&mut fixture, &plan, QueryId(3), 4096).fuel_used;
+    assert!(filtered < projected);
+    for fuel in filtered..projected {
+        let error = evaluate(&mut fixture, &plan, QueryId(3), fuel).result;
+        let error = error.unwrap_err();
+        assert_eq!(error.fault, RunFault::FuelExhausted);
+        assert_eq!(error.label, fixture.secret, "{fuel} of {projected}");
+    }
+}
+
 #[test]
 fn an_aggregate_observes_values_from_its_contributing_rows() {
     let mut fixture = Fixture::new();

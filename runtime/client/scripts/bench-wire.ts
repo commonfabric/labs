@@ -249,7 +249,6 @@ export async function wire(
         } finally {
           peer.close();
         }
-        await event("", "board.ts#setMode", { kind: "enum", value: 1 });
         await event("search", "board.ts#setQuery", detail(demo.term));
         // A matching board search keeps the card visible across tied timestamps.
         const heading = "WireTopic" + index;

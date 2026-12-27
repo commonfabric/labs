@@ -26,7 +26,9 @@ use commonfabric_core_store::{
     labels::{Grant, LabelStore},
     log::{EventOutcome, LoggedArgument, RefusalReason, read_batch},
     schema::{Index, RelationKey, Value as Stored},
-    sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowWrites, Sequencer},
+    sequencer::{
+        BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowWrites, Sequencer, SequencerState,
+    },
 };
 use commonfabric_core_verify::InstalledPlan;
 use commonfabric_core_workloads::lunch_poll::*;
@@ -222,6 +224,7 @@ pub struct ReferenceSubject {
     restricted_class: LabelClassId,
     journal_bound: u64,
     reopen_after_seed: bool,
+    restart_wal: bool,
     tally_evals: u64,
 }
 
@@ -250,12 +253,20 @@ impl ReferenceSubject {
             restricted_class,
             journal_bound: 0,
             reopen_after_seed: false,
+            restart_wal: false,
             tally_evals: 0,
         })
     }
 
     pub fn reopened_fixture(mut self) -> Self {
         self.reopen_after_seed = true;
+        self
+    }
+
+    /// Finishes a checkpoint between the sequencer's epoch claim and each
+    /// turn's commit, so that the commit restarts the WAL.
+    pub fn restarting_wal(mut self) -> Self {
+        self.restart_wal = true;
         self
     }
 
@@ -467,12 +478,24 @@ impl ReferenceSubject {
                 Ok(output)
             };
 
-            let mut sequencer = Sequencer::open(&mut store, Default::default()).map_err(backend)?;
-            sequencer.store().take_work();
+            let mut state =
+                SequencerState::open(&mut store, Default::default()).map_err(backend)?;
+            if self.restart_wal {
+                store.backfill_wal().map_err(backend)?;
+            }
+            store.take_work();
+            let mut sequencer = Sequencer::resume(&mut store, &mut state);
             let batch = sequencer
                 .submit(queued, &mut run, BatchOptions::default())
                 .map_err(backend)?;
             measure(&sequencer, &batch, &snapshot, &mut result)?;
+            if self.restart_wal {
+                assert_eq!(
+                    (result.transactions, result.syncs),
+                    (1, 2),
+                    "a commit that restarts the WAL syncs the header and its frames"
+                );
+            }
             recorded.extend(batch.outcomes);
         } else {
             let work = store.take_work();
@@ -605,9 +628,10 @@ impl LunchPollSubject for ReferenceSubject {
         drop(self.store.take());
         self.journal_bound = match fs::read(self.dir.path().join("ingress.journal")) {
             Ok(journal) => journal
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
                 .last()
-                .map_or(0, |bound| u64::from_le_bytes(bound.try_into().unwrap())),
+                .map_or(0, |bound| u64::from_le_bytes(*bound)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(backend(error)),
         };
@@ -1039,10 +1063,11 @@ fn run_cast(
     .map(|(field, value)| (field.0, Datum::new(value, source.clone())))
     .collect();
     let issuer = machine.datum(Value::Principal(string(&profile_id(viewer).to_string())));
-    machine
-        .world
-        .context
-        .insert(ContextValue::Principal, issuer.clone());
+    let time = machine.datum(Value::Time(request.at));
+    machine.world.context.extend([
+        (ContextValue::Principal, issuer.clone()),
+        (ContextValue::Time, time),
+    ]);
     fields.insert(ISSUER.0, issuer);
     fields.insert(VOTER.0, machine.link(PROFILES, profile_id(viewer)));
     fields.insert(JOINED.0, machine.datum(Value::Bool(joined)));

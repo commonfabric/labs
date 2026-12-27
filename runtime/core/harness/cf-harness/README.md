@@ -75,7 +75,7 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 
 | Field         | Starts as                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------- |
-| `ceiling`     | Public. The gateway's `service` label is public too, and a ceiling has to be within it         |
+| `ceiling`     | The person of the `--fabric` entry, or public without one. The gateway's `service` is the same |
 | `enforcement` | `enforce-strict`                                                                               |
 | `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
 | `loop_tools`  | `finish`                                                                                       |
@@ -86,8 +86,18 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 `--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
-secret. The public ceiling still applies, so a session reads public rows alone
-until you raise both labels.
+secret. The issuer of the entry's first delegation link is the person the agent
+acts for. The command names them in the profile's `ceiling` and in the gateway's
+`service` label. The agent then works with what that person can read, and **what
+it reads goes to the gateway's model provider**. A label in the data that
+excludes the provider still holds.
+
+A session under a public ceiling is shown nothing of a space that not everyone
+can read, and the provider refuses to open there. `cf-harness config person`
+names the person in both labels of files that exist, for the profile `main` or
+the one of `--profile`. It takes the person from the profile's Fabric entry and
+from the request queues that list the profile. `serve --requests` prints this
+command for each listed profile with a public ceiling.
 
 ## The harness's home
 
@@ -102,6 +112,8 @@ start otherwise.
 | `profiles.json`             | The named profiles, a `ProfileSet` of the records crate. The mode is `0600`        |
 | `model-credentials.json`    | The model credentials, which `auth` writes                                         |
 | `store/`                    | The store (RUN-16), unless `work_root` names another directory                     |
+| `skills/`                   | Pinned skills, copied from a local mirror and checked against their digests        |
+| `acquired-skills/<name>/`   | A store of skills that sessions acquired from a registry                           |
 | `sent-profiles/`            | The profile a caller sent, for each open session that has one. It can hold secrets |
 | `serve.sock`                | The socket, where `serve` is given no other                                        |
 | `serve.sock.<entry>.secret` | The secret of one entry of the socket, made anew by each `serve`                   |
@@ -143,14 +155,40 @@ the socket or with `--stdio`. Give `configuration.json` a `requests` array with
 one entry for each person and request pattern the worker serves. Each entry has
 these fields.
 
-| Field         | Meaning                                                                                                                                                                                                                                         |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
-| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
-| `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
-| `surface`     | The entry of `surfaces` that may give the requester's command. Only prompt text carrying that person's authorship can be a direct command. Other text is context.                                                                               |
-| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
-| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+| Field         | Meaning                                                                                                                                                                                                                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory.                                                                        |
+| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                                                                                        |
+| `profiles`    | The named profiles that a request may ask for, at least one. A request that names none gets the first. The ceiling of each declares the read bound of its runs. Any Fabric provider in a profile or its children uses the same deployment, key and delegation. `profile` with one name does the same as a list of one. |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                                                                                              |
+| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                                                                                                     |
+| `unlisted_ms` | How long a request that names a profile outside the list waits before the worker ends it with an error, in milliseconds. The default is 60000. Another harness of the same person can claim it in that time.                                                                                                           |
+
+One person needs one queue. A pattern names a profile with `profile` in the
+options of `agent()`, so one harness can do the work of patterns that need
+different tools or limits. The worker follows the queue under the ceilings of
+all listed profiles together, so the delegation has to cover them together. The
+worker sends no model request for a profile that its queue does not list. If no
+other harness claims such a request within `unlisted_ms`, the worker claims it
+and the pattern gets an error. The worker's standard error names the request and
+the profile. A harness that has its limit of runs in flight claims nothing until
+one ends. So where two harnesses of one person list different profiles, set
+`unlisted_ms` in both to more than the longest wait for a free place.
+
+A request gives no direct command, whoever wrote its text. A prompt part whose
+label names another person or an outside source is quoted material, and every
+other part is context. A structured request states who wrote each part. The
+worker believes that only if the queue runs the request pattern that the server
+signs as its own, where the server's connector stores the requests. In any other
+queue, each part of a structured request, its schema and the names of its inputs
+are quoted material with the label that the server gives the field. If that
+label exceeds the ceiling of the profile, no model reads the request. It ends
+with an error that names `promptParts` and the profile's `ceiling`. Under an
+enforcing mode, the run can make a changing call only to a tool whose provider
+declares a write sink. The mode must be `enforce-explicit`, the profile must
+state `prompt_confidentiality`, and the sink must admit what the call carries.
+Without `prompt_confidentiality` the confidentiality of the write is unknown and
+the call is refused. The built-in providers declare no sink.
 
 The worker follows the instance's `requests` view using the chain's issuer as
 the requester. The engine checks the read bound against the response label on
@@ -169,12 +207,34 @@ renaming a profile preserves pending writes.
 
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
-with progress enabled, the worker sends the latest `report_progress` message in
-each interval. A refused progress write leaves the run in flight. The worker
-intersects the profile's read bound with the request's `readCeiling` before
-opening the run and writing to the queue. A structured request supplies the
-schema that `submit_result` must satisfy.
+exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
+request with progress enabled, the worker sends the latest `report_progress`
+message in each interval. A refused progress write leaves the run in flight. The
+worker intersects the profile's read bound with the request's `readCeiling`
+before opening the run and writing to the queue. In a space that not everyone
+can read, the worker reads the queue as the requester, and every part of the
+prompt and the inputs carry the space's readers. A profile with a public ceiling
+then ends each request before the first model request. A request that the
+harness ends for such a reason has that reason as its result. It is plain text
+and no JSON, so the page of a structured request reads it as the `error`, and a
+request of the direct protocol gets it as its answer. A structured request
+supplies the schema that `submit_result` must satisfy. The schema is the
+pattern's text, so the model reads it in a part of the prompt. That part has the
+response label of the request, or none where the response label is public and
+everyone can read the space.
+
+The requester can stop a request with the pattern's `cancel` verb or
+[`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
+worker reads the canceled row, stops the model request, tool calls and child
+runs, and ends the run as `cancelled`. It never claims a canceled request. A
+worker that was stopped with the run in flight and reads the canceled row after
+it restarts sends no model request. It asks each provider to cancel the calls
+that were sent and for their outcomes. If the session cannot be restored, or
+another worker claimed the request since, it asks no provider and the record
+says that the effect of each such call is unknown. A worker that follows Home
+and is stopped at that moment does not see the row again after it restarts,
+because it follows Home's `agentNotices` view, which lists only active requests.
+The stored run then stays in flight and does nothing.
 
 ## A Fabric provider
 
@@ -205,9 +265,10 @@ and it goes in the profile's `providers`:
 ```
 
 `delegation` holds the link files in issuer order. The profile's `ceiling`
-bounds what the session reads. To read the person's own data, its
-confidentiality names that person. The entry can also allow the target's own
-exports by name. The harness reads these settings from the profile alone.
+bounds what the session reads. To read the person's own data, or anything in a
+space that not everyone can read, its confidentiality names that person. The
+local home is such a space. The entry can also allow the target's own exports by
+name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 
@@ -279,8 +340,10 @@ and no event.
 
 A follow that states a ceiling is sent an event without its content where the
 event's label is above the ceiling. An event with no label of its own is tested
-by the conversation's label as it stood at the event. Such a follow is sent
-notices only where the session's ceiling is within its own.
+by the conversation's label as it stood at the event. The outcome of a tool call
+is tested by both labels, because it names the tool and the input that the model
+chose from the conversation. Such a follow is sent notices only where the
+session's ceiling is within its own.
 
 ## Processes and sessions
 
@@ -304,17 +367,33 @@ names the session tries again.
 `cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
 the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
-run or starts its next turn. An interrupt of the terminal cancels the run and
-waits for its end, and a second one ends the wait. One that arrives while the
-session is being opened waits for at most ten seconds for the harness to open
-it, and closes it.
+run or starts its next turn. Without a prompt it prints how the resumed run
+ended, however soon that was, and a session with no run in flight is an error.
+Where the run cannot be resumed, for example because a required tool endpoint
+cannot be reached, the command says why and ends with the status 2. A run whose
+provider cannot be reached stays in flight, and a later command can resume it. A
+session whose log cannot be read is marked failed, and its run is not resumed.
+The session of a child is refused, because its parent alone resumes its run.
 
-| Status | Means                                                                                                  |
-| ------ | ------------------------------------------------------------------------------------------------------ |
-| 0      | The run completed                                                                                      |
-| 1      | The run failed, or the harness could not go on                                                         |
-| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started |
-| 3      | The run was canceled, or the command was interrupted before its run started                            |
+An interrupt of the terminal cancels the run and waits for its end, and a second
+one ends the wait. One that arrives while the session is being opened waits for
+at most ten seconds for the harness to open it, and closes it. One that arrives
+while the run of `--session` is being resumed ends the command at once, and the
+run is not canceled.
+
+Where the store fails while the run is in flight, for example because the disk
+is full, the command says why, names the session, and ends with the status 1.
+The run stays in flight, and `run --session SESSION` resumes it once the store
+can be written. Where the run has ended and its session cannot be closed or the
+store cannot be synced, the command prints how the run ended, says what went
+wrong, and ends with the status 1.
+
+| Status | Means                                                                                                             |
+| ------ | ----------------------------------------------------------------------------------------------------------------- |
+| 0      | The run completed                                                                                                 |
+| 1      | The run failed, or the harness could not go on                                                                    |
+| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started or resumed |
+| 3      | The run was canceled, or the command was interrupted before its run started                                       |
 
 ## Export, audit, and retention
 
@@ -345,6 +424,25 @@ a child exported alone. Export its parent to verify delegated authority.
 `unreferenced_outputs` counts the files under `outputs/` that no event and no
 handle names, which a process that ended while it stored one can leave.
 
+Under `observe` a check that fails stops nothing. `gaps` counts these failures
+in the session and its children, by check, by what the check was about, and by
+tool where that was a call. This run changed three things that
+`enforce-explicit` would have refused, since nobody had commanded them:
+
+```json
+"gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "count": 3 }]
+```
+
+A run under an enforcing mode has no gaps. A run under `disabled` has none
+either, because no check ran. The list also counts the gaps of child runs, and a
+child can observe where its parent does not. To add up the gaps of many exports:
+
+```sh
+for directory in "$exports"/*; do cf-harness audit "$directory"; done |
+  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool])
+         | map(.[0] + { count: map(.count) | add })'
+```
+
 A session export cannot establish deployment-wide or corpus claims, the contents
 of a separate cell store, or the bytes a gateway actually received. The
 paired-world tests compare requests recorded at the gateway. RUN-19 in
@@ -368,9 +466,11 @@ The age starts at the root session's close event. An age of zero removes the
 session and its children at close. Omit `export_root` to remove them without an
 archive. Where configured, the directory must already exist outside the store.
 The harness verifies the archive against the session's signer before removing
-the records. A failed archive leaves the records in place. Both `serve` and a
-local `run` catch up at startup. The store keeps the removal event and the
-identifiers of spent captures.
+the records. Where that fails, it leaves the records in place, names the session
+on standard error, and goes on with the others. It also deletes the failed
+archive, and names it where that is not possible. It tries again at its next
+start. Both `serve` and a local `run` catch up at startup. The store keeps the
+removal event and the identifiers of spent captures.
 
 ## Tests
 
@@ -383,15 +483,15 @@ cargo test --locked -p harness-binary
 
 # A harness with each defect (T-HTEST-2) and the interruption sweep
 # (T-HTEST-8).
-cargo test --locked -p harness-binary --features faults --test faults
+cargo test --locked --workspace --features harness-binary/faults --test faults
 
 # Harness time (T-HTEST-1). It needs a machine with little other work: the
 # figures of a busy one spread by more than the 5 ms a step it looks for, and
 # the test fails. Continuous integration does not run it.
-cargo test --locked -p harness-binary --features faults --test clock
+cargo test --locked --workspace --features harness-binary/faults --test clock
 
 # A release has no defect. It builds one.
-cargo test --locked -p harness-binary --test release -- --ignored
+cargo test --locked --workspace --test release -- --ignored
 ```
 
 The feature `faults` adds the option `--fault` to `serve` and `run`. A build
@@ -400,10 +500,25 @@ without debug assertions refuses to compile with it, so no release has it.
 To look at one scenario by hand:
 
 ```sh
-cargo build -p harness-binary -p harness-kit
+cargo build --locked --workspace --bin cf-harness --bin harness-kit
 HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```
+
+## Child runs
+
+A run starts a child with the loop's tool `delegate`. Allow it in `loop_tools`,
+and name the profiles of the children in `child_profiles`. To prepare a trip,
+one response can start a child that reads mail, one that looks for trains and
+one that reads the calendar. The three run at the same time if the tools of
+their profiles only read. A child that can change something runs alone, in its
+place among the calls.
+
+`child_runs_at_once` in the parent's profile says how many run at the same time,
+and four do where it is absent. The parent waits for all of them. A child that
+fails leaves the others running, and the parent is shown each return or failure.
+All of them count toward the parent's limits on cost and elapsed time, and
+canceling the parent cancels them.
 
 ## Browsing
 
@@ -482,6 +597,100 @@ and name the mediator that bounds the change.
 The [kit index](../kit/src/pattern_index.rs) verifies the signature over the
 endpoint and request bytes. The index call takes at most 15 seconds and accepts
 at most 256 KiB, with a 64 KiB model view.
+
+## Skills from a registry
+
+A profile can let a model search a public registry of skills, download one, read
+it and run its scripts in the sandbox. `config init` does not add this. Put both
+entries in the profile's `providers`:
+
+```json
+[
+  {
+    "name": "skill-registry",
+    "source": {
+      "built_in": {
+        "provider": "skills",
+        "settings": {
+          "acquired": "public",
+          "registry": {
+            "search": "https://skills.sh/api/search",
+            "repositories": "https://api.github.com",
+            "files": "https://raw.githubusercontent.com"
+          }
+        }
+      }
+    },
+    "trust": "labeled-by-origin",
+    "mediator": "skill-store",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "destination": { "kind": "open-internet" },
+    "required": false,
+    "tools": ["search_skills", "acquire_skill"]
+  },
+  {
+    "name": "skills",
+    "source": {
+      "built_in": {
+        "provider": "skills",
+        "settings": { "acquired": "public" }
+      }
+    },
+    "trust": "mediator",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "required": true,
+    "tools": ["list_skills", "read_skill_resource"]
+  }
+]
+```
+
+A profile with a sandbox also needs the store's content in `mounts`:
+
+```json
+{
+  "source": "/home/ada/.cf-harness/acquired-skills/public/content",
+  "target": "/skills/acquired",
+  "writable": false
+}
+```
+
+Give `configuration.json` a label for `destinations.open_internet`. A search
+sends its query to the registry, and an acquisition tells GitHub which skill it
+wants, so a session that has read anything above that label can do neither. It
+can still read the skills it has.
+
+`acquired` names a store in the harness's home. Both entries and the mount carry
+the store's label, which the first use fixes. A sandbox sees the content of the
+whole store, including skills that other sessions acquired. Give profiles that
+must not share it stores with different names.
+
+`acquire_skill` needs a person's direct command in the turn. It resolves the
+default branch of the skill's repository to a commit and downloads the skill's
+directory at that commit: at most 128 files, 256 KiB each and 4 MiB together. It
+refuses the whole skill, with the paths, if the directory holds a link, a
+submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
+one with a file under `scripts/` that is not text, or whose `SKILL.md` sets
+`disable-model-invocation: true` or `user-invocable: false`. The requests are
+anonymous, and GitHub limits how many one address may send in an hour.
+
+A skill's text is a stranger's. It reaches the model as quoted material with the
+label of its address, and it adds no tool. `run_skill_script`, which runs
+approved scripts outside the sandbox, refuses acquired skills. A command in the
+sandbox names an interpreter, since files are kept without their executable bit:
+`sh /skills/acquired/<digest>/scripts/bake.sh`.
+
+A session keeps up to 32 acquisitions, for later turns and after a restart. A
+child whose profile has the second entry with the same store reads them too.
+Closing a session does not remove them. Without `retention` in
+`configuration.json` they stay. With it, a harness that runs with the same
+`work_root` removes a session's records with the session (see
+[retention](#export-audit-and-retention)), and the content of a skill once no
+session's record names it. A work root that is no longer used keeps its
+acquisitions in the store. A file that changed on disk is refused with the class
+`changed`, and acquiring the skill again replaces it.
+
+An entry with the destination `tool-endpoint` takes a registry on this machine
+instead, at `http://127.0.0.1:PORT`.
 
 ## Sandbox
 

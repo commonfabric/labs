@@ -272,6 +272,7 @@ async fn subscribe(
         held_plan_hashes: vec![],
         positions: held.map(|p| p.1),
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap();
@@ -770,6 +771,10 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
         assert!(text.contains(r#""}},"identity":"did:peer:3"#));
         let mut description: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(description.as_object().unwrap().len(), 12);
+        assert_eq!(
+            description["compiler"]["version"],
+            commonfabric_core_compiler::VERSION.to_string()
+        );
         // A JSON Web Signature whose protected header is
         // `{"alg":"ML-DSA-65"}`, with the deployment's key beside it.
         assert_eq!(description["protected"], "eyJhbGciOiJNTC1EU0EtNjUifQ");

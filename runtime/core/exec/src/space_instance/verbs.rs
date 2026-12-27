@@ -127,7 +127,8 @@ impl SpaceInstance {
             let decision = if verb == SpaceVerb::Leave {
                 self.check(session, verb, None).map(|_| None)
             } else if !role.is_owner() {
-                Err(Reason::new(ReasonClass::Policy))
+                let missing = ReasonClass::missing_role(Some(role), Role::Owner);
+                Err(Reason::new(missing))
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
                 Ok(None)
             } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {
@@ -181,7 +182,8 @@ impl SpaceInstance {
                 ),
                 Ok(outcome) => {
                     self.refresh_members()?;
-                    self.metadata.deleted = id == SpaceVerbId::Delete;
+                    self.metadata.deleted = id == SpaceVerbId::Delete
+                        && matches!(outcome.disposition, Disposition::Committed { .. });
                     Ok(outcome)
                 }
                 err => err,

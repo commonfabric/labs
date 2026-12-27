@@ -125,6 +125,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.value_shape(f, ty, "".into(), true)?
         };
+        p.public_only.insert(p.values.len() as u32);
         let hole = Some(p.hole(
             v,
             SinkClass::ComponentProperty {
@@ -214,6 +215,7 @@ impl<'a> Lower<'a, '_> {
             let argument_row_type = self.ty(TypeDef::Row {
                 fields: [(FieldId(0), column.ty.clone())].into(),
             });
+            self.unpredicted(f, e.span());
             return Ok(EventBinding {
                 target: EventBindingTarget::FieldRef {
                     reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -518,19 +520,21 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        let list = |names: Vec<&Text>| match names.as_slice() {
+            [] => "nothing".to_string(),
+            names => names
+                .iter()
+                .map(|name| format!("`{}`", String::from_utf16_lossy(&name.to_utf16())))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let bindings = list(frame.bindings.iter().map(|b| &b.name).collect());
+        let grants = list(frame.grants.iter().collect());
         self.notice(
             &f.file,
             x.span,
             "PLAN-104",
-            &format!(
-                "Guest bindings {:?}, grants {:?}",
-                frame
-                    .bindings
-                    .iter()
-                    .map(|b| (&b.kind, &b.name))
-                    .collect::<Vec<_>>(),
-                frame.grants
-            ),
+            &format!("The view gives this guest {bindings}. Its grants are {grants}."),
         );
         Ok(TemplateNode::Guest {
             frame: Box::new(frame),

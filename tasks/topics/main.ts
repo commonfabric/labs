@@ -4,6 +4,7 @@ import { parseArgs } from "@std/cli/parse-args";
 
 import { boardFor, messageOf, pathOf } from "./board.ts";
 import { browse } from "./browse.ts";
+import { Connection } from "./connection.ts";
 import { follow, kinds, record } from "./follow.ts";
 import {
   formatTopic,
@@ -13,6 +14,7 @@ import {
 } from "./topic.ts";
 import { Session } from "./session.ts";
 import { activity, discussion, search } from "./views.ts";
+import { watch } from "./watch.ts";
 import { write } from "./write.ts";
 
 const help = `Usage: deno task -q topics <command> [options]
@@ -35,7 +37,8 @@ CF_JOURNAL work as in cf. -i, --identity FILE overrides CF_KEY_FILE.
       --only KINDS         Comma-separated ${kinds.join(", ")}.
       --match REGEX        Match change text. Filtered changes count as seen.
       --agent-name NAME    Ignore new comments and links by NAME.
-  watch                    Stream recent activity until Ctrl-C.
+  watch                    Show recent activity and changes live until q or
+                           Ctrl-C; without a terminal, stream activity.
   browse [TOPIC]           Search, read, file and reply interactively.
 
   new TITLE [body]         File a Topic.
@@ -198,16 +201,21 @@ async function main() {
       ),
     );
   }
-  await using session = new Session(board);
+  if (command === "browse") return await browse(board, args[0], agent);
+  if (
+    command === "watch" && Deno.stdin.isTerminal() && Deno.stdout.isTerminal()
+  ) return await watch(board);
   if (command === "watch") {
-    for await (const topics of activity(session)) {
+    await using connection = new Connection(
+      () => new Session(board),
+      (problem) => problem !== undefined && console.error(problem),
+    );
+    for await (const topics of activity(connection)) {
       console.log(topics.slice(0, 20).map(line).join("\n"));
     }
     return;
   }
-  if (command === "browse") {
-    return await browse(session, args[0], agent);
-  }
+  await using session = new Session(board);
   if (command === "show") {
     const selected = await Promise.all(
       args.map((ref) => discussion(session, ref)),

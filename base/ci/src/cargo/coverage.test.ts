@@ -93,6 +93,8 @@ describe("coverage", () => {
         const [, , , merge, report_] = calls;
         const inputs = merge![merge!.indexOf("-f") + 1]!;
         expect(await Deno.readTextFile(inputs)).toBe("a.profraw\nb.profraw\n");
+        // Without this option, one damaged profile fails the merge of all.
+        expect(merge).toContain("--failure-mode=all");
         // A binary without a coverage mapping is left out.
         expect(report_!.slice(-3)).toEqual([
           "test-binary",

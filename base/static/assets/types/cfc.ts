@@ -517,6 +517,7 @@ export declare const CFC_CANONICAL_ALIAS_NAMES: readonly [
   "AddIntegrity",
   "RepresentsCurrentUser",
   "AuthoredByCurrentUser",
+  "AuthoredForCurrentUser",
   "RequiresIntegrity",
   "MaxConfidentiality",
   "AnyOf",
@@ -579,6 +580,14 @@ export type AuthoredByCurrentUser<T> = Cfc<T, {
   addIntegrity: readonly [
     {
       readonly kind: "authored-by";
+      readonly subject: CurrentPrincipal;
+    },
+  ];
+}>;
+export type AuthoredForCurrentUser<T> = Cfc<T, {
+  addIntegrity: readonly [
+    {
+      readonly kind: "authored-for";
       readonly subject: CurrentPrincipal;
     },
   ];

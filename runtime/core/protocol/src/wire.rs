@@ -271,8 +271,10 @@ impl<'a> Reader<'a> {
 
 pub fn text(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect()
 }
 
@@ -417,6 +419,8 @@ impl Writer {
         match value {
             Data::Scalar(value) => self.scalar(value),
             Data::Null => self.byte(5),
+            // No operation of the test interface takes or returns bytes.
+            Data::Bytes(_) => Err(Error::Encoding),
             Data::Array(values) => {
                 self.byte(6)?;
                 self.len(values.len())?;

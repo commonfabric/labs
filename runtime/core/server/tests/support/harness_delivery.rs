@@ -14,10 +14,14 @@ use commonfabric_core_server::{
         system::{REQUESTS, REQUESTS_SOURCE},
     },
     http::serve,
+    lifecycle::SessionConfig,
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
@@ -178,7 +182,20 @@ fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
     .unwrap()
 }
 
+/// Connects a client whose writes carry the floor `readers`. Not everyone can
+/// read the queue's space, so a delegate with a public floor reads it as the
+/// issuer, on a session of its own.
 async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
+    if signer == issuer || !readers.is_empty() {
+        return session(dir, addr, signer, issuer, readers).await;
+    }
+    let mut client = session(dir, addr, signer, issuer, &[issuer]).await;
+    let writer = session(dir, addr, signer, issuer, readers).await;
+    client.submit_through(Some(writer)).unwrap();
+    client
+}
+
+async fn session(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
     let start = commonfabric_core_client::now() - 1000;
     let (chain, scope) = if issuer == signer {
         (vec![], None)
@@ -186,6 +203,7 @@ async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: 
         let link = Delegation::issue(
             &key(issuer),
             key(signer).did().clone(),
+            Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             start,
@@ -239,12 +257,12 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
 }
 
-fn assert_policy(reply: Json) {
+fn assert_class(reply: Json, class: &str) {
     assert!(
         matches!(reply["status"].as_str(), Some("refused" | "rejected")),
         "{reply}"
     );
-    assert_eq!(reply["class"], ReasonClass::Policy.name(), "{reply}");
+    assert_eq!(reply["class"], class, "{reply}");
 }
 
 fn principal_value(n: u8) -> Stored {
@@ -272,9 +290,114 @@ async fn t_effect_19_private_response_accepts_the_matching_write_floor() {
     delivery(&[1], &[1, 4]).await;
 }
 
-async fn delivery(readers: &[u8], stricter: &[u8]) {
+/// Forwards the connections `listener` accepts to `addr`. Each has a flag, in
+/// the order in which they were accepted. Once it is set, the connection ends
+/// at the next answer, which is lost.
+fn forward(listener: TcpListener, addr: SocketAddr) -> Arc<Mutex<Vec<Arc<AtomicBool>>>> {
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let links = flags.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let lose = Arc::new(AtomicBool::new(false));
+            links.lock().unwrap().push(lose.clone());
+            tokio::spawn(async move {
+                let mut far = TcpStream::connect(addr).await.unwrap();
+                let (mut asks, mut hears) = near.split();
+                let (mut answers, mut asked) = far.split();
+                let back = async {
+                    let mut bytes = [0; 8192];
+                    while let Ok(n @ 1..) = answers.read(&mut bytes).await {
+                        if lose.load(Ordering::SeqCst)
+                            || hears.write_all(&bytes[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy(&mut asks, &mut asked) => {}
+                    () = back => {}
+                }
+            });
+        }
+    });
+    flags
+}
+
+/// A client whose writing session ends opens both sessions again and finds the
+/// receipt of the event that was not answered.
+#[tokio::test]
+async fn a_call_through_a_writing_session_survives_a_lost_connection() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    let Listening {
+        root,
+        instance,
+        addr,
+        stop,
+        task,
+        ..
+    } = listen_as(dir, &[], Some(front.to_string())).await;
+    let links = forward(listener, addr);
+    let mut owner = connect(dir, front, 1, 1, &[]).await;
+    let added = call(
+        &mut owner,
+        address(front, root, "add"),
+        json!({"0":"rye"}),
+        50,
+    )
+    .await;
+    assert_eq!(added["status"], "committed", "{added}");
+    let requests = address(front, instance, "requests");
+    let pending = owner.read(&requests, Read::default()).await.unwrap();
+    let id = fields(&pending)
+        .values()
+        .filter_map(Json::as_str)
+        .find(|v| v.len() == 64)
+        .unwrap();
+
+    let mut worker = connect(dir, front, 2, 1, &[]).await;
+    let claim = address(front, instance, "claim");
+    let claimed = call(&mut worker, claim, json!({"requestId":id}), 51).await;
+    assert_eq!(claimed["status"], "committed", "{claimed}");
+    // The writing session was opened last.
+    links
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .store(true, Ordering::SeqCst);
+    let record = address(front, instance, "recordResult");
+    let args = json!({"requestId":id,"result":"done"});
+    let recorded = call(&mut worker, record, args, 52).await;
+    assert_eq!(recorded["status"], "committed", "{recorded}");
+
+    drop((owner, worker));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A deployment that serves the origin pattern and its request queue.
+struct Listening {
+    plan: ExecutablePlan,
+    stamp: IntegrityAtom,
+    spec: SinkSpec,
+    root: [u8; 32],
+    instance: [u8; 32],
+    addr: SocketAddr,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+async fn listen(dir: &Path, readers: &[u8]) -> Listening {
+    listen_as(dir, readers, None).await
+}
+
+/// Starts the deployment under `authority`, or under its own address.
+async fn listen_as(dir: &Path, readers: &[u8], authority: Option<String>) -> Listening {
     fs::create_dir(dir.join("public")).unwrap();
     let plan = origin(readers);
     // Both issuers need a local home so the directory can check revocations.
@@ -321,17 +444,46 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
             .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let config = SessionConfig {
+        authority,
+        ..Default::default()
+    };
     let (stop, done) = oneshot::channel::<()>();
     let task = tokio::spawn(serve(
         listener,
         dir.join("public"),
-        Auth::new(key(99), Default::default()).unwrap(),
+        Auth::new(key(99), config).unwrap(),
         directory,
         Default::default(),
         async {
             let _ = done.await;
         },
     ));
+    Listening {
+        plan,
+        stamp,
+        spec,
+        root,
+        instance,
+        addr,
+        stop,
+        task,
+    }
+}
+
+async fn delivery(readers: &[u8], stricter: &[u8]) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Listening {
+        plan,
+        stamp,
+        spec,
+        root,
+        instance,
+        addr,
+        stop,
+        task,
+    } = listen(dir, readers).await;
     let reader = connect(dir, addr, 2, 1, readers).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let watcher = tokio::spawn(async move {
@@ -380,19 +532,15 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let mut b = connect(dir, addr, 3, 1, readers).await;
     let claim = || json!({"requestId":id});
     let impostor = call(&mut owner, address(addr, instance, "claim"), claim(), 25).await;
-    assert_policy(impostor);
+    // Only a worker of the queue claims, and only for its requester.
+    assert_class(impostor, "unsupported");
     let mut wrong = connect(dir, addr, 2, 4, readers).await;
-    assert_policy(call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await);
+    let claimed = call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await;
+    assert_class(claimed, "not-found");
     for (n, lease) in [(34, 45_001_u64), (35, 9_007_199_254_740_991)] {
-        assert_policy(
-            call(
-                &mut a,
-                address(addr, instance, "claim"),
-                json!({"requestId":id,"leaseMs":lease}),
-                n,
-            )
-            .await,
-        );
+        let args = json!({"requestId":id,"leaseMs":lease});
+        let claimed = call(&mut a, address(addr, instance, "claim"), args, n).await;
+        assert_class(claimed, "invalid");
     }
     let (left, right) = tokio::join!(
         call(&mut a, address(addr, instance, "claim"), claim(), 21),
@@ -418,17 +566,12 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     if first != 2 {
         wrong = connect(dir, addr, first, 4, readers).await;
     }
-    assert_policy(call(&mut wrong, renew.clone(), claim(), 36).await);
-    assert_policy(call(&mut wrong, record.clone(), args.clone(), 37).await);
-    assert_policy(
-        call(
-            winner,
-            renew.clone(),
-            json!({"requestId":id,"leaseMs":1_000_000_000_000_u64}),
-            38,
-        )
-        .await,
-    );
+    let renewed = call(&mut wrong, renew.clone(), claim(), 36).await;
+    assert_class(renewed, "not-found");
+    let recorded = call(&mut wrong, record.clone(), args.clone(), 37).await;
+    assert_class(recorded, "not-found");
+    let long = json!({"requestId":id,"leaseMs":1_000_000_000_000_u64});
+    assert_class(call(winner, renew.clone(), long, 38).await, "invalid");
     assert_ne!(
         call(other, renew.clone(), claim(), 26).await["status"],
         "committed"
@@ -484,15 +627,9 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     // A stricter bound changes only the current claimant's write floor.
     let mut elevated = connect(dir, addr, successor, 1, stricter).await;
-    assert_policy(
-        call(
-            &mut elevated,
-            record.clone(),
-            json!({"requestId":id,"result":"private"}),
-            39,
-        )
-        .await,
-    );
+    let private = json!({"requestId":id,"result":"private"});
+    let recorded = call(&mut elevated, record.clone(), private, 39).await;
+    assert_class(recorded, "policy");
     let unfinished = owner
         .read(&address(addr, instance, "requests"), Read::default())
         .await
@@ -608,6 +745,226 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
         outbox.response(id).unwrap().unwrap().response,
         OutboxResponse::Ok(b"done".to_vec())
     );
+    assert!(outbox.ready().unwrap().is_empty());
+    assert!(
+        outbox
+            .store()
+            .reader()
+            .unwrap()
+            .read(pending_internal)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn t_effect_22_the_requester_cancels_and_removes_requests() {
+    cancellation(&[]).await;
+}
+
+#[tokio::test]
+async fn t_effect_22_a_private_request_can_be_canceled_and_removed() {
+    cancellation(&[1]).await;
+}
+
+/// Follows the queue as one client and sends its verbs as others.
+struct Queue {
+    addr: SocketAddr,
+    instance: [u8; 32],
+    changes: tokio::sync::mpsc::UnboundedReceiver<Json>,
+    next: u8,
+}
+
+impl Queue {
+    /// Waits for a row that is not in `seen` and returns its request's ID.
+    async fn inserted(&mut self, seen: &[String]) -> String {
+        timeout(LIMIT, async {
+            loop {
+                let change = self.changes.recv().await.unwrap();
+                for edit in change["edits"].as_array().into_iter().flatten() {
+                    let Some(row) = edit["fields"].as_object() else {
+                        continue;
+                    };
+                    let id = row.values().next().unwrap()["11"].as_str().unwrap();
+                    if !seen.iter().any(|s| s == id) {
+                        return id.to_owned();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn event(&mut self) -> u8 {
+        self.next += 1;
+        self.next
+    }
+
+    async fn send(&mut self, client: &mut Client, verb: &str, args: Json) -> Json {
+        let event = self.event();
+        call(client, address(self.addr, self.instance, verb), args, event).await
+    }
+
+    async fn commits(&mut self, client: &mut Client, verb: &str, args: Json) {
+        let reply = self.send(client, verb, args).await;
+        assert_eq!(reply["status"], "committed", "{verb} {reply}");
+    }
+
+    async fn refuses(&mut self, client: &mut Client, verb: &str, args: Json) {
+        let reply = self.send(client, verb, args).await;
+        assert!(
+            matches!(reply["status"].as_str(), Some("refused" | "rejected")),
+            "{verb} {reply}"
+        );
+    }
+}
+
+async fn cancellation(readers: &[u8]) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Listening {
+        spec,
+        root,
+        instance,
+        addr,
+        stop,
+        task,
+        ..
+    } = listen(dir, readers).await;
+    let reader = connect(dir, addr, 2, 1, readers).await;
+    let (tx, changes) = tokio::sync::mpsc::unbounded_channel();
+    let watcher = tokio::spawn(async move {
+        reader
+            .follow(&address(addr, instance, "requests"), Read::default(), |j| {
+                tx.send(j)?;
+                Ok(())
+            })
+            .await
+    });
+    let mut queue = Queue {
+        addr,
+        instance,
+        changes,
+        next: 40,
+    };
+    let mut owner = connect(dir, addr, 1, 1, readers).await;
+    let mut worker = connect(dir, addr, 2, 1, readers).await;
+    let mut second = connect(dir, addr, 3, 1, readers).await;
+    // Another writer of the queue's space, and that writer's worker.
+    let mut other = connect(dir, addr, 4, 4, &[]).await;
+    let mut others = connect(dir, addr, 2, 4, readers).await;
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let sent = call(
+            &mut owner,
+            address(addr, root, "add"),
+            json!({"0":format!("prompt {n}")}),
+            20 + n,
+        )
+        .await;
+        assert_eq!(sent["status"], "committed", "{sent}");
+        let id = queue.inserted(&ids).await;
+        ids.push(id);
+    }
+    let of = |n: usize| json!({"requestId":ids[n]});
+    let result = |n: usize| json!({"requestId":ids[n],"result":"done"});
+
+    // Neither another writer nor any agent can end the request.
+    for verb in ["cancel", "remove"] {
+        for (client, class) in [
+            (&mut other, "not-found"),
+            (&mut others, "unsupported"),
+            (&mut worker, "unsupported"),
+        ] {
+            let reply = queue.send(client, verb, of(0)).await;
+            assert_class(reply, class);
+        }
+    }
+
+    // A queued request is never claimed once it is canceled.
+    queue.refuses(&mut owner, "remove", of(0)).await;
+    queue.commits(&mut owner, "cancel", of(0)).await;
+    queue.refuses(&mut worker, "claim", of(0)).await;
+    queue.refuses(&mut owner, "cancel", of(0)).await;
+    queue.commits(&mut owner, "remove", of(0)).await;
+    queue.refuses(&mut owner, "remove", of(0)).await;
+
+    // The claimant of a canceled request loses every later verb.
+    queue.commits(&mut worker, "claim", of(1)).await;
+    queue.commits(&mut owner, "cancel", of(1)).await;
+    queue.refuses(&mut worker, "renew", of(1)).await;
+    queue.refuses(&mut worker, "recordResult", result(1)).await;
+    queue.commits(&mut owner, "remove", of(1)).await;
+
+    // Canceling after a lease expires prevents its takeover.
+    let short = json!({"requestId":ids[2],"leaseMs":1000});
+    queue.commits(&mut worker, "claim", short).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    queue.commits(&mut owner, "cancel", of(2)).await;
+    queue.refuses(&mut second, "claim", of(2)).await;
+
+    // A cancellation wins or loses a race with a claim, and holds either way.
+    let (claimed, canceled) = {
+        let claim = queue.event();
+        let cancel = queue.event();
+        tokio::join!(
+            call(&mut worker, address(addr, instance, "claim"), of(3), claim),
+            call(&mut owner, address(addr, instance, "cancel"), of(3), cancel)
+        )
+    };
+    assert_eq!(canceled["status"], "committed", "{claimed} {canceled}");
+    queue.refuses(&mut second, "claim", of(3)).await;
+
+    // Exactly one of a result and a cancellation is recorded.
+    queue.commits(&mut worker, "claim", of(4)).await;
+    let (recorded, canceled) = {
+        let record = queue.event();
+        let cancel = queue.event();
+        tokio::join!(
+            call(
+                &mut worker,
+                address(addr, instance, "recordResult"),
+                result(4),
+                record
+            ),
+            call(&mut owner, address(addr, instance, "cancel"), of(4), cancel)
+        )
+    };
+    let recorded_first = recorded["status"] == "committed";
+    assert_ne!(
+        recorded_first,
+        canceled["status"] == "committed",
+        "{recorded} {canceled}"
+    );
+    for n in 2..5 {
+        queue.commits(&mut owner, "remove", of(n)).await;
+    }
+    let left = owner
+        .read(&address(addr, instance, "requests"), Read::default())
+        .await
+        .unwrap();
+    assert_eq!(left["rows"], json!([]));
+    watcher.abort();
+    let _ = watcher.await;
+    drop((owner, worker, second, other, others));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let store = Store::open(installed::path(dir, 10)).unwrap();
+    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec)].into()).unwrap();
+    let outbox = dispatcher.outbox();
+    for (n, id) in ids.iter().enumerate() {
+        let id = commonfabric_core_client::fixed(id).unwrap();
+        let response = outbox.response(id).unwrap().unwrap().response;
+        let expected = if n == 4 && recorded_first {
+            OutboxResponse::Ok(b"done".to_vec())
+        } else {
+            OutboxResponse::Error(Failure::Canceled)
+        };
+        assert_eq!(response, expected, "{n}");
+        assert_eq!(outbox.request(id).unwrap().unwrap().attempt, 1, "{n}");
+    }
     assert!(outbox.ready().unwrap().is_empty());
     assert!(
         outbox

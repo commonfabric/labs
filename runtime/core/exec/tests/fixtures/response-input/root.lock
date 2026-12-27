@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "lineage": "ed954e41fa3f395cec1efad3a62700fe6cef1c2e7f39e9ac3f32207ee2542fb2",
+  "relations": {
+    "active": {
+      "entry#default/PerSpace": 129449739,
+      "entry#default/request/0": 3140979576
+    },
+    "retired": []
+  },
+  "fields": {
+    "129449739": {
+      "active": {
+        "clicks": 940778381,
+        "path": 1425987616
+      },
+      "retired": []
+    },
+    "3140979576": {
+      "active": {},
+      "retired": []
+    }
+  },
+  "derivedSites": {
+    "active": {
+      "entry#default.[UI]/apply": 550571225,
+      "entry#default/request/0": 1436322420
+    },
+    "retired": []
+  },
+  "handlers": {
+    "active": {
+      "entry#default/request/0": 2875262381,
+      "entry#default/request/0/receive": 3402838319,
+      "entry#press": 26952098
+    },
+    "retired": []
+  },
+  "views": {
+    "active": {
+      "entry#default.[UI]": 3623175948,
+      "entry#default/request/0": 3807932854
+    },
+    "retired": []
+  },
+  "templates": {
+    "active": {
+      "entry#default.[UI]": 1170523051
+    },
+    "retired": []
+  },
+  "exports": {
+    "active": {
+      "input:entry#default.clicks": 3775106382,
+      "input:entry#default.path": 4146824122,
+      "response:entry#default/request/0": 2566441903,
+      "root-view:entry#default.[UI]": 762802487,
+      "state:entry#default.clicks": 950914825,
+      "state:entry#default.path": 1632119845
+    },
+    "retired": []
+  },
+  "policies": {
+    "active": {},
+    "retired": []
+  }
+}
