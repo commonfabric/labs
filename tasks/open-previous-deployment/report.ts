@@ -33,7 +33,8 @@ export interface Verdict {
  * tried for each person who could run it, and the server logs each person it
  * passes over. The check waits for the call that the rule makes. The check
  * configures its web service in two fields, and a server can say which one
- * it uses to send requests.
+ * it uses to send requests. A server also names each plan it compiled
+ * again (LIFE-99).
  */
 const READS_SINKS =
   /^The field "sinks" of the configuration only identifies stored answers\./;
@@ -43,6 +44,8 @@ const EXPECTED_LINES = [
   /^Rule did not run for /,
   READS_SINKS,
   IGNORES_SERVICES,
+  /^Plan [0-9a-f]+: replaced by [0-9a-f]+$/,
+  /^Plan [0-9a-f]+: stays as it is: This compiler gives the same plan$/,
 ];
 
 /** Replaces what differs between two runs in a line of a log. */

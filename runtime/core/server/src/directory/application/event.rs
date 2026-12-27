@@ -2528,14 +2528,14 @@ impl Execution<'_> {
             }
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
-            let mut selected = prepare(false);
+            let selected = prepare(false);
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
-            let mut whole = prepare(true);
+            let whole = prepare(true);
             if let Some((edits, proposed)) = edits.zip(proposed) {
                 assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
                 edits.replace(proposed);
             }
-            match (&mut selected, &mut whole) {
+            match (&selected, &whole) {
                 (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
                     assert_eq!(
                         changes, all,
@@ -2545,27 +2545,6 @@ impl Execution<'_> {
                         requests, other,
                         "CF_CHECK_LOADS: handler {handler:?} requests"
                     );
-                    // The two runs intern labels in separate dictionaries. Compare
-                    // the full edit, including both labels and their deadlines,
-                    // in the selected run's dictionary. Only the oracle copy changes.
-                    if let (Some(mut target), Some(source)) =
-                        (effects.edit_labels.take(), extras.edit_labels.take())
-                    {
-                        let mut translate = |label: &mut commonfabric_core_kernel::TimedLabel| {
-                            *label = commonfabric_core_exec::across::translate(
-                                label,
-                                &source,
-                                &mut target,
-                            )
-                            .expect("Label of a text edit");
-                        };
-                        for (_, entry, _) in &mut extras.edits {
-                            translate(&mut entry.label);
-                            if let Change::Set(_, _, value) = &mut entry.change {
-                                translate(&mut value.label);
-                            }
-                        }
-                    }
                     assert!(
                         effects.same_changes(extras),
                         "CF_CHECK_LOADS: handler {handler:?} effects"
@@ -2746,7 +2725,7 @@ impl Execution<'_> {
                 .collect();
             self.reader
                 .borrow_mut()
-                .read(|s| layout::fit_earlier_plan(plan, s, &projection.classes, &mut written))
+                .read(|s| layout::fit_earlier_plan(plan, s, &mut written))
                 .map_err(|_| ReasonClass::Unavailable)?;
             // The setter is public. Carry forward any certificates on the
             // unchanged fields before recomputing the displayed disclosures.
@@ -3250,7 +3229,7 @@ impl Execution<'_> {
             }
             self.reader
                 .borrow_mut()
-                .read(|s| layout::fit_earlier_plan(plan, s, &classes, &mut selected))
+                .read(|s| layout::fit_earlier_plan(plan, s, &mut selected))
                 .map_err(|_| Refusal::InvalidInput)?;
             for client::ConfirmedRow { row, .. } in &selected {
                 for &id in row
@@ -3288,6 +3267,17 @@ impl Execution<'_> {
             }
             Ok(Some(result))
         };
+        let text_edits = |address: &commonfabric_core_exec::runtime::collaborative::Address,
+                          version: u64| {
+            use commonfabric_core_store::sequencer::text;
+            let field = crate::exec_core::collaborative::field(plan, address);
+            let edits = self
+                .reader
+                .borrow_mut()
+                .read(|s| text::since(s, field, version));
+            let edits = edits.ok()?.ok()?;
+            Some(edits.into_iter().map(|kept| kept.edit).collect())
+        };
         let trigger;
         let mut evaluator = Evaluator::new(
             &verified,
@@ -3319,6 +3309,7 @@ impl Execution<'_> {
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
+        evaluator.text_edits = Some(&text_edits);
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -3335,7 +3326,7 @@ impl Execution<'_> {
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
         }
-        let mut fuel = 1_000_000;
+        let mut fuel = commonfabric_core_exec::runtime::HANDLER_BASE_FUEL;
         // A demand firing can send the requests of many rows in one commit.
         let mut batch = vec![];
         let argument = match input {
@@ -4146,22 +4137,18 @@ impl Execution<'_> {
         }
         let mut originals = BTreeMap::new();
         for entry in &run.changes {
-            if let (
-                Change::Set(key, field, value),
-                Some(commonfabric_core_exec::runtime::collaborative::TextWrite::Edit(_)),
-            ) = (&entry.change, &entry.text)
-            {
+            use commonfabric_core_exec::runtime::collaborative::TextWrite;
+            let Some(write) = &entry.text else { continue };
+            let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
+                return Err(ReasonClass::Invalid);
+            };
+            if plan.relations[&key.relation].scope == Scope::PerSession {
+                continue;
+            }
+            if let (Change::Set(key, field, _), TextWrite::Edit(_)) = (&entry.change, write) {
                 if installed.branch.is_some() {
                     return Err(ReasonClass::Unsupported(Unsupported::Branch));
                 }
-                let address = commonfabric_core_store::sequencer::text::Field {
-                    relation: RelationKey {
-                        lineage: plan.header.lineage,
-                        relation: key.relation,
-                    },
-                    row: *key.id.as_bytes(),
-                    field: field.0,
-                };
                 let initial = world
                     .rows
                     .get(key)
@@ -4175,9 +4162,6 @@ impl Execution<'_> {
                         initial,
                     )?,
                 );
-                effects
-                    .edits
-                    .push((address, entry.clone(), class(&value.label)?));
             }
         }
         commonfabric_core_exec::runtime::apply_rows_tracking_order(
@@ -4188,6 +4172,44 @@ impl Execution<'_> {
                 changed.insert(key.clone());
             },
         );
+        for entry in &run.changes {
+            use commonfabric_core_exec::runtime::collaborative::durable;
+            let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
+                continue;
+            };
+            if entry.text.is_none()
+                || plan.relations[&key.relation].scope == Scope::PerSession
+                || !world.rows.contains_key(key)
+                || installed.branch.is_some()
+            {
+                continue;
+            }
+            let check = super::cursor::check_loads();
+            if check {
+                let shape = labels
+                    .resolve(&entry.label)
+                    .map_err(|_| ReasonClass::Policy)?;
+                effects.edit_labels.push(shape.clone());
+            }
+            durable::prepare(
+                entry,
+                |address| Ok(crate::exec_core::collaborative::field(plan, address)),
+                |label| {
+                    if check {
+                        let shape = labels
+                            .resolve(label)
+                            .map_err(|_| binding::Error::Format("Missing text label"))?;
+                        effects.edit_labels.push(shape.clone());
+                    }
+                    class(label).map_err(|_| binding::Error::Format("Missing text class"))
+                },
+                |write| {
+                    effects.edits.push(write);
+                    Ok(())
+                },
+            )
+            .map_err(|_| ReasonClass::Policy)?;
+        }
         for &relation in world.append_positions.keys() {
             if seeks.keys().any(|(r, _)| *r == relation) {
                 continue;
@@ -4239,6 +4261,66 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        // A link or a session supplies a labeled value without a local
+        // history. Keep the ordinary record and clear any previous binding.
+        // A position that this event already cleared needs no source row.
+        let mut sources = std::collections::BTreeSet::new();
+        effects.edits.retain(|write| {
+            use commonfabric_core_exec::runtime::collaborative::durable::Write;
+            let Write::Position(field, version, anchor) = write else {
+                return true;
+            };
+            let address = |field: &commonfabric_core_store::sequencer::text::Field| {
+                let key = commonfabric_core_exec::RowKey {
+                    relation: field.relation.relation,
+                    id: Id::from_bytes(field.row),
+                };
+                (key, FieldId(field.field))
+            };
+            let source = address(field);
+            let column = FieldUse {
+                relation: source.0.relation,
+                field: source.1,
+            };
+            if world.positions.get(&address(&anchor.holder)) != Some(&source)
+                || external_fields.contains(&column)
+                || borrowed.contains(&column.relation)
+                || world.borrowed_text.contains_key(&source)
+                || plan.interface.field_scopes.contains_key(&column)
+                || plan.relations[&column.relation].scope == Scope::PerSession
+            {
+                return false;
+            }
+            if *version == 0
+                && singletons.contains(&column.relation)
+                && !changed.contains(&source.0)
+            {
+                sources.insert(source);
+            }
+            true
+        });
+        // A singleton's default text can exist only in the loaded image.
+        // Its first stored position needs a durable source even when the
+        // position belongs to a different row. Use the ordinary row writer
+        // so ownership, partition, and label checks apply to the seed too.
+        for source in sources {
+            let field = crate::exec_core::collaborative::field(plan, &source);
+            let stored =
+                if let Some(row) = prefix.and_then(|rows| rows.get(&(field.relation, field.row))) {
+                    row.fields.contains_key(&field.field)
+                } else {
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| {
+                            Ok(s.get(field.relation, &field.row)?
+                                .is_some_and(|row| row.fields.contains_key(&field.field)))
+                        })
+                        .map_err(|_| ReasonClass::Unavailable)?
+                };
+            if !stored {
+                changed.insert(source.0);
+            }
+        }
         let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
@@ -4506,7 +4588,6 @@ impl Execution<'_> {
             let def = layout.fit(
                 def,
                 &mut stored,
-                stage,
                 |version| {
                     let lock = self.reader.borrow_mut().read(|s| s.source_lock(version));
                     lock.ok().flatten()
@@ -4594,9 +4675,6 @@ impl Execution<'_> {
             effects.destination = Some((instance, plan));
         }
         effects.staged_labels = staged_labels.into_inner();
-        if !effects.edits.is_empty() && super::cursor::check_loads() {
-            effects.edit_labels = Some(Box::new(labels));
-        }
         Ok((overlay, requests, effects))
     }
 }
@@ -5891,14 +5969,8 @@ fn commit_batch(
                 ));
             }
             let (mut overlay, requests) = prepared.take().expect("single event");
-            for (field, entry, class) in &effects.edits {
-                commonfabric_core_exec::runtime::collaborative::durable::stage(
-                    view,
-                    &mut overlay,
-                    entry,
-                    |_| Ok(*field),
-                    |_| Ok(*class),
-                )?;
+            for write in &effects.edits {
+                write.stage(view, &mut overlay)?;
             }
             Ok((overlay, requests))
         },
