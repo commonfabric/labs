@@ -35,14 +35,23 @@ fn field(ty: TypeId) -> FieldType {
 }
 
 fn stored(plan: &mut ExecutablePlan, fields: &[(FieldId, FieldType)]) {
+    declare(plan, R, ROW, fields);
+}
+
+fn declare(
+    plan: &mut ExecutablePlan,
+    id: RelationId,
+    row_type: TypeId,
+    fields: &[(FieldId, FieldType)],
+) {
     let types: PlanTable<_, _> = fields.iter().cloned().collect();
-    plan.types[2] = TypeDef::Row {
+    plan.types[row_type.0 as usize] = TypeDef::Row {
         fields: types.clone(),
     };
     plan.relations.insert(
-        R,
+        id,
         RelationDef {
-            row_type: ROW,
+            row_type,
             kind: RowKind::Record,
             scope: Scope::PerSpace,
             fields: types
@@ -221,7 +230,27 @@ fn both_locks_must_cover_their_plans_and_preserve_retirements() {
     let mut b = a.clone();
     stored(&mut b, &[]);
     assert_eq!(compare(&a, &b, &base, &base), Err(InvalidLock));
-    assert!(LockSnapshot::new(LINEAGE, [BASE[0], BASE[0]], BTreeMap::new()).is_err());
+}
+
+#[test]
+fn a_lock_that_contradicts_itself_is_refused() {
+    let [relation, field] = BASE;
+    for entries in [
+        // One number twice, and one name for two numbers.
+        vec![relation, relation],
+        vec![relation, (3, LockScope::Relation, Some("r"))],
+        // A field of a relation that the lock lacks or that is retired.
+        vec![field],
+        vec![(1, LockScope::Relation, None), field],
+        // A site without its identity.
+        vec![(5, LockScope::Site, Some("site"))],
+    ] {
+        let lock = LockSnapshot::new(LINEAGE, entries, BTreeMap::new());
+        assert_eq!(lock.unwrap_err(), InvalidLock);
+    }
+    let sites = BTreeMap::from([(5, SiteId([5; 32]))]);
+    let lock = LockSnapshot::new(LINEAGE, BASE, sites);
+    assert_eq!(lock.unwrap_err(), InvalidLock);
 }
 
 #[test]
@@ -303,6 +332,294 @@ fn relation_and_field_renames_new_relations_and_background_indexes_leave_rows_al
     );
 }
 
+const LINKS: RelationId = RelationId(9);
+const LINK: FieldId = FieldId(10);
+/// References to a row of `R`, and to a row of `LINKS`.
+const TO_ROW: TypeId = TypeId(3);
+const TO_LINKS: TypeId = TypeId(4);
+const LINKS_ROW: TypeId = TypeId(5);
+/// The first type that `linked` adds for its caller.
+const ADDED: TypeId = TypeId(6);
+
+/// A plan whose relation `LINKS` has one field, of type `link`, beside `R`
+/// with the fields of `rows`.
+fn linked(rows: &[(FieldId, FieldType)], added: &[TypeDef], link: TypeId) -> ExecutablePlan {
+    let mut p = plan();
+    stored(&mut p, rows);
+    p.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Reference {
+            kind: RefKind::RowRef {
+                row_type: LINKS_ROW,
+            },
+        },
+        TypeDef::Unit,
+    ]);
+    p.types.extend(added.iter().cloned());
+    declare(&mut p, LINKS, LINKS_ROW, &[(LINK, field(link))]);
+    p
+}
+
+fn optional(ty: TypeId) -> FieldType {
+    FieldType {
+        optional: true,
+        ..field(ty)
+    }
+}
+
+fn links(extra: &[Entry]) -> LockSnapshot<'static> {
+    let own = [
+        (9, LockScope::Relation, Some("links")),
+        (10, LockScope::Fields(LINKS), Some("link")),
+    ];
+    lock(
+        &own.into_iter()
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn a_new_field_needs_nothing_where_a_stored_reference_names_its_row() {
+    let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let held = [
+        (vec![], TO_ROW),
+        (vec![TypeDef::Array { element: TO_ROW }], ADDED),
+        (vec![TypeDef::Optional { value: TO_ROW }], ADDED),
+        (
+            vec![TypeDef::Record {
+                fields: [(0, field(TO_ROW)), (1, field(INT))].into(),
+            }],
+            ADDED,
+        ),
+        (
+            vec![TypeDef::Union {
+                cases: [(0, TO_ROW), (1, INT)].into(),
+            }],
+            ADDED,
+        ),
+    ];
+    for (added, link) in held {
+        let a = linked(&[(F, field(INT))], &added, link);
+        let b = linked(&[(F, field(INT)), (G, optional(BOOL))], &added, link);
+        assert_eq!(
+            compare(&a, &b, &links(&[]), &next).unwrap().changes,
+            [SchemaChange {
+                target: Target::Field(R, G),
+                change: Change::AddedField {
+                    default: None,
+                    floor: None
+                }
+            }],
+            "{added:?}"
+        );
+        // The way back drops the field, which needs nothing either.
+        let retired = links(&[(3, LockScope::Fields(R), None)]);
+        assert_eq!(
+            compare(&b, &a, &next, &retired).unwrap().changes,
+            [SchemaChange {
+                target: Target::Field(R, G),
+                change: Change::RetiredForMaintenance
+            }],
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_that_refers_to_its_own_relation_takes_a_new_field() {
+    let to_itself = |rows: &[(FieldId, FieldType)]| linked(rows, &[], TO_ROW);
+    let before = [(F, field(INT)), (G, optional(TO_ROW))];
+    let after = [
+        (F, field(INT)),
+        (G, optional(TO_ROW)),
+        (FieldId(11), optional(BOOL)),
+    ];
+    let current = links(&[(3, LockScope::Fields(R), Some("reply"))]);
+    let next = links(&[
+        (3, LockScope::Fields(R), Some("reply")),
+        (11, LockScope::Fields(R), Some("h")),
+    ]);
+    let report = compare(&to_itself(&before), &to_itself(&after), &current, &next).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].target, Target::Field(R, FieldId(11)));
+}
+
+#[test]
+fn a_field_becomes_optional_where_a_stored_reference_names_its_row() {
+    let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let [required, optional] =
+        [field(BOOL), optional(BOOL)].map(|ty| linked(&[(F, field(INT)), (G, ty)], &[], TO_ROW));
+    let report = compare(&required, &optional, &lock, &lock).unwrap();
+    assert!(report.changes.is_empty(), "{report:?}");
+}
+
+/// Another pattern can supply the instance or the list that such a field holds.
+#[test]
+fn what_another_stored_reference_names_has_to_be_as_before() {
+    let shown = InterfaceId(0);
+    let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let instance = [TypeDef::Reference {
+        kind: RefKind::Instance { interface: shown },
+    }];
+    let list = [
+        TypeDef::Row {
+            fields: [(F, field(TO_ROW))].into(),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ADDED },
+        },
+    ];
+    for (added, link) in [(&instance[..], ADDED), (&list[..], TypeId(7))] {
+        let holder = |rows: &[(FieldId, FieldType)]| {
+            let mut p = linked(rows, added, link);
+            p.interface.requires.insert(
+                shown,
+                MinimumInterface {
+                    inputs: Default::default(),
+                    outputs: [(
+                        ExportFieldId(0),
+                        ContractField {
+                            name: name("shown"),
+                            ty: field(TO_ROW),
+                        },
+                    )]
+                    .into(),
+                    queries: Default::default(),
+                    verbs: Default::default(),
+                    allow_skip: false,
+                },
+            );
+            p
+        };
+        let a = holder(&[(F, field(INT))]);
+        let b = holder(&[(F, field(INT)), (G, optional(BOOL))]);
+        assert!(compare(&a, &a, &links(&[]), &links(&[])).is_ok());
+        assert_eq!(
+            compare(&a, &b, &links(&[]), &next),
+            Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK))),
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_change_that_the_rows_refuse_is_refused_beside_a_reference_to_them() {
+    let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let a = linked(&[(F, field(INT)), (G, optional(BOOL))], &[], TO_ROW);
+    for (field, rows) in [
+        (F, [(F, field(BOOL)), (G, optional(BOOL))]),
+        (G, [(F, field(INT)), (G, field(BOOL))]),
+    ] {
+        assert_eq!(
+            compare(&a, &linked(&rows, &[], TO_ROW), &lock, &lock),
+            Err(IncompatibleTypeWithoutMigration(Target::Field(R, field)))
+        );
+    }
+    let bare = linked(&[(F, field(INT))], &[], TO_ROW);
+    let missing = links(&[]);
+    let required = linked(&[(F, field(INT)), (G, field(BOOL))], &[], TO_ROW);
+    assert_eq!(
+        compare(&bare, &required, &missing, &lock),
+        Err(MissingDefault(Target::Field(R, G)))
+    );
+}
+
+#[test]
+fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
+    let lock = links(&[]);
+    let refused = Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK)));
+    let to = |link| linked(&[(F, field(INT))], &[], link);
+    assert_eq!(compare(&to(TO_ROW), &to(TO_LINKS), &lock, &lock), refused);
+    assert_eq!(compare(&to(TO_LINKS), &to(TO_ROW), &lock, &lock), refused);
+
+    // Rows without fields are alike, but each belongs to its own relation.
+    let twins = |first: &[(FieldId, FieldType)], second: TypeId| {
+        let mut p = linked(
+            &[(F, field(INT))],
+            &[TypeDef::Unit, TypeDef::Unit],
+            TypeId(8),
+        );
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ADDED },
+        });
+        declare(&mut p, RelationId(12), ADDED, first);
+        declare(
+            &mut p,
+            RelationId(13),
+            second,
+            if second == ADDED { first } else { &[] },
+        );
+        p
+    };
+    let own = [
+        (12, LockScope::Relation, Some("first")),
+        (13, LockScope::Relation, Some("second")),
+    ];
+    let before = links(&own);
+    let after = links(&[
+        own[0],
+        own[1],
+        (14, LockScope::Fields(RelationId(12)), Some("h")),
+    ]);
+    let apart = twins(&[], TypeId(7));
+    let mut turned = apart.clone();
+    turned.types[8] = TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: TypeId(7),
+        },
+    };
+    assert!(compare(&apart, &apart, &before, &before).is_ok());
+    assert_eq!(compare(&apart, &turned, &before, &before), refused);
+
+    // A row type that both relations have does not say whose row a reference
+    // names. A reference to it fits only while both have it.
+    let same = twins(&[], ADDED);
+    assert!(compare(&same, &same, &before, &before).is_ok());
+    let split = twins(&[(FieldId(14), optional(BOOL))], TypeId(7));
+    assert_eq!(compare(&same, &split, &before, &after), refused);
+    let joined = links(&[
+        own[0],
+        own[1],
+        (14, LockScope::Fields(RelationId(12)), None),
+    ]);
+    assert_eq!(compare(&split, &same, &after, &joined), refused);
+}
+
+#[test]
+fn another_pattern_still_compares_the_rows_that_an_export_refers_to() {
+    // The verb takes a reference to a row of `R`.
+    let to_row = |rows: &[(FieldId, FieldType)]| {
+        let mut p = provider(&[(F, field(INT))], INT);
+        stored(&mut p, rows);
+        let to_row = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        });
+        let argument = p.handlers[&HANDLER].argument_row_type;
+        p.types[argument.0 as usize] = TypeDef::Row {
+            fields: [(F, field(to_row))].into(),
+        };
+        p
+    };
+    let rows = [(F, field(INT)), (G, field(BOOL))];
+    let a = to_row(&rows);
+    let b = to_row(&[rows[0].clone(), rows[1].clone(), (LINK, optional(INT))]);
+    let (current, candidate) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let contract = ConsumerContract {
+        consumer: CONSUMER,
+        bound: &current,
+        verbs: [VERB].into(),
+        views: Default::default(),
+        read: Default::default(),
+        queries: Default::default(),
+    };
+    assert!(contract.accepts(&current));
+    assert!(!contract.accepts(&candidate));
+}
+
 #[test]
 fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
     let a = plan();
@@ -339,6 +656,26 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
             }
         }]
     );
+    // The same if only certain writers may give it a value: no old row has one.
+    b.policies.insert(P, policy(&["a"], evidence("a")));
+    let slot = b.relations.get_mut(&R).unwrap().fields.get_mut(&G).unwrap();
+    slot.floor = Some(P);
+    slot.ty.requires_integrity = Some(P);
+    let TypeDef::Row { fields } = &mut b.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.get_mut(&G).unwrap().requires_integrity = Some(P);
+    let absent = compare(&a, &b, &base, &next).unwrap();
+    assert_eq!(
+        absent.changes,
+        [SchemaChange {
+            target,
+            change: Change::AddedField {
+                default: None,
+                floor: Some(P)
+            }
+        }]
+    );
     stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
     b.constants.push(Constant::Value {
         ty: BOOL,
@@ -360,6 +697,61 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
     assert_eq!(
         report.changes[1].row_work(),
         RowWork::RequiresIntegrityVerification
+    );
+}
+
+/// A migration gives the old rows a value, and each value has to meet the floor.
+#[test]
+fn a_floor_on_a_new_field_that_a_migration_fills_needs_verification() {
+    let a = plan();
+    let mut b = plan();
+    stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
+    b.policies.insert(P, policy(&[], evidence("writer")));
+    b.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap()
+        .floor = Some(P);
+    let current = verify_plan(&a).unwrap();
+    let candidate = verify_plan(&b).unwrap();
+    let base = lock(&[]);
+    let next = lock(&[
+        (3, LockScope::Fields(R), Some("g")),
+        (4, LockScope::Policy, Some("floor")),
+    ]);
+    let mut module = plan();
+    constant(&mut module, vec![INT], BOOL, FunctionKind::Pure, param(0));
+    let source = FieldUse {
+        relation: R,
+        field: F,
+    };
+    let mut input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &base,
+            candidate: &next,
+        },
+    );
+    let target = FieldUse {
+        relation: R,
+        field: G,
+    };
+    input.migrations.insert(
+        target,
+        MigrationFunction {
+            module: &module,
+            function: FunctionId(0),
+            inputs: vec![source],
+        },
+    );
+    let target = Target::Field(R, G);
+    let changes = [Change::RaisedIntegrityFloor, Change::Transform];
+    assert_eq!(
+        verify_upgrade(&input).unwrap().changes,
+        changes.map(|change| SchemaChange { target, change })
     );
 }
 
@@ -419,7 +811,7 @@ fn label_53_checks_both_axes_even_under_unchanged_policy_ids() {
                 change: Change::TightenedConfidentiality
             }]
         );
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
         let report = compare(&b, &c, &lock, &lock).unwrap();
         assert_eq!(
             report.changes,
@@ -1037,6 +1429,18 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
         assert_eq!(check(&b, false), broken);
         assert!(check(&b, true).is_ok());
     }
+    // The consumer reads the column as one that always has a value. A field
+    // that becomes optional is an upgrade for the provider alone.
+    let mut b = a.clone();
+    let optional = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    stored(&mut b, &[(F, optional.clone()), (G, field(BOOL))]);
+    let output = b.interface.outputs.get_mut(&VIEW).unwrap();
+    output.fields.get_mut(&ExportFieldId(10)).unwrap().ty = optional;
+    assert_eq!(check(&b, false), broken);
+    assert!(check(&b, true).is_ok());
     let mut b = a.clone();
     b.interface.outputs.clear();
     assert_eq!(check(&b, false), broken);
@@ -1259,10 +1663,54 @@ fn undoing_what_the_compiler_tightened_is_no_loosening() {
         let narrow = labeled(target, policy(&["a"], evidence("a")));
         assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
 
-        // Existing rows need the tighter label even if no source changed.
+        // The tighter label holds for existing rows, although none is rewritten.
         let report = judge(&wide, &narrow, &narrow).unwrap();
         assert_eq!(report.by_runtime, report.changes);
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
+    }
+}
+
+/// Such a rule admits each person who reads a row that a space shares. Rows of
+/// one person have no other reader.
+#[test]
+fn a_new_rule_that_names_the_person_who_reads_is_reported_for_shared_rows() {
+    let whoever_reads = PolicyAtom {
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("a")
+    };
+    let open_to_reader = |old: &ExecutablePlan, new: &ExecutablePlan| {
+        let report = judge(old, new, new).unwrap();
+        assert_eq!(report.changes.len(), usize::from(old != new));
+        report.open_to_reader
+    };
+    for target in TARGETS {
+        let none = labeled(target, policy(&[], evidence("a")));
+        let named = labeled(target, policy(&["a"], evidence("a")));
+        let with_readers = |alternatives: Vec<PolicyAtom>| {
+            let mut plan = named.clone();
+            let rule = plan.policies.get_mut(&P).unwrap();
+            rule.confidentiality.clauses = [PolicyClause {
+                alternatives: alternatives.into_iter().collect(),
+            }]
+            .into_iter()
+            .collect();
+            plan
+        };
+        let open = with_readers(vec![whoever_reads.clone()]);
+        let wider = with_readers(vec![whoever_reads.clone(), atom("a")]);
+        assert_eq!(open_to_reader(&none, &wider), [target]);
+        assert_eq!(open_to_reader(&wider, &open), []);
+        assert_eq!(open_to_reader(&none, &open), [target]);
+        assert_eq!(open_to_reader(&none, &named), []);
+        assert_eq!(open_to_reader(&open, &open), []);
+        let personal = |plan: &ExecutablePlan| {
+            let mut plan = plan.clone();
+            plan.relations.get_mut(&R).unwrap().scope = Scope::PerUser;
+            plan
+        };
+        assert_eq!(open_to_reader(&personal(&none), &personal(&open)), []);
     }
 }
 

@@ -1235,7 +1235,7 @@ async fn branch_effect(granted: bool) {
     };
     if !granted {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
-        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy as u32));
+        assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy.code().into()));
         drop((owner, child));
         verify_refused(&data, true);
         assert!(sink.listener.accept().now_or_never().is_none());

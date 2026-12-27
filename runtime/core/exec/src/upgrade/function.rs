@@ -87,12 +87,15 @@ impl<'a> Runner<'a> {
                 classes.keep_existence(input.current, source, &mut row)?;
             }
         }
+        let mut copied = sources.keys().eq([&dest]);
         for field in input.migrations.keys().filter(|f| f.relation == dest) {
+            copied = false;
             // An attestation to the original bytes cannot certify the new row.
             row.labels.integrity = classes.restrict(0, row.labels.integrity)?;
             self.transform(input, field, sources, &mut row, classes)?;
         }
-        classes.apply(input.candidate, dest, &mut row, indexes)?;
+        let (current, candidate) = (input.current, input.candidate);
+        classes.apply(current, candidate, dest, &mut row, copied, indexes)?;
         Ok(row)
     }
 

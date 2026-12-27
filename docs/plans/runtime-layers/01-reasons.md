@@ -12,8 +12,6 @@ the [guide](../../development/runtime-layers.md) and "What a refusal may say".
   line "Not shown to you" in the place of the list. A pattern that keeps such
   rows in a shared list has to declare `skip`. Otherwise one member's private
   row blanks the list for the others, and `cf test` says so (plan 13).
-- A missing role is a reason of its own. If not, `Role` becomes a case of
-  `Label`, and only the names change.
 
 ## Today
 
@@ -23,24 +21,18 @@ Paths are in `runtime/core/` unless they start with `runtime/`; `event.rs`,
 ### Who says `policy`
 
 `Reason::new` in `store/src/schema/outcome.rs` accepts every `ReasonClass`.
-`ReasonClass::Policy` is on 212 lines of production code.
+`ReasonClass::Policy` is on about 110 lines of production code.
 
 | What it means | Lines | Where |
 | --- | --- | --- |
 | A label could not be stored, joined or found, or an internal value is missing | 62 | `event.rs` 38, `event/issues.rs` 7, `demand.rs` 6, `event/calls.rs` 4, five other files 7 |
-| Role, ownership, or an owner's approval | 31 | `exec/src/space_instance/admin.rs` 9, `event.rs` 6, twelve other files 16 |
-| The combination is not built: branch, embedded or foreign target, file, tab value | 29 | `event.rs` 15, `event/calls.rs` 4, `demand.rs` 2, seven other files 8 |
 | **A label or evidence decided** | **21** | `event.rs` 5, `demand.rs` 4, `exec/src/runtime/invocation.rs` 3, `directory/admin.rs` 2, seven other files 7 |
-| Checks for one pattern: the agent queue and proposals | 18 | `connectors/harness.rs` 12, `event.rs` 4, `event/calls.rs` 2 |
-| The session ended, or its delegation does not cover the act | 16 | `event.rs` 5, `event/calls.rs` 2, `session/chain.rs` 2, seven other files 7 |
 | Another reason was there and was discarded | 16 | `event/issues.rs` 5, `event.rs` 4, `exec_core.rs` 3, four other files 4 |
-| The request is malformed or out of date 8, an agent asks for an act that needs a press 6, no service is configured 1, no construction 4 | 19 | `event.rs` 6, `receipts.rs` 3, `session/socket.rs` 2, eight other files 8 |
 
 Many more arrive through `From<Refusal> for ReasonClass`, which turns `Refused`
 into `Policy`. The engine uses `Refusal::Refused` on 406 lines, and 141 of them
 replace a `KernelFault`, which is a full table or an unknown label and not a
-decision. `session/socket.rs` recognizes the end of a session by comparing a
-refusal with `Policy`.
+decision.
 
 ### How a reason reaches the person
 
@@ -49,7 +41,7 @@ refusal with `Policy`.
 | A verb that runs in another pattern of the same event (`event.rs`, after `verb_access`) | `.map_err(\|_\| Policy)` discards the inner result, so "Enter a title" is lost |
 | A call into another space (`Answer` in `event/calls.rs`, XSPACE-69) | The text is discarded by design, the class stays |
 | The browser core (`exec/src/client/mod.rs`, `Change::Refused { event }`) | It has no reason. `abi/browser-codec.ts` writes `policy` for tag 8. A refused subscription uses the same command without an event, so the page then speaks of an action |
-| `refusalMessage` in `runtime/lib-shell/src/row/mount.ts` | Shows a handler's text and one sentence for `policy`. Other classes show their identifier |
+| `refusalMessage` in `runtime/lib-shell/src/row/mount.ts` | Nothing. It shows a handler's text, and one sentence for each other class |
 | Command line (`cf/src/main.rs`), files (`runtime/fuse/row-mount/vfs.ts`), agent harness (`harness/fabric/src/events.rs`) | Nothing. Each has a list of the classes: exit statuses, error numbers; the model gets class and detail. There is no MCP code |
 
 ### What one refused value ends
@@ -58,7 +50,7 @@ refusal with `Policy`.
 | --- | --- | --- |
 | A readable row with one private field | `pack_output` in `exec/src/client/views.rs` | The page. Only links and titles are withheld alone, by `withheld()` |
 | A strict list with a row whose existence is private, or a lookup or total over it | `Read::scan`, `observe` and `query` in `exec/src/eval/query.rs` | The list, then the page, because `views::walk` and `Builder::visit` pass the error on with `?` |
-| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. A lookup or input that only a part declares: that part. Every other failure of a sub-pattern: the page around it |
+| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. The same holds for a sub-pattern past the limit of XSPACE-59. A lookup or input that only a part declares: that part. Every other failure of a sub-pattern: the page around it |
 | A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | The page, or its rows. The answer is `NotFound`; `runtime/client/src/driver/engine.ts` ignores the code and says "Pattern subscription refused" |
 | An event | `Evaluator::invoke` in `exec/src/runtime/invocation.rs` | The event, also when the unreadable input is never used. Plan 5 changes that |
 
@@ -97,10 +89,7 @@ Functions that return `Result<_, ReasonClass>` return `Reason`.
 request, never for a new receipt. A client decodes a message into
 `ReceivedReason`, which cannot be put into a receipt.
 
-New classes: `role` (with the role that is needed), `session` (`ended`, or
-`scope` if the delegation does not cover the act) and `unsupported` (an entry of
-a closed list, which names the plan item that builds or removes it). `policy`
-becomes `label`.
+`policy` becomes `label`.
 
 **What a refusal names.** For a write: the field, the readers that it declares,
 and the limits of the value that do not fit. The two labels are sent only if the
@@ -124,25 +113,24 @@ that declares other readers refuses it.
 
 ## Changes
 
-**1. New reasons for what is not a label.** Add the three classes to
-`ReasonClass`, `write_reason`, `read_reason`,
-`runtime/client/src/protocol/outcome.ts`, `cf/src/main.rs` (exit statuses 30 to
-32), `vfs.ts`, `.refused()` in `compiler/src/pattern_test/steps.rs`, and the
-separate role check of `cf test` in `workloads/src/pattern_test/execution.rs`.
-Convert the groups role, session, not built, no service, malformed and agent,
-and the comparisons in `socket.rs`. The checks for one pattern become
-`unsupported`, with an entry that names plans 6 and 7. So does a new instance
-whose tables the space cannot hold (`Child::fits` in `compose.rs`), with an
-entry of its own: no plan changes the tables yet. A stored `PatternRef` that can
-no longer be used becomes `not-found` if its pattern or a bound instance is
-gone, and `invalid` if an input or a contract does not fit (`capture` in
-`compose.rs`). If the server could not read its store for it, that is a fault.
-`refusalMessage` gets one sentence for each class. *Removed:* the guess about
-lifetimes in `cf/src/space.rs`. *Tests:* `server/tests/delegations.rs`,
-`sessions.rs` (after the end an event says `session`, and waiting events are
-answered), `space_admin_wire.rs` (a writer reads `role`, a stranger
-`not-found`), `runtime/lib-shell/test/row-shell.test.ts`. *A person notices:*
-"You were signed out. Sign in to continue." +470 −260. Depends on nothing.
+**1b. The log states the reasons `role`, `session` and `unsupported`.** The
+answer to an event has these classes. The log keeps `policy` in their place
+(`ReasonClass::recorded` in `store/src/schema/outcome.rs`), because a server
+that does not know a class in the log does not open the space. If a new release
+does not start, the release before it runs again on the same data. So this
+change waits until a release that reads the three classes has run on every
+deployment, Watershed too. It changes what these records state: the
+verdict of an event in the table `events` and in the batch log, an event on a
+branch, the verdict of a merged event, a rule's event in `rule_queue`, and the
+receipt of a call into another space that is not settled. Old records keep
+`policy`. A delegation that the Home refuses because it would last too long gets
+the reason `budget` with a limit of its own. That limit is a new word in the log
+as well. *Removed:* `ReasonClass::recorded`, `EventOutcome::recorded`, and the
+guess about lifetimes in `cf/src/space.rs`. *Tests:* `store/tests/sequencer.rs`
+and `history.rs` (the log has the class of the answer),
+`server/tests/space_admin_wire.rs` (an event that is sent again after a restart
+gets the same reason), `server/tests/delegations.rs`. *A person notices:* the
+same reason when a device repeats an event. +90 −110. Depends on the release.
 
 **2. A page says why it did not open, and an action why it failed.** In the
 browser core, `Change::Refused` carries a reason and is used for events only;
@@ -152,15 +140,18 @@ same words. *Removed:* the literal `policy` in `abi/browser-codec.ts` and
 `abi/src/browser/server.rs`, and the text "Pattern subscription refused".
 *Tests:* `runtime/client/test/host.test.ts` (a refused window shows no message
 about an action), `runtime/shell/test/row-shell.test.ts`,
-`runtime/client/src/driver/driver.test.ts`. +270 −120. Depends on 1.
+`runtime/client/src/driver/driver.test.ts`. +270 −120. Depends on nothing.
 
 **3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
-return types, and convert the last two groups. A verb that runs in another
-pattern of the same event returns its `Disposition` as it is, because it was
-made for the same person. The test of the declared writers (`writer_allowed` in
-`exec/src/runtime/machine/state.rs`) becomes a fourth check of the kernel, so
-that it gives a `Denied` too. `Answer`, for a call into another space, carries
-the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
+return types, and convert the last two groups. A stored `PatternRef` that can no
+longer be used becomes `not-found` if its pattern or a bound instance is gone,
+and `invalid` if an input or a contract does not fit (`capture` in
+`compose.rs`). If the server could not read its store for it, that is a fault. A
+verb that runs in another pattern of the same event returns its `Disposition` as
+it is, because it was made for the same person. The test of the declared writers
+(`writer_allowed` in `exec/src/runtime/machine/state.rs`) becomes a fourth check
+of the kernel, so that it gives a `Denied` too. `Answer`, for a call into another
+space, carries the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
 `Reason::new`, `RefusalReason::class`, and `cfc::Cause` where `Denied` says the
 same. `cfc::Access` is another type than the kernel's: it is renamed to
 `Stored`, or becomes part of `Read` of plan 4. *Tests:*
@@ -258,8 +249,9 @@ Plan 2 needs 5 before it stores a private field in a shared row.
 ## Stored data and running clients
 
 - The log, the receipts and `error` of a rule's call store the class by name.
-  Read `policy` in the log as `label` without detail. 138 assertions in 45 files
-  of `patterns/` expect `.refused("policy")`. They change in 1 or 3.
+  Read `policy` in the log as `label` without detail. From before 1b it can also
+  stand for `role`, `session` or `unsupported`. 46 assertions in 5 files
+  of `patterns/` expect `.refused("policy")`. They change in 3.
 - An open page reads an unknown class as `unavailable`. 6 changes the encoding
   of a view, so the server requires a new name in `Features`
   (`protocol/src/lifecycle.rs`), and open pages have to be loaded again.
@@ -280,18 +272,16 @@ with 1,000 rows, one of them private, the first view, an update and one event.
 
 ## Specification
 
-- CALL-14: the new classes, and `label` in place of `policy`, only for a
-  decision of the kernel. LABEL-88: the field and the two labels. XSPACE-69:
-  text and detail of a refusal go to the caller with their label.
+- CALL-14: `label` in place of `policy`, only for a decision of the kernel.
+  LABEL-88: the field and the two labels. XSPACE-69: text and detail of a
+  refusal go to the caller with their label.
 - VIEW-83: a guard's answer about a refused value has the label of the value's
   place and can be read only by the viewer it was computed for. VIEW-79,
   VIEW-82: the row mode applies only if the refused value decided about the row,
   its place or an aggregate. LANG-92: a position whose value was refused shows
   "Not shown to you".
-- LABEL-39, LABEL-43: the page around a refused list stays. LABEL-85, by which a
-  row that the viewer may not know of causes no refusal, holds only where the
-  collection declares `skip`, and has to say so. LABEL-44 is withdrawn (plan
-  13).
+- LABEL-39, LABEL-43: the page around a refused list stays. LABEL-44 is
+  withdrawn (plan 13).
 - CFC §8.17.2 needs one sentence: "`fail` refuses the output that is computed
   from the set. A page that contains the output shows that it is withheld, which
   is the one bit that the refusal reveals for each read, and delivers its other

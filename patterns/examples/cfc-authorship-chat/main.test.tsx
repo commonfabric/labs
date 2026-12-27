@@ -19,13 +19,13 @@ export const claims =
       verifiedMessage: {
         id: "",
         channel: "",
-        sender: { id: alice, name: "", avatar: "https://example.com/blank" },
+        sender: { id: alice, name: "" },
         body: "",
       },
       forgedMessage: {
         id: "",
         channel: "",
-        sender: { id: bob, name: "", avatar: "https://example.com/blank" },
+        sender: { id: bob, name: "" },
         body: "",
       },
       unsignedMessage: {
@@ -34,8 +34,6 @@ export const claims =
         sender: {
           id: casey,
           name: "Casey Morgan",
-          avatar:
-            "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=96&h=96&fit=crop",
         },
         body:
           "This imported comment has no persisted authorship integrity yet, so it stays uncertified.",

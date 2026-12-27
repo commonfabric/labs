@@ -73,17 +73,13 @@ impl<'a> Lower<'a, '_> {
 
     /// A field that `query` reads from an instance that the pattern was given,
     /// as `source.title`.
-    fn instance_field(&self, query: &QueryDef) -> Option<&str> {
-        let read = |input: &ViewInput| match input {
-            ViewInput::Binding { input } => Some(input.0),
-            _ => None,
-        };
-        let read: Set<u32> = query.inputs.iter().filter_map(read).collect();
-        let mut names = self.lock.exports.active.iter();
-        let (name, _) =
-            names.find(|(name, id)| name.starts_with("member:") && read.contains(id))?;
-        // The name starts with the pattern.
-        Some(name.split_once('.')?.1)
+    fn instance_field(&self, query: &QueryDef) -> Option<String> {
+        self.projections.iter().find_map(|((name, label), &input)| {
+            query
+                .inputs
+                .contains(&ViewInput::Binding { input })
+                .then(|| format!("{name}.{label}"))
+        })
     }
 
     /// Where the request of `rule` is in the source.

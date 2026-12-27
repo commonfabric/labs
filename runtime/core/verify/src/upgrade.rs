@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 
-use crate::{PlanSchema, VerifiedPlan, verify_plan};
+use crate::{PlanSchema, VerifiedPlan, plan::StoredTypes, verify_plan};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
@@ -381,12 +381,12 @@ pub enum Target {
     Index(RelationId, SearchIndexId),
 }
 
-/// Work on existing rows. A raised floor also requires a header rewrite
-/// and verification by migration or at every read (LABEL-53).
+/// Work on existing rows. A tightened confidentiality label needs none, because
+/// each read adds the installed declaration to the labels that a row stores.
+/// A raised floor needs evidence that a row may lack (LABEL-53).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowWork {
     NoRowRewrite,
-    RewriteRowHeaders,
     RequiresIntegrityVerification,
     RequiresTransformingMigration,
 }
@@ -431,12 +431,12 @@ impl SchemaChange {
     pub fn row_work(&self) -> RowWork {
         match self.change {
             Change::Transform => RowWork::RequiresTransformingMigration,
-            Change::TightenedConfidentiality => RowWork::RewriteRowHeaders,
             Change::RaisedIntegrityFloor => RowWork::RequiresIntegrityVerification,
             Change::AddedRelation
             | Change::AddedField { .. }
             | Change::BuildIndexInBackground
             | Change::Renamed
+            | Change::TightenedConfidentiality
             | Change::LoosenedConfidentiality
             | Change::LoosenedIntegrity
             | Change::ReauthorizedWriters { .. }
@@ -455,6 +455,10 @@ pub struct UpgradePlan {
     /// made the others. Empty where the basis is the installed plan, which
     /// does not tell the two apart.
     pub by_runtime: Vec<SchemaChange>,
+
+    /// Shared fields and lists that now name the current reader for the first
+    /// time. That rule alone keeps nobody from a row.
+    pub open_to_reader: Vec<Target>,
 
     pub kept_sites: BTreeSet<SiteId>,
     pub added_sites: BTreeSet<SiteId>,
@@ -524,6 +528,7 @@ fn compare_plans(
     let mut report = UpgradePlan {
         changes: Vec::new(),
         by_runtime: Vec::new(),
+        open_to_reader: Vec::new(),
         kept_sites: before.intersection(&after).copied().collect(),
         added_sites: after.difference(&before).copied().collect(),
         retired_sites: before.difference(&after).copied().collect(),
@@ -549,8 +554,10 @@ fn compare_plans(
             }
         }
     }
+    let stored = StoredTypes::new(old, new);
     for &id in new.relations.keys() {
-        report.relation(input, recompiled, locks, id, transformed.contains(&id))?;
+        let moved = transformed.contains(&id);
+        report.relation(input, recompiled, locks, &stored, id, moved)?;
     }
     Ok(report)
 }
@@ -561,6 +568,7 @@ impl UpgradePlan {
         input: &UpgradeCheckInput<'_>,
         recompiled: Option<&VerifiedPlan<'_>>,
         locks: LockUpgradeInput<'_>,
+        stored: &StoredTypes<'_>,
         id: RelationId,
         transformed: bool,
     ) -> Result<(), UpgradeRejection> {
@@ -616,7 +624,7 @@ impl UpgradePlan {
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
-                        || !old.accepts_export(base.ty.ty, new, slot.ty.ty))
+                        || !stored.accepts(base.ty.ty, slot.ty.ty))
                 {
                     return Err(IncompatibleTypeWithoutMigration(target));
                 }
@@ -639,9 +647,12 @@ impl UpgradePlan {
                 }
                 // A default or transformed value gets the destination label
                 // on first use. A floor alone supplies no writer evidence.
-                if [slot.floor, slot.ty.requires_integrity]
-                    .into_iter()
-                    .any(|id| !requires(None, policy(new, id)))
+                // A row that has no value in the field claims nothing. The
+                // value of a nested field can be there already.
+                if (mapped || slot.default.is_some() || slot.nested_path.is_some())
+                    && [slot.floor, slot.ty.requires_integrity]
+                        .into_iter()
+                        .any(|id| !requires(None, policy(new, id)))
                 {
                     self.push(target, Change::RaisedIntegrityFloor);
                 }
@@ -687,6 +698,12 @@ impl UpgradePlan {
         let source = recompiled
             .filter(|plan| Declared::of(plan, target).is_some())
             .map(|plan| label_changes(plan, input.candidate, target));
+        if total.contains(&Change::TightenedConfidentiality)
+            && names_current_reader(input.candidate, target)
+            && !names_current_reader(input.current, target)
+        {
+            self.open_to_reader.push(target);
+        }
         for change in total {
             let kind = std::mem::discriminant(&change);
             if source
@@ -884,6 +901,49 @@ impl<'a> Declared<'a> {
         }
         changes
     }
+}
+
+/// Whether a shared field or list names the current reader in any clause.
+/// State of one person or of one session has no other reader.
+fn names_current_reader(plan: &ExecutablePlan, target: Target) -> bool {
+    let (relation, field) = match target {
+        Target::Relation(r) | Target::Existence(r) | Target::Index(r, _) => (r, None),
+        Target::Field(r, field) => (r, Some(field)),
+    };
+    let scoped = field.is_some_and(|field| {
+        let column = FieldUse { relation, field };
+        plan.interface.field_scopes.contains_key(&column)
+    });
+    let Some(relation) = plan
+        .relations
+        .get(&relation)
+        .filter(|relation| relation.scope == Scope::PerSpace && !scoped)
+    else {
+        return false;
+    };
+    let id = match target {
+        Target::Existence(_) => relation.policies.existence,
+        Target::Relation(_) => relation.policies.declared_floor,
+        Target::Field(..) => field.and_then(|field| relation.fields.get(&field)?.floor),
+        Target::Index(..) => None,
+    };
+    policy(plan, id)
+        .into_iter()
+        .flat_map(|policy| &policy.confidentiality.clauses)
+        .any(names_actor)
+}
+
+fn names_actor(clause: &PolicyClause) -> bool {
+    clause.alternatives.iter().any(|atom| {
+        atom.parameters.iter().any(|parameter| {
+            matches!(
+                parameter,
+                AtomParameter::Context {
+                    value: ContextValue::Principal
+                }
+            )
+        })
+    })
 }
 
 // The kernel compares atoms by equality except for absolute expiry. Intern

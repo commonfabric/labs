@@ -601,14 +601,18 @@ export const Work = pattern((s: PatternState<State>) => {
 });"#
             .replace("FIELD", field)
             .replace("EVENT", event);
-        let CompileResponse::Rejected(errors) = compile(&source) else {
-            panic!("accepted {event}")
-        };
-        let [error] = errors.as_slice() else {
-            panic!("{errors:?}")
-        };
-        assert_eq!((error.rule.as_str(), error.line), ("LANG-136", 6));
-        assert!(error.message.contains(named), "{error:?}");
+        let mut imported = request("export { Work as default } from './other.tsx';");
+        imported.modules.insert("other.tsx".into(), source.clone());
+        for req in [request(&source), imported] {
+            let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+                panic!("accepted {event}")
+            };
+            let [error] = errors.as_slice() else {
+                panic!("{errors:?}")
+            };
+            assert_eq!((error.rule.as_str(), error.line), ("LANG-136", 6));
+            assert!(error.message.contains(named), "{error:?}");
+        }
     }
 }
 

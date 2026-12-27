@@ -4,7 +4,7 @@ use super::{Change, CollectionEdit, Datum, PolicyError, Reference, RowKey, Run, 
 use crate::cfc;
 use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, FieldUse, RelationId, Scope};
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
-use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
+use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass, Unsupported};
 use std::collections::BTreeMap;
 
 /// A readable observation or the uniform refusal shared by results and faults.
@@ -97,7 +97,7 @@ impl Run {
             && values.any(|value| cfc::readable(value, viewer, labels) == Ok(true));
         Some(if disclosed {
             Disposition::Refused {
-                reason: Reason::new(ReasonClass::Policy),
+                reason: Reason::new(ReasonClass::Unsupported(Unsupported::File)),
             }
         } else {
             Disposition::Undisclosed

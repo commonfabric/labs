@@ -2,6 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[path = "support/first_view.rs"]
 mod first_view;
 #[allow(dead_code)]
@@ -1221,7 +1224,7 @@ export const List = pattern((s:PatternState<State>)=>({
     );
     assert!(
         matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
-        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Role(Role::Owner))
     );
     assert!(matches!(
         invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
@@ -1239,9 +1242,11 @@ export const List = pattern((s:PatternState<State>)=>({
     // The space has no `everyone` entry, so a public bound is sent none of it.
     assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
     assert_hidden(&mut limited, app, export("count").id).await;
-    assert!(!matches!(
-        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
-        Outcome::Committed { .. }
+    // It does not learn either that the act needs another role.
+    assert!(matches!(
+        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::NotFound
     ));
     // A bound that names the owner is sent the interface, under its own role.
     let scope = Scope {
@@ -1711,6 +1716,14 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
         (
             "fabrichat/profile-view.ts",
             include_str!("../../../../patterns/system/fabrichat/profile-view.ts"),
+        ),
+        (
+            "fabrichat/catalog.tsx",
+            include_str!("../../../../patterns/system/fabrichat/catalog.tsx"),
+        ),
+        (
+            "fabrichat/note.tsx",
+            include_str!("../../../../patterns/system/fabrichat/note.tsx"),
         ),
         (
             "fabrichat/pieces.tsx",
@@ -3536,6 +3549,32 @@ fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }
 
+/// The next server opens the space after such a refusal and answers the same.
+#[tokio::test]
+async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let verb = SpaceVerb::Grant(person(3), Role::Reader);
+    let mut grant = None;
+    for _ in 0..2 {
+        let server = Server::start(dir.path(), 99).await;
+        if grant.is_none() {
+            let (mut owner, target) = setup(&server).await;
+            let role = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, target, 3, role).await;
+            grant = Some(event(target, 4, verb.id(), verb.arguments(), None));
+        }
+        let mut writer = server.connect(2).await;
+        let denied = invoke(&mut writer, grant.clone().unwrap()).await;
+        assert!(
+            matches!(&denied.replies[0].kind, Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::Role(Role::Owner)),
+            "{denied:?}"
+        );
+        drop(writer);
+        server.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let dir = tempfile::tempdir().unwrap();
@@ -4151,7 +4190,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(
         receipt.disposition,
         Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Policy)
+            reason: call::Reason::new(ReasonClass::Unsupported(Unsupported::Branch))
         }
     );
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
@@ -4531,7 +4570,7 @@ fn assert_merge(value: &Value, reasons: &[Option<ReasonClass>]) {
         assert_eq!(fields[&2], Value::text(&status.into()), "{value:?}");
         assert_eq!(
             fields.get(&3).cloned(),
-            reason.map(|r| Value::Enum(r as u32))
+            reason.map(|r| Value::Enum(r.code().into()))
         );
     }
 }
@@ -4618,7 +4657,11 @@ async fn t_conn_13_one_form() {
         .parse()
         .unwrap();
     let health = socket::get(addr, "/health").await;
-    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(health.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&health.1).unwrap(),
+        serde_json::json!({"status": "ready", "spaces": {"waiting": 0, "damaged": 0}})
+    );
     assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
     let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
         panic!()
@@ -5495,7 +5538,16 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
         .encode()
         .unwrap()
     };
-    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    // The first question makes the server trim, which happens after the answer. Until
+    // then the server still finds the old outcome.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let old = loop {
+        let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+        if !matches!(old.state, SettledState::Found(_)) {
+            break old;
+        }
+        assert!(std::time::Instant::now() < limit, "The server did not trim");
+    };
     assert!(
         matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
         "{old:?}"
@@ -6221,6 +6273,26 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         result(&invoke(&mut owner, book.call("copy", 8, book.external())).await),
         &Value::Unit
     );
+    // A session that may only send has the same answer for each verb that it may
+    // not send, also if there is no such verb (DATA-61).
+    let scope = Scope {
+        role: Ceiling::Sender,
+        ..Scope::ALL
+    };
+    let (mut sender, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    let exported = book.call("copy", 9, book.external());
+    let mut missing = book.call("copy", 10, book.external());
+    missing.handler ^= 1 << 20;
+    for event in [exported, missing] {
+        let denied = invoke(&mut sender, event).await;
+        assert!(
+            matches!(&denied.replies[0].kind, Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound),
+            "{denied:?}"
+        );
+    }
     server.stop().await;
 }
 
@@ -6576,14 +6648,22 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/given_records.rs"]
+mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/linked_notes.rs"]
+mod linked_notes;
+#[path = "support/list_positions.rs"]
+mod list_positions;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
 #[path = "support/page_limits.rs"]
 mod page_limits;
+#[path = "support/pages_of_others.rs"]
+mod pages_of_others;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6592,6 +6672,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/recompiled_plans.rs"]
+mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
@@ -6602,10 +6684,18 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/shared_text_edits.rs"]
+mod shared_text_edits;
+#[path = "support/stricter_labels.rs"]
+mod stricter_labels;
+#[path = "support/typed_fields.rs"]
+mod typed_fields;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
+#[path = "support/work_of_a_press.rs"]
+mod work_of_a_press;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
@@ -7335,14 +7425,35 @@ async fn a_runtime_update_of_a_lock_with_numbers_is_no_loosening_by_the_source()
 }
 
 #[tokio::test]
-async fn a_label_that_the_runtime_tightened_still_needs_a_row_rewrite() {
+async fn a_label_that_the_runtime_tightened_closes_stored_rows() {
     let mut notes = Notes::install(84, looser).await;
-    let refused = notes.update(&format!("{NOTES}// edited\n")).await;
-    assert!(refused.unwrap_err().contains("requires a migration"));
-
-    // Source that undoes what the compiler tightened changes no row.
-    let public = NOTES.replace(", Members>;", ", readonly []>;");
-    notes.update(&public).await.unwrap();
+    let (app, view) = (notes.app, notes.view("readNote"));
+    invoke_unit(&mut notes.owner, app, "write", 5).await;
+    let mut reader = notes.server.connect(3).await;
+    let mut stranger = notes.server.connect(4).await;
+    commit(
+        &mut notes.owner,
+        notes.target,
+        6,
+        SpaceVerb::Grant(person(4), Role::Reader),
+    )
+    .await;
+    let written = Value::text(&"a constant".into());
+    for socket in [&mut reader, &mut stranger] {
+        assert_value(&rows(socket, app, view, None).await, written.clone());
+    }
+    let changes = notes.update(&format!("{NOTES}// edited\n")).await.unwrap();
+    assert!(!changes.is_empty());
+    assert!(
+        changes
+            .iter()
+            .all(|c| c.contains("TightenedConfidentiality") && c.ends_with("(runtime update)")),
+        "{changes:?}"
+    );
+    let mut reader = notes.server.connect(3).await;
+    assert_value(&rows(&mut reader, app, view, None).await, written);
+    let mut stranger = notes.server.connect(4).await;
+    assert_hidden(&mut stranger, app, view).await;
     notes.server.stop().await;
 }
 
@@ -7552,3 +7663,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
     server.stop().await;
 }
+
+#[path = "support/referenced_rows.rs"]
+mod referenced_rows;

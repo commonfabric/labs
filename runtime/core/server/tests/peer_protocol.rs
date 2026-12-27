@@ -6,10 +6,15 @@
 #[path = "support/cluster.rs"]
 mod cluster;
 #[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
+#[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[path = "support/host.rs"]
 mod host;
+#[path = "peer_protocol/parts.rs"]
+mod parts;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
@@ -32,6 +37,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_server::{
     auth::did,
+    directory::sharded_path,
     interconnect::{self, SessionBinding, SessionDelegation, read_frame, write_frame},
     lifecycle::chain::Revocations,
 };
@@ -270,12 +276,24 @@ impl Peer {
     }
 
     async fn watch<const N: usize>(&mut self, watch_id: u64, on: &Installed, of: [&str; N]) {
+        self.watch_below(None, watch_id, on, of).await;
+    }
+
+    /// Watches for a reader that says how many levels it has open.
+    async fn watch_below<const N: usize>(
+        &mut self,
+        open_levels: Option<u8>,
+        watch_id: u64,
+        on: &Installed,
+        of: [&str; N],
+    ) {
         self.send(Request::Watch(Watch {
             watch_id,
             instance: on.row(),
             export_names: names(of),
             last_cut: None,
             arguments: None,
+            open_levels,
         }))
         .await;
     }
@@ -829,24 +847,42 @@ async fn t_xspace_59_a_deeper_source_is_followed_and_waited_for() {
     let position = |image: &Image| image.sources[&profile.space()].position;
     assert!(position(&second) > position(&first));
 
-    // A consumer that came through the profile's space may not go back.
-    let mut cyclic = host.peer().await;
-    cyclic
-        .send(Request::Open(Open {
+    let after = async |visited_path| {
+        let mut peer = host.peer().await;
+        let evidence = Box::new(host.evidence(OWNER));
+        peer.send(Request::Open(Open {
             space: card.space(),
             expected_epoch: 1,
-            viewer_evidence: ViewerEvidence::ForwardedSession(Box::new(host.evidence(OWNER))),
-            visited_path: vec![profile.space()],
+            viewer_evidence: ViewerEvidence::ForwardedSession(evidence),
+            visited_path,
         }))
         .await;
-    cyclic.watch(1, &card, ["title"]).await;
-    let cut = cyclic.image().await;
-    assert!(
-        !cut.fields
-            .values()
-            .any(|field| { field.value == Some(Value::text(&"Grace".into())) })
-    );
-    assert!(cut.sources.is_empty());
+        peer.watch(1, &card, ["title"]).await;
+        peer
+    };
+    // A consumer that came through the profile's space may not go back, and one
+    // that has no level left may not go on.
+    let far = |spaces| (0..spaces).map(|n| id(200 + n)).collect::<Vec<_>>();
+    let last = after(far(15)).await.settled("title").await;
+    assert_eq!((text(&last, "title"), last.height), ("Grace".into(), 1));
+    let ends = |cut: Image| {
+        let shown = Some(Value::text(&"Grace".into()));
+        assert!(cut.fields.values().all(|field| field.value != shown));
+        assert!(cut.sources.is_empty());
+        assert_eq!(cut.height, 0);
+    };
+    for path in [vec![profile.space()], far(16)] {
+        ends(after(path).await.image().await);
+    }
+    // It can have more levels open than the spaces it crossed.
+    let below = async |open_levels| {
+        let mut peer = host.open(OWNER, card.space()).await;
+        let watch = peer.watch_below(Some(open_levels), 1, &card, ["title"]);
+        watch.await;
+        peer.settled("title").await
+    };
+    assert_eq!(text(&below(15).await, "title"), "Grace");
+    ends(below(16).await);
 
     host.gate.seal(profile.name());
     let mut late = host.open(OWNER, card.space()).await;
@@ -921,6 +957,7 @@ async fn a_malformed_stream_closes() {
         export_names: names(["name"]),
         last_cut: None,
         arguments: Some(QueryArguments::new(vec![1])),
+        open_levels: None,
     }))
     .await;
     assert_eq!(peer.frame().await.unwrap(), refusal(Some(3)));
@@ -941,6 +978,29 @@ async fn a_stopping_server_closes_its_streams() {
     peer.ended(EndReason::Closing).await;
     let (reader, writer) = tokio::io::split(tokio::io::duplex(1).0);
     assert!(peers.accept(reader, writer).await.is_err());
+}
+
+/// The reader is not told that it may not read the space, so it keeps what it
+/// shows and asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_that_cannot_be_opened_is_unavailable_and_not_refused() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    drop(owner);
+    let dir = host.stop().await;
+    let data = dir.path().canonicalize().unwrap().join("directory/data");
+    let file = sharded_path(&data, profile.space()).join("space.sqlite");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let host = Host::start_in(dir, None, None).await;
+    host.gate.open(profile.name(), 1);
+    let mut peer = host.open(OWNER, profile.space()).await;
+    peer.watch(1, &profile, ["name"]).await;
+    peer.ended(EndReason::Closing).await;
+    host.stop().await;
 }
 
 /// One watch reads the exports that one plan declares.
