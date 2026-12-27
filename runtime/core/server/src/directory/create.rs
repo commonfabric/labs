@@ -122,9 +122,6 @@ pub struct CreationPolicy {
     pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
     pub max_unspent_reviews: Option<usize>,
-    /// CALL-15 ceilings keyed by the hex-encoded invocation target.
-    #[serde(default)]
-    pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1286,13 +1283,6 @@ impl Directory {
             {
                 return Err("Invalid reviewed action".into());
             }
-        }
-        if policy
-            .outcome_policies
-            .keys()
-            .any(|k| decode_hex::<32>(k).is_none())
-        {
-            return Err("Invalid outcome target".into());
         }
         if policy
             .creators

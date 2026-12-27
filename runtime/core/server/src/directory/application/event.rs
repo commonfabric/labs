@@ -135,11 +135,11 @@ impl super::Worker {
         outcome: &mut Outcome,
     ) -> HostResult<()> {
         if let Outcome::Receipt(receipt) = outcome {
+            m.outcome_target().ok_or("Invalid invocation site")?;
             self.receipts.deliver_in(
                 store,
                 &peer.verified,
                 m.instance.as_slice().try_into()?,
-                m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
                 Some(&self.plans),
             )?;
@@ -2011,11 +2011,11 @@ impl Live {
         outcome: &mut Outcome,
     ) -> HostResult<()> {
         if let Outcome::Receipt(receipt) = outcome {
+            m.outcome_target().ok_or("Invalid invocation site")?;
             self.application.receipts.deliver_in(
                 self.core.store(),
                 &peer.verified,
                 m.instance.as_slice().try_into()?,
-                m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
                 None,
             )?;

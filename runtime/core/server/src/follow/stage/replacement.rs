@@ -98,7 +98,6 @@ pub(super) fn install(
     payload.extend(original);
     payload.extend(replay::encode(&remote.records, &material)?);
     let cutover = api::Cutover {
-        evidence: Some(grant.evidence()),
         previous: None,
         migration: None,
         number: map.number,
