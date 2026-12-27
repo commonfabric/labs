@@ -3075,6 +3075,63 @@ type State = {title:Text;open:Default<string,"shared-1">};
 export const Page = pattern((s:PatternState<State>)=>({open:s.open, written:`${s.title}`}));
 "#;
 
+async fn main_page_with_linked_text(server: &Server, owner: &mut Socket, items: &str) -> Space {
+    let space = space_for_root(owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(owner, space, 10, grant).await;
+    let first = did(&id(1));
+    let source = ITEMS
+        .replace("ITEMS", items)
+        .replace("OWNER", &first)
+        .replace("write: write(s),", "write: write(s), items: s.items,");
+    let list = pattern(owner, space, &source, 11).await;
+    let guest = [("guest", text(&did(&id(2))))];
+    let from = instance(owner, space, &list, 12, &guest).await;
+    send_text(owner, from, "write", "secret-1", 13).await;
+    let root = save_as(owner, space, LINKS_A_TEXT, 16, true).await;
+    let relation = list.relations.active["entry#Page.items"];
+    let items = (from, list.views.active["entry#Page.items"]);
+    let field = FieldSource {
+        instance: from.1,
+        relation,
+        row: only_row(server, owner, space, items).await,
+        field: list.fields[&relation].active["title"],
+    };
+    let reply = link(owner, space, &root, field, 17).await;
+    designate(owner, (space.0, created(&reply))).await;
+
+    space
+}
+
+/// The member reads this space directly. A grant to read for the owner
+/// does not change whom CurrentPrincipal names on the linked field.
+#[tokio::test]
+async fn a_linked_text_of_the_main_page_names_the_member_even_with_a_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let items = "Default<{title: Confidential<string, Person<CurrentPrincipal>>}[], []>";
+    let space = main_page_with_linked_text(&server, &mut owner, items).await;
+    let page = pattern(&mut owner, space, SHOWS_PRIVATE_TEXTS, 18).await;
+    let app = instance(&mut owner, space, &page, 19, &[]).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = super::observations::read_grant_to(2, &[10], Some(vec![key(2).did().clone()]));
+    let (mut tab, _) =
+        socket::open_with_reader(url.clone(), 2, socket::browser(), Some(&grant)).await;
+    let reply = open_view(&mut tab, subscription(space.0, app.1, view)).await;
+    assert_eq!(private_texts(&reply), "shared secret absent absent");
+
+    let source = EXPORTS_PRIVATE_TEXTS.replace("OWNER", &did(&id(2)));
+    let page = pattern(&mut owner, space, &source, 20).await;
+    let app = instance(&mut owner, space, &page, 21, &[]).await;
+    let view = page.views.active["entry#Page.written"];
+    let (mut row, _) = socket::open_with_reader(url, 2, ClientKind::Row, Some(&grant)).await;
+    let reply = open_view(&mut row, subscription(space.0, app.1, view)).await;
+    assert!(carries(&reply, "written secret-1"), "{reply:?}");
+    server.stop().await;
+}
+
 /// The readers of a text that the main page takes from another instance are those that
 /// this instance declares. For anybody else the main page lacks this text alone.
 #[tokio::test]
@@ -3082,34 +3139,11 @@ async fn a_linked_text_of_the_main_page_is_withheld_by_itself() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
-    let grant = SpaceVerb::Grant(person(2), Role::Writer);
-    commit(&mut owner, space, 10, grant).await;
     let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
-    let first = did(&id(1));
-    let source = ITEMS
-        .replace("ITEMS", items)
-        .replace("OWNER", &first)
-        .replace("write: write(s),", "write: write(s), items: s.items,");
-    let list = pattern(&mut owner, space, &source, 11).await;
-    let guest = [("guest", text(&did(&id(2))))];
-    let from = instance(&mut owner, space, &list, 12, &guest).await;
-    send_text(&mut owner, from, "write", "secret-1", 13).await;
-    let source = EXPORTS_PRIVATE_TEXTS.replace("OWNER", &first);
+    let space = main_page_with_linked_text(&server, &mut owner, items).await;
+    let source = EXPORTS_PRIVATE_TEXTS.replace("OWNER", &did(&id(1)));
     let page = pattern(&mut owner, space, &source, 14).await;
     let app = instance(&mut owner, space, &page, 15, &[]).await;
-    let root = save_as(&mut owner, space, LINKS_A_TEXT, 16, true).await;
-    let relation = list.relations.active["entry#Page.items"];
-    let items = (from, list.views.active["entry#Page.items"]);
-    let field = FieldSource {
-        instance: from.1,
-        relation,
-        row: only_row(&server, &mut owner, space, items).await,
-        field: list.fields[&relation].active["title"],
-    };
-    let reply = link(&mut owner, space, &root, field, 17).await;
-    designate(&mut owner, (space.0, created(&reply))).await;
-
     let browser_page = pattern(&mut owner, space, SHOWS_PRIVATE_TEXTS, 18).await;
     let browser_app = instance(&mut owner, space, &browser_page, 19, &[]).await;
     let view = browser_page.views.active["entry#Page.[UI]"];

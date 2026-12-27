@@ -42,6 +42,58 @@ struct Client {
     presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
+/// A retired queue cannot resume its mounts. Until the write permit finishes,
+/// the sockets still own their subscription IDs and have received no ends.
+#[derive(Default)]
+pub(super) struct BrowserEnds(Vec<BrowserEnd>);
+
+struct BrowserEnd {
+    peer: Arc<Peer>,
+    requests: Vec<(u32, u32)>,
+}
+
+impl BrowserEnds {
+    fn take(&mut self, engine: &mut Engine) {
+        let core = engine.core.borrow();
+        for client in std::mem::take(&mut engine.clients).into_values() {
+            if let Some(peer) = client.peer.upgrade() {
+                let requests = core.subscription_requests(client.session.acting.id);
+                self.0.push(BrowserEnd { peer, requests });
+            }
+        }
+    }
+
+    pub(super) fn release(mut self, live: &Live) {
+        for BrowserEnd { peer, requests } in self.0.drain(..) {
+            peer.update_presence(live.core.space_id(), |reads| reads.engine.clear());
+            // Queue the end before another space can reuse the same ID.
+            let mut subs = peer.subs.lock().unwrap();
+            forget_mounts(&peer, &mut subs, &requests);
+            live.end_subscriptions(&peer, &requests);
+        }
+    }
+}
+
+impl Drop for BrowserEnds {
+    fn drop(&mut self) {
+        // As in Engine::drop, reconnect clients whose mounts the server lost.
+        // No frame from a refused write may reach them.
+        for end in &self.0 {
+            if !end.requests.is_empty() {
+                end.peer.closed.cancel();
+            }
+        }
+    }
+}
+
+fn forget_mounts(peer: &Peer, subs: &mut BTreeMap<u32, Vec<u8>>, ended: &[(u32, u32)]) {
+    let mut rooms = peer.rooms.lock().unwrap();
+    for &(sub, _) in ended {
+        subs.remove(&sub);
+        rooms.retain(|e| e.sub_id != sub);
+    }
+}
+
 // A projection contains Rc values. Keep it on one worker even when the
 // next directory turn arrives on a different thread. The space turn bounds
 // each engine to one outstanding job and stays held through publication.
@@ -1731,14 +1783,7 @@ impl Live {
                 .core
                 .borrow()
                 .subscription_requests(client.session.acting.id);
-            {
-                let mut subs = peer.subs.lock().unwrap();
-                let mut rooms = peer.rooms.lock().unwrap();
-                for &(sub, _) in ended.iter() {
-                    subs.remove(&sub);
-                    rooms.retain(|e| e.sub_id != sub);
-                }
-            }
+            forget_mounts(peer, &mut peer.subs.lock().unwrap(), ended);
         }
     }
 
@@ -1767,7 +1812,7 @@ impl Live {
         policy: &CreationPolicy,
         author: &Peer,
         frames: &mut BrowserFrames,
-        ended: &mut Vec<(u32, u32)>,
+        ended: &mut BrowserEnds,
     ) -> HostResult<Self> {
         let Some(engine) = &mut self.engine else {
             return self.advance_image(policy);
@@ -1775,8 +1820,8 @@ impl Live {
         let root = self.core.store().read(|s| s.root_instance())?;
         if !root.is_some_and(|root| engine.writer().can_publish_root(root.plan)) {
             // A plan installed only as a library needs a new set of assets.
-            // End the old subscriptions without closing the caller's socket.
-            self.detach_browsers(author, ended);
+            // Keep the old mounts until the permit confirms the change.
+            ended.take(engine);
             self.retire_engine()?;
             return self.advance_image(policy);
         }

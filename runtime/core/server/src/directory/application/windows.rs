@@ -197,7 +197,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         execution.member_asset = Some(asset);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
-        let projection = execution.composed(peer, &installed, true, labels, &trail)?;
+        let projection = execution.composed(peer, &installed, true, labels, &trail, None)?;
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
         self.windows.add_origins(*id.as_bytes(), projection.origins);
@@ -528,7 +528,7 @@ impl Live {
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
         let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::new(instance))?;
+            execution.composed(peer, installed, true, labels, &Trail::new(instance), None)?;
         self.review_action(
             peer,
             instance,
@@ -577,7 +577,7 @@ impl Live {
                 let trail = Trail::new(instance);
                 fresh = self
                     .execution()
-                    .composed(peer, &installed, true, dictionary, &trail)?;
+                    .composed(peer, &installed, true, dictionary, &trail, None)?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {

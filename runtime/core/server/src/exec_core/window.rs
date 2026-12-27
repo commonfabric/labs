@@ -224,12 +224,13 @@ impl Window {
         let compare = || check_loads() && comparable(&result.2);
         if narrowed && (compare() || disclose) {
             let full = compute(None);
-            if compare() {
+            if check_loads() {
                 // A full scan can exhaust the evaluator budget even
                 // when the declared page fits (VIEW-14). Keep those
                 // index operations for comparison only. Disclosure
                 // depends on the visibility of the full scan.
                 let checked = if let Some(reference) = reference
+                    && compare()
                     && full.1.is_some_and(|(error, _)| {
                         matches!(
                             error.bound,
@@ -243,7 +244,7 @@ impl Window {
                 } else {
                     None
                 };
-                if checked.is_some() && !compare() {
+                if !compare() {
                     return if disclose { full } else { result };
                 }
                 let checked = checked.as_ref().unwrap_or(&full);

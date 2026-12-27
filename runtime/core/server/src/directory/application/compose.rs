@@ -1419,7 +1419,7 @@ impl Live {
                 let trail = trail.apart();
                 nested = self
                     .execution()
-                    .composed(peer, &installed, true, labels, &trail)?;
+                    .composed(peer, &installed, true, labels, &trail, None)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1685,7 +1685,7 @@ impl Live {
         } else {
             let labels = &mut LabelDictionary::new();
             live.execution()
-                .composed(peer, &target, true, labels, &trail.apart())?
+                .composed(peer, &target, true, labels, &trail.apart(), None)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2351,7 +2351,7 @@ impl Execution<'_> {
             })
         };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
-            let mut current = self.composed(peer, installed, true, labels, &below)?;
+            let mut current = self.composed(peer, installed, true, labels, &below, None)?;
             let mut frame = current.frame(installed.hash);
             *labels = current.labels;
             let bytes = frame.as_mut().map(|frame| frame.world.projection_bytes());
@@ -2373,6 +2373,7 @@ impl Execution<'_> {
         skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
+        written: Option<[u8; 32]>,
     ) -> Option<Projection> {
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2386,7 +2387,7 @@ impl Execution<'_> {
             None,
         )?;
         let live = self.live?;
-        live.attach_exports(peer, installed, None, &mut current, &trail.root);
+        live.attach_exports(peer, installed, written, &mut current, &trail.root);
         let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;

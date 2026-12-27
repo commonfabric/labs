@@ -3736,22 +3736,16 @@ impl Execution<'_> {
             let provider =
                 super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
             let destination = provider.declaration();
-            let principal = peer.session.principal;
             let mut recipient = live
                 .execution()
-                .project_with(
-                    principal,
-                    Some(peer),
-                    id,
+                .composed(
+                    peer,
                     forwarded,
                     false,
                     &mut labels,
-                    None,
+                    &Trail::new(id),
+                    written,
                 )
-                .ok_or(ReasonClass::Policy)?;
-            let trail = Trail::new(id);
-            live.attach_exports(peer, forwarded, written, &mut recipient, &trail.root);
-            live.compose_handles(peer, forwarded, false, &mut recipient, &trail)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if let Input::Call(call) = input {

@@ -1136,6 +1136,42 @@ mod tests {
         assert_eq!(met(&[], &["b"]), (vec![], vec![unit("b")]));
     }
 
+    /// Membership lets the person read now. It does not make the person
+    /// a permanent reader of the reason for a refusal (CFC §5.3).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_trace_keeps_the_readers_policy_when_a_member_reads_through_it() {
+        let reference = crate::PolicyRef {
+            module: [1; 32],
+            symbol: "readers".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        };
+        let mut labels = LabelDictionary::new();
+        let policy = Atom::ModulePolicy(Box::new(reference.clone()));
+        let label = labels.intern(readers(&[policy])).unwrap();
+        labels.install_exchange(vec![crate::ModulePolicy {
+            reference,
+            rules: vec![crate::ExchangeRule::Reader],
+        }]);
+        let person = Atom::User("ada".into());
+        let member = Atom::SpaceReader {
+            space: [3; 32],
+            principal: "ada".into(),
+        };
+        let clearance = |facts: &[Atom]| {
+            Clearance::new(&make_principal(0, facts), &[], MemoPosition::default())
+        };
+        let before = clearance(&[person.clone(), member]);
+        let after = clearance(&[person]);
+        let (read, trace) = labels.traced(|labels| labels.can_access_id(&before, &label));
+        assert_eq!(read, Ok(true));
+        let reason = labels.met(&trace, &before).unwrap();
+        assert!(labels.resolve(&reason).unwrap().integrity().is_empty());
+        assert_eq!(labels.can_access_id(&before, &reason), Ok(true));
+        assert_eq!(labels.can_access_id(&after, &reason), Ok(false));
+    }
+
     /// Two labels that differ only in their deadline have one class. Each counts for a
     /// reader who comes before its own deadline.
     #[cfg(not(target_arch = "wasm32"))]

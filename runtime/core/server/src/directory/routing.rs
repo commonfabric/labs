@@ -4848,7 +4848,7 @@ impl Shared {
                 )?
             {
                 let mut frames = BTreeMap::new();
-                let mut ended = Vec::new();
+                let mut ended = super::engine::BrowserEnds::default();
                 let stage = StageGuard::begin(id, peer, live);
                 slot.update(|live| {
                     live.root_designated(&self.policy, peer, &mut frames, &mut ended)
@@ -4871,8 +4871,8 @@ impl Shared {
                     None,
                     Publication::Merge,
                 )?;
-                live.end_subscriptions(peer, &ended);
                 stage.flush();
+                ended.release(live);
             } else {
                 peer.refuse(&request);
             }
@@ -11227,6 +11227,72 @@ export const Work = pattern((s: PatternState<State>) => {
             stage.flush();
         }
         assert_eq!(engine_out.try_recv()?.0, vec![0xE2]);
+        Ok(())
+    }
+
+    /// When the queue lacks the designated plan, the replacement reads the
+    /// new image under the permit. The clients learn of their lost mounts only
+    /// after confirmation. On refusal they must reconnect.
+    #[test]
+    fn a_retired_queue_keeps_its_mounts_until_the_permit_finishes() -> HostResult<()> {
+        for confirmed in [true, false] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_author, mut owner, mut replies) = connect(&host);
+            let (_viewer, mut viewer, mut frames) = connect_as(&host, AuthorityCase::Direct, 4);
+            for peer in [&mut owner, &mut viewer] {
+                Arc::get_mut(peer).unwrap().engine = true;
+            }
+            let dir = tempfile::tempdir()?;
+            let directory = super::super::Directory::open(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            let (space, _) = create_space(&directory, &owner)?;
+            let shared = &directory.shared;
+            let mut turn = shared.available(space).unwrap();
+            turn.slot.wake(shared, space)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            grant_role(live, &owner, 2, &viewer, Role::Writer)?;
+            let (instance, _, export, _) = install_setter(live, &owner, MOUNTED_EDITOR)?;
+            let plan = live.instance_plan(&viewer, instance, None).unwrap();
+            let view = crate::http::root_view(&plan.plan).unwrap().0;
+            subscribe_preview(shared, &mut turn, &owner, &mut replies, instance, view, 1)?;
+            subscribe_preview(shared, &mut turn, &viewer, &mut frames, instance, view, 2)?;
+            // This read uses the directory on the same socket as the mount.
+            subscribe_preview(shared, &mut turn, &viewer, &mut frames, instance, export, 3)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.subscribers[&viewer.id].demands.contains_key(&3));
+            let stage = StageGuard::begin(space, &owner, live);
+            let mut ended = super::super::engine::BrowserEnds::default();
+            let mut deliveries = BTreeMap::new();
+            // No root is available to this queue, as for a library alone.
+            turn.slot.update(|live| {
+                live.root_designated(&shared.policy, &owner, &mut deliveries, &mut ended)
+            })?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.engine.is_none());
+            assert!(owner.subs.lock().unwrap().contains_key(&1));
+            assert!(viewer.subs.lock().unwrap().contains_key(&2));
+            assert!(frames.try_recv().is_err() && replies.try_recv().is_err());
+            if confirmed {
+                stage.flush();
+                ended.release(live);
+                assert!(!owner.subs.lock().unwrap().contains_key(&1));
+                assert!(!viewer.subs.lock().unwrap().contains_key(&2));
+                assert!(viewer.subs.lock().unwrap().contains_key(&3));
+                assert!(live.subscribers[&viewer.id].demands.contains_key(&3));
+                assert!(replies.try_recv().is_ok() && frames.try_recv().is_ok());
+            } else {
+                drop(stage);
+                drop(ended);
+                assert!(frames.try_recv().is_err() && replies.try_recv().is_err());
+            }
+            assert_eq!(owner.closed.is_cancelled(), !confirmed);
+            assert_eq!(viewer.closed.is_cancelled(), !confirmed);
+        }
         Ok(())
     }
 
