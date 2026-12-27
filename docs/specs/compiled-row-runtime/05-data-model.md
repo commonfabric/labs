@@ -210,26 +210,54 @@ decided by the person's access.
   | What is created | Cause |
   | --- | --- |
   | A row a handler creates | The event's ingress identifier, the allocation site, and the ordinal of this allocation at that site within the event |
-  | An instance | The same, for the site that applies the pattern |
+  | An instance or a handle for a captured verb | The same, for the site that applies the pattern |
   | A row of state owned by a row or an instance | The owner's identifier, the site, and for user and session scope the partition's key |
   | An occurrence in a collection | The collection, the event's ingress identifier, and the ordinal |
   | An element of a derived collection | The site, and what DATA-41 gives for the operator: the input row's identifier, the pair's identifiers, the grouping value, the distinct value, or a row's identifier with a sub-key |
 
-- **DATA-18.** The same event, delivered again, mints the same identifiers.
+  A row, instance, captured verb handle, or occurrence that a handler creates
+  has an identifier that begins with the time of its event
+  ([SERVER-16](11-server-host.md#sessions)). The first 5 bytes
+  are that time in whole seconds, with the most significant byte first. A
+  time before 1970 counts as zero, and a time that needs more than 5 bytes as
+  the largest that fits. The other 27 are the first 27 bytes of the keyed
+  hash of the time and the cause. The store keeps the rows of a relation
+  in the order of their identifiers, so the rows of new events go to one
+  place in it, however many rows the relation holds. Every other identifier
+  is the whole hash.
+
+- **DATA-18.** The same event, run again with the same version of the
+  identity recipe (DATA-20), mints the same identifiers.
   Two different events never mint the same identifier, whether or not the
   process restarted between them. This rests on the ingress identifier that
-  [Store and commit](06-store-and-commit.md#events) assigns durably.
+  [Store and commit](06-store-and-commit.md#events) assigns durably. An event
+  that the store holds keeps its time, too. An event that is admitted again
+  because nothing of it was committed can have a later time, and then the
+  identifiers that begin with it differ from those of the lost run, which
+  nobody was given.
 - **DATA-19.** An identifier cannot be guessed by someone who cannot read
-  the row, because the secret is not readable by patterns or clients.
+  the row, because the secret is not readable by patterns or clients and at
+  least 27 bytes depend on it. Whoever holds the identifier of a row that a
+  handler created can tell the second in which its event was admitted, even
+  if the row itself is refused to them. The identifier tells nothing about
+  the ingress identifier, from which the holder could count the events of
+  other principals ([CALL-13](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  When identifiers break a tie in a list (CORE-91) and both carry different
+  event seconds, the order reveals which event was admitted earlier, even
+  if the fields do not say when. An explicit comparator preserves input
+  order on ties.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
-  encoding of each cause, one digest length, and one text encoding. Test
-  vectors for it are shared by the native build and the WebAssembly build,
-  and both produce the same bytes.
-- **DATA-21.** The text form of an identifier names its version. No
-  identifier of the Cell runtime is accepted or kept
-  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing
-  produces an identifier under an existing version tag by a different
-  recipe.
+  encoding of each cause, one length, and one text encoding. The hashed
+  message begins with its version. Version 1 is a cause alone, and version 2
+  is a time and a cause. Test vectors for both are shared by the native build
+  and the WebAssembly build, and both produce the same bytes.
+- **DATA-21.** The text form of an identifier names the version of the text
+  form, which holds the 32 bytes in hexadecimal. It does not name the version
+  of the hashed message, so an address that was given out stays valid when
+  new rows get identifiers by another version. No identifier of the Cell
+  runtime is accepted or kept
+  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing hashes
+  a message of another form under an existing message version.
 - **DATA-22.** Choosing a hash function and choosing what counts as the same
   entity are separate decisions. The cause table decides the second.
 
