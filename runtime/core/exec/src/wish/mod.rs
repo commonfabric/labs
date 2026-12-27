@@ -2,14 +2,14 @@
 
 use crate::{
     Datum, Refusal, Value, VerifiedPlan, World, cfc,
-    eval::{Evaluator, QueryOutput, types},
+    eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
 use std::{
     cell::RefCell,
@@ -47,6 +47,8 @@ pub enum Unavailable {
     /// The reader may not read the offer.
     Withheld,
     Integrity,
+    /// This space, which has the root, cannot be opened now.
+    Closed([u8; 32]),
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +66,8 @@ enum Offers {
     Nothing,
     /// The reader may not read the space.
     Unread,
+    /// This space, which has the root, cannot be opened now, so nobody knows.
+    Closed([u8; 32]),
     From(Arc<dyn Root>),
 }
 
@@ -82,7 +86,7 @@ pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Offers>,
     absent: BTreeSet<(PlanHash, InputId)>,
-    withheld: BTreeSet<(PlanHash, InputId)>,
+    withheld: BTreeMap<(PlanHash, InputId), TimedLabel>,
     matches: Rc<RefCell<Matches>>,
     /// Hears of a wish that asks for another type than the one on offer.
     pub misfit: Option<Rc<dyn Fn(Misfit)>>,
@@ -102,10 +106,16 @@ impl Sources {
         self.absent.insert((plan, input));
     }
 
+    /// Whether a host has recorded that nothing answers this wish of a plan.
+    pub fn lacks_export(&self, plan: PlanHash, input: InputId) -> bool {
+        self.absent.contains(&(plan, input))
+    }
+
     /// Records that the host binds this wish of a plan without a value,
-    /// because the reader may not read the offer.
-    pub fn withhold(&mut self, plan: PlanHash, input: InputId) {
-        self.withheld.insert((plan, input));
+    /// because the reader may not read the offer. `label` is as
+    /// [`Evaluator::withheld_wish`] gives it.
+    pub fn withhold(&mut self, plan: PlanHash, input: InputId, label: TimedLabel) {
+        self.withheld.insert((plan, input), label);
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -115,6 +125,29 @@ impl Sources {
     /// Leaves open what `space` offers, because the reader may not read it.
     pub fn unread(&mut self, space: [u8; 32]) {
         self.roots.insert(space, Offers::Unread);
+    }
+
+    /// Records that nobody knows what the root of `space` offers, because
+    /// `holder`, which has the root, cannot be opened now. A wish from it is not
+    /// absent. It waits.
+    pub fn close(&mut self, space: [u8; 32], holder: [u8; 32]) {
+        self.roots.insert(space, Offers::Closed(holder));
+    }
+
+    /// The space whose root answers `wish` in `session`.
+    fn space(&self, wish: &WishSpec, session: &cfc::Session) -> Option<[u8; 32]> {
+        match wish.source {
+            WishSource::Space => self.local,
+            WishSource::Home => Some(session.home_space()),
+        }
+    }
+
+    /// The space that `wish` waits for, if that cannot be opened now.
+    pub fn waits(&self, wish: &WishSpec, session: &cfc::Session) -> Option<[u8; 32]> {
+        match self.roots.get(&self.space(wish, session)?)? {
+            Offers::Closed(holder) => Some(*holder),
+            _ => None,
+        }
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
@@ -178,14 +211,14 @@ impl Evaluator<'_> {
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
         // LABEL-98: Use the reader's session and clearance through the entire
         // source query, including reads by a rule.
-        let space = match spec.source {
-            WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
-            WishSource::Home => self.session.home_space(),
-        };
+        let space = sources
+            .space(spec, self.session)
+            .ok_or(Unavailable::Space)?;
         let root = match sources.roots.get(&space) {
             Some(Offers::From(root)) => root,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
             Some(Offers::Unread) => return Err(Unavailable::Withheld),
+            Some(Offers::Closed(holder)) => return Err(Unavailable::Closed(*holder)),
             None if sources.absent.contains(&(self.plan.hash(), id)) => {
                 return Err(Unavailable::Export);
             }
@@ -225,8 +258,12 @@ impl Evaluator<'_> {
 
     /// Whether the pattern can go on where nothing answers the wish `id`.
     pub fn optional_wish(&self, id: InputId) -> bool {
-        let ty = self.plan.inputs[&id].ty;
-        matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. })
+        self.plan.inputs.get(&id).is_some_and(|input| {
+            matches!(
+                self.plan.types[input.ty.0 as usize],
+                TypeDef::Optional { .. }
+            )
+        })
     }
 
     /// The refusal of an event whose handler reads the input `id`, if that is a
@@ -247,16 +284,15 @@ impl Evaluator<'_> {
     ) -> Result<(Match, QueryOutput), Unavailable> {
         let (root, shape) = self.matched(id)?;
         let provider = root.plan();
-        let world = root
-            .materialize(
-                self.session
-                    .event_time()
-                    .try_into()
-                    .map_err(|_| Unavailable::Refused)?,
-                labels,
-            )
+        let time = self.session.event_time();
+        let time: u64 = time.try_into().map_err(|_| Unavailable::Refused)?;
+        // This prepares the labels of all that the root holds. The offer depends
+        // only on those that its query reads.
+        let world = labels
+            .untraced(|labels| root.materialize(time, labels))
             .map_err(|_| Unavailable::Refused)?;
-        let mut output = Evaluator::new(
+        let mut counters = EvalCounters::default();
+        let output = Evaluator::new(
             &provider,
             &world,
             self.session,
@@ -269,9 +305,12 @@ impl Evaluator<'_> {
             &[],
             labels,
             1_048_576,
-            &mut Default::default(),
-        )
-        .map_err(|_| Unavailable::Refused)?;
+            &mut counters,
+        );
+        let mut output = output.map_err(|_| match counters.clearance_denied {
+            true => Unavailable::Withheld,
+            false => Unavailable::Refused,
+        })?;
         // A browser reads what its server resolved and attaches no root.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = self.world.wishes.local
@@ -300,24 +339,39 @@ impl Evaluator<'_> {
     /// optional wish whose offer is withheld, as they do where nothing is
     /// offered. A view can tell the two apart.
     pub fn wish(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Unavailable> {
-        match self.resolved(id, labels) {
-            Err(Unavailable::Withheld) if !self.isolated && self.optional_wish(id) => {
-                Ok(Datum::new(Value::Undefined, labels.public()))
-            }
-            result => result,
+        if self.isolated || !self.optional_wish(id) {
+            return self.resolved(id, labels);
         }
+        let absent = |label| Datum::new(Value::Undefined, label);
+        Ok(self.unless_withheld(id, labels)?.unwrap_or_else(absent))
     }
 
-    /// Whether a handler or a rule goes on without the wish `id`, which the
-    /// host has bound without a value.
-    pub(crate) fn goes_without(&self, id: InputId) -> bool {
-        let bound = (self.plan.hash(), id);
-        !self.isolated && self.world.wishes.withheld.contains(&bound) && self.optional_wish(id)
+    /// The label of the absence of the wish `id`, if the host has bound it without a
+    /// value and a handler or a rule goes on without it.
+    pub(crate) fn goes_without(&self, id: InputId) -> Option<&TimedLabel> {
+        let label = self.world.wishes.withheld.get(&(self.plan.hash(), id))?;
+        (!self.isolated && self.optional_wish(id)).then_some(label)
     }
 
-    /// Whether the reader may not read the offer for the wish `id`.
-    pub fn withheld_wish(&self, id: InputId, labels: &mut LabelDictionary) -> bool {
-        matches!(self.resolved(id, labels), Err(Unavailable::Withheld))
+    /// The label of the absence of the wish `id`, if the reader may not read its offer.
+    pub fn withheld_wish(&self, id: InputId, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+        self.unless_withheld(id, labels).ok()?.err()
+    }
+
+    /// Resolves a wish. If the offer is withheld, gives the label of its absence, which
+    /// covers everything that decided this and that the reader may read (DATA-93).
+    fn unless_withheld(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Result<Datum, TimedLabel>, Unavailable> {
+        match labels.traced(|labels| self.resolved(id, labels)) {
+            (Err(Unavailable::Withheld), trace) => {
+                let label = labels.met(&trace, self.session.clearance());
+                label.map(Err).map_err(|_| Unavailable::Refused)
+            }
+            (result, _) => result.map(Ok),
+        }
     }
 
     /// Resolves one scalar or record, preserving the source's observations.
@@ -361,7 +415,10 @@ impl Evaluator<'_> {
                     row.record
                 }
             }
-            _ => return Err(Unavailable::Shape),
+            _ => {
+                labels.note(&output.existence);
+                return Err(Unavailable::Shape);
+            }
         };
         // LABEL-98: The root supplies the evidence. The reader cannot release
         // confidentiality or assert integrity here.
@@ -369,7 +426,7 @@ impl Evaluator<'_> {
             value.label = cfc::observe(labels, &value.label, &output.existence)
                 .map_err(|_| Unavailable::Refused)?;
         }
-        if !cfc::readable(&value, self.session.clearance(), labels)
+        if !cfc::admits(&value, self.session.clearance(), labels)
             .map_err(|_| Unavailable::Refused)?
         {
             return Err(Unavailable::Withheld);
@@ -394,17 +451,28 @@ impl Evaluator<'_> {
         if shape.optional && !matches!(*value.value, Value::Some(_) | Value::Undefined) {
             value = Datum::new(Value::Some(value.clone()), value.label);
         }
-        types::check(self.plan, def.ty, &value).map_err(|_| Unavailable::Shape)?;
+        types::check(self.plan, def.ty, &value).map_err(|_| {
+            labels.note(&value.label);
+            Unavailable::Shape
+        })?;
         Ok(value)
     }
 
     /// The value of a wish as an expression reads it. A wish without a value
     /// reads as a reason, which only a guard can read (LANG-92). An `optional`
-    /// one whose offer is below its floor reads as absent.
-    pub fn looked_up(&self, id: InputId, optional: bool, labels: &mut LabelDictionary) -> Datum {
-        let value = match self.wish(id, labels) {
-            Ok(value) => return value,
+    /// one whose offer is below its floor reads as absent. Both have the label of
+    /// everything that decided them and that the reader may read (DATA-93).
+    pub fn looked_up(
+        &self,
+        id: InputId,
+        optional: bool,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        let (wish, trace) = labels.traced(|labels| self.wish(id, labels));
+        let value = match wish {
+            Ok(value) => return Ok(value),
             Err(Unavailable::Integrity) if optional => Value::Undefined,
+            Err(error) if self.waits_for(error) => Value::Reason(UnavailableReason::Syncing),
             // Only a mismatch between the two plans is an error (VIEW-79). It
             // depends on no stored value, so every other cause reads as
             // refused (VIEW-83).
@@ -413,7 +481,18 @@ impl Evaluator<'_> {
                 _ => UnavailableReason::Refused,
             }),
         };
-        Datum::new(value, labels.public())
+        let label = labels.met(&trace, self.session.clearance());
+        Ok(Datum::new(value, label.map_err(|_| Refusal::Refused)?))
+    }
+
+    /// Whether a read failed only because a space cannot be opened now. The host
+    /// then runs an event that made the read later.
+    pub(crate) fn waits_for(&self, error: Unavailable) -> bool {
+        let Unavailable::Closed(holder) = error else {
+            return false;
+        };
+        self.world.withheld.record(Some(holder));
+        true
     }
 
     fn wish_integrity<'a>(
@@ -425,12 +504,12 @@ impl Evaluator<'_> {
         let Some(policy) = policy else {
             return Ok(());
         };
-        let floor = self
-            .world
-            .integrity
-            .get(&policy)
-            .ok_or(Unavailable::Integrity)?;
-        if observations.all(|l| labels.satisfies_integrity_id(floor, l).unwrap_or(false)) {
+        // Without the policy, no label satisfies it.
+        let floor = self.world.integrity.get(&policy);
+        if observations.all(|label| {
+            labels.note(label);
+            floor.is_some_and(|floor| labels.satisfies_integrity_id(floor, label).unwrap_or(false))
+        }) {
             Ok(())
         } else {
             Err(Unavailable::Integrity)
@@ -442,7 +521,10 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let (shape, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
+        let (shape, output) = self.offer(id, labels).map_err(|error| {
+            self.waits_for(error);
+            Refusal::Refused
+        })?;
         if shape.field.is_some() {
             return Err(Refusal::InvalidInput);
         }
