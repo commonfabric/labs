@@ -274,7 +274,7 @@
   "long-list": {
     "load": {
       "bytes": 79694,
-      "rows": 387,
+      "rows": 373,
       "syncs": 0,
       "transactions": 0
     },
@@ -296,14 +296,14 @@
       "Mark 1.3, 10 visitors": {
         "local": false,
         "bytes": 5861,
-        "rows": 714,
+        "rows": 504,
         "syncs": 1,
         "transactions": 1
       },
       "Count for me, 10 visitors": {
         "local": false,
         "bytes": 5796,
-        "rows": 69,
+        "rows": 32,
         "syncs": 1,
         "transactions": 1
       }

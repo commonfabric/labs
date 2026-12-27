@@ -2324,6 +2324,12 @@ impl BrowserBindings {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
+                        #[cfg(feature = "measure")]
+                        crate::directory::measurement::record(
+                            crate::directory::measurement::Observation::QueuedProjection(
+                                peer.actor.principal.0,
+                            ),
+                        );
                         read.project(&verified, demand, worlds)
                     };
                     let (mut current, applied, mounts) = match projected {

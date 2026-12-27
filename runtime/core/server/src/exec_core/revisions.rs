@@ -36,6 +36,20 @@ impl Revisions {
         own.max(shared).copied().unwrap_or(0)
     }
 
+    /// The last change to the collection that supplies a projection.
+    pub(super) fn selected(
+        &self,
+        relation: RelationKey,
+        selection: &install::Selection,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> u64 {
+        match selection.owner(relation.relation, scope, actor) {
+            Some(owner) => self.of(relation, owner),
+            None => self.get(&relation).copied().unwrap_or_default(),
+        }
+    }
+
     /// Records a change that concerns the rows of every owner.
     pub(super) fn insert(&mut self, relation: RelationKey, batch: u64) {
         self.relations.insert(relation, batch);
@@ -99,6 +113,39 @@ mod tests {
         lineage: LineageId([1; 32]),
         relation: RelationId(2),
     };
+
+    #[test]
+    fn a_page_tracks_its_personal_rows_and_the_shared_collection() {
+        let alice = PrincipalId([1; 32]);
+        let bob = PrincipalId([2; 32]);
+        let instance = [3; 32];
+        let supplier = [4; 32];
+        let mut directory = install::DirectoryInputs::unbound(instance, alice, PlanHash([5; 32]));
+        directory.borrowed.insert(RELATION.relation, supplier);
+        let borrowed = install::Selection {
+            directory: Some(directory),
+            ..Default::default()
+        };
+        let configured = install::Selection::default();
+        let mut revisions = Revisions::default();
+        let personal = |person: PrincipalId| {
+            crate::directory::application::owner(supplier, person.0, Scope::PerUser)
+        };
+        revisions.insert(RELATION, 1);
+        revisions.change(RELATION, personal(alice), 2);
+        revisions.change(RELATION, bob.0, 3);
+        revisions.change(RELATION, supplier, 4);
+        revisions.change(RELATION, instance, 5);
+        revisions.attributed = Some(5);
+        revisions.commit(5, &[(RELATION, [6; 32])]);
+        let last = |selection, scope| {
+            [alice, bob].map(|p| revisions.selected(RELATION, selection, scope, p))
+        };
+        assert_eq!(last(&borrowed, Scope::PerUser), [2, 1]);
+        assert_eq!(last(&configured, Scope::PerUser), [1, 3]);
+        assert_eq!(last(&borrowed, Scope::PerSpace), [4, 4]);
+        assert_eq!(last(&configured, Scope::PerSpace), [5, 5]);
+    }
 
     #[test]
     fn a_change_concerns_the_owner_before_and_after_it() -> HostResult<()> {
