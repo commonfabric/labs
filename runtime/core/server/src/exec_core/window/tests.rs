@@ -26,10 +26,33 @@ fn delivery(source: &str) -> DeliveryKind {
     DeliveryKind::select(
         &page.installed.verified(),
         &request,
-        &BTreeMap::new(),
+        page.windows(),
         assets.mounts_instances(hash).unwrap(),
         page.parts.composed(),
     )
+}
+
+#[test]
+fn a_room_and_its_open_items_use_the_index_on_a_page() {
+    let source = r#"
+import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {items:Default<{room:number,open:boolean,rank:number}[],[]>;room:Default<number,0>};
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]: <div><p>{s.room}</p>
+        {s.items.filter(r=>r.room===s.room&&r.open).map(r=><p>{r.rank}</p>)}
+    </div>
+}));"#;
+    assert_eq!(delivery(source), DeliveryKind::Indexed);
+    let flags = source
+        .replace("type Default", "type Default, type PerUser")
+        .replace(
+            "rank:number",
+            "rank:number,pinned:PerUser<Default<boolean,false>>",
+        )
+        .replace("{r.rank}", "{r.pinned ? 1 : 0}");
+    assert_eq!(delivery(&flags), DeliveryKind::Directory);
+    let shared = source.replace("{s.room}", "{s.room} {s.items.length}");
+    assert_eq!(delivery(&shared), DeliveryKind::Session);
 }
 
 #[test]
