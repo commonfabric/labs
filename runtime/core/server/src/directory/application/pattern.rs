@@ -392,10 +392,10 @@ impl Patterns {
         let Ok(input) = pattern.contract_input(ExportFieldId(input.0)) else {
             return false;
         };
-        let TypeDef::Reference {
-            kind: RefKind::Instance { interface },
-        } = pattern.plan.types[pattern.plan.inputs[&input].ty.0 as usize]
-        else {
+        let Some(interface) = commonfabric_core_exec::space_instance::instance_interface(
+            &pattern.plan,
+            &pattern.plan.inputs[&input],
+        ) else {
             return false;
         };
         if self.branch.is_some() {

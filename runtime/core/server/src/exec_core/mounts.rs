@@ -1016,13 +1016,9 @@ fn unread_instances(
     labels: &mut LabelDictionary,
 ) -> Option<Handles> {
     let read = |world: &World, id, interface| {
-        let has = |member| {
-            let slot = (id, interface, member);
-            world.member_unavailable.contains_key(&slot) || world.withheld.source(&slot).is_some()
-        };
         part.interface.requires.get(&interface).is_none_or(|asked| {
-            let nothing = asked.outputs.is_empty() && !asked.has_member_queries();
-            nothing || has(None) && asked.outputs.keys().all(|&field| has(Some(field)))
+            asked.outputs.is_empty() && !asked.has_member_queries()
+                || provider::projected(part, world, id, interface)
         })
     };
     let clearance = eval.session.clearance();

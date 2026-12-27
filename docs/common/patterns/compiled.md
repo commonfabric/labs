@@ -465,8 +465,8 @@ An instance can store a `PatternRef` that another instance gave it, or one that
 it binds itself, as in `state.offers.push({ kind: Card.bind({ team }) })`. It
 can also pass a stored reference on through a verb. Two such references are
 equal if they name the same pattern in the same version of the same source and
-bind the same instances from values with the same label. A stored reference does
-not need the instance that supplied it.
+bind the same inputs to the same values with the same labels. A stored
+reference does not need the instance that supplied it.
 
 On a branch of a space, an event can store only references that the space already
 had when the branch was made. It is refused with `unsupported` if it stores a new

@@ -561,6 +561,10 @@ fn asking(inputs: &str, values: &str) -> String {
     let chat = changed(
         CHAT,
         &[
+            (
+                "type State = {entries:",
+                "type State = {other:InstanceRef<Team>;entries:",
+            ),
             ("row.use = entry.form({done:done({entry})});\n    }", "}"),
             (
                 "row.use = entry.form({done:done({entry})});",
@@ -590,6 +594,12 @@ async fn an_offer_opens_with_the_inputs_that_its_chat_supplies() {
             "Go one Reds",
         ),
         ("note?:string", "", "s.note ?? \"No note\"", "No note"),
+        (
+            "other?:InstanceRef<Team>",
+            "other:s.other",
+            "s.other?.name ?? \"No team\"",
+            "Blues",
+        ),
         // The event leaves the field out.
         (
             "note?:string",
@@ -615,8 +625,9 @@ async fn an_offer_opens_with_the_inputs_that_its_chat_supplies() {
         let n = room.next();
         let lock = pattern(&mut room.owner, room.space, &asking(&contract, values), n).await;
         let n = room.next();
+        let other = [("other", Value::Ref(room.teams[1].1))];
         room.chat = (
-            instance(&mut room.owner, room.space, &lock, n, &[]).await,
+            instance(&mut room.owner, room.space, &lock, n, &other).await,
             lock,
         );
         let types = changed(TYPES, &[("PatternRef<{done:Verb<void>},", &contract)]);
@@ -635,8 +646,36 @@ async fn an_offer_opens_with_the_inputs_that_its_chat_supplies() {
         room.offer(installer, "one", false).await;
         room.open("one").await;
         assert_eq!(room.export("titles", &[shown]).await, [1], "{inputs}");
-        let room = room.restart().await;
+        let mut room = room.restart().await;
         assert_eq!(room.page(&["one"]).await, [1], "{inputs}");
+        assert_eq!(room.export("titles", &[shown]).await, [1], "{inputs}");
+        if inputs == "other?:InstanceRef<Team>" {
+            use commonfabric_core_store::instances::Source;
+
+            // The second team is an authenticated endpoint, including after a restart.
+            room.server.stop().await;
+            let path = sharded_path(&room.dir.path().join("directory/data"), room.space.0)
+                .join("space.sqlite");
+            let child = rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT id FROM linked_instances", [], |row| row.get(0))
+                .unwrap();
+            let store = Store::open(path).unwrap();
+            let child = Id::from_bytes(child);
+            let bindings = store.read(|s| s.bindings(child)).unwrap();
+            let plan = store.read(|s| s.instance(child)).unwrap().unwrap().plan;
+            let team = room.teams[1].1;
+            let provider = store
+                .read(|s| s.instance(Id::from_bytes(team)))
+                .unwrap()
+                .unwrap()
+                .plan;
+            assert!(bindings.iter().any(|(id, binding)| {
+                matches!(&binding.source, Source::Instance(edge)
+                    if edge.instance == team && edge.input == id.0
+                        && edge.consumer == plan.0 && edge.provider == provider.0)
+            }));
+        }
     }
 }
 

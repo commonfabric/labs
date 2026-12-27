@@ -91,13 +91,15 @@ impl Frame {
             let label = class(v)?;
             let ty = child.plan.inputs[&input].ty;
             let given = contract.inputs.get(&ExportFieldId(key.0));
+            let present = |plan: &ExecutablePlan, ty: TypeId| match plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            let ours = present(&child.plan, ty);
             let fits = given.is_some_and(|given| {
-                let present = |plan: &ExecutablePlan, ty: TypeId| match plan.types[ty.0 as usize] {
-                    TypeDef::Optional { value } => value,
-                    _ => ty,
-                };
-                let (ours, theirs) = (present(&child.plan, ty), present(&host.plan, given.ty.ty));
-                child.plan.accepts_export(ours, &host.plan, theirs)
+                child
+                    .plan
+                    .accepts_export(ours, &host.plan, present(&host.plan, given.ty.ty))
             });
             let endpoint = |instance: Id, provider: PlanHash, interface| InstanceSource {
                 instance: *instance.as_bytes(),
@@ -107,7 +109,13 @@ impl Frame {
                 interface,
                 label,
             };
-            let source = match (&child.plan.types[ty.0 as usize], &*v.value) {
+            // A present optional endpoint needs the same checks as a required
+            // one. Its label covers both the choice and the handle.
+            let value = match &*v.value {
+                Value::Some(inner) if ours != ty => &*inner.value,
+                value => value,
+            };
+            let source = match (&child.plan.types[ours.0 as usize], value) {
                 (
                     TypeDef::Reference {
                         kind: RefKind::Instance { interface },
