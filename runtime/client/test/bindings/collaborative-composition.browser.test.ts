@@ -169,6 +169,18 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
       expect(await page.locator("mark").allTextContents()).toEqual(["Bring"]);
     }));
 
+  it("resumes at an earlier saved version after the server restores a text", () =>
+    withEditor(async (page) => {
+      await page.evaluate(async () => {
+        fixture.editor.disconnect();
+        fixture.editor.connect(fixture.address);
+        await fixture.snapshot(2, "Restored");
+        fixture.insert(3, 8, "!");
+      });
+      await reached(page, 3);
+      expect((await state(page)).value).toBe("Restored!");
+    }));
+
   it("resumes after the last change that it holds", () =>
     withEditor(async (page) => {
       const base = await page.evaluate(() => {

@@ -481,7 +481,8 @@ export class CollaborativeEditor {
   async #change(message: TextUpdate): Promise<boolean> {
     if (message.kind === "snapshot") {
       // The server sends the text after a refusal and again when it is asked.
-      // The person may have typed since the first one.
+      // The person may have typed since the first one. A restored server
+      // can send an earlier version when the editor resumes.
       if (!this.#requested && message.version === this.#confirmed?.version) {
         return true;
       }
