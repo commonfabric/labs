@@ -15,7 +15,7 @@ use std::{
 use super::{Bytes, Closing, mpsc, session};
 use crate::{
     directory::Left,
-    protocol::{ClientMessage, SubscribeMessage, ViewWindow},
+    protocol::{ClientMessage, SubscribeMessage, UNSUBSCRIBE, ViewWindow},
 };
 
 /// Stop draining the mailbox after either threshold. The last frame can
@@ -23,8 +23,6 @@ use crate::{
 /// just to tell others where its person points.
 const HELD: usize = 1024;
 const HELD_BYTES: usize = 256 * 1024;
-/// The kind of a message that ends a subscription.
-const UNSUBSCRIBE: u8 = 2;
 
 /// A message that can end a read before its turn in the mailbox.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,9 +33,9 @@ enum End {
 
 impl End {
     fn of(message: &Bytes) -> Option<Self> {
-        match message.get(5) {
-            Some(&session::RELEASE) => Some(Self::Session),
-            Some(&UNSUBSCRIBE) => match ClientMessage::decode_scoped(message) {
+        match session::kind(message) {
+            Some(session::RELEASE) => Some(Self::Session),
+            Some(UNSUBSCRIBE) => match ClientMessage::decode_scoped(message) {
                 Ok((ClientMessage::Unsubscribe(m), ..)) => Some(Self::Subscription(m.sub_id)),
                 _ => None,
             },
