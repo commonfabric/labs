@@ -162,7 +162,12 @@ pub(super) async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessa
     }
 }
 
-async fn open(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> ServerMessage {
+pub(super) async fn open(
+    server: &Server,
+    viewer: u8,
+    app: Space,
+    lock: &PlanLock,
+) -> ServerMessage {
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
     let view = lock.views.active["entry#Page.[UI]"];
     open_view(&mut tab, subscription(app.0, app.1, view)).await
@@ -8906,7 +8911,7 @@ async fn fork(owner: &mut Socket, target: Space, batch: u64, n: u8) -> u64 {
 
 /// Makes each of these statements write more than a commit may, in a space of
 /// a server that has stopped. The statements of an earlier call end.
-fn limit_commits(dir: &Path, space: Space, statements: &[&str]) {
+pub(super) fn limit_commits(dir: &Path, space: Space, statements: &[&str]) {
     let data = sharded_path(&dir.join("directory/data"), space.0);
     let db = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
     let mut old = db
@@ -11262,7 +11267,7 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
 // instance on the page does not depend on that either.
 #[tokio::test]
 async fn a_page_does_not_tell_what_a_private_input_leads_to() {
-    // Nobody may open a note without a team, because its secret has no reader.
+    // Nobody may read the secret of a note without a team.
     let note = r#"
 import {pattern,type Confidential,type PatternState,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
 type State = {team:Principal[];title:string;secret:Confidential<string,readonly [UserRole<"team">]>};
@@ -11293,14 +11298,17 @@ export const Page = pattern((s:PatternState<State>)=>({
     let lock = pattern(&mut owner, near, note, next()).await;
     let roster = lock.exports.active["input:entry#Page.team"];
     let mut leads = vec![];
-    for (name, closed) in [("an open note", false), ("a closed note", true)] {
+    for (name, empty) in [
+        ("a note with a team", false),
+        ("a note without a team", true),
+    ] {
         let bound = [
             ("team", team(2)),
             ("title", text("first")),
             ("secret", text("secret")),
         ];
         let note = instance(&mut owner, near, &lock, next(), &bound).await;
-        if closed {
+        if empty {
             let nobody = Value::Array(vec![]);
             bind_input(&mut owner, near, note.1, roster, next(), nobody).await;
         }

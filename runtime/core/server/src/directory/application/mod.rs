@@ -808,6 +808,8 @@ impl ProviderExpiry {
 enum Capture {
     Window(Option<subscription::Publication>),
     Provider,
+    /// Another instance of the space, from which a page or an event only reads.
+    Member,
     Preview,
 }
 
@@ -958,11 +960,20 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        if plan.plan.policies.is_empty() {
+        // A person's first press can be on a branch. Its log needs the class
+        // of the tab's arguments even if the person has never written on the main line.
+        let from_page = plan.branch.is_some() && plan.ui.is_some();
+        if plan.plan.policies.is_empty() && !from_page {
             return Ok(self);
         }
         let mut labels = LabelStore::open(self.core.store())?;
-        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        let mut missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        if from_page {
+            let supplied = event::authored(actor);
+            if labels.find_class(&supplied.clone().try_into()?).is_none() {
+                missing.push(supplied);
+            }
+        }
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -1893,17 +1904,17 @@ impl Execution<'_> {
         } else {
             BTreeMap::new()
         };
-        if matches!(self.capture, Some(Capture::Provider))
-            && installed.branch.is_none()
-            && historical.is_none()
-        {
-            // A remote read can precede the actor's first direct subscription.
-            // Resolve the same policy classes on this read snapshot alone.
-            // The provider cache takes portable labels before the snapshot drops.
+        if matches!(self.capture, Some(Capture::Provider | Capture::Member)) {
+            // The actor can read this instance through another one before they
+            // open it. Resolve the same policy classes on this read snapshot
+            // alone. The reader gets portable labels, and no class number.
             let principal = did(&actor.0);
             for definition in plan.policies.values() {
-                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
-                store.stage_class(&shape.try_into().ok()?).ok()?;
+                // A configured page has no roster here. Binding its policies
+                // below still requires every audience to resolve.
+                if let Ok(shape) = crate::exec_core::audience(definition, &principal, &roles) {
+                    store.stage_class(&shape.try_into().ok()?).ok()?;
+                }
             }
         }
         if uses_roles {
@@ -2348,7 +2359,7 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
-                Capture::Window(_) => {}
+                Capture::Window(_) | Capture::Member => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
