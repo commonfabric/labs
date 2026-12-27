@@ -103,20 +103,6 @@ fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictio
     labels.declare(declared, text).as_ref() == Ok(declared)
 }
 
-/// The label of an optional value and of its wrappers.
-pub(crate) fn wrapped_label(
-    datum: &Datum,
-    labels: &mut LabelDictionary,
-) -> Result<TimedLabel, Refusal> {
-    let mut value = datum;
-    let mut label = datum.label.clone();
-    while let Value::Some(child) = &*value.value {
-        label = crate::cfc::join(labels, &label, &child.label)?;
-        value = child;
-    }
-    Ok(label)
-}
-
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
@@ -186,15 +172,21 @@ impl Target {
                 value = Datum::new(Value::Text(text.clone()), value.label);
             }
         }
-        let allowed = cfc::sink_at(
-            sink,
-            self.native,
-            self.local,
-            &value,
-            evaluator.world,
-            display,
-            labels,
-        )?;
+        let allowed = if names_instance(def, id) {
+            // The reference selects a view for this person. Nothing writes it
+            // to the document, so whoever may read it may see the view.
+            cfc::readable(&value, display, labels).map_err(|_| Refusal::Refused)?
+        } else {
+            cfc::sink_at(
+                sink,
+                self.native,
+                self.local,
+                &value,
+                evaluator.world,
+                display,
+                labels,
+            )?
+        };
         if !allowed {
             cfc::Cause::SinkCheck {
                 sink: if editor.is_some() {
@@ -210,6 +202,14 @@ impl Target {
         }
         Ok(allowed.then_some(value))
     }
+}
+
+/// Whether a hole only names an instance to show. The value of a hole that is
+/// also written to the document has to pass the check of that place.
+fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
+    matches!(&def.holes[&id].sink, SinkClass::ComponentProperty { property } if property.index_key() == b"member")
+        && crate::client::projected::member_holes(def).any(|hole| hole == id)
+        && !hole_targets(&def.root).contains_key(&id)
 }
 
 pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
@@ -319,6 +319,38 @@ mod tests {
         for text in [&field, &authored] {
             assert!(fits_field(text, &authored, &mut labels));
         }
+    }
+
+    #[test]
+    fn a_hole_that_also_writes_to_the_document_does_not_only_name_an_instance() {
+        let member = HoleId(0);
+        let view = TemplateNode::MemberView {
+            member,
+            interface: InterfaceId(0),
+            view: ViewId(0),
+        };
+        let template = |children: Vec<TemplateNode>| TemplateDef {
+            view: ViewId(1),
+            root: TemplateNode::Fragment { children },
+            holes: [(
+                member,
+                Hole {
+                    field: FieldId(0),
+                    ty: TypeId(0),
+                    sink: SinkClass::ComponentProperty {
+                        property: "member".into(),
+                    },
+                },
+            )]
+            .into(),
+        };
+        let written = TemplateNode::Hole { hole: member };
+        assert!(names_instance(&template(vec![view.clone()]), member));
+        assert!(!names_instance(
+            &template(vec![view, written.clone()]),
+            member
+        ));
+        assert!(!names_instance(&template(vec![written]), member));
     }
 
     #[test]

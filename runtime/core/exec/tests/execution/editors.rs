@@ -190,7 +190,8 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
             "cf-markdown",
             "content",
             property("content"),
-            ["first", "second"],
+            // A page draws a picture in Markdown as its `alt` text.
+            ["first", "![image](https://example.org/private)"],
         ),
         ("cf-avatar", "name", property("name"), ["Ada", "Ben"]),
         ("cf-chip", "label", property("label"), ["Ada", "Ben"]),
@@ -362,15 +363,6 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             SinkClass::Attribute,
             SinkKind::Style,
             "color: url(private)",
-        ),
-        (
-            "cf-markdown",
-            "content",
-            SinkClass::ComponentProperty {
-                property: "content".into(),
-            },
-            SinkKind::Property,
-            "![image](https://example.org/private)",
         ),
         (
             "cf-card",

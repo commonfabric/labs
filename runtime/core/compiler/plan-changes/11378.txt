@@ -1,0 +1,1 @@
+A child, a new instance and a pattern reference take a record of a named `interface`.

@@ -47,7 +47,8 @@ use std::{
 
 use harness_records::{
     Digest, Event, EventBody, EventId, EventKind, EventLabels, FileRef, Handle, HandleEntry,
-    IdempotencyKey, RunId, SessionId, SessionStatus, Snapshot, Stamp, Timestamp, TurnId,
+    IdempotencyKey, ProfileName, RunId, SessionId, SessionStatus, Snapshot, Stamp, Timestamp,
+    TurnId,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -788,6 +789,30 @@ impl Store {
             )
             .optional()?
             .map(SessionId))
+    }
+
+    /// The session that started `session`, for a child.
+    pub fn parent(&self, session: &SessionId) -> Result<Option<SessionId>, StoreError> {
+        let parent = lock(&self.inner.reader)
+            .prepare_cached("SELECT parent FROM session WHERE id = ?1")?
+            .query_row([checked(session)?], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        Ok(parent.map(SessionId))
+    }
+
+    /// The name of the profile that a session was opened with, without
+    /// decoding the rest of its snapshot.
+    pub fn profile_name(&self, session: &SessionId) -> Result<Option<ProfileName>, StoreError> {
+        let name = lock(&self.inner.reader)
+            .prepare_cached(
+                "SELECT json_extract(CAST(snapshot AS TEXT), '$.profile_name')
+                 FROM session WHERE id = ?1",
+            )?
+            .query_row([checked(session)?], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
+        Ok(name.map(ProfileName))
     }
 
     /// Every stored session, in the order they were created.
