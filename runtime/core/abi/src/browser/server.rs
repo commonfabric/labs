@@ -656,6 +656,26 @@ mod tests {
 
     #[cfg(feature = "tooling")]
     #[test]
+    fn removed_rows_must_be_distinct_and_in_order() {
+        use super::super::{Reader, id_from_bytes, read_policy};
+        for ids in [[7, 7], [7, 6]] {
+            let given = BrowserPolicy {
+                removed: ids.map(|id| id_from_bytes(&[id; 32])).into(),
+                ..Default::default()
+            };
+            let mut write = Writer::payload();
+            policy(&mut write, &given, &Clone::clone).unwrap();
+            let bytes = write.finish();
+            let mut read = Reader::payload(&bytes);
+            assert!(matches!(
+                read_policy(&mut read, None, &mut |_| {}),
+                Err(Error::Encoding)
+            ));
+        }
+    }
+
+    #[cfg(feature = "tooling")]
+    #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
         use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
         use commonfabric_core_exec::client::views::{Mount, Undrawn};
@@ -702,7 +722,16 @@ mod tests {
             read.finish()?;
             Ok::<_, Error>(result)
         };
-        assert!(decode(1, Some(&prior)).unwrap() == expected);
+        let decoded = decode(1, Some(&prior)).unwrap();
+        assert!(decoded == expected);
+        let mounts = decoded.mounts.unwrap();
+        for (retained, previous) in mounts[1..].iter().zip(&prior) {
+            assert!(std::sync::Arc::ptr_eq(&retained.changes, &previous.changes));
+        }
+        assert!(!std::sync::Arc::ptr_eq(
+            &mounts[0].changes,
+            &prior[0].changes
+        ));
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());

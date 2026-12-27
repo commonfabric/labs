@@ -683,6 +683,34 @@ describe("browserCoreCodec.decodeSubmit", () => {
       reason: { class: "handler", detail: "The list is full." },
     }]);
   });
+
+  it("names the pending events that a new one can run before", () => {
+    const message = {
+      kind: "event" as const,
+      clientEventId: "07",
+      instance: "0300",
+      space: "0200",
+      planHash: "11".repeat(32),
+      handler: 1,
+      createdAtMs: 5,
+      arguments: new Uint8Array(),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(1);
+    write.u32(7);
+    write.blob(encodeMessage(message));
+    write.list(["05", "0600"], (id) => write.identifier(id));
+    const result = abi.browserCoreCodec.decodeSubmit(write.finish());
+    expect(result).toMatchObject({
+      subId: 7,
+      event: message,
+      independentOf: ["05", "0600"],
+    });
+  });
 });
 
 describe("browserCoreCodec.decodeChanges", () => {

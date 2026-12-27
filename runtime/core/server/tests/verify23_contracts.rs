@@ -133,8 +133,10 @@ impl Deployment {
             cmd.arg(file);
             cmd
         };
+        // The server process compares narrowed reads with full reads when
+        // the test run requests it. Deployment settings stay local to the test.
         for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("CF_") {
+            if k.to_string_lossy().starts_with("CF_") && k != "CF_CHECK_LOADS" {
                 cmd.env_remove(k);
             }
         }

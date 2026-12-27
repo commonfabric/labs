@@ -74,6 +74,40 @@ describe("describe", () => {
     expect(decodeDescription(encodeDescription(shadowed))).toEqual(shadowed);
   });
 
+  it("reads what a verb opens, which can be missing", () => {
+    const packet = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (packet.kind !== "described") throw new TypeError("Expected interface");
+    const { id, name, effects, requirements, work } = packet.exports[0]!;
+    const verb = (element: StructuralType) => ({
+      ...packet,
+      exports: [{
+        ...{ id, name, effects, requirements, work, parameters: [] },
+        kind: "verb" as const,
+        event: { kind: "record" as const, fields: [] },
+        result: { kind: "opened" as const, element },
+        needsPerson: false,
+        callable: "meets" as const,
+      }],
+    });
+    const optional = (element: StructuralType): StructuralType => ({
+      kind: "optional",
+      element,
+    });
+    const row = { kind: "reference", rowType: 1 } as const;
+    const instance = { kind: "instance", interfaceId: 2 } as const;
+    for (const element of [row, instance, optional(row), optional(instance)]) {
+      const message = verb(element);
+      expect(decodeDescription(encodeDescription(message))).toEqual(message);
+    }
+    const text = { kind: "scalar", name: "string" } as const;
+    for (const element of [text, optional(text), optional(optional(row))]) {
+      expect(() => decodeDescription(encodeDescription(verb(element))))
+        .toThrow("Invalid opened result");
+    }
+  });
+
   it("keeps the server's mark on a system pattern", () => {
     const plain = decodeDescription(
       Uint8Array.fromHex(vectors.reads.delivery.interface),

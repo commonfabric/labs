@@ -4,6 +4,7 @@ use crate::{
     AUTHORING_MODULE, Analysis, Diagnostic,
     frontend::{Exports, Origin, literal},
     limits::Budget,
+    lines::Lines,
     resolve::Path,
     table,
 };
@@ -28,6 +29,7 @@ mod groups;
 pub(crate) mod matches;
 mod temporal;
 pub(crate) use bodies::finite;
+pub(crate) use calls::OPENS_ONE_TYPE;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 pub(crate) use temporal::{DateUse, Temporal};
@@ -521,6 +523,7 @@ pub(crate) struct Parameter<'a> {
 
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
+    lines: Lines,
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
@@ -549,7 +552,8 @@ pub(crate) struct Source<'a> {
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
-    stable: Set<SymbolId>,
+    /// The names that nothing assigns after their declaration.
+    pub stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
     assigned: Map<u32, SymbolId>,
     /// The variables that a function inside their own function assigns.
@@ -558,6 +562,19 @@ pub(crate) struct Source<'a> {
     calls: Map<u32, usize>,
 }
 impl<'a> Source<'a> {
+    /// An error at the start of `span` in this source, which `file` names.
+    pub(crate) fn error(
+        &self,
+        file: &str,
+        span: Span,
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Diagnostic {
+        let text = self.program.source_text;
+        let position = self.lines.position(text, span.start as usize);
+        Diagnostic::positioned(file, position, rule, message)
+    }
+
     pub(crate) fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
@@ -576,6 +593,7 @@ impl<'a> Source<'a> {
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
+            lines: Lines::new(program.source_text),
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
@@ -818,6 +836,8 @@ pub(crate) struct Facts<'a> {
     /// Calls of `map` that a page shows and that give instances.
     pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
+    /// The inputs that each element or call of a pattern gives.
+    pub given: Map<(String, u32), Set<String>>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
     pub instance_args: Map<(String, u32), Ty>,
@@ -827,7 +847,15 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
-    pub handler_returns: Set<(String, u32, u32)>,
+    /// The operand of each `return` of a handler, and whether it calls `open`.
+    pub handler_returns: Map<(String, u32, u32), bool>,
+    /// The handlers that return what `open` gives (LANG-139).
+    pub opened_handlers: Set<(String, u32)>,
+    /// The bodies of functions that can end in more than one place.
+    pub several_ends: Set<(String, u32)>,
+    /// The result of each handler that returns a value before its end, or that
+    /// can end in more than one place.
+    pub handler_results: Map<(String, u32), Ty>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
     /// The calls of `map` over groups that each have a first row (LANG-128).
@@ -850,8 +878,21 @@ pub(crate) struct Generic<'a> {
 struct Instantiation<'a> {
     arguments: Vec<Ty>,
     signature: Ty,
-    /// The types in the body. Empty while this use is selected.
-    body: Facts<'a>,
+    /// Empty while this use is selected.
+    body: BodyFacts<'a>,
+}
+
+/// The facts about the body of a generic function that can depend on its type
+/// arguments.
+#[derive(Default)]
+struct BodyFacts<'a> {
+    expressions: Map<(String, u32, u32), Ty>,
+    bindings: Map<(String, u32), Ty>,
+    calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    dates: Map<(String, u32, u32), DateUse<'a>>,
+    shown: Set<(String, u32, u32)>,
+    issue_attributes: Map<(String, u32), Attributes>,
+    writes: Set<(String, u32)>,
 }
 
 /// The work of moving one fact.
@@ -883,49 +924,86 @@ impl<'a> Facts<'a> {
     }
 
     /// Removes the facts about a part of a file that can depend on a type
-    /// argument, and returns them.
-    fn take(&mut self, file: &str, span: Span) -> Self {
+    /// argument, and returns them. The pattern names every field, so that a new
+    /// one has to go to one of the two groups.
+    fn take(&mut self, file: &str, span: Span) -> BodyFacts<'a> {
+        let Self {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+            // These are about patterns, handlers and views, which no generic
+            // function gives, or are the same for every type argument.
+            presentations: _,
+            declarations: _,
+            guests: _,
+            conditions: _,
+            event_values: _,
+            public_boundary: _,
+            regions: _,
+            applications: _,
+            given: _,
+            slots: _,
+            bound_contracts: _,
+            instance_args: _,
+            instance_sites: _,
+            listing_permissions: _,
+            record_policies: _,
+            decorated_records: _,
+            sender_handlers: _,
+            handler_returns: _,
+            opened_handlers: _,
+            several_ends: _,
+            handler_results: _,
+            owner_handlers: _,
+            group_maps: _,
+            instance_writes: _,
+            generic: _,
+        } = self;
         let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);
         let sites = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
-        Self {
-            expressions: self
-                .expressions
-                .extract_if(sites.clone(), |_, _| true)
-                .collect(),
-            bindings: self
-                .bindings
+        BodyFacts {
+            expressions: expressions.extract_if(sites.clone(), |_, _| true).collect(),
+            bindings: bindings.extract_if(names.clone(), |_, _| true).collect(),
+            calls: calls.extract_if(sites.clone(), |_, _| true).collect(),
+            dates: dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: shown.extract_if(sites, |_| true).collect(),
+            issue_attributes: issue_attributes
                 .extract_if(names.clone(), |_, _| true)
                 .collect(),
-            calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
-            dates: self.dates.extract_if(sites.clone(), |_, _| true).collect(),
-            shown: self.shown.extract_if(sites, |_| true).collect(),
-            issue_attributes: self
-                .issue_attributes
-                .extract_if(names.clone(), |_, _| true)
-                .collect(),
-            writes: self.writes.extract_if(names, |_| true).collect(),
-            ..Self::default()
+            writes: writes.extract_if(names, |_| true).collect(),
         }
     }
 
     /// Adds facts that `take` removed. Returns the work.
-    fn put(&mut self, body: Self) -> usize {
-        let work = FACT_WORK
-            * (body.expressions.len()
-                + body.bindings.len()
-                + body.calls.len()
-                + body.dates.len()
-                + body.shown.len()
-                + body.issue_attributes.len()
-                + body.writes.len());
-        self.expressions.extend(body.expressions);
-        self.bindings.extend(body.bindings);
-        self.calls.extend(body.calls);
-        self.dates.extend(body.dates);
-        self.shown.extend(body.shown);
-        self.issue_attributes.extend(body.issue_attributes);
-        self.writes.extend(body.writes);
-        work
+    fn put(&mut self, body: BodyFacts<'a>) -> usize {
+        let BodyFacts {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+        } = body;
+        let count = expressions.len()
+            + bindings.len()
+            + calls.len()
+            + dates.len()
+            + shown.len()
+            + issue_attributes.len()
+            + writes.len();
+        self.expressions.extend(expressions);
+        self.bindings.extend(bindings);
+        self.calls.extend(calls);
+        self.dates.extend(dates);
+        self.shown.extend(shown);
+        self.issue_attributes.extend(issue_attributes);
+        self.writes.extend(writes);
+        FACT_WORK * count
     }
 
     /// Adds a use of a generic function whose body was just checked. `selected`
@@ -934,11 +1012,11 @@ impl<'a> Facts<'a> {
         &mut self,
         key: &Key,
         span: Span,
-        selected: Self,
+        selected: BodyFacts<'a>,
         arguments: Vec<Ty>,
         signature: Ty,
     ) -> usize {
-        let mut body = Self::default();
+        let mut body = BodyFacts::default();
         let mut work = 0;
         if self.generic.contains_key(key) {
             body = self.take(&key.0, span);
@@ -1171,22 +1249,10 @@ impl<'a> Checker<'a, '_> {
         &self.sources[self.file.as_str()]
     }
     fn bad(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Unresolved type",
-            msg,
-        )
+        self.source().error(&self.file, s, "Unresolved type", msg)
     }
     fn error(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Type error",
-            msg,
-        )
+        self.source().error(&self.file, s, "Type error", msg)
     }
     fn step<V>(&mut self, f: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
         self.budget.charge(&self.file, 1)?;
@@ -1361,9 +1427,88 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 .into();
+            } else if let Some(reason) = self.unfit(a, b)? {
+                message = reason;
             }
             Err(self.error(s, &message))
         }
+    }
+    /// Names a field for which an instance or a pattern does not fit the
+    /// interface that `b` asks for.
+    fn unfit(&mut self, a: &Ty, b: &Ty) -> Result<Option<String>> {
+        let b = match b {
+            T::Optional(b) => &**b,
+            b => b,
+        };
+        let ((T::Instance(given), T::Instance(asked))
+        | (T::Pattern(_, given), T::Pattern(_, asked))) = (a, b)
+        else {
+            return Ok(None);
+        };
+        if let (T::Pattern(takes, _), T::Pattern(passes, _)) = (a, b)
+            && let Some(reason) = self.unfit_input(takes, passes)?
+        {
+            return Ok(Some(reason));
+        }
+        for (name, field) in asked.fields().into_iter().flatten() {
+            let Some(found) = given.fields().and_then(|fields| fields.get(name)) else {
+                if matches!(field.ty, T::Optional(_)) {
+                    continue;
+                }
+                return Ok(Some(format!(
+                    "The pattern gives no `{name}`, and this interface asks for it. Return it \
+                     from the pattern, or make it optional in the interface."
+                )));
+            };
+            if !self.assignable(&found.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's `{name}` does not have the type that this interface asks \
+                     for: {} is not assignable to {}.",
+                    found.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
+    }
+    /// Names an input that a pattern `takes` otherwise than its interface `passes`.
+    fn unfit_input(&mut self, takes: &Ty, passes: &Ty) -> Result<Option<String>> {
+        let (Some(takes), Some(passes)) = (takes.fields(), passes.fields()) else {
+            return Ok(None);
+        };
+        if let Some(name) = passes.keys().find(|name| !takes.contains_key(*name)) {
+            return Ok(Some(format!(
+                "The interface passes `{name}`, and the pattern has no such input. Remove it from \
+                 the interface, or do not bind it."
+            )));
+        }
+        for (name, field) in takes {
+            let needed = !field.default && !matches!(field.ty, T::Optional(_));
+            let Some(given) = passes.get(name) else {
+                if needed {
+                    return Ok(Some(format!(
+                        "The pattern needs `{name}`, and this interface does not pass it. Bind it \
+                         with `.bind`, give it a default, or add it to the interface."
+                    )));
+                }
+                continue;
+            };
+            if given.default && needed {
+                return Ok(Some(format!(
+                    "The pattern needs `{name}`, and this interface can leave it out. Give it a \
+                     default in the pattern, or require it in the interface."
+                )));
+            }
+            if !self.assignable(&given.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's input `{name}` does not have the type that this interface \
+                     passes: {} is not assignable to {}.",
+                    given.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
