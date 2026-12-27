@@ -1,15 +1,16 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 18:54 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `9e386120ef` (**34 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
+> **Last updated:** 2026-12-26 19:40 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `678d825645` (**35 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (34 PRs!):**
->   - *Security & Upgrades:* `#11483`, `#11434`, `#11535`, `#11511`, **`#11237`** (LIFE-99 recompile), **`#11226`** (`d1b108510a`, stricter labels on upgrades + closes followed-release privacy leak on `main`!), **`#11552`** (`5dada070d1`, browser-created Homes auto-update!), **`#11553`** (`e49c332181`, Proposals rows CI check!), `#11548` (1 MiB WASM ceiling).
+> - **Merged today (35 PRs!):**
+>   - *Security, Upgrades & Layers:* `#11483`, `#11434`, `#11535`, `#11511`, **`#11237`** (LIFE-99 recompile), **`#11226`** (`d1b108510a`, stricter labels on upgrades + closes followed-release privacy leak on `main`!), **`#11552`** (`5dada070d1`, browser-created Homes auto-update!), **`#11553`** (`e49c332181`, Proposals rows CI check!), **`#11551`** (`678d825645`, **Runtime-Layers `14.5` cross-server cell-link activation!**), `#11548` (1 MiB WASM ceiling).
 >   - *Speed & Instant Clicks:* `#11398`, `#11400`, `#11402`, **`#11534`** (2,001→1 row), **`#11538`** (20,004→10,004 rows/keystroke), `#11490`, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), `#11512`, **`#11541`** (`lunch-poll` 10-visitor -72.9%), **`#11540`** (instant clicks Step 1 — Counter `local: true`!), **`#10976`** (arrival-order IDs), **`#11448`** (10× faster text-index rebuild), **`#11266`** (saves unblocked during imports), **`#11549`** (**-15.1 KB browser WASM!**), **`#11545`** (**text-edit open 1,027→27 rows, press 2,063→63 rows!**), **`#11389`** (repaint only changed embedded parts!), **`#11348`** (`1dc1d7c208`, SIDE-553 compose-once!), **`#11387`** (`77202fd0da`, cheaper style checks!), **`#11554`** (`0d9b55919a`, SHOW-57 marked recompilation — **34–65% fewer instructions on existing spaces, 89.4% on synthetic 28-row bench!**), **`#11393`** (`9e386120ef`, **15–26% fewer evaluator instructions/press!**).
 >   - *Core Language & Showcase:* **`#11343`**, **`#11236`**, **`#11281`** (compiler plan forms), **`#11542`** (`3aa33c9500`, **FabriChat "Shared pieces" & "Attach a piece"!**).
-> - **In complete run right now (7 active jobs <= 10):**
->   - **2-PR storage speedup batch `00e55aa7b4` (W23):** **`#11555`** (`codex/keep-append-position` — **3× faster list appends after edits, 637 → 13 / 573 → 12 SQLite pages read (-98%!)**), **`#11556`** (`codex/one-change-entry` SIDE-513 — **6-index add 20 rows 19.9 → 11.6 ms, 60k → 10k change records!**).
-> - **Running (5 slots):** **W20** (fixing `#11543` `t_view_74`, `CF_CHECK_LOADS` mismatches, `#11187`/`#11301` sync), **W21** (`codex/show-changes-step2` — instant clicks Step 2!), **W22** (Embedding `12.3` Step 1 `watchers` + Runtime-Layers `14.5` & `15.8`), **W25** (fix `#11547` SIDE-443 `T-VERIFY-5` browser boundary regression + `#11204` removed rows / `settle-fewer-references`), **W26** (SIDE-185 non-blocking reads quartet `#11217`, `#11494`, `#11497`, `#11479`).
+> - **In complete runs right now (10 active jobs <= 10):**
+>   - **2-PR storage speedup batch `00e55aa7b4` (W23):** **`#11555`** (`codex/keep-append-position` — **3× faster list appends after edits, 637 → 13 / 573 → 12 SQLite pages read (-98%!)**), **`#11556`** (`codex/one-change-entry` SIDE-513 — **6-index add 20 rows 19.9 → 11.6 ms, 60k → 10k change records!**). `clippy`, `rust 1/2`, `previous deployment` passed; `servers`, `browser 1/2`, `browser 2/2` finishing!
+>   - **2-PR embedding + layers batch `7efd11fd14` (W22):** **`#11559`** (Embedding `12.3` Step 1 — unreadable labels return `Asks`/"readers unknown" in both engines!), **`#11558`** (Runtime-Layers `15.8` — dead scheduler removed!).
+> - **Running (5 slots):** **W20** (fixing `#11543` `t_view_74`, `CF_CHECK_LOADS` mismatches, `#11187`/`#11301` sync), **W21** (`codex/show-changes-step2` — instant clicks Step 2!), **W25** (fix `#11547` SIDE-443 `T-VERIFY-5` browser boundary regression + `#11204` removed rows / `settle-fewer-references`), **W26** (SIDE-185 non-blocking reads quartet `#11217`, `#11494`, `#11497`, `#11479`), **W27** (urgent `COMPARISON=3` FOLLOW-24 fix + `projection.rs` duplicate-read & per-person-revision savings + `#11470`/`#11480`/`#11243`).
 
 ---
 
@@ -147,9 +148,9 @@ export default pattern<State>((s) => (
 1. **Worst-case update latency (2.3 s at 16,384 reference paths / 151 linked instances):**
    - *Option A (Merge `#11140` now, follow immediately with `#11348`):* Unlocks root pages reading linked instances right away; `#11348` (next in queue) caches per-reference composition so diamond/deep graphs stop recomposing exponentially.
    - *Option B (Hold `#11140` until `#11348` + root-engine memoization land together):* Avoids shipping an intermediate O(paths) worst case, at the cost of holding `#11140` and everything stacked behind it.
-2. **Presses on roots that show (or have a slot for) another instance now wait for the server (`local: false`):**
-   - *Option A (Accept for `#11140`, restore local presses in `show-changes-at-once` follow-up):* Unblocks cross-instance root displays immediately; clicks on affected root pages take one server round-trip until local projection covers linked slots.
-   - *Option B (Require local presses to stay local before merging `#11140`):* Preserves instant clicks on those roots now, delays `#11140` while designing client-side linked-slot prediction.
+2. **One narrow UI case waits for the server (corrected Dec 26 by `#11140`'s session):** Stored values wait for the server on both `main` and `#11140`, and tab-only values show at once on both. The ONLY difference is a section that opens for a tab-only value on a main page that shows (or has a slot for) another instance — it opens at once on `main` and after the server's answer on `#11140` (**no pattern in the repository has this case**).
+   - *Option A (Recommended — Accept for `#11140`, restore in `show-changes-at-once` follow-up):* Unblocks cross-instance root displays immediately with zero regression on any repo pattern.
+   - *Option B (Require that edge case to stay instant before merging `#11140`):* Delays `#11140` while designing client-side linked-slot prediction for that corner case.
 - **Why the spec does not already answer it:** Correctness is fully specified (`DATA-34` / cross-instance projection); these are pure performance/UX rollout sequencing choices.
 
 </details>
