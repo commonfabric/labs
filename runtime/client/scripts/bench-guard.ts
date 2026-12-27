@@ -470,7 +470,7 @@ export function readOptions(
 }
 
 /** Prints the text, and adds it to the summary of a CI run. */
-async function report(text: string) {
+export async function report(text: string) {
   console.log("\n" + text);
   const summary = Deno.env.get("GITHUB_STEP_SUMMARY");
   if (summary) {

@@ -51,10 +51,15 @@ pub struct MemberSnapshot {
 }
 
 impl MemberSnapshot {
+    /// The rows are in the order of the members' identities, with `everyone`
+    /// last. So a change of a role moves no row, and a reader that asks for one
+    /// page after the other misses none that stays (READ-21).
     pub fn new(entries: &[SpaceMember], label: TimedLabel) -> Self {
         let datum = |v| Datum::new(v, label.clone());
+        let mut entries: Vec<_> = entries.iter().collect();
+        entries.sort_unstable_by_key(|entry| (entry.subject.is_none(), entry.subject));
         let rows = entries
-            .iter()
+            .into_iter()
             .map(|entry| {
                 let mut fields = commonfabric_core_ir::plan::PlanTable::new();
                 fields.insert(0, datum(role_value(entry.role)));
@@ -281,11 +286,10 @@ impl MemberSnapshot {
                 current.remove(&change.subject);
             }
         }
-        let mut entries = current
+        let entries = current
             .into_iter()
             .map(|subject| store.members().entry(subject).ok_or(Refused))
             .collect::<Result<Vec<_>, _>>()?;
-        entries.sort_unstable_by_key(|entry| entry.member.changed_at);
         let mut readers = vec![];
         let mut everyone = false;
         for entry in &entries {

@@ -2649,6 +2649,50 @@ fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
 }
 
 #[test]
+fn a_part_calls_a_verb_with_no_data_or_with_one_value() {
+    let source = |props: &str, body: &str| {
+        format!(
+            r#"import {{UI,pattern,handler,type Default,type PatternState,type Verb}} from '@commonfabric/pattern-language';
+type State = {{ n:Default<number,0>; label:Default<string,""> }};
+type Props = {{ next:Verb<void>; name:Verb<string>; note:Verb<{{text:string}}>; typed:Verb<{{detail:{{value:string}}}}> }};
+const next = handler<void,State>((_,s)=>{{s.n=s.n+1;}});
+const name = handler<string,State>((text,s)=>{{s.label=text;}});
+const typed = handler<{{detail:{{value:string}}}},State>(({{detail}},s)=>{{s.label=detail.value;}});
+const note = handler<{{text:string}},State>(({{text}},s)=>{{s.label=text;}});
+export const Part = pattern((s:PatternState<Props>)=>({{[UI]:
+  {body}
+}}));
+export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));"#
+        )
+    };
+    let props = "next={next(s)} name={name(s)} note={note(s)} typed={typed(s)}";
+    let button = |event: &str| source(props, &format!("<button onClick={{{event}}}>Go</button>"));
+    for event in [
+        "s.next",
+        "()=>s.next()",
+        r#"()=>s.name("Ada")"#,
+        r#"()=>s.note({text:"Ada"})"#,
+    ] {
+        linked(&request(&button(event)));
+    }
+    // Each refusal names the event of the button, or a place in it.
+    for (event, rule) in [
+        ("s.name", "Type error"),
+        ("s.note", "Type error"),
+        ("()=>{s.next();}", "PLAN-61"),
+        ("(at)=>s.next()", "Type error"),
+        ("()=>s.name(1)", "Type error"),
+        ("()=>s.next(1)", "Type error"),
+    ] {
+        let error = refused(&request(&button(event)), rule);
+        assert_eq!(error.line, 9, "{event}: {error:?}");
+        assert!(error.column >= 19, "{event}: {error:?}");
+    }
+    let input = "<cf-input oncf-input={s.typed}/>";
+    linked(&request(&source(props, input)));
+}
+
+#[test]
 fn child_verb_captures_only_the_compacted_handler_arguments() {
     use commonfabric_core_ir::plan::{Binding, InputId, ParameterId, TemplateNode};
     let (app, plan) = linked(&request(
@@ -12491,6 +12535,29 @@ export const App = pattern((s: PatternState<{}>) => {
     let d = refused(&request(src), "EFFECT-21");
     assert_eq!((d.line, d.column), (3, 3));
     assert!(d.message.contains("fetch()") && d.message.contains("handler"));
+}
+
+/// The lock names each `fetch` of a handler, and several handlers can call a
+/// function that is outside of them.
+#[test]
+fn a_function_outside_a_handler_cannot_call_fetch() {
+    let send = "const send = (text: string) => { fetch({ url: 'https://example.com/', method: 'POST', body: text }); };";
+    let source = |top: &str, inside: &str| {
+        request(&format!(
+            r#"import {{ fetch, handler, pattern, type PatternState }} from '@commonfabric/pattern-language';
+{top}
+const submit = handler<{{ text: string }}, {{}}>(({{ text }}) => {{ {inside} send(text); }});
+export default pattern((s: PatternState<{{}}>) => ({{ submit: submit(s) }}));"#
+        ))
+    };
+    let found = refused(&source(send, ""), "PLAN-61");
+    assert_eq!(found.line, 2, "{found:?}");
+    assert_eq!(
+        found.message,
+        "A function outside a handler cannot call `fetch`. Declare the function in the handler."
+    );
+    let (_, plan) = accepted(&source("", send));
+    assert_eq!(plan.effects.len(), 1);
 }
 
 #[test]

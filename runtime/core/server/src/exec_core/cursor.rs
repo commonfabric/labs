@@ -53,6 +53,9 @@ pub(crate) struct Named {
     arguments: BTreeSet<[u8; 32]>,
     /// Whether the request evaluates a view. Any call in it reads its marker.
     evaluates: bool,
+    /// Whether the request also needs the rows that refer to an instance and
+    /// that it does not name.
+    composes: bool,
     /// Whether the shared texts come with all their kept edits. A handler reads
     /// from the store the edits that it needs.
     pub(crate) text_edits: bool,
@@ -72,6 +75,7 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: false,
+            composes: true,
             text_edits: false,
         }
     }
@@ -113,6 +117,7 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: self.evaluates,
+            composes: self.composes,
             text_edits: true,
         })
     }
@@ -716,6 +721,7 @@ pub(super) fn browser_view(
         references,
         arguments: BTreeSet::new(),
         evaluates: true,
+        composes: true,
         text_edits: false,
     };
     Some((named, browser))
@@ -736,11 +742,13 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 /// What an event of `handler` names: the relations that it scans or removes
 /// rows of, and those of which it reads rows by reference. `arguments` holds the
 /// rows that its argument refers to. A handler that sends an event or creates an
-/// instance is not bounded.
+/// instance is not bounded. Unresolved instance handles in the argument
+/// require the stored rows that refer to those instances.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
     arguments: BTreeSet<[u8; 32]>,
+    unresolved: bool,
 ) -> Option<Named> {
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
@@ -830,6 +838,7 @@ pub(crate) fn handler(
         references,
         arguments,
         evaluates: reviewed,
+        composes: reviewed || unresolved,
         text_edits: reviewed,
     })
 }
@@ -886,6 +895,7 @@ fn scans(relations: BTreeSet<RelationId>) -> Named {
         references: BTreeSet::new(),
         arguments: BTreeSet::new(),
         evaluates: false,
+        composes: true,
         text_edits: true,
     }
 }
@@ -1110,6 +1120,7 @@ pub(crate) fn loaded(
         references,
         arguments,
         evaluates,
+        composes,
         text_edits: _,
     } = named;
     if let Some((_, r)) = search {
@@ -1135,6 +1146,16 @@ pub(crate) fn loaded(
         relations.extend(seeks.iter().map(|(r, _)| *r));
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
+    }
+    // Without a configured binding table, composition discovers providers
+    // from stored handles. Their dependencies include the target space even
+    // when the selected view reads a different relation.
+    if composes && inputs.is_none() && !plan.interface.requires.is_empty() {
+        for (&id, relation) in &plan.relations {
+            if super::demand::carries_instances(plan, relation)? {
+                relations.insert(id);
+            }
+        }
     }
     // A row outside the groups that a view shows would add a group to it.
     let whole = windows.values().filter(|w| w.first.is_some());
@@ -1445,16 +1466,6 @@ fn scanned(
         inputs.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
     named.extend(&inputs);
-    // Without a configured binding table, composition discovers providers
-    // from stored handles. Their dependencies include the target space even
-    // when the selected view reads a different relation.
-    if !configured && !plan.interface.requires.is_empty() {
-        for (&id, relation) in &plan.relations {
-            if super::demand::carries_instances(plan, relation)? {
-                named.insert(id);
-            }
-        }
-    }
     for captures in plan.interface.verb_captures.values() {
         include_type_targets(
             plan,

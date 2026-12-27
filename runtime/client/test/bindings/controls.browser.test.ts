@@ -6,7 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, unitOnly } from "../../integration/browser.ts";
 import { rowPath } from "../../src/address/mod.ts";
-import { buildShell } from "../../src/boot/assets.ts";
+import { buildPage, buildShell } from "../../src/boot/assets.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
 
 const origin = "https://shop.example";
@@ -96,6 +96,94 @@ describe("controls", { ignore: unitOnly }, () => {
       });
       await control.locator(".map-pin").waitFor();
       expect(requests).toBe(1);
+    });
+  });
+
+  it("opens cell links and ordinary links through the host in every space", async () => {
+    const js = await buildPage(
+      "test/bindings/links.fixture.ts",
+      new Uint8Array(),
+    );
+    const other = didFromDigest(new Uint8Array(32).fill(1));
+    const row = "/cfrow1:" + "34".repeat(32);
+    await chrome(async (page) => {
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        return route.fulfill(
+          url.pathname === "/links.js"
+            ? {
+              contentType: "text/javascript",
+              body: new TextDecoder().decode(js),
+            }
+            : {
+              contentType: "text/html",
+              body:
+                '<!doctype html><script type="module" src="/links.js"></script>',
+            },
+        );
+      });
+      for (
+        const base of [
+          "cf://elsewhere.example/" + other,
+          "cf://shop.example/" + other,
+          "cf://shop.example/" + did,
+        ]
+      ) {
+        const address = base + row;
+        const url = new URL(
+          rowPath(target, false, new URL(origin).host),
+          origin,
+        );
+        url.searchParams.set("target", address);
+        await page.goto(url.href);
+        const cell = page.locator("cf-cell-link a");
+        const output = page.locator("output");
+        const local = new URL(address).host === url.host;
+        const href = local ? rowPath(address, false, url.host) : null;
+        expect(await cell.getAttribute("href")).toBe(href);
+        let expected = "";
+        for (const link of [page.locator("main div > a"), cell]) {
+          await link.evaluate((node) =>
+            node.dispatchEvent(new MouseEvent("click", { cancelable: true }))
+          );
+          expect(await output.textContent()).toBe(expected);
+          await link.click();
+          expected += JSON.stringify([address, false]) + "\n";
+          expect(await output.textContent()).toBe(expected);
+          await link.click({ button: "middle" });
+          // The middle click hides the native path until the browser has
+          // handled it. The local link needs that path to take focus again.
+          if (link === cell && local) {
+            await page.locator("cf-cell-link a[href]").waitFor({
+              state: "attached",
+            });
+          }
+          await link.press("Shift+Enter");
+          expected += (JSON.stringify([address, true]) + "\n").repeat(2);
+          expect(await output.textContent()).toBe(expected);
+        }
+        expect(await cell.getAttribute("href")).toBe(href);
+        await page.locator("cf-cell-link").evaluate((node) => {
+          const button = document.createElement("button");
+          button.textContent = "Press";
+          button.onclick = () => button.textContent += "!";
+          node.append(button);
+        });
+        const button = page.getByRole("button");
+        await button.click();
+        await button.press("Enter");
+        expect(await button.textContent()).toBe("Press!!");
+        expect(await output.textContent()).toBe(expected);
+        await button.evaluate((node) => node.remove());
+        await page.locator("cf-cell-link").evaluate((node) =>
+          node.setAttribute("link", "javascript:bad")
+        );
+        await cell.click();
+        expect(await cell.getAttribute("role")).toBeNull();
+        expect(await cell.getAttribute("href")).toBeNull();
+        expect(await output.textContent()).toBe(expected);
+      }
     });
   });
 
