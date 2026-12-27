@@ -80,11 +80,19 @@ of whom two open it. For each action the script counts:
 - `rowsRead`, `rowsDecoded` and `steps` (SQLite virtual machine instructions in
   read statements), from the server's `CF_WORK_LOG`. Each is the sum over the
   connection that reads for pages and the connection that writes.
-- `syncs`, from the same log. Only the connection that writes counts them.
+- `transactions` and `syncs`, from the same log. Only the connection that writes
+  counts them.
 - `messages` and `bytes`: the request, and every message that either open page
   receives because of it.
 
-Bytes can exceed their limit by 2%. The other counts cannot exceed it at all.
+Bytes can exceed their limit by 2%. Syncs can exceed theirs by one for each
+transaction in the limit, because SQLite adds a sync to a transaction that
+restarts the write-ahead log, and the time of a background checkpoint decides
+when that happens
+([STORE-26](../specs/compiled-row-runtime/06-store-and-commit.md#the-sequencer)).
+So the check does not see a change that adds one sync inside a transaction. A
+change that splits a transaction in two fails, because transactions have an exact
+limit. The other counts cannot exceed their limits at all.
 The counts do not depend on the speed of the machine, so a debug build gives
 the same result as a release build.
 

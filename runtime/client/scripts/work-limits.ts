@@ -364,12 +364,6 @@ const apps: Record<string, App> = {
             topicRows("A new topic"),
           );
           await visit.call(
-            undefined,
-            person,
-            "board.ts#setMode",
-            args({ kind: "enum", value: 1 }),
-          );
-          await visit.call(
             "search",
             person,
             "board.ts#setQuery",

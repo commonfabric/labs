@@ -15,6 +15,7 @@ const work = (changes: Partial<Work> = {}): Work => ({
   rowsRead: 10,
   rowsDecoded: 5,
   steps: 100,
+  transactions: 1,
   syncs: 1,
   messages: 3,
   bytes: 1000,
@@ -26,7 +27,13 @@ const line = JSON.stringify({
   rows_read: 1,
   rows_decoded: 2,
   read_steps: 3,
-  writer: { rows_read: 10, rows_decoded: 20, read_steps: 30, syncs: 4 },
+  writer: {
+    rows_read: 10,
+    rows_decoded: 20,
+    read_steps: 30,
+    transactions: 3,
+    syncs: 4,
+  },
 });
 
 describe("work-limits", () => {
@@ -36,6 +43,7 @@ describe("work-limits", () => {
         rowsRead: 22,
         rowsDecoded: 44,
         steps: 66,
+        transactions: 6,
         syncs: 8,
       });
     });
@@ -45,8 +53,10 @@ describe("work-limits", () => {
         const lines = parseLog(line.replace(`"${name}"`, '"other"'));
         expect(() => databaseWork(lines)).toThrow("Missing counter");
       }
-      const lines = parseLog(line.replace('"syncs"', '"other"'));
-      expect(() => databaseWork(lines)).toThrow("Missing syncs");
+      for (const name of ["transactions", "syncs"]) {
+        const lines = parseLog(line.replace(`"${name}"`, '"other"'));
+        expect(() => databaseWork(lines)).toThrow("Missing " + name);
+      }
     });
   });
 
@@ -63,7 +73,7 @@ describe("work-limits", () => {
         "rowsRead",
         "rowsDecoded",
         "steps",
-        "syncs",
+        "transactions",
         "messages",
       ] as const;
       for (const counter of exact) {
@@ -81,6 +91,22 @@ describe("work-limits", () => {
         .toEqual([]);
       expect(check({ open: work({ bytes: 1021 }) }, limits).failures)
         .toEqual(["open: bytes 1000 -> 1021"]);
+    });
+
+    it("allows one more sync for each transaction of the limit", () => {
+      const limits = { open: work({ transactions: 2, syncs: 2 }) };
+      const failures = (transactions: number, syncs: number) =>
+        check({ open: work({ transactions, syncs }) }, limits).failures;
+      expect(failures(2, 4)).toEqual([]);
+      expect(failures(2, 5)).toEqual(["open: syncs 2 -> 5"]);
+      expect(failures(3, 3)).toEqual(["open: transactions 2 -> 3"]);
+    });
+
+    it("allows no sync in an action without a transaction", () => {
+      const limits = { open: work({ transactions: 0, syncs: 0 }) };
+      const now = work({ transactions: 0, syncs: 1 });
+      expect(check({ open: now }, limits).failures)
+        .toEqual(["open: syncs 0 -> 1"]);
     });
 
     it("reports lower work without failing", () => {

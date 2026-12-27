@@ -11,6 +11,9 @@ export interface Work {
   /** SQLite virtual machine instructions in read statements. */
   steps: number;
 
+  /** Database transactions that committed. */
+  transactions: number;
+
   /** File syncs that SQLite requested. */
   syncs: number;
 
@@ -31,6 +34,7 @@ const counters = [
   "rowsRead",
   "rowsDecoded",
   "steps",
+  "transactions",
   "syncs",
   "messages",
   "bytes",
@@ -46,6 +50,7 @@ type LogCounts = {
   rows_read: number;
   rows_decoded: number;
   read_steps: number;
+  transactions?: number;
   syncs?: number;
 };
 
@@ -58,7 +63,13 @@ export function parseLog(text: string): LogLine[] {
 export function databaseWork(
   lines: LogLine[],
 ): Omit<Work, "messages" | "bytes"> {
-  const total = { rowsRead: 0, rowsDecoded: 0, steps: 0, syncs: 0 };
+  const total = {
+    rowsRead: 0,
+    rowsDecoded: 0,
+    steps: 0,
+    transactions: 0,
+    syncs: 0,
+  };
   for (const line of lines) {
     for (const counts of [line, line.writer]) {
       for (
@@ -76,12 +87,26 @@ export function databaseWork(
       total.rowsDecoded += counts.rows_decoded;
       total.steps += counts.read_steps;
     }
-    if (!Number.isSafeInteger(line.writer.syncs)) {
-      throw new Error("Missing syncs in work log");
+    for (const name of ["transactions", "syncs"] as const) {
+      const value = line.writer[name];
+      if (value === undefined || !Number.isSafeInteger(value)) {
+        throw new Error(`Missing ${name} in work log`);
+      }
+      total[name] += value;
     }
-    total.syncs += line.writer.syncs!;
   }
   return total;
+}
+
+/**
+ * Returns the highest count that `limit` allows. SQLite adds one sync to a
+ * transaction that restarts the write-ahead log. That depends on when a
+ * background checkpoint finishes, so each transaction can have one more sync.
+ */
+function most(counter: keyof Work, limit: Work): number {
+  if (counter === "bytes") return limit.bytes * (1 + bytesMargin);
+  if (counter === "syncs") return limit.syncs + limit.transactions;
+  return limit[counter];
 }
 
 /**
@@ -104,8 +129,7 @@ export function check(measured: Actions, limits: Actions) {
         failures.push(`${action}: ${counter} is not a count: ${old} -> ${now}`);
         continue;
       }
-      const most = counter === "bytes" ? old * (1 + bytesMargin) : old;
-      if (now > most) {
+      if (now > most(counter, limit)) {
         failures.push(`${action}: ${counter} ${old} -> ${now}`);
       } else if (now < (counter === "bytes" ? old * (1 - bytesMargin) : old)) {
         lower.push(`${action}: ${counter} ${old} -> ${now}`);
