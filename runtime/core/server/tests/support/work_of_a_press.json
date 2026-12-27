@@ -60,10 +60,10 @@
     "reason": "Each person gets a delivery of their own.",
     "growth": {
       "projections": 0.0,
-      "rows_read": 11.0,
+      "rows_read": 0.0,
       "syncs": 0.0,
       "transactions": 0.0,
-      "writer_rows_read": 5.0
+      "writer_rows_read": 4.0
     }
   },
   "`like` on a page that shows a number of each card, for each card": {

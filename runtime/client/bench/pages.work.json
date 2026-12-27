@@ -2,7 +2,7 @@
   "counter": {
     "load": {
       "bytes": 68479,
-      "rows": 134,
+      "rows": 136,
       "syncs": 0,
       "transactions": 0
     },
@@ -10,14 +10,14 @@
       "+ Increment": {
         "local": true,
         "bytes": 5790,
-        "rows": 13,
+        "rows": 12,
         "syncs": 1,
         "transactions": 1
       },
       "- Decrement": {
         "local": true,
         "bytes": 5790,
-        "rows": 13,
+        "rows": 12,
         "syncs": 1,
         "transactions": 1
       }
@@ -25,8 +25,8 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 106795,
-      "rows": 138,
+      "bytes": 108205,
+      "rows": 144,
       "syncs": 0,
       "transactions": 0
     },
@@ -34,7 +34,7 @@
       "Toggle Read": {
         "local": false,
         "bytes": 5920,
-        "rows": 14,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       }
@@ -42,8 +42,8 @@
   },
   "topics": {
     "load": {
-      "bytes": 136379,
-      "rows": 145,
+      "bytes": 131399,
+      "rows": 155,
       "syncs": 0,
       "transactions": 0
     },
@@ -51,28 +51,28 @@
       "#1 First topic*": {
         "local": false,
         "bytes": 8564,
-        "rows": 21,
+        "rows": 20,
         "syncs": 1,
         "transactions": 1
       },
       "#2 Second topic*": {
         "local": false,
         "bytes": 8566,
-        "rows": 21,
+        "rows": 20,
         "syncs": 1,
         "transactions": 1
       },
       "Words": {
         "local": false,
         "bytes": 6723,
-        "rows": 21,
+        "rows": 20,
         "syncs": 1,
         "transactions": 1
       },
       "Activity": {
         "local": false,
         "bytes": 6723,
-        "rows": 21,
+        "rows": 20,
         "syncs": 1,
         "transactions": 1
       }
@@ -80,8 +80,8 @@
   },
   "lunch-poll": {
     "load": {
-      "bytes": 145784,
-      "rows": 137,
+      "bytes": 146364,
+      "rows": 139,
       "syncs": 0,
       "transactions": 0
     },
@@ -89,28 +89,28 @@
       "green": {
         "local": true,
         "bytes": 6343,
-        "rows": 64,
+        "rows": 24,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote": {
         "local": true,
         "bytes": 6260,
-        "rows": 67,
+        "rows": 28,
         "syncs": 1,
         "transactions": 1
       },
       "green, 10 visitors": {
         "local": true,
         "bytes": 6343,
-        "rows": 196,
+        "rows": 64,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote, 10 visitors": {
         "local": true,
         "bytes": 6260,
-        "rows": 200,
+        "rows": 68,
         "syncs": 1,
         "transactions": 1
       }
@@ -118,8 +118,8 @@
   },
   "shared-note": {
     "load": {
-      "bytes": 157427,
-      "rows": 198,
+      "bytes": 157368,
+      "rows": 140,
       "syncs": 0,
       "transactions": 0
     },
@@ -127,28 +127,28 @@
       "Preview": {
         "local": true,
         "bytes": 6097,
-        "rows": 75,
+        "rows": 14,
         "syncs": 1,
         "transactions": 1
       },
       "Hide preview": {
         "local": true,
         "bytes": 6097,
-        "rows": 75,
+        "rows": 14,
         "syncs": 1,
         "transactions": 1
       },
       "Resolve": {
         "local": false,
         "bytes": 6201,
-        "rows": 78,
+        "rows": 17,
         "syncs": 1,
         "transactions": 1
       },
       "Reopen": {
         "local": false,
         "bytes": 6201,
-        "rows": 78,
+        "rows": 17,
         "syncs": 1,
         "transactions": 1
       }
@@ -156,8 +156,8 @@
   },
   "budget-tracker": {
     "load": {
-      "bytes": 158476,
-      "rows": 228,
+      "bytes": 158354,
+      "rows": 230,
       "syncs": 0,
       "transactions": 0
     },
@@ -172,7 +172,7 @@
       "Remove expense 41": {
         "local": false,
         "bytes": 6273,
-        "rows": 26,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       }
@@ -180,8 +180,8 @@
   },
   "project-list": {
     "load": {
-      "bytes": 144447,
-      "rows": 134,
+      "bytes": 144313,
+      "rows": 136,
       "syncs": 0,
       "transactions": 0
     },
@@ -189,14 +189,14 @@
       "Complete Project 3": {
         "local": true,
         "bytes": 5910,
-        "rows": 14,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       },
       "Reopen Project 3": {
         "local": true,
         "bytes": 5914,
-        "rows": 14,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       }
@@ -204,8 +204,8 @@
   },
   "battleship": {
     "load": {
-      "bytes": 288958,
-      "rows": 134,
+      "bytes": 288841,
+      "rows": 136,
       "syncs": 0,
       "transactions": 0
     },
@@ -213,21 +213,21 @@
       "A1": {
         "local": false,
         "bytes": 12357,
-        "rows": 16,
+        "rows": 15,
         "syncs": 1,
         "transactions": 1
       },
       "Reset Game": {
         "local": false,
         "bytes": 14359,
-        "rows": 214,
+        "rows": 213,
         "syncs": 1,
         "transactions": 1
       },
       "I'm Player 1 - Ready!": {
         "local": false,
         "bytes": 96998,
-        "rows": 14,
+        "rows": 13,
         "syncs": 1,
         "transactions": 1
       }
@@ -235,8 +235,8 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 93821,
-      "rows": 159,
+      "bytes": 93724,
+      "rows": 161,
       "syncs": 0,
       "transactions": 0
     },
@@ -244,14 +244,14 @@
       "Star Counter 3": {
         "local": false,
         "bytes": 5915,
-        "rows": 94,
+        "rows": 52,
         "syncs": 1,
         "transactions": 1
       },
       "Unstar Counter 3": {
         "local": false,
         "bytes": 5911,
-        "rows": 80,
+        "rows": 49,
         "syncs": 1,
         "transactions": 1
       },
@@ -265,7 +265,7 @@
       "Decrement Counter 3": {
         "local": false,
         "bytes": 6007,
-        "rows": 50,
+        "rows": 39,
         "syncs": 1,
         "transactions": 1
       }
@@ -273,8 +273,8 @@
   },
   "long-list": {
     "load": {
-      "bytes": 79749,
-      "rows": 199,
+      "bytes": 79694,
+      "rows": 201,
       "syncs": 0,
       "transactions": 0
     },
@@ -282,14 +282,14 @@
       "Mark 1.3": {
         "local": false,
         "bytes": 5861,
-        "rows": 35,
+        "rows": 34,
         "syncs": 1,
         "transactions": 1
       },
       "Count for me": {
         "local": false,
         "bytes": 5796,
-        "rows": 13,
+        "rows": 12,
         "syncs": 1,
         "transactions": 1
       },
@@ -311,8 +311,8 @@
   },
   "bar-42": {
     "load": {
-      "bytes": 556522,
-      "rows": 155,
+      "bytes": 556455,
+      "rows": 157,
       "syncs": 0,
       "transactions": 0
     },
@@ -320,28 +320,28 @@
       "Bar 10*": {
         "local": false,
         "bytes": 68149,
-        "rows": 39,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "Bar 11*": {
         "local": false,
         "bytes": 68149,
-        "rows": 39,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "plans it": {
         "local": false,
         "bytes": 79588,
-        "rows": 39,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "opens it": {
         "local": false,
         "bytes": 76820,
-        "rows": 39,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       }
@@ -349,8 +349,8 @@
   },
   "cuttings": {
     "load": {
-      "bytes": 471096,
-      "rows": 150,
+      "bytes": 460893,
+      "rows": 152,
       "syncs": 0,
       "transactions": 0
     },
@@ -358,14 +358,14 @@
       "Jam jar": {
         "local": false,
         "bytes": 9843,
-        "rows": 44,
+        "rows": 32,
         "syncs": 1,
         "transactions": 1
       },
       "Clay pot": {
         "local": false,
         "bytes": 9843,
-        "rows": 44,
+        "rows": 32,
         "syncs": 1,
         "transactions": 1
       }
@@ -373,8 +373,8 @@
   },
   "do-you-know-anyone-notebook": {
     "load": {
-      "bytes": 115571,
-      "rows": 137,
+      "bytes": 115550,
+      "rows": 139,
       "syncs": 0,
       "transactions": 0
     },
@@ -382,14 +382,14 @@
       "Bartek*": {
         "local": false,
         "bytes": 7422,
-        "rows": 11,
+        "rows": 10,
         "syncs": 1,
         "transactions": 1
       },
       "Lena*": {
         "local": false,
         "bytes": 7432,
-        "rows": 11,
+        "rows": 10,
         "syncs": 1,
         "transactions": 1
       }
@@ -397,8 +397,8 @@
   },
   "do-you-know-anyone": {
     "load": {
-      "bytes": 123665,
-      "rows": 143,
+      "bytes": 120637,
+      "rows": 145,
       "syncs": 0,
       "transactions": 0
     },
@@ -406,8 +406,8 @@
   },
   "laundry-room": {
     "load": {
-      "bytes": 431316,
-      "rows": 146,
+      "bytes": 430015,
+      "rows": 148,
       "syncs": 0,
       "transactions": 0
     },
@@ -415,14 +415,14 @@
       "Put my wash in": {
         "local": true,
         "bytes": 7604,
-        "rows": 46,
+        "rows": 34,
         "syncs": 1,
         "transactions": 1
       },
       "Take my wash out": {
         "local": true,
         "bytes": 7582,
-        "rows": 46,
+        "rows": 34,
         "syncs": 1,
         "transactions": 1
       }
@@ -430,8 +430,8 @@
   },
   "line-4-is-bruno": {
     "load": {
-      "bytes": 1107025,
-      "rows": 159,
+      "bytes": 1092864,
+      "rows": 161,
       "syncs": 0,
       "transactions": 0
     },
@@ -468,8 +468,8 @@
   },
   "line-4-blank-network": {
     "load": {
-      "bytes": 432096,
-      "rows": 158,
+      "bytes": 428562,
+      "rows": 160,
       "syncs": 0,
       "transactions": 0
     },
@@ -492,8 +492,8 @@
   },
   "mikas-shop": {
     "load": {
-      "bytes": 788488,
-      "rows": 153,
+      "bytes": 786958,
+      "rows": 155,
       "syncs": 0,
       "transactions": 0
     },
@@ -501,14 +501,14 @@
       "The shop is open. Close it.": {
         "local": false,
         "bytes": 13283,
-        "rows": 41,
+        "rows": 29,
         "syncs": 1,
         "transactions": 1
       },
       "The shop is closed. Open it.": {
         "local": false,
         "bytes": 13657,
-        "rows": 41,
+        "rows": 29,
         "syncs": 1,
         "transactions": 1
       }
@@ -516,8 +516,8 @@
   },
   "nine-assumptions": {
     "load": {
-      "bytes": 239733,
-      "rows": 151,
+      "bytes": 240305,
+      "rows": 153,
       "syncs": 0,
       "transactions": 0
     },
@@ -525,8 +525,8 @@
   },
   "nine-part-machine": {
     "load": {
-      "bytes": 154415,
-      "rows": 140,
+      "bytes": 154614,
+      "rows": 142,
       "syncs": 0,
       "transactions": 0
     },
@@ -534,14 +534,14 @@
       "Take the covers off": {
         "local": true,
         "bytes": 10464,
-        "rows": 38,
+        "rows": 26,
         "syncs": 1,
         "transactions": 1
       },
       "Put the covers*": {
         "local": true,
         "bytes": 6448,
-        "rows": 37,
+        "rows": 25,
         "syncs": 1,
         "transactions": 1
       }
@@ -549,8 +549,8 @@
   },
   "nine-part-machine-box-office": {
     "load": {
-      "bytes": 78527,
-      "rows": 137,
+      "bytes": 78507,
+      "rows": 139,
       "syncs": 0,
       "transactions": 0
     },
@@ -558,8 +558,8 @@
   },
   "oat-milk-court": {
     "load": {
-      "bytes": 258696,
-      "rows": 146,
+      "bytes": 257995,
+      "rows": 148,
       "syncs": 0,
       "transactions": 0
     },
@@ -567,8 +567,8 @@
   },
   "one-paragraph": {
     "load": {
-      "bytes": 182012,
-      "rows": 145,
+      "bytes": 182523,
+      "rows": 147,
       "syncs": 0,
       "transactions": 0
     },
@@ -576,8 +576,8 @@
   },
   "oven-2-is-lying": {
     "load": {
-      "bytes": 281218,
-      "rows": 165,
+      "bytes": 281301,
+      "rows": 167,
       "syncs": 0,
       "transactions": 0
     },
@@ -585,8 +585,8 @@
   },
   "shadow-line": {
     "load": {
-      "bytes": 163431,
-      "rows": 143,
+      "bytes": 163392,
+      "rows": 145,
       "syncs": 0,
       "transactions": 0
     },
@@ -594,14 +594,14 @@
       "5 minutes on": {
         "local": false,
         "bytes": 6517,
-        "rows": 39,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "5 minutes back": {
         "local": false,
         "bytes": 6115,
-        "rows": 39,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       }
@@ -609,8 +609,8 @@
   },
   "snowed-at-christmas": {
     "load": {
-      "bytes": 379913,
-      "rows": 153,
+      "bytes": 379956,
+      "rows": 155,
       "syncs": 0,
       "transactions": 0
     },
@@ -654,8 +654,8 @@
   },
   "two-sleeves": {
     "load": {
-      "bytes": 1189511,
-      "rows": 156,
+      "bytes": 1189002,
+      "rows": 158,
       "syncs": 0,
       "transactions": 0
     },
