@@ -107,9 +107,7 @@ impl BrowserBindings {
             }
         };
         let id = Id::from_bytes(instance);
-        if !self.roots.can_read(actor)
-            || !crate::describe::visible(store, actor.principal, labels, id)
-        {
+        if !self.roots.can_read(actor) || !self.roots.sees(actor, store, labels, id) {
             return Ok(Err(End::Withheld));
         }
         let Some(input) = self.editor_input(actor, editor, plan, &instance) else {

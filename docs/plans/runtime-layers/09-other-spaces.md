@@ -59,7 +59,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
 | Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
 | Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
-| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Needs a role in the file's space; never from another server | remove, build |
+| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Refused unless the reader has a role in the file's space at that moment. This check stays ([plan 16](16-groups.md#who-gets-an-answer)). Never from another server | build |
 | Storing a file of another space | `store/src/binding/files.rs:47` | Refused at commit | build |
 | Home on another server | `load_home`, `directory/create.rs:2296` | `busy` for the whole page | build |
 | Rule that reads another server | `directory/routing.rs:2530`, `2602` | Never runs | build |
@@ -99,7 +99,7 @@ the receipt, the pressed control shows a refusal, as today.
 /// Signed by the key of the session.
 struct CarriedSession {
     signed_in: MlDsa65Did,       // every delegation names this server
-    through: Option<MlDsa65Did>, // the server that presents it; none: the page
+    through: MlDsa65Did,         // the server that presents it
     at: MlDsa65Did,              // the server that receives it
     space: Option<SpaceId>,      // none only where `at` is `signed_in`
     until_ms: u64,
@@ -108,21 +108,22 @@ struct CarriedSession {
 ```
 
 The receiver checks that `at` is its own key, that `space` is the space that is
-opened, that the connection has proved the key `through` (the session's key if
-there is none), and that every delegation names `signed_in` and ends no earlier
-than `until_ms`. It then opens an ordinary session with the person's own role.
-If the bakery's page reads a third server, `through` is the bakery's server.
-Without `through`, a page opens a session at another server itself (plan 12,
-change 6).
+opened, that the connection has proved the key `through`, and that every
+delegation names `signed_in` and ends no earlier than `until_ms`. It then opens
+an ordinary session with the person's own role. If the bakery's page reads a
+third server, `through` is the bakery's server. A page opens no session at
+another server. Its own server passes on what it sends there, also for an
+instance of another server that the page shows (plan 12, change 6).
 
 **What was pressed.** The statement is no evidence of a press. A press on the
-caller's page counts for that page and is not forwarded. An act that changes who
-may use a space ("Invite Ben to Family as editor") is signed by itself, as the
-`SignedAct` of plan 10: the act, the space, the event and an end. `outgoing`
-adds it only to calls into the space that it names. That space checks the
-signature with the same key, compares the change with the act, and records the
-act as used. A server in between can withhold it, but cannot use it for another
-space, person or role, or twice.
+caller's page counts for that page and is not forwarded with a call. A press in
+a part counts for the instance of the part, and goes to its server with the
+event (plan 12, change 6). An act that changes who may use a space ("Invite Ben
+to Family as editor") is signed by itself, as the `SignedAct` of plan 10: the
+act, the space, the event and an end. `outgoing` adds it only to calls into the
+space that it names. That space checks the signature with the same key, compares
+the change with the act, and records the act as used. A server in between can
+withhold it, but cannot use it for another space, person or role, or twice.
 
 ## The decision about servers
 
@@ -163,7 +164,7 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
-| 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
+| 5. Files | 2, the release of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
@@ -224,8 +225,12 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    in its own space a handle again. A reference to a row stays "not supported
    yet", because it names a relation of the caller's plan.
 5. Before `receive_call`, `deliver_along` copies the bytes into the called space
-   (`store_file`), and the stored `BlobRef` names that space. In `fetch_from`,
-   remove `sent_from` and the role check: the value's label decides.
+   (`store_file`), and the stored `BlobRef` names that space. A handler that
+   stores a file which it read from another space does the same, in place of the
+   refusal. `fetch_from` keeps asking for a role in the space that holds the
+   bytes, because a space answers only its members
+   ([plan 16](16-groups.md#who-gets-an-answer)). The label of the value decides
+   beside it.
 6. The server asks the client for the statements that an evaluation lacks.
    Inside one deployment the signed `open` is enough. Add `admits_server`.
    Remove `capped_at_reader`, `ReadRole`, `ForwardedSession` and
@@ -237,7 +242,11 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
-   refused goes at once. `load_home` delays only what needs Home.
+   refused goes at once. `load_home` delays only what needs a Home on another
+   server. labs#11186 did this for a Home on the same server that cannot open: a
+   wish from it reads as on its way (`Unavailable::Closed`), and an event that
+   reads it is answered `busy` (`home_closed_for_ms` in `dispatch`, and
+   `Live::before_admission`). Use the same two ways.
 9. `rule_sources` keeps sources on other servers, and `remote_changed`
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
@@ -290,7 +299,8 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 - `12`: replace XSPACE-67 to 70 by the table of steps, and XSPACE-17 by
   `CarriedSession`. In XSPACE-66 a handler reads images. Remove XSPACE-20, 33 to
   36 and 62 to 64.
-- `10`: EFFECT-56 and EFFECT-59 lose the condition on the file's space. `20`,
+- `10`: EFFECT-56: storing a file of another space copies its bytes, and is not
+  refused. EFFECT-59 keeps the role in the space that holds the bytes. `20`,
   CALL-8: an event settles with its own commit, and each call has a receipt.
   `21`, SPACE-4: a handler can create a space.
 - `22`, IDENT-30: "A session also counts at another server if every delegation

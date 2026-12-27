@@ -7,8 +7,15 @@
 //! `work_of_a_press.json` holds the accepted growth of each press. A press whose
 //! growth is not 0 also has a reason there.
 
-use std::{collections::BTreeMap, env, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Duration,
+};
 
+use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -147,6 +154,14 @@ impl Pages {
         }
     }
 
+    /// Adds the rows while nobody has the page open.
+    async fn fill(&mut self, items: u64) {
+        let add = self.event(self.app.address, "add").await;
+        for _ in 0..items {
+            self.send(&add, true).await;
+        }
+    }
+
     /// Opens the page in the browser of person 1 and of other people.
     async fn open(&mut self, others: u64) {
         let url = format!("ws://{}/ws", self.desk.server.addr);
@@ -220,11 +235,7 @@ async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u
     fs::write(log, []).unwrap();
     let mut pages = Pages::install(source).await;
     let page = pages.app.address;
-    let add = pages.event(page, "add").await;
-    for _ in 0..items {
-        // Nobody has the page open yet, so no change arrives.
-        pages.send(&add, true).await;
-    }
+    pages.fill(items).await;
     let mut events = Vec::new();
     for &verb in presses {
         // Only a card has this verb.
@@ -242,6 +253,44 @@ async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u
     drop((pages.tab, pages.others));
     pages.desk.server.stop().await;
     last_events(log, 2 * presses.len(), presses.len())
+}
+
+/// Counts rows loaded from memory too. The test runs alone in its process,
+/// with one page open, and each press waits for its own delivery.
+#[tokio::main]
+async fn count_typing(log: &Path, items: u64) -> Vec<Counts> {
+    static ROWS_LOADED: AtomicUsize = AtomicUsize::new(0);
+    OBSERVER.get_or_init(|| {
+        |event| {
+            if let Observation::Rows(rows) = event {
+                ROWS_LOADED.fetch_add(rows, Relaxed);
+            }
+        }
+    });
+    fs::write(log, []).unwrap();
+    let mut pages = Pages::install(typed_fields::EDITORS).await;
+    pages.fill(items).await;
+    ROWS_LOADED.store(0, Relaxed);
+    pages.open(0).await;
+    assert!(
+        ROWS_LOADED.load(Relaxed) >= items as usize,
+        "The page must load the list"
+    );
+    let first = typed_fields::refresh(&pages.tab, &pages.app, 1, 1, "draft", "a");
+    let next = typed_fields::refresh(&pages.tab, &pages.app, 2, 1, "draft", "ab");
+    pages.press(&first).await;
+    ROWS_LOADED.store(0, Relaxed);
+    pages.press(&next).await;
+    let loaded = ROWS_LOADED.load(Relaxed);
+    drop(pages.tab);
+    pages.desk.server.stop().await;
+    let mut counts = last_events(log, 2, 1);
+    assert!(
+        counts[0]["projections"] > 0,
+        "Expected a directory projection"
+    );
+    counts[0].insert("rows_loaded", loaded as u64);
+    counts
 }
 
 /// Adds the growth of each press between two sizes.
@@ -359,6 +408,13 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
         ("a page of rows", "row"),
         [10, 100],
         |n| count(log, ROWS, &presses, n, 0),
+    );
+    measure(
+        &mut found,
+        &["type"],
+        ("a page of rows", "row"),
+        [10, 100],
+        |n| count_typing(log, n),
     );
     // The server computes open pages in groups and takes readers of the store for
     // each group. The size of a group depends on the number of processors, so the

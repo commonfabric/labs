@@ -14,7 +14,7 @@ use crate::{
     eval::library,
     runtime::numeric::{as_number, index, number},
 };
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 impl Machine<'_, '_, '_> {
     pub(super) fn observe_scan(&mut self, slot: &Slot, local: &LocalCollection) -> Step<()> {
@@ -95,10 +95,9 @@ impl Machine<'_, '_, '_> {
         frame: &'a Frame<'_>,
         id: ValueId,
         scan: bool,
-    ) -> Step<(&'a Slot, Datum)> {
+    ) -> Step<(&'a Slot, Cow<'a, Datum>)> {
         let slot = frame.slot(id)?;
-        let datum = self.datum(slot)?;
-        let datum = self.available(datum)?;
+        let datum = self.arg_ref(frame, id)?;
         self.branch_on()?;
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),
@@ -359,7 +358,7 @@ impl Machine<'_, '_, '_> {
                     ArraySort {
                         compare, captures, ..
                     } => {
-                        let captures = self.branch_arguments(frame, captures)?;
+                        let captures = self.branch_arguments(frame, captures, None)?;
                         let items = self.sort(items, *compare, &captures, calls)?;
                         self.replace_array(slot, items)?;
                         return Ok(Some(slot.clone()));
@@ -494,7 +493,9 @@ impl Machine<'_, '_, '_> {
                     (Value::Undefined, _) => true,
                     _ => {
                         vm.charge(1)?;
-                        let mut args = vec![Slot::of(a.clone()), Slot::of(b.clone())];
+                        let mut args = vm.spare_slots.pop().unwrap_or_default();
+                        args.push(Slot::of(a.clone()));
+                        args.push(Slot::of(b.clone()));
                         args.extend_from_slice(captures);
                         let result = vm.nested_call(compare, args, calls, None)?;
                         vm.operand(&result.label)?;

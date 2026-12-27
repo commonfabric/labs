@@ -11,6 +11,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_store::{
     binding::{Snapshot, SourceFiles, Store, StoredSourceBundle},
     instances::Instance,
+    space::follow::Refusal as ReleaseRefusal,
 };
 use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeMap;
@@ -255,11 +256,22 @@ impl SpaceInstance {
         job.turn(&mut self.store)
     }
 
+    /// The refusal that this comparison or a later one gave to a release.
+    pub fn release_refusal(
+        &self,
+        id: Hash,
+        digest: Hash,
+    ) -> binding::Result<Option<ReleaseRefusal>> {
+        self.store
+            .release_refusal(id, digest, crate::upgrade::COMPARISON)
+    }
+
     pub fn refuse_release(&mut self, id: Hash, digest: Hash, stage: &Stage) -> binding::Result<()> {
         self.store.refuse_release(
             id,
             digest,
-            commonfabric_core_store::space::follow::Refusal {
+            crate::upgrade::COMPARISON,
+            ReleaseRefusal {
                 reason: stage.refusal.clone().ok_or(INVALID)?,
                 changes: stage.changes.clone(),
                 difference: stage.difference.clone(),
@@ -424,6 +436,18 @@ impl SpaceInstance {
             debug: None,
             files: Some(files),
         }))
+    }
+
+    /// The version of the compiler that is known to give the plan of `running`
+    /// from its source. This does not read the source.
+    pub fn compiler_version(&self, running: &Saved) -> binding::Result<Option<String>> {
+        let Some(bundle) = running.bundle_id else {
+            return Ok(None);
+        };
+        match release_compiler(&self.store, running.plan_hash, bundle)? {
+            Some(version) => Ok(Some(version)),
+            None => self.store.compiler_version(running.plan_hash, bundle),
+        }
     }
 
     /// Returns true if `running` is an installed release whose bundle was kept,
