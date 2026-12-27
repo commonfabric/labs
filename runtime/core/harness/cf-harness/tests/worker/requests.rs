@@ -7,7 +7,6 @@ use super::stock::{
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at};
 use commonfabric_core_identity::{Covered, Scope};
-use commonfabric_core_ir::plan::ExecutablePlan;
 use commonfabric_core_server::directory::{CreationPolicy, system::HOME_ROOT};
 use commonfabric_core_store::{
     binding::Store,
@@ -34,7 +33,6 @@ export const Work = pattern((s: PatternState<State>) => {
 /// A served shop that asked its owner's harness for one thing.
 struct Asked {
     dir: tempfile::TempDir,
-    plan: ExecutablePlan,
     queue: [u8; 32],
     serving: Deployment,
     requests: Address,
@@ -55,7 +53,7 @@ impl Asked {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
-        let (plan, lineage) = install_work(root, source);
+        let (_, lineage) = install_work(root, source);
         if everyone {
             let mut store = Store::open(installed::path(root, 10)).unwrap();
             store
@@ -66,7 +64,7 @@ impl Asked {
         home(root);
         installed::create(root, 4, &key(4), &HOME_ROOT.plan);
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, &plan, queue, &[], policy).await;
+        let serving = serve_work(root, queue, &[], policy).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -87,12 +85,11 @@ impl Asked {
         assert!(store.write(|w| w.open_lease(id)).unwrap());
         drop(store);
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, &plan, queue, &[], policy).await;
+        let serving = serve_work(root, queue, &[], policy).await;
         Self {
             requests: address(serving.addr, queue, "requests"),
             serving,
             dir,
-            plan,
             queue,
             id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
             event: 50,
@@ -108,7 +105,7 @@ impl Asked {
         store.execute_batch(sql).unwrap();
         drop(store);
         let policy = CreationPolicy::default();
-        let serving = serve_work(self.dir.path(), &self.plan, self.queue, &[], policy).await;
+        let serving = serve_work(self.dir.path(), self.queue, &[], policy).await;
         Self {
             requests: address(serving.addr, self.queue, "requests"),
             serving,
