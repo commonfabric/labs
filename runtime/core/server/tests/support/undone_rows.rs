@@ -23,6 +23,20 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// A page that shows its list in a part, and also opens cards of a pattern of its own.
+const PARTS: &str = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Default} from "@commonfabric/pattern-language";
+const Part = pattern((s:PatternState<{amount:number}>)=>({[UI]:<b>{s.amount}</b>}));
+const Card = pattern((_:PatternState<{}>)=>({count:1, [UI]:<i>Card</i>}));
+type CardRef = InstanceRef<{count:number}>;
+type State = {items:Default<{title:string}[],[]>; cards:Default<{card:CardRef}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
+const open = handler<void,State>((_,s)=>{const card:CardRef = Card({}); s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), open:open(s), count:s.items.length, [UI]:<p><Part amount={s.items.length}/></p>
+}));
+"#;
+
 /// Each entry has a text for the first owner of the space.
 const RESERVED: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential,type Verb,type JSX} from "@commonfabric/pattern-language";
@@ -69,7 +83,13 @@ async fn exported(desk: &mut Desk, target: Space, name: &str) -> Option<u32> {
 }
 
 /// Whether the person at `desk.owner` gets a text from an export.
-async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, text: &str) -> bool {
+pub(super) async fn gets(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+    text: &str,
+) -> bool {
     let Some(view) = exported(desk, target, name).await else {
         return false;
     };
@@ -84,7 +104,7 @@ async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, 
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
 }
 
-async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
+pub(super) async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
     let n = desk.next();
     invoke_unit(&mut desk.owner, target, verb, n).await;
     n
@@ -102,6 +122,28 @@ async fn press_on_branch(desk: &mut Desk, target: Space, verb: &str, branch: u64
 async fn undone(desk: &mut Desk, n: u8) {
     let outcome = desk.undo(n).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+}
+
+/// The merge runs the event of the branch again, with the parts and cards that the plan
+/// of the page has.
+#[tokio::test]
+async fn a_merge_keeps_what_was_done_on_a_page_with_parts_and_cards() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let page = desk.install(PARTS).await.address;
+    press(&mut desk, page, "add").await;
+    let branch = desk.branch().await;
+    press_on_branch(&mut desk, page, "add", branch).await;
+    shows(&mut desk, page, "count", Some(branch), 2).await;
+    shows(&mut desk, page, "count", None, 1).await;
+    // The new process has not loaded the plan yet.
+    let mut desk = desk.restart().await;
+    let n = desk.next();
+    let id = one(branch.to_le_bytes());
+    let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
+    let merge = invoke(&mut desk.owner, merge).await;
+    assert_merge(result(&merge), &[None]);
+    shows(&mut desk, page, "count", None, 2).await;
+    desk.server.stop().await;
 }
 
 /// `note` writes a shared row of the card and `mark` one of the person.
@@ -206,7 +248,7 @@ async fn a_page_with_values_for_the_current_person_opens_on_a_branch() {
 }
 
 /// Continues as a second owner.
-async fn joined(desk: &mut Desk) {
+pub(super) async fn joined(desk: &mut Desk) {
     let n = desk.next();
     let grant = SpaceVerb::Grant(person(2), Role::Owner);
     commit(&mut desk.owner, desk.space, n, grant).await;
@@ -362,7 +404,7 @@ async fn a_refused_field_of_a_branch_leaves_the_space_running() {
 const GUARDED: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential} from "@commonfabric/pattern-language";
 type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
-type State = {/*field*/before:Default<number,0>; items:Default<{text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"">>};
+type State = {/*field*/before:Default<number,0>; items:Default<{text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"kept">>};
 const add = handler<void,State>((_,s)=>{s.items.push({text:"yes"});});
 /*verbs*/
 export const Page = pattern((s:PatternState<State>)=>({
@@ -385,13 +427,15 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
         let handler = r#"const NAME = handler<void,State>((_,s)=>{if (s.items[0]?.text === "TEXT") s.level = 7;});"#;
         handler.replace("NAME", name).replace("TEXT", text)
     };
-    let verbs = [verb("writes", "yes"), verb("skips", "no")].concat();
+    let press = verb("press", "yes").replace("if (", r#"s.draft="pending"; if ("#);
+    let verbs = [verb("writes", "yes"), verb("skips", "no"), press].concat();
     let source = first
         .replace(
             "/*field*/",
             "level:Confidential<Default<number,0>,Reader>; ",
         )
         .replace("/*verbs*/", &verbs)
+        .replace("</p>", "<button onClick={press(s)}>Press</button></p>")
         .replace("/*exports*/", "writes:writes(s), skips:skips(s), ");
     let version = save_on(&mut desk, &app, source.clone(), branch).await;
     let mut answers = Vec::new();
@@ -414,6 +458,42 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
     for answer in &answers[1..] {
         assert_eq!(*answer, answers[0]);
     }
+    // A refusal with an undisclosed outcome leaves the tab's draft alone.
+    let mut tab = desk.tab(OTHER).await;
+    let view = version.1.views.active["entry#Page.[UI]"];
+    let request = subscription(app.address.0, app.address.1, view);
+    let ClientMessage::Subscribe(mut sub) = ClientMessage::decode(&request).unwrap() else {
+        unreachable!()
+    };
+    for id in [1, 2] {
+        sub.sub_id = id;
+        let open = ClientMessage::Subscribe(sub.clone()).encode_scoped(Some(branch));
+        let reply = exchange(&mut tab, open.unwrap()).await;
+        let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+            panic!("Expected the page on the branch")
+        };
+        assert!(holds(&first.rows, "kept"));
+        assert!(!holds(&first.rows, "pending"));
+        if id == 1 {
+            let mut click = event(
+                app.address,
+                desk.next(),
+                SpaceVerbId::Leave,
+                vec![0; 4],
+                None,
+            );
+            click.plan = Some(version.0);
+            click.handler = version.1.handlers.active["entry#press"];
+            let send = ClientMessage::Event(click).encode_scoped(Some(branch));
+            let reply = exchange(&mut tab, send.unwrap()).await;
+            let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+            let Outcome::Receipt(answer) = &frame.outcomes[0].kind else {
+                panic!("{frame:?}")
+            };
+            assert_eq!(answer.disposition, Disposition::Undisclosed);
+        }
+    }
+    drop(tab);
     // The person who may read the text sees that only one of them was refused.
     desk.owner = desk.server.connect(1).await;
     let branch = desk.branch().await;

@@ -4943,6 +4943,36 @@ fn a_stored_plan_may_name_the_fields_of_a_linked_type_otherwise() {
     }
 }
 
+// Only the host reads stored plans.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_page_that_the_verifier_refuses_does_not_keep_a_stored_plan_from_an_upgrade() {
+    let stored = |plan: &ExecutablePlan| {
+        let expected = executable_hash(plan).unwrap();
+        PlanSchema::stored(plan, expected).map(|schema| schema.hash())
+    };
+    let mut hole = query_fixture();
+    hole.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    let mut prediction = query_fixture();
+    event_mut(&mut prediction).prediction = Prediction::Predict {
+        holes: [HoleId(9)].into(),
+    };
+    for plan in [hole, prediction] {
+        verify_plan(&plan).unwrap_err();
+        stored(&plan).unwrap();
+    }
+
+    // The comparison reads queries and exports.
+    let mut query = query_fixture();
+    query.views.get_mut(&VIEW).unwrap().query = QueryId(9);
+    let mut export = query_fixture();
+    export.interface.sequences.insert(ViewId(9));
+    for (plan, reason) in [(query, UnknownQuery(QueryId(9))), (export, InvalidBinding)] {
+        assert_rejection(verify_plan(&plan).unwrap_err(), reason);
+        assert_rejection(stored(&plan).unwrap_err(), reason);
+    }
+}
+
 /// A plan whose handler creates an instance of the second plan and writes one
 /// row into its collection.
 fn creation_with_a_first_row() -> (ExecutablePlan, ExecutablePlan) {
@@ -6696,6 +6726,109 @@ fn plan_99_no_unguarded_wished_rows() {
     });
 }
 
+/// A stage of a list tests the wish. It counts only if the output reads that stage.
+#[test]
+fn plan_99_a_stage_of_a_list_guards_a_wished_list() {
+    let mut p = query_fixture();
+    let ty = TypeId(p.types.len() as u32);
+    let (available, signature) = (TypeId(ty.0 + 1), TypeId(ty.0 + 2));
+    p.types.extend([
+        TypeDef::Array { element: STRING },
+        TypeDef::Available { value: ty },
+        TypeDef::Signature {
+            parameters: vec![available, ROW],
+            result: BOOL,
+        },
+    ]);
+    let input = InputId(33);
+    p.inputs.insert(
+        input,
+        InputDef {
+            ty,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Space,
+                name: "fruit".into(),
+            }),
+        },
+    );
+    let consumer = FunctionId(p.functions.len() as u32);
+    let mut keeps = p.functions[3].clone();
+    keeps.signature = signature;
+    keeps.body.parameters = vec![available, ROW];
+    keeps.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(1),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(2),
+                right: ValueId(2),
+            },
+        ),
+    ];
+    keeps.body.exit = Exit::Return {
+        value: Some(ValueId(3)),
+    };
+    p.functions.push(keeps);
+    let wished = ParameterId(34);
+    let edge = |index| QueryEdge {
+        node: NodeId(index),
+        row_type: ROW,
+    };
+    let query = p.queries.get_mut(&QUERY).unwrap();
+    query.parameters.push(Parameter {
+        id: wished,
+        ty,
+        source: ParameterSource::Input { input },
+    });
+    query.guards.push(GuardedInput {
+        parameter: wished,
+        path: vec![],
+        consumer,
+    });
+    let stage = QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(0),
+            sources: vec![],
+            arguments: vec![QueryArgument::GuardedParameter {
+                id: wished,
+                path: vec![],
+                available: true,
+            }],
+            function: consumer,
+            filter: true,
+            first: false,
+        },
+    };
+    query.nodes.insert(1, stage);
+    let filter = |from| Operator::Filter {
+        from: edge(from),
+        predicate: FunctionId(3),
+    };
+    query.nodes[2].operator = filter(1);
+    query.output = edge(2);
+    query.evaluation = Evaluation::Recompute;
+    query.inputs.insert(ViewInput::Binding { input });
+    p.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    mutation(&p, InvalidInputKind, |p| {
+        p.queries.get_mut(&QUERY).unwrap().nodes[2].operator = filter(0);
+    });
+    mutation(&p, InvalidInputKind, |p| {
+        p.queries.get_mut(&QUERY).unwrap().guards.clear();
+    });
+}
+
 #[test]
 fn byte_length_has_an_integer_result_and_does_not_make_bytes_mutable() {
     let mut plan = fixture();
@@ -7003,6 +7136,8 @@ fn templates_accept_only_known_html_components_and_drawings() {
         ("script", false),
         ("foreignObject", false),
         ("a", false),
+        ("image", false),
+        ("use", false),
     ] {
         plan.templates.get_mut(&TEMPLATE).unwrap().root =
             element("svg", vec![element(child, vec![])]);
@@ -7220,6 +7355,25 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
     }
 }
 
+/// The server runs the handler that receives an answer without the session that
+/// made the request. So a new plan may not let this handler do anything. A space
+/// that has such a plan still opens.
+#[test]
+fn a_new_plan_has_no_receiver_with_state_or_effects() {
+    let idle = fixture();
+    assert_eq!(verify_plan(&idle).unwrap().admit_new(), Ok(()));
+    let mut writes = idle.clone();
+    let receiver = writes.handlers.get_mut(&RECEIVE).unwrap();
+    receiver.effects.creates.insert(RELATION);
+    let mut binds = idle.clone();
+    binds.effects.get_mut(&EFFECT).unwrap().receiver = HANDLE;
+    assert_eq!(binds.handlers[&HANDLE].effects, Default::default());
+    for plan in [writes, binds] {
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidBinding));
+    }
+}
+
 /// Whether a space takes this plan as a new one.
 fn admits_new(plan: &ExecutablePlan) -> bool {
     verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
@@ -7303,6 +7457,31 @@ fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
     }
 }
 
+/// The host draws a field for the address of a picture, and requests what the
+/// person puts in it. A plan names no part of that field, also a stored one.
+#[test]
+fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
+    for (name, valid) in [
+        ("address", false),
+        ("value", false),
+        ("addPicture", false),
+        ("add-picture", false),
+        ("transfer", false),
+        ("downloadUrl", false),
+        ("name", true),
+        ("aria-label", true),
+    ] {
+        let plan = plan_with_constants(&[name], |properties| TemplateNode::Component {
+            component: "cf-file".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties,
+        });
+        assert_eq!(admits_new(&plan), valid, "{name}");
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]
@@ -7324,6 +7503,47 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
     }
 
     let hole = HoleId(0);
+    // Components and properties that no client draws.
+    for (tag, bound, new) in [
+        ("cf-link-preview", &["url"][..], false),
+        ("cf-link-preview", &[][..], false),
+        (
+            "cf-cfc-authorship",
+            &["value", "author", "avatar"][..],
+            false,
+        ),
+        ("cf-cfc-authorship", &["value", "author"][..], true),
+    ] {
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: PlanTable::from_iter(
+                bound
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, id)| (Text::from(*name), Attribute::Hole { hole: HoleId(id) })),
+            ),
+        });
+        let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+        for (name, id) in bound.iter().zip(0..) {
+            let sink = SinkClass::ComponentProperty {
+                property: (*name).into(),
+            };
+            let field = FIELD;
+            holes.insert(
+                HoleId(id),
+                Hole {
+                    field,
+                    ty: INT,
+                    sink,
+                },
+            );
+        }
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new().is_ok(), new, "{tag} {bound:?}");
+    }
+
     let source = [(Text::from("src"), Attribute::Hole { hole })];
     for component in [false, true] {
         for (file, sink, stored, new) in [
@@ -7422,63 +7642,8 @@ fn attribute_holes_on_components_take_only_the_common_attributes() {
 }
 
 #[test]
-fn previews_accept_only_https_with_public_host_syntax_and_nonzero_ports() {
-    for url in [
-        "http://example.org",
-        "/local",
-        "https://example.org:0",
-        "https://example.org:65536",
-        "https://localhost",
-        "https://a.localhost",
-        "https://example.local",
-        "https://metadata.google.internal",
-        "https://router.home",
-        "https://router.home.arpa",
-        "https://127.0.0.1",
-        "https://127.255.1.9",
-        "https://127.1",
-        "https://0177.0.0.1",
-        "https://0x7f.0.0.0x1",
-        "https://2130706433",
-        "https://169.254.169.254",
-        "https://10.0.0.1",
-        "https://172.16.0.1",
-        "https://172.31.255.255",
-        "https://192.168.1.1",
-        "https://100.64.0.0",
-        "https://100.127.255.255",
-        "https://0.0.0.0",
-        "https://[::]",
-        "https://[::1]",
-        "https://[fe80::1]",
-        "https://[febf::1]",
-        "https://[fc00::1]",
-        "https://[fdff::1]",
-        "https://[::ffff:127.0.0.1]",
-        "https://[::ffff:8.8.8.8]",
-        "https://[2606:4700::1111]:0",
-        "https://example.org@localhost",
-        "https://localhost.",
-    ] {
-        assert!(!safe_preview_url(url), "{url}");
-    }
-    for url in [
-        "https://example.org",
-        "HTTPS://Example.org:443/a?b",
-        "https://8.8.8.8",
-        "https://[2606:4700::1111]:8443/",
-    ] {
-        assert!(safe_preview_url(url), "{url}");
-    }
-}
-
-#[test]
-fn static_component_properties_check_preview_urls_and_guest_capabilities() {
+fn static_component_properties_check_styles_and_guest_capabilities() {
     for (tag, name, text, valid) in [
-        ("cf-link-preview", "url", "https://example.org/", true),
-        ("cf-link-preview", "URL", "https://localhost", false),
-        ("cf-link-preview", "url", "http://example.org", false),
-        ("cf-link-preview", "url", "https://169.254.169.254", false),
         ("cf-iframe", "script", "x", false),
         ("cf-iframe", "srcdoc", "x", false),
         ("cf-input", "oninput", "x", false),

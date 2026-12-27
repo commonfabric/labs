@@ -1720,6 +1720,20 @@ fn undo_skips_unsequenced_drift() {
 }
 
 #[test]
+fn a_branch_rejects_a_version_guard_without_changing_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    let mut overlay = writes(vec![row(1, 9)], &[]);
+    overlay.version_guards.push((R, [1; 32], None));
+    assert!(matches!(
+        branch.record(&mut s, event(1), overlay),
+        Err(Error::UnsupportedOverlay)
+    ));
+    assert!(Branch::open(&s, OWNER, 9).unwrap().events().is_empty());
+}
+
+#[test]
 fn branch_denial_discards_writes_and_effects() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
@@ -2433,7 +2447,7 @@ fn the_text_of_an_error_names_places_by_number_only() {
         floor: 45,
         head: 46,
     };
-    let errors: [(Error, &[u32]); 18] = [
+    let errors: [(Error, &[u32]); 19] = [
         (binding::Error::WalBudgetExceeded.into(), &[]),
         (KernelFault::LabelIdsExhausted.into(), &[]),
         (Error::Unauthorized(PERSON), &[]),
@@ -2452,6 +2466,7 @@ fn the_text_of_an_error_names_places_by_number_only() {
         (recovery(vec![]), &[]),
         (Error::StaleBranch, &[]),
         (Error::InvalidBranch, &[]),
+        (Error::UnsupportedOverlay, &[]),
     ];
     for (error, numbers) in errors {
         let text = error.to_string();

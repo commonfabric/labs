@@ -136,7 +136,8 @@ async function inject(page: Page, url: string, keep: boolean) {
         `<body><script>ran.push("inline")</script>
         <script src="${foreign}/foreign.js"></script>
         <script src="data:text/javascript,ran.push('data')"></script>
-        <img src="data:," onerror="ran.push('handler')">`,
+        <img src="data:," onerror="ran.push('handler')">
+        <img src="${foreign}/face.png"><video src="${foreign}/clip.mp4"></video>`,
       ),
     });
   });
@@ -231,7 +232,13 @@ describe("Shipped row shell", () => {
           const { refused, ...injected } = await inject(page, url, true);
           expect(injected).toEqual({ ran: [], base: url, requests: [] });
           expect(new Set(refused)).toEqual(
-            new Set(["script-src-elem", "script-src-attr", "base-uri"]),
+            new Set([
+              "script-src-elem",
+              "script-src-attr",
+              "base-uri",
+              "img-src",
+              "media-src",
+            ]),
           );
         });
         // The same markup runs on a page with no policy.
@@ -336,6 +343,12 @@ describe("Shipped row shell", () => {
             const start = preview
               ? page.getByRole("button", { name: "Preview invitation" })
               : join;
+            // A server that cannot be reached leaves the invitation open.
+            const description = server.url + "/.well-known/cf-server";
+            await page.route(description, (route) => route.abort());
+            await start.click();
+            await page.getByText(/^Invitation unavailable/).waitFor();
+            await page.unroute(description);
             await start.click();
             expect(page.url()).toBe(server.url + "/join");
             await page.getByLabel("Identity key file").setInputFiles(path);

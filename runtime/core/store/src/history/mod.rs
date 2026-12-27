@@ -83,7 +83,10 @@ pub enum Error {
     Floors(Vec<FloorFailure>),
     RecoveryRefused(RecoveryRefusalReport),
     StaleBranch,
+    /// A persisted branch journal is malformed.
     InvalidBranch,
+    /// The event requires operations the branch cannot record.
+    UnsupportedOverlay,
 }
 
 impl fmt::Display for Location {
@@ -134,6 +137,7 @@ impl fmt::Display for Error {
             }
             Self::StaleBranch => f.write_str("The branch does not exist"),
             Self::InvalidBranch => f.write_str("The branch log is invalid"),
+            Self::UnsupportedOverlay => f.write_str("The branch cannot record these changes"),
         }
     }
 }
