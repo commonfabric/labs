@@ -1409,9 +1409,9 @@ impl Live {
                 };
                 let labels = &mut LabelDictionary::new();
                 let trail = trail.apart();
-                nested = self
-                    .execution()
-                    .composed(peer, &installed, true, labels, &trail)?;
+                let mut execution = self.execution();
+                execution.capture = Some(Capture::Member);
+                nested = execution.composed(peer, &installed, true, labels, &trail)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1676,8 +1676,9 @@ impl Live {
             projection
         } else {
             let labels = &mut LabelDictionary::new();
-            live.execution()
-                .composed(peer, &target, true, labels, &trail.apart())?
+            let mut execution = live.execution();
+            execution.capture = Some(Capture::Member);
+            execution.composed(peer, &target, true, labels, &trail.apart())?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -3151,6 +3152,7 @@ impl Live {
         }
         let mut opened = self.open_together(reads);
         let mut execution = self.execution();
+        execution.capture = Some(Capture::Member);
         execution.render_positions = current.historical.as_ref().map(|render| render.positions);
         let reader = Referrer {
             peer,
