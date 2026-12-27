@@ -1483,6 +1483,117 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
 }
 
 #[test]
+fn a_distinct_list_keeps_the_site_and_type_of_its_key_when_the_function_moves() {
+    let distinct = |result, key: FunctionId, site| {
+        let mut p = plan();
+        constant(
+            &mut p,
+            vec![ROW],
+            result,
+            FunctionKind::Pure,
+            LabelExpr::Dynamic,
+        );
+        if key == FunctionId(1) {
+            p.functions.push(p.functions[0].clone());
+        }
+        let edge = |n| QueryEdge {
+            node: NodeId(n),
+            row_type: ROW,
+        };
+        p.queries.insert(
+            QUERY,
+            QueryDef {
+                parameters: vec![],
+                nodes: vec![
+                    QueryNode {
+                        row_type: ROW,
+                        operator: Operator::Scan { relation: R },
+                    },
+                    QueryNode {
+                        row_type: ROW,
+                        operator: Operator::Distinct {
+                            from: edge(0),
+                            key,
+                            site,
+                        },
+                    },
+                ],
+                output: edge(1),
+                viewer_dependent: false,
+                inputs: [ViewInput::Relation { relation: R }].into(),
+                identity: ElementIdentity::Distinct { key, site },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        p
+    };
+    let site = SiteId([1; 32]);
+    let old = distinct(INT, FunctionId(0), site);
+    let old = verify_plan(&old).unwrap();
+    let fits = |p: ExecutablePlan| {
+        let new = verify_plan(&p).unwrap();
+        query_fits(&old, QUERY, &new, QUERY, &[F].into())
+    };
+    assert!(fits(distinct(INT, FunctionId(1), site)));
+    assert!(!fits(distinct(BOOL, FunctionId(0), site)));
+    assert!(!fits(distinct(INT, FunctionId(0), SiteId([2; 32]))));
+}
+
+#[test]
+fn a_point_read_keeps_the_identity_of_its_row_when_the_node_moves() {
+    let reference = QueryArgument::Parameter { id: ParameterId(0) };
+    for operator in [
+        Operator::PointRead {
+            relation: R,
+            reference: reference.clone(),
+        },
+        Operator::CollectionPointRead {
+            collection: CollectionSource::Relation { relation: R },
+            reference,
+        },
+    ] {
+        let mut p = plan();
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        });
+        let later = QueryId(9);
+        let mut nodes = vec![];
+        for id in [QUERY, later] {
+            let node = NodeId(nodes.len() as u32);
+            nodes.push(QueryNode {
+                row_type: ROW,
+                operator: operator.clone(),
+            });
+            p.queries.insert(
+                id,
+                QueryDef {
+                    parameters: vec![Parameter {
+                        id: ParameterId(0),
+                        ty: TypeId(3),
+                        source: ParameterSource::Caller,
+                    }],
+                    nodes: nodes.clone(),
+                    output: QueryEdge {
+                        node,
+                        row_type: ROW,
+                    },
+                    viewer_dependent: false,
+                    inputs: [ViewInput::Relation { relation: R }].into(),
+                    identity: ElementIdentity::Input { from: node },
+                    row_set_mode: RowSetMode::Strict,
+                    evaluation: Evaluation::Recompute,
+                    guards: vec![],
+                },
+            );
+        }
+        let verified = verify_plan(&p).unwrap();
+        assert!(query_fits(&verified, QUERY, &verified, later, &[F].into()));
+    }
+}
+
+#[test]
 fn a_split_populates_a_new_relation_only_through_checked_destination_mappings() {
     let a = plan();
     let mut b = plan();

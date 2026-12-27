@@ -28,7 +28,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, ReasonClass, Unsupported},
+        outcome::{Disposition, Limit, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -62,6 +62,23 @@ pub enum AdminError {
     Save(SaveRefusal),
     Store(Error),
     History(history::Error),
+}
+
+impl std::fmt::Display for AdminError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(class) => f.write_str(class.name()),
+            Self::Save(refusal) => {
+                let reason = match refusal {
+                    SaveRefusal::TooLarge => Limit::CommitPages.name(),
+                    _ => refusal.class().name(),
+                };
+                write!(f, "Save refused ({reason})")
+            }
+            Self::Store(error) => error.fmt(f),
+            Self::History(error) => error.fmt(f),
+        }
+    }
 }
 
 impl From<ReasonClass> for AdminError {
