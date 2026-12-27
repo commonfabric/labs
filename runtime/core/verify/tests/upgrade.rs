@@ -1483,6 +1483,65 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
 }
 
 #[test]
+fn a_distinct_list_keeps_the_site_and_type_of_its_key_when_the_function_moves() {
+    let distinct = |result, key: FunctionId, site| {
+        let mut p = plan();
+        constant(
+            &mut p,
+            vec![ROW],
+            result,
+            FunctionKind::Pure,
+            LabelExpr::Dynamic,
+        );
+        if key == FunctionId(1) {
+            p.functions.push(p.functions[0].clone());
+        }
+        let edge = |n| QueryEdge {
+            node: NodeId(n),
+            row_type: ROW,
+        };
+        p.queries.insert(
+            QUERY,
+            QueryDef {
+                parameters: vec![],
+                nodes: vec![
+                    QueryNode {
+                        row_type: ROW,
+                        operator: Operator::Scan { relation: R },
+                    },
+                    QueryNode {
+                        row_type: ROW,
+                        operator: Operator::Distinct {
+                            from: edge(0),
+                            key,
+                            site,
+                        },
+                    },
+                ],
+                output: edge(1),
+                viewer_dependent: false,
+                inputs: [ViewInput::Relation { relation: R }].into(),
+                identity: ElementIdentity::Distinct { key, site },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        p
+    };
+    let site = SiteId([1; 32]);
+    let old = distinct(INT, FunctionId(0), site);
+    let old = verify_plan(&old).unwrap();
+    let fits = |p: ExecutablePlan| {
+        let new = verify_plan(&p).unwrap();
+        query_fits(&old, QUERY, &new, QUERY, &[F].into())
+    };
+    assert!(fits(distinct(INT, FunctionId(1), site)));
+    assert!(!fits(distinct(BOOL, FunctionId(0), site)));
+    assert!(!fits(distinct(INT, FunctionId(0), SiteId([2; 32]))));
+}
+
+#[test]
 fn a_point_read_keeps_the_identity_of_its_row_when_the_node_moves() {
     let reference = QueryArgument::Parameter { id: ParameterId(0) };
     for operator in [
