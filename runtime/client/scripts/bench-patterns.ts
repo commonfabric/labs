@@ -131,6 +131,24 @@ async function deploy(
   };
 }
 
+/** A pattern that the programs cannot compile, check or install. */
+export class PatternError extends Error {
+  constructor(printed: string) {
+    super(printed);
+    this.name = "PatternError";
+  }
+}
+
+/** Runs a step with a pattern. A program's failure is then the pattern's. */
+export async function withPattern<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof ProgramError) throw new PatternError(error.printed);
+    throw error;
+  }
+}
+
 /** The time in milliseconds that `action` takes, and what it returns. */
 async function timed<T>(action: () => Promise<T>) {
   const start = performance.now();
@@ -147,21 +165,25 @@ async function round(
   dir: string,
 ) {
   const path = join(root, entry);
-  const compile = await timed(() =>
-    output(compiler, ["--compile", path, "--root", root, "--out-dir", dir])
+  const compile = await withPattern(() =>
+    timed(() =>
+      output(compiler, ["--compile", path, "--root", root, "--out-dir", dir])
+    )
   );
   const { address: space } = createdSchema.parse(
     JSON.parse(await cf("create")),
   );
   const source = [space, path, "--root", root, "--first"];
-  const check = await timed(() => cf("check", ...source));
-  const install = await timed(async () => {
-    const saved = savedSchema.parse(JSON.parse(await cf("save", ...source)));
-    await cf(
-      ...["instantiate", space, saved.lineage],
-      ...["--bindings", JSON.stringify(bindings)],
-    );
-  });
+  const check = await withPattern(() => timed(() => cf("check", ...source)));
+  const install = await withPattern(() =>
+    timed(async () => {
+      const saved = savedSchema.parse(JSON.parse(await cf("save", ...source)));
+      await cf(
+        ...["instantiate", space, saved.lineage],
+        ...["--bindings", JSON.stringify(bindings)],
+      );
+    })
+  );
   const manifest = manifestSchema.parse(
     JSON.parse(await Deno.readTextFile(join(dir, "manifest.json"))),
   );

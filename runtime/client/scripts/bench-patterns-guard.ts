@@ -23,8 +23,8 @@ import {
   run,
 } from "./bench-guard.ts";
 import {
+  PatternError,
   patterns,
-  ProgramError,
   type Programs,
   steps,
   timePatterns,
@@ -222,8 +222,8 @@ async function main() {
         try {
           await timePatterns(programs, source, 1);
         } catch (error) {
-          if (!(error instanceof ProgramError)) throw error;
-          return error.printed.replaceAll(source + "/", "").trim();
+          if (!(error instanceof PatternError)) throw error;
+          return error.message.replaceAll(source + "/", "").trim();
         }
       },
     );
