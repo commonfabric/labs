@@ -87,9 +87,11 @@ a developer machine the suites build as `bin/cf` and Cargo run by hand do, and
 share what they compile.
 
 A change reaches each of these as it reaches the Deno counterpart. A Deno test
-or a pattern test is reached by its own file, with the two exceptions below, and a Rust test by the files it is
-written in: those of the module it is in, or of the nearest module around it
-that has files of its own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
+or a pattern test is reached by its own file, with the two exceptions below. A
+Rust test is reached by the files it is written in, and most integration tests
+by more, as the next paragraph says. The files a test is written in are those of
+the module it is in, or of the nearest module around it that has files of its
+own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
 those from the target's root by the rules rustc follows, for the forms the
 runtime's crates use: inline modules, `path` attributes, and files
 `include!("…")` pastes in. It throws at topology load for any other form, naming
@@ -100,7 +102,25 @@ file holding tests none of its target's recorded tests is written in, such as a
 new test module, makes the target's cheapest recorded test mandatory where
 nothing else of it is, so that the target runs and its tests nothing has
 recorded with it. A change to another file of a Rust target, such as one holding
-no tests, makes none of its tests mandatory. `cargo fmt`, like `deno fmt` and
+no tests, makes none of its tests mandatory by this rule.
+
+A crate's integration tests, the targets in its `tests/`, are written in none of
+the files they test, so `integrationReach()` in `tasks/test-topology/cargo.ts`
+declares what reaches them. A change to a file of the crate makes all its
+integration tests mandatory, and so does a change to a file of the target that
+lies outside the crate. A Markdown file, an example, a benchmark and the root
+file of another integration test do not. The crates in `SLOW_CRATES`, whose
+integration tests would take a lane more than a minute, are left out: their
+tests are chosen by score, and `deno task test-gap` lists those that a pull
+request does not run. A crate that depends on the changed one is not reached,
+with the exception that `TESTED_FROM` names. The tests of the plan generator,
+`runtime/core/testgen`, test the verifier and the reference interpreter, so a
+change to `runtime/core/verify` or `runtime/core/reference`, or to the
+declaration of the operations that the generator reads, makes them mandatory
+too. No declaration covers a crate's unit tests, so the first rule alone
+decides which of them are mandatory.
+
+`cargo fmt`, like `deno fmt` and
 `deno lint`, is reached by no path. The two clippy checks over the whole
 workspace are reached by its Rust files, manifests, lockfile and toolchain, so a
 pull request that changes any of them runs both. The third,
@@ -111,7 +131,8 @@ the crates it builds and those they depend on by path, and the size budget and
 the ABI's two builds by the lockfile and the toolchain too. Two tests of the
 pattern language start the compiler: `compare.test.ts` compares what it refuses
 with a record, and `table-parity.test.ts` compares its table with the
-declarations. A change to the compiler's crates, or to another file that
+declarations, and the verifier's component names with those that the browser
+has. A change to the compiler's crates, or to another file that
 `native.ts` names for the test, reaches them as well. Beyond what a change
 reaches, each is chosen by its history, like any other test. A package's own
 unit suite leaves out the files `native.ts` claims, so a member whose tests all
@@ -416,7 +437,9 @@ workflow. A run's lanes come from two jobs.
   Setup captures the output of most of its commands, so in a lane that stops
   without saying why, the last of these lines names the step it stopped in.
   `apt-get` writes to the job's log directly, so that a stall shows how far it
-  got, and each `apt-get` command is stopped after five minutes.
+  got, and each `apt-get` command is stopped after five minutes. The two
+  commands that install WebKit write there too. Each is stopped after four
+  minutes and runs up to three times.
 - A capability that fails to open costs only the batches needing it. The lane
   says why it did not open, runs every other batch, and fails, with each batch
   it did not run named in its closing summary and raised as an error annotation
@@ -605,9 +628,9 @@ deno task test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 A pull request's lanes run the units the change edits, whatever the
 topology maps the change onto, and `DISCRETIONARY_SECONDS` of tests chosen by
 score. A test that imports a changed module, or a Rust test program built from a
-changed crate, is in none of those unless its score chose it, so the first run
-to try it can be the one on the default branch. This command runs such tests on
-a workstation, before the pull request exists. `--dry-run` prints what it would
+changed crate, is in none of those unless a declaration of the topology or its
+score chose it, so the first run to try it can be the one on the default branch.
+This command runs such tests on a workstation, before the pull request exists. `--dry-run` prints what it would
 run and runs nothing.
 
 It works in three steps.
@@ -620,27 +643,32 @@ It works in three steps.
    is read by `changeReach` in `tasks/typecheck.ts`, the walk the type-check
    groups map a change by, over the imports `deno info` resolves. A changed
    path is reached at no steps, and a module importing a reached module is one
-   step further out. A reached member manifest reaches every module in its
-   member one step further out, and a declaration file a manifest names in
-   `compilerOptions.types` reaches that manifest. A change to the root
-   `deno.json`, `deno.jsonc` or `deno.lock` reaches everything. A unit is as
-   far from the change as the nearest file it runs: the file it is named for,
-   or, for a unit that is not one file, the files its suite's `sourcesOf`
-   declares, such as the test files of a member that runs whole or of a
-   browser half, every file beside a shell suite's scripts together with the
-   module `cf` runs, since a step can source, call or deploy any of them, or
-   the pattern a compatibility gate judges. A Rust test program is reached
-   through its crate as well, by its suite's `stepsFrom`: a crate is one step
-   from a change to a file in its directory, or to a file outside that a string
-   literal of its sources names, such as one it includes or a fixture that a
-   test opens. Every crate that depends on it, or that builds a program of it by
-   name, is one step further out. A file that only test programs are written in
-   reaches those programs alone, and the workspace's manifest, lockfile,
-   toolchain and Cargo configuration reach every crate. Three things are not found: a file whose path a
-   Rust source puts together from smaller parts, other than a directory and what
-   is below it; what a TypeScript file that a Rust test runs or compiles imports
-   in its turn; and what the shell, browser and Deno tests that start `cf` or a
-   server owe to the crates.
+   step further out. So is a module whose string literals name a changed file,
+   such as a test that opens a table of test vectors, and a module for tests
+   whose literals name a directory around it (`tasks/file-reads.ts`). A reached
+   member manifest reaches every module in its member one step further out, and
+   a declaration file a manifest names in `compilerOptions.types` reaches that
+   manifest. A change to the root `deno.json`, `deno.jsonc` or `deno.lock`
+   reaches everything. A unit is as far from the change as the nearest file it
+   runs: the file it is named for, or, for a unit that is not one file, the
+   files its suite's `sourcesOf` declares, such as the test files of a member
+   that runs whole or of a browser half, every file beside a shell suite's
+   scripts together with the module `cf` runs, since a step can source, call or
+   deploy any of them, or the pattern a compatibility gate judges. A Rust test
+   program is reached through its crate as well, by its suite's `stepsFrom`: a
+   crate is one step from a change to a file in its directory, or to a file
+   outside that a string literal of its sources names, such as one it includes
+   or a fixture that a test opens. Every crate that depends on it, or that
+   builds a program of it by name, is one step further out. A file that only
+   test programs are written in reaches those programs alone, and the
+   workspace's manifest, lockfile, toolchain and Cargo configuration reach every
+   crate. Four things are not found: a file whose path a Rust source puts
+   together from smaller parts, other than a directory and what is below it; a
+   file whose path a TypeScript module does not write in literals, and one where
+   the module names only the package around it, a directory that holds the
+   module itself, or one at the repository's root; what a TypeScript file that a
+   Rust test runs or compiles imports in its turn; and what the shell, browser
+   and Deno tests that start `cf` or a server owe to the crates.
    A unit running no file, such as a repository gate, is reached only by a
    change touching it; the units its suite maps a change onto are mandatory in
    the lanes already.
