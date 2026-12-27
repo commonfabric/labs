@@ -114,6 +114,8 @@ struct Tree<'a> {
     projection: &'a client::views::Delivered,
     public: TimedLabel,
     controls: Vec<RenderedControl<'a>>,
+    /// The parts that the view shows. Their controls are not in `controls`.
+    parts: Vec<SubPlanUseId>,
     path: Vec<usize>,
 }
 
@@ -281,6 +283,7 @@ impl<'a> Tree<'a> {
             projection,
             public,
             controls: vec![],
+            parts: vec![],
             path: vec![],
         };
         tree.visit(row, t, &plan.templates[&t].root, None)?;
@@ -362,10 +365,12 @@ impl<'a> Tree<'a> {
                 }
                 return Ok(content);
             }
+            TemplateNode::Application { sub_plan, .. } => {
+                self.parts.push(*sub_plan);
+                return Ok(Shown::default());
+            }
             // A control selector is scoped to the selected instance.
-            TemplateNode::Application { .. }
-            | TemplateNode::MemberView { .. }
-            | TemplateNode::Guest { .. } => {
+            TemplateNode::MemberView { .. } | TemplateNode::Guest { .. } => {
                 return Ok(Shown::default());
             }
         };
@@ -381,9 +386,10 @@ impl<'a> Tree<'a> {
         if attr("aria-hidden")?.as_deref() == Some("true") {
             // Assistive technology finds no control here. The text is still
             // on the screen.
-            let found = self.controls.len();
+            let found = (self.controls.len(), self.parts.len());
             let text = self.children(row, t, children, None)?.text;
-            self.controls.truncate(found);
+            self.controls.truncate(found.0);
+            self.parts.truncate(found.1);
             return Ok(Shown {
                 text,
                 name: String::new(),
@@ -455,18 +461,8 @@ impl<'a> Tree<'a> {
             }
             _ => None,
         };
-        let role = attr("role")?.unwrap_or_else(|| {
-            match tag_name.as_str() {
-                "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
-                | "cf-textarea" | "cf-submit-input" => "textbox",
-                "button" | "cf-button" | "cf-list-item" => "button",
-                "cf-chip" if presses.is_some() => "button",
-                "a" => "link",
-                "select" => "combobox",
-                _ => "",
-            }
-            .into()
-        });
+        let role =
+            attr("role")?.unwrap_or_else(|| default_role(&tag_name, presses.is_some()).into());
         // A blank `aria-label` leaves the name to the content.
         let label = attr("aria-label")?.filter(|l| !l.trim().is_empty());
         // The component shows its label where no child text overrides it.
@@ -590,6 +586,19 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The role of an element that states none.
+pub(super) fn default_role(tag: &str, interactive: bool) -> &'static str {
+    match tag {
+        "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
+        | "cf-textarea" | "cf-submit-input" => "textbox",
+        "button" | "cf-button" | "cf-list-item" => "button",
+        "cf-chip" if interactive => "button",
+        "a" => "link",
+        "select" => "combobox",
+        _ => "",
+    }
+}
+
 /// Reads author-supplied declarations. No stylesheet or layout participates.
 fn inline_style(css: &str, key: &str) -> Result<String> {
     let mut name = String::new();
@@ -671,10 +680,14 @@ impl Runner<'_> {
         let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
-        let mut found = tree
+        let found = tree
             .controls
             .iter()
             .filter(|c| c.matches(&query.role, &query.name));
+        let mut found = found.peekable();
+        if (query.all || query.property == "count") && found.peek().is_none() {
+            self.absent(index, &tree.parts, &query.role, &query.name)?;
+        }
         if query.property == "count" {
             return Ok(json!(found.count() as f64));
         }
@@ -684,7 +697,10 @@ impl Runner<'_> {
                 .collect::<Result<Vec<_>>>()
                 .map(Json::Array);
         }
-        let hit = found.next().ok_or("control not found")?;
+        let hit = found.next().ok_or_else(|| {
+            let hint = self.parts_hint(index, &tree.parts, &query.role, &query.name);
+            format!("control not found{hint}")
+        })?;
         if found.next().is_some() {
             return Err("ambiguous control".into());
         }
@@ -714,6 +730,7 @@ impl Runner<'_> {
             .filter(|c| c.matches(&target.role, &target.name));
         let hit = found.next();
         if hit.is_none() && matches!(action, Activation::Lacks) {
+            self.absent(index, &tree.parts, &target.role, &target.name)?;
             return Ok(None);
         }
         let visible = || {
@@ -733,7 +750,10 @@ impl Runner<'_> {
             name,
             presses,
             ..
-        } = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
+        } = hit.ok_or_else(|| {
+            let hint = self.parts_hint(index, &tree.parts, &target.role, &target.name);
+            format!("control not found; received [{}]{hint}", visible())
+        })?;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
             return Err(format!(
                 "unexpected or ambiguous control; received [{}]",

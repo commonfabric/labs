@@ -150,12 +150,21 @@ describe("typecheck", () => {
       ]);
       expect(checked.has("patterns")).toBe(false);
       expect(tests.filter((file) => checked.has(file))).toEqual([]);
-      expect(sources.filter((file) => checked.has(file))).toEqual(
+      // The compiler checks a pattern's modules. The browser's checker reads
+      // the contract of a guest, and the plain modules that a unit test imports.
+      const tested = localImporters(
+        REPO_ROOT,
+        paths.filter((file) => file.endsWith(".test.mts")),
+      );
+      const read = sources.filter((file) => checked.has(file));
+      expect(read).toEqual(
         sources.filter((file) =>
+          tested.has(file) ||
           file.endsWith("/contract.ts") &&
-          paths.includes(join(dirname(file), "guest.js"))
+            paths.includes(join(dirname(file), "guest.js"))
         ),
       );
+      expect(read.filter((file) => file.endsWith(".tsx"))).toEqual([]);
       expect(scopes.has("patterns-legacy")).toBe(false);
       for (const tree of ["patterns", "patterns-legacy"]) {
         expect(await collectPatternFiles(join(REPO_ROOT, tree))).toEqual([]);
