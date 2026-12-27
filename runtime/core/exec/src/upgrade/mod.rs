@@ -59,7 +59,6 @@ pub enum Error {
     Unauthorized,
     MissingSource,
     InvalidSource,
-    InvalidSignature,
     Downgrade,
     StalePlan,
     Rejected(UpgradeRejection),

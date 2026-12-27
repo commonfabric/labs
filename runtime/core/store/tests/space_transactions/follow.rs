@@ -764,7 +764,6 @@ fn release_schema_needs_the_same_transaction_and_the_exact_signed_plan() {
         digest,
         restored_position: None,
         migration: None,
-        evidence: None,
     };
     for attempt in 0..3 {
         let admission = fresh(&mut store, OWNER, 11, 2 + attempt);
@@ -1402,7 +1401,6 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 digest: signed.digest().unwrap(),
                 restored_position: None,
                 migration: Some(&migration),
-                evidence: None,
             },
         )?;
         Ok(Value::Unit.into())

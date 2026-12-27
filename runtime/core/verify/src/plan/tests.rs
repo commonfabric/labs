@@ -455,10 +455,9 @@ fn query_fixture() -> ExecutablePlan {
     plan
 }
 
-// RULING-PENDING(LABEL-97).
 #[test]
-fn t_life_15_succession_uses_the_installed_hash_and_lineage_after_reload() {
-    use crate::succession::PlanSource;
+fn t_life_15_source_uses_the_installed_hash_and_lineage_after_reload() {
+    use crate::PlanSource;
 
     let mut plan = fixture();
     let install = |plan: &ExecutablePlan| {
@@ -470,13 +469,9 @@ fn t_life_15_succession_uses_the_installed_hash_and_lineage_after_reload() {
     plan.header.language_version += 1;
     let second = install(&plan);
     assert_ne!(first.plan_hash, second.plan_hash);
-    let claim = first.succession_to(&second, [7; 32]).unwrap();
-    assert_eq!(claim.lineage, plan.header.lineage);
-    assert_eq!(claim.bundle_hash, Some([5; 32]));
-    assert_eq!(
-        first.succession_to(&install(&plan), [7; 32]).unwrap(),
-        claim
-    );
+    assert_eq!(second.lineage, plan.header.lineage);
+    assert_eq!(second.bundle_hash, first.bundle_hash);
+    assert_eq!(second, install(&plan));
 }
 
 #[test]

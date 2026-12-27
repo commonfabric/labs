@@ -5189,19 +5189,16 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         .id;
     assert!(me.windows(16).any(|v| v == entry));
     store.park().unwrap();
-    let server = Binary::launch(
-        dir.path(),
-        json!({"outcome_policies":{(hex::encode(site)):{"detail":{"grant":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}}),
-    );
+    let server = Binary::launch(dir.path(), json!({}));
     let mut sender = server.socket(2).await;
     assert_eq!(rows(&mut sender, target, 1, None).await, me);
     let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
     assert!(matches!(
         settled.state,
         SettledState::Found(call::Outcome {
-            observation: None,
+            observation: Some(_),
             disposition: Disposition::Committed {
-                result: Shown::Withheld,
+                result: Shown::Value(Value::Unit),
                 ..
             },
             ..
