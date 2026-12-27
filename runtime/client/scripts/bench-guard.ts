@@ -57,7 +57,7 @@ export interface Benchmark {
   /** The name that starts each report, such as `Topics page`. */
   name: string;
 
-  /** The description of each action. A Topic is found again by it. */
+  /** The description of each action. Reports of a slowdown name it. */
   actions: Record<string, string>;
 
   measures: Record<string, Measure>;
@@ -317,7 +317,7 @@ export async function runVersions(
   };
 }
 
-/** A commit as a Topic shows it. */
+/** A commit as a report of a slowdown shows it. */
 export interface Commit {
   sha: string;
   author: string;
@@ -325,7 +325,7 @@ export interface Commit {
 }
 
 /**
- * The slowdowns in the format that `tasks/benchmark-topic.ts` reads. `causes`
+ * The slowdowns in the format that `tasks/benchmark-comment.ts` reads. `causes`
  * holds the result of each search that has finished.
  */
 export function finding(
@@ -470,7 +470,7 @@ export function readOptions(
 }
 
 /** Prints the text, and adds it to the summary of a CI run. */
-async function report(text: string) {
+export async function report(text: string) {
   console.log("\n" + text);
   const summary = Deno.env.get("GITHUB_STEP_SUMMARY");
   if (summary) {

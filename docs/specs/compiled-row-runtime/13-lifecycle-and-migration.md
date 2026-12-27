@@ -650,6 +650,9 @@ anything in this section.
   overlay. Its effects are recorded and do not send. A page on a branch
   receives only the fields its version of the plan declares, even when a row
   at the base position has other fields.
+  If a branch cannot take what an event wrote, the branch records the event as
+  refused, and the space goes on. A merge runs it again, as it does every event
+  of the branch (LIFE-23).
 - **LIFE-22.** A branch consults the live grants and revocations. A change
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through

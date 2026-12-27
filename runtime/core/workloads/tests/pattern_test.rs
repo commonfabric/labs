@@ -808,6 +808,13 @@ fn a_function_in_a_handler_creates_an_instance() {
         r#"ada.sends(main.open,{text:"Good"}),ada.sends(main.open,{text:"Fair"}),
 ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     );
+    // The function can return before it creates.
+    let found = r#"const make=(name:string):Ref|null=>{if(name==="")return null;for(const visit of s.visits){if(visit.note!==name)continue;const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});return bakery;}return null;};const bakery=make(text);if(bakery)s.bakeries.push({bakery});"#;
+    run(
+        found.into(),
+        r#"ada.sends(main.visit,{note:"Good"}),ada.sends(main.open,{text:"Fair"}),
+ada.sees(main.lines,[]),ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Rye 1: Good 3 -"])"#,
+    );
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),

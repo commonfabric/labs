@@ -1,0 +1,195 @@
+import { expect } from "@std/expect";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  comment,
+  type Finding,
+  findingSchema,
+  markOf,
+  type PullRequests,
+  summaryOf,
+} from "./benchmark-comment.ts";
+
+const sha = (digit: string) => digit.repeat(40);
+
+const commitOf = (digit: string) => ({
+  sha: sha(digit),
+  author: "Ada",
+  title: `Change ${digit}`,
+});
+
+const slowdown = (
+  action: string,
+  commits?: string[],
+  unresolved?: string,
+): Finding["slowdowns"][number] => ({
+  action,
+  measures: [
+    { name: "time", unit: "ms", before: 80, after: 100, limitPercent: 5 },
+    { name: "bytes", unit: "B", before: 27234, after: 27300, limitPercent: 2 },
+  ],
+  ...(commits && {
+    cause: {
+      after: sha("a"),
+      commits: commits.map(commitOf),
+      ...(unresolved && { unresolved }),
+    },
+  }),
+});
+
+const findingWith = (...slowdowns: Finding["slowdowns"]): Finding => ({
+  benchmark: "Bakery",
+  accepted: sha("a"),
+  tested: sha("f"),
+  run: "https://github.com/commonfabric/labs/actions/runs/7",
+  slowdowns,
+});
+
+/** Pull requests in memory, where commit `b…` merged as #1 and `c…` as #2. */
+class FakePulls implements PullRequests {
+  readonly held: { id: number; pull: number; body: string; author: string }[] =
+    [];
+
+  mergedAs(commit: string) {
+    const pull = { [sha("b")]: 1, [sha("c")]: 2 }[commit];
+    return Promise.resolve(pull);
+  }
+
+  comments(pull: number) {
+    return Promise.resolve(this.held.filter((c) => c.pull === pull));
+  }
+
+  post(pull: number, body: string, author = "github-actions[bot]") {
+    this.held.push({ id: this.held.length, pull, body, author });
+    return Promise.resolve();
+  }
+
+  edit(id: number, body: string) {
+    this.held[id].body = body;
+    return Promise.resolve();
+  }
+}
+
+async function commented(pulls: FakePulls, finding: Finding) {
+  const reports: string[] = [];
+  await comment(pulls, finding, (message) => reports.push(message));
+  return reports;
+}
+
+describe("benchmark-comment", () => {
+  describe("comment()", () => {
+    it("says what got slower, by how much, over which limit, and in which run", async () => {
+      const pulls = new FakePulls();
+      await commented(pulls, findingWith(slowdown("Glaze", ["b"])));
+      const [{ pull, body }] = pulls.held;
+      expect(pull).toBe(1);
+      expect(body).toContain(
+        "| Glaze | time | 80 ms | 100 ms | **+25.0%** | 5% |",
+      );
+      expect(body).toContain(
+        "| Glaze | bytes | 27234 B | 27300 B | +0.2% | 2% |",
+      );
+      expect(body).toContain("/actions/runs/7");
+      expect(body).toContain("What you can do:");
+    });
+
+    it("puts all actions that a pull request slowed in one comment", async () => {
+      const pulls = new FakePulls();
+      await commented(
+        pulls,
+        findingWith(
+          slowdown("Glaze", ["b"]),
+          slowdown("Fry", ["c"]),
+          slowdown("Knead", ["b"]),
+        ),
+      );
+      expect(pulls.held.map(({ pull }) => pull)).toEqual([1, 2]);
+      expect(pulls.held[0].body).toContain("| Glaze |");
+      expect(pulls.held[0].body).toContain("| Knead |");
+      expect(pulls.held[0].body).not.toContain("| Fry |");
+    });
+
+    it("edits its comment on a later night", async () => {
+      const pulls = new FakePulls();
+      await commented(pulls, findingWith(slowdown("Glaze", ["b"])));
+      const later = findingWith(slowdown("Glaze", ["b"]));
+      later.run = later.run.replace("/7", "/8");
+      await commented(pulls, later);
+      expect(pulls.held.length).toBe(1);
+      expect(pulls.held[0].body).toContain("/actions/runs/8");
+    });
+
+    it("keeps one comment for each benchmark", async () => {
+      const pulls = new FakePulls();
+      const finding = findingWith(slowdown("Glaze", ["b"]));
+      await commented(pulls, finding);
+      await commented(pulls, { ...finding, benchmark: "Bakery shop" });
+      expect(pulls.held.length).toBe(2);
+    });
+
+    it("leaves a person's comment that quotes the mark alone", async () => {
+      const pulls = new FakePulls();
+      const finding = findingWith(slowdown("Glaze", ["b"]));
+      const quote = markOf(finding) + " is odd";
+      await pulls.post(1, quote, "ada");
+      await commented(pulls, finding);
+      expect(pulls.held.length).toBe(2);
+      expect(pulls.held[0].body).toBe(quote);
+    });
+
+    it("comments nowhere when the cause is not one commit with a pull request", async () => {
+      const pulls = new FakePulls();
+      const reports = await commented(
+        pulls,
+        findingWith(
+          slowdown("Glaze", ["b", "c"], "The time ran out."),
+          slowdown("Fry"),
+          slowdown("Knead", ["d"]),
+        ),
+      );
+      expect(pulls.held).toEqual([]);
+      expect(reports).toEqual([
+        'No single commit is known to have slowed "Glaze", "Fry".',
+        `No pull request merged as ${sha("d")}, which slowed "Knead".`,
+      ]);
+    });
+  });
+
+  describe("summaryOf()", () => {
+    it("lists every commit that can be the cause, and why several are left", () => {
+      const text = summaryOf(
+        findingWith(slowdown("Glaze", ["b", "c"], "The time ran out.")),
+      );
+      expect(text).toContain("one of the 2 commits");
+      expect(text).toContain("The time ran out.");
+      expect(text).toContain("Change b, by Ada");
+      expect(text).toContain("Change c, by Ada");
+    });
+
+    it("lists the commits once for the actions that share them", () => {
+      const text = summaryOf(
+        findingWith(slowdown("Glaze", ["b"]), slowdown("Fry", ["b"])),
+      );
+      expect(text.split("Change b").length).toBe(2);
+    });
+
+    it("says when the search did not finish", () => {
+      expect(summaryOf(findingWith(slowdown("Glaze"))))
+        .toContain("did not finish the search");
+    });
+
+    it("does not let a commit's title name a person", () => {
+      const finding = findingWith(slowdown("Glaze", ["b"]));
+      finding.slowdowns[0].cause!.commits[0].title = "Thank @ada";
+      expect(summaryOf(finding)).toContain("Thank \\@ada");
+    });
+  });
+
+  describe("findingSchema", () => {
+    it("refuses a benchmark name that would end the hidden mark", () => {
+      const finding = findingWith(slowdown("Glaze", ["b"]));
+      finding.benchmark = "Bakery -->";
+      expect(findingSchema.safeParse(finding).success).toBe(false);
+    });
+  });
+});

@@ -137,8 +137,9 @@ timings.
 ### When a check fails
 
 - **Work limit:** the author sees a failed check on the pull request.
-- **Nightly comparison:** CI finds the cause and tells the team. The comparison is
-  a workflow of its own, so a failed run also turns the dashboard's `ci` tile red.
+- **Nightly comparison:** CI finds the cause and comments on the pull request that
+  caused it. The comparison is a workflow of its own, so a failed run also turns the
+  dashboard's `ci` tile red.
 
 After a failed comparison, the workflow does these steps:
 
@@ -149,35 +150,24 @@ After a failed comparison, the workflow does these steps:
    left. A page timing runs a server, a compiler, a browser module and a loader
    for its data, all built from the version that it times. Only `cf` is published,
    and not for every commit. When it cannot narrow the range further,
-   for example because the time for the search has run out, the Topic says
-   that the cause was not found, and why, and gives the range that remains.
-3. It files a Topic on the team board. The Topic names the action, the timings
-   before and after, the commits with their authors, and the run.
+   for example because the time for the search has run out, the run's
+   summary says why and gives the range that remains.
+3. It comments on the pull request that merged as that commit. The comment names
+   the action, the timings before and after, the limit and the run, and says what
+   the author can do. When more than one commit is left, it comments nowhere,
+   because all but one of them are innocent. The run's summary holds the finding in
+   both cases.
 
-The Topic's title names the action and the accepted version. The workflow
-searches for that title first and accepts only a Topic whose whole title is equal.
-Only one run posts at a time. A slowdown that lasts for several nights therefore
-has one Topic.
-It adds a comment only when the action has become slower again by more than its
-limit.
+A slowdown that lasts for several nights has one comment, which later runs edit. A
+pull request that slows several actions of one benchmark also has one comment.
 
-### How CI writes to the team board
+The job that comments does not run the measured programs. It reads their results as
+data. It needs no stored key and no access to the private network: the token that
+GitHub issues for the run may write to pull requests and nothing else.
 
-The board is on the team's private network, which GitHub's machines cannot reach
-by default. A separate job posts the Topic and needs two things:
-
-- **Network access.** The job joins the private network with a login that GitHub
-  issues for that run, as the workflow that deploys Watershed does in
-  `commonfabric/infra`. No network key is stored. The network accepts the login
-  only from this workflow on `main`, and lets it reach only the Watershed server.
-- **A signing key.** Each write to the board is signed. CI has a key of its own,
-  stored as a secret in a GitHub environment that only `main` can use. The key
-  belongs to no person, and its posts carry the name `labs-benchmarks`. The board
-  lets everyone write, so the key needs no special permission.
-
-The job that posts does not run the measured programs. It reads their results as
-data. If it cannot post, it fails and prints the text of the Topic in the run's
-summary, so the red run still holds the finding.
+An author might not notice a comment on a pull request that has merged. The comment
+is the first step, and the red `ci` tile stays until the slowdown is repaired or
+accepted.
 
 ## What to build
 
@@ -216,8 +206,8 @@ and the lower-bound programs as they are, run on request.
 
 Each step is one item. Steps on one line can be built at the same time.
 
-1. Let CI file a Topic: the network login in `commonfabric/infra`, the signing
-   key, and the job that posts. A test post to a test board proves it.
+1. Let CI comment on the pull request that caused a slowdown. A comment on one of
+   our own pull requests proves it.
 2. Work limits for the four apps (1). Nightly server timings (3). Compile and
    install timings (6).
 3. Nightly page timings (2), after the Topics check lands. Information-flow

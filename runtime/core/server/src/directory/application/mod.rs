@@ -960,11 +960,20 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        if plan.plan.policies.is_empty() {
+        // A person's first press can be on a branch. Its log needs the class
+        // of the tab's arguments even if the person has never written on the main line.
+        let from_page = plan.branch.is_some() && plan.ui.is_some();
+        if plan.plan.policies.is_empty() && !from_page {
             return Ok(self);
         }
         let mut labels = LabelStore::open(self.core.store())?;
-        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        let mut missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        if from_page {
+            let supplied = event::authored(actor);
+            if labels.find_class(&supplied.clone().try_into()?).is_none() {
+                missing.push(supplied);
+            }
+        }
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
