@@ -222,7 +222,7 @@ pub(crate) fn delivered_file<'a>(
     });
     let items = mounts
         .iter()
-        .flat_map(|mount| &mount.changes)
+        .flat_map(|mount| mount.changes.iter())
         .filter(|((view, window), _)| view.0 == at.view && *window != 0)
         .flat_map(|(_, edits)| edits)
         .filter_map(delivered_row)
@@ -1247,9 +1247,7 @@ impl Projection {
             .collect();
         live.reader
             .borrow_mut()
-            .read(|s| {
-                super::layout::fit_earlier_plan(&installed.plan, s, &self.classes, &mut selected)
-            })
+            .read(|s| super::layout::fit_earlier_plan(&installed.plan, s, &mut selected))
             .ok()?;
         for client::ConfirmedRow { row, .. } in &selected {
             for &id in row

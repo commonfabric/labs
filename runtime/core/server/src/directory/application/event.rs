@@ -655,12 +655,12 @@ impl Live {
         }
         let (mut store, resume) = self.core.pause_rows()?;
         let sequencing = &mut self.application.sequencing;
-        let state = match sequencing.state.take() {
-            Some(state) if state.holds(&store)? => state,
-            _ => SequencerState::open(&mut store, BatchLimits::default())?,
-        };
-        sequencing.positions.clear();
-        let mut seq = Sequencer::resume(&mut store, sequencing.state.insert(state));
+        let state = sequencing.claim(&mut store, BatchLimits::default())?;
+        let mut written = super::Written::default();
+        for overlay in &overlays {
+            written.add(overlay);
+        }
+        let mut seq = Sequencer::resume(&mut store, state);
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         if calls[..events.len()]
             .iter()
@@ -693,6 +693,7 @@ impl Live {
                 |_, _| Ok((overlays.next().expect("prepared event"), vec![])),
                 |seq, events, handler, options| engine.submit_verbs(seq, events, handler, options),
             );
+            sequencing.finish_positions(&report, &written, &[]);
             match report {
                 Err(binding::Error::WalBudgetExceeded) => {
                     for entry in entries {
@@ -1397,10 +1398,6 @@ impl Live {
                     .as_ref()
                     .ok()
                     .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
-                let applied = |disposition: &Disposition| {
-                    matches!(disposition, Disposition::Committed { .. })
-                        || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
-                };
                 let mut resume_rows = None;
                 let creates_child = prepared
                     .as_ref()
@@ -1413,60 +1410,76 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((overlay, _, _)), Some((view, _))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
-                        let mut queued = queued;
-                        if ui.is_some() {
-                            let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let mut decision = overlay.commit_decision.clone();
+                        let provenance = peer.provenance();
+                        let mut record = |mut queued: QueuedEvent,
+                                          mut overlay: EventOverlay|
+                         -> HostResult<_> {
+                            // A refusal keeps the input for replay and has no
+                            // contextual edits or candidate rows of its own.
+                            if ui.is_some() {
+                                let edits = super::context::extract(&installed.plan, &mut overlay);
+                                queued.arguments.push(LoggedArgument {
+                                    value: crate::persistence::encode(&edits)?,
+                                    label: 0,
+                                });
+                            }
+                            let candidates = overlay
+                                .upserts
+                                .iter()
+                                .map(|(key, row)| (row.owner, key.relation.0, row.id))
+                                .collect::<Vec<_>>();
                             queued.arguments.push(LoggedArgument {
-                                value: crate::persistence::encode(&edits)?,
+                                value: crate::persistence::encode(&candidates)?,
                                 label: 0,
                             });
-                        }
-                        let candidates = overlay
-                            .upserts
-                            .iter()
-                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                            .collect::<Vec<_>>();
-                        queued.arguments.push(LoggedArgument {
-                            value: crate::persistence::encode(&candidates)?,
-                            label: 0,
-                        });
-                        let committed = self.core.branch_event_with_signer(
-                            peer.session,
-                            id,
-                            queued,
-                            overlay,
-                            signed,
-                            peer.provenance(),
-                        );
-                        // A branch holds no row of a relation that declares
-                        // authorship or writers. The check precedes any write.
-                        // The server may not know the declarations of a row
-                        // (LIFE-100).
-                        let refused = match &committed {
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Unsupported(Unsupported::Branch))
-                            }
-                            Err(AdminError::History(
-                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
-                            )) => Some(ReasonClass::Unavailable),
-                            _ => None,
+                            Ok(self.core.branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed.clone(),
+                                provenance.clone(),
+                            ))
                         };
-                        if let Some(class) = refused {
-                            release(&mut self.application)?;
-                            return Ok((self, Some(rejected(class)), None));
+                        let mut recorded = record(queued.clone(), overlay)?;
+                        if let Err(error) = &recorded
+                            && let Some(class) = unrecorded(error)
+                        {
+                            // The refusal can depend on what the handler read,
+                            // so it is delivered like any outcome (CALL-15).
+                            decision.refuse(match class {
+                                ReasonClass::Budget => RefusalReason::CommitPages,
+                                class => RefusalReason::class(class),
+                            });
+                            if !undisclosed(&decision) {
+                                crate::auth::log_error("Refused event on a branch", error);
+                            }
+                            recorded = record(queued, EventOverlay::new(decision))?;
                         }
+                        // Without the writes, only the branch can be at fault.
                         // The store can refuse a proposed overlay under live floors.
-                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let decision = match recorded {
+                            Ok(decision) => decision,
+                            Err(error) => {
+                                let class = unrecorded(&error)
+                                    .ok_or_else(|| format!("Branch commit failed: {error}"))?;
+                                release(&mut self.application)?;
+                                return Ok((self, Some(rejected(class)), None));
+                            }
+                        };
+                        // An undisclosed receipt can represent a refusal. Only a
+                        // committed event may install the tab's edits.
+                        let applied = decision.applied();
                         let EventOutcome::Invocation { receipt, .. } = decision else {
                             return Err("Missing branch receipt".into());
                         };
-                        let applied = applied(&receipt.disposition);
                         changed = writes_rows && applied;
                         (self.core.into_store()?, Outcome::Receipt(receipt), applied)
                     }
@@ -1531,18 +1544,14 @@ impl Live {
                         // Opening a browser can advance the writer epoch
                         // after the setter warmed its directory session.
                         // Reuse that claim for one atomic edit and review.
-                        if native
-                            && let Some(queue) = &mut self.engine
-                            && self
-                                .application
+                        if native && let Some(queue) = &mut self.engine {
+                            self.application
                                 .sequencing
                                 .state
                                 .get_or_insert_with(|| {
                                     SequencerState::unclaimed(BatchLimits::default())
                                 })
-                                .take_newer_epoch(queue.paused().sequencing())
-                        {
-                            self.application.sequencing.positions.clear();
+                                .take_newer_epoch(queue.paused().sequencing());
                         }
                         let mut engine = if native {
                             Some(
@@ -1606,7 +1615,7 @@ impl Live {
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
                         self.application.pending |= changed && queue.is_some();
-                        let applied = applied(&receipt.disposition);
+                        let applied = matches!(receipt.disposition, Disposition::Committed { .. });
                         if applied {
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
@@ -2505,14 +2514,14 @@ impl Execution<'_> {
             }
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
-            let mut selected = prepare(false);
+            let selected = prepare(false);
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
-            let mut whole = prepare(true);
+            let whole = prepare(true);
             if let Some((edits, proposed)) = edits.zip(proposed) {
                 assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
                 edits.replace(proposed);
             }
-            match (&mut selected, &mut whole) {
+            match (&selected, &whole) {
                 (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
                     assert_eq!(
                         changes, all,
@@ -2522,27 +2531,6 @@ impl Execution<'_> {
                         requests, other,
                         "CF_CHECK_LOADS: handler {handler:?} requests"
                     );
-                    // The two runs intern labels in separate dictionaries. Compare
-                    // the full edit, including both labels and their deadlines,
-                    // in the selected run's dictionary. Only the oracle copy changes.
-                    if let (Some(mut target), Some(source)) =
-                        (effects.edit_labels.take(), extras.edit_labels.take())
-                    {
-                        let mut translate = |label: &mut commonfabric_core_kernel::TimedLabel| {
-                            *label = commonfabric_core_exec::across::translate(
-                                label,
-                                &source,
-                                &mut target,
-                            )
-                            .expect("Label of a text edit");
-                        };
-                        for (_, entry, _) in &mut extras.edits {
-                            translate(&mut entry.label);
-                            if let Change::Set(_, _, value) = &mut entry.change {
-                                translate(&mut value.label);
-                            }
-                        }
-                    }
                     assert!(
                         effects.same_changes(extras),
                         "CF_CHECK_LOADS: handler {handler:?} effects"
@@ -2687,7 +2675,11 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                super::cursor::handler(plan, handler, rows)
+                // A press resolves its instance handles below. Other events
+                // need the stored rows that refer to those instances.
+                let unresolved = !matches!(input, Input::Verb(..))
+                    && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
+                super::cursor::handler(plan, handler, rows, unresolved)
             })
         };
         let mut projection = match direct {
@@ -2723,7 +2715,7 @@ impl Execution<'_> {
                 .collect();
             self.reader
                 .borrow_mut()
-                .read(|s| layout::fit_earlier_plan(plan, s, &projection.classes, &mut written))
+                .read(|s| layout::fit_earlier_plan(plan, s, &mut written))
                 .map_err(|_| ReasonClass::Unavailable)?;
             // The setter is public. Carry forward any certificates on the
             // unchanged fields before recomputing the displayed disclosures.
@@ -3232,7 +3224,7 @@ impl Execution<'_> {
             }
             self.reader
                 .borrow_mut()
-                .read(|s| layout::fit_earlier_plan(plan, s, &classes, &mut selected))
+                .read(|s| layout::fit_earlier_plan(plan, s, &mut selected))
                 .map_err(|_| Refusal::InvalidInput)?;
             for client::ConfirmedRow { row, .. } in &selected {
                 for &id in row
@@ -3270,6 +3262,17 @@ impl Execution<'_> {
             }
             Ok(Some(result))
         };
+        let text_edits = |address: &commonfabric_core_exec::runtime::collaborative::Address,
+                          version: u64| {
+            use commonfabric_core_store::sequencer::text;
+            let field = crate::exec_core::collaborative::field(plan, address);
+            let edits = self
+                .reader
+                .borrow_mut()
+                .read(|s| text::since(s, field, version));
+            let edits = edits.ok()?.ok()?;
+            Some(edits.into_iter().map(|kept| kept.edit).collect())
+        };
         let trigger;
         let mut evaluator = Evaluator::new(
             &verified,
@@ -3301,6 +3304,7 @@ impl Execution<'_> {
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
+        evaluator.text_edits = Some(&text_edits);
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -3317,7 +3321,7 @@ impl Execution<'_> {
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
         }
-        let mut fuel = 1_000_000;
+        let mut fuel = commonfabric_core_exec::runtime::HANDLER_BASE_FUEL;
         // A demand firing can send the requests of many rows in one commit.
         let mut batch = vec![];
         let argument = match input {
@@ -4123,22 +4127,18 @@ impl Execution<'_> {
         }
         let mut originals = BTreeMap::new();
         for entry in &run.changes {
-            if let (
-                Change::Set(key, field, value),
-                Some(commonfabric_core_exec::runtime::collaborative::TextWrite::Edit(_)),
-            ) = (&entry.change, &entry.text)
-            {
+            use commonfabric_core_exec::runtime::collaborative::TextWrite;
+            let Some(write) = &entry.text else { continue };
+            let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
+                return Err(ReasonClass::Invalid);
+            };
+            if plan.relations[&key.relation].scope == Scope::PerSession {
+                continue;
+            }
+            if let (Change::Set(key, field, _), TextWrite::Edit(_)) = (&entry.change, write) {
                 if installed.branch.is_some() {
                     return Err(ReasonClass::Unsupported(Unsupported::Branch));
                 }
-                let address = commonfabric_core_store::sequencer::text::Field {
-                    relation: RelationKey {
-                        lineage: plan.header.lineage,
-                        relation: key.relation,
-                    },
-                    row: *key.id.as_bytes(),
-                    field: field.0,
-                };
                 let initial = world
                     .rows
                     .get(key)
@@ -4152,9 +4152,6 @@ impl Execution<'_> {
                         initial,
                     )?,
                 );
-                effects
-                    .edits
-                    .push((address, entry.clone(), class(&value.label)?));
             }
         }
         commonfabric_core_exec::runtime::apply_rows_tracking_order(
@@ -4165,7 +4162,45 @@ impl Execution<'_> {
                 changed.insert(key.clone());
             },
         );
-        for &relation in world.append_positions.keys() {
+        for entry in &run.changes {
+            use commonfabric_core_exec::runtime::collaborative::durable;
+            let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
+                continue;
+            };
+            if entry.text.is_none()
+                || plan.relations[&key.relation].scope == Scope::PerSession
+                || !world.rows.contains_key(key)
+                || installed.branch.is_some()
+            {
+                continue;
+            }
+            let check = super::cursor::check_loads();
+            if check {
+                let shape = labels
+                    .resolve(&entry.label)
+                    .map_err(|_| ReasonClass::Policy)?;
+                effects.edit_labels.push(shape.clone());
+            }
+            durable::prepare(
+                entry,
+                |address| Ok(crate::exec_core::collaborative::field(plan, address)),
+                |label| {
+                    if check {
+                        let shape = labels
+                            .resolve(label)
+                            .map_err(|_| binding::Error::Format("Missing text label"))?;
+                        effects.edit_labels.push(shape.clone());
+                    }
+                    class(label).map_err(|_| binding::Error::Format("Missing text class"))
+                },
+                |write| {
+                    effects.edits.push(write);
+                    Ok(())
+                },
+            )
+            .map_err(|_| ReasonClass::Policy)?;
+        }
+        for (&relation, &start) in &world.append_positions {
             if seeks.keys().any(|(r, _)| *r == relation) {
                 continue;
             }
@@ -4173,6 +4208,8 @@ impl Execution<'_> {
                 .iter()
                 .filter(|key| key.relation == relation)
                 .filter_map(|key| world.row_order.get(key).map(|position| position.0))
+                // An event can edit an earlier row and skip its conditional append.
+                .filter(|&position| position >= start)
                 .max()
                 .and_then(|last| last.checked_add(1));
             if let Some(next) = next {
@@ -4216,6 +4253,66 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        // A link or a session supplies a labeled value without a local
+        // history. Keep the ordinary record and clear any previous binding.
+        // A position that this event already cleared needs no source row.
+        let mut sources = std::collections::BTreeSet::new();
+        effects.edits.retain(|write| {
+            use commonfabric_core_exec::runtime::collaborative::durable::Write;
+            let Write::Position(field, version, anchor) = write else {
+                return true;
+            };
+            let address = |field: &commonfabric_core_store::sequencer::text::Field| {
+                let key = commonfabric_core_exec::RowKey {
+                    relation: field.relation.relation,
+                    id: Id::from_bytes(field.row),
+                };
+                (key, FieldId(field.field))
+            };
+            let source = address(field);
+            let column = FieldUse {
+                relation: source.0.relation,
+                field: source.1,
+            };
+            if world.positions.get(&address(&anchor.holder)) != Some(&source)
+                || external_fields.contains(&column)
+                || borrowed.contains(&column.relation)
+                || world.borrowed_text.contains_key(&source)
+                || plan.interface.field_scopes.contains_key(&column)
+                || plan.relations[&column.relation].scope == Scope::PerSession
+            {
+                return false;
+            }
+            if *version == 0
+                && singletons.contains(&column.relation)
+                && !changed.contains(&source.0)
+            {
+                sources.insert(source);
+            }
+            true
+        });
+        // A singleton's default text can exist only in the loaded image.
+        // Its first stored position needs a durable source even when the
+        // position belongs to a different row. Use the ordinary row writer
+        // so ownership, partition, and label checks apply to the seed too.
+        for source in sources {
+            let field = crate::exec_core::collaborative::field(plan, &source);
+            let stored =
+                if let Some(row) = prefix.and_then(|rows| rows.get(&(field.relation, field.row))) {
+                    row.fields.contains_key(&field.field)
+                } else {
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| {
+                            Ok(s.get(field.relation, &field.row)?
+                                .is_some_and(|row| row.fields.contains_key(&field.field)))
+                        })
+                        .map_err(|_| ReasonClass::Unavailable)?
+                };
+            if !stored {
+                changed.insert(source.0);
+            }
+        }
         let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
@@ -4263,8 +4360,12 @@ impl Execution<'_> {
             }) {
                 return Err(ReasonClass::NotFound);
             }
+            let former = previous
+                .as_ref()
+                .map(|row| (row.owner, super::position(row)));
             let Some(row) = world.rows.get(&k) else {
-                if previous.is_some() {
+                if let Some(former) = former {
+                    effects.left.insert((relation, id), former);
                     if def.scope == Scope::PerSpace
                         && plan.interface.field_scopes.iter().any(|(column, scope)| {
                             column.relation == k.relation && *scope == Scope::PerUser
@@ -4301,6 +4402,11 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
+            if let Some(former) = former
+                && former.1 != super::position(&stored)
+            {
+                effects.left.insert((relation, id), former);
+            }
             // The store takes a row without a required value only if it has a
             // label for it. The value then comes from a wish or from a field of
             // another instance, or it came from there when the row was written.
@@ -4483,7 +4589,6 @@ impl Execution<'_> {
             let def = layout.fit(
                 def,
                 &mut stored,
-                stage,
                 |version| {
                     let lock = self.reader.borrow_mut().read(|s| s.source_lock(version));
                     lock.ok().flatten()
@@ -4583,9 +4688,6 @@ impl Execution<'_> {
             effects.destination = Some((instance, plan));
         }
         effects.staged_labels = staged_labels.into_inner();
-        if !effects.edits.is_empty() && super::cursor::check_loads() {
-            effects.edit_labels = Some(Box::new(labels));
-        }
         Ok((overlay, requests, effects))
     }
 }
@@ -5760,15 +5862,15 @@ fn commit_batch(
     // The writer claims an epoch when it first commits to the space and
     // again once another sequencer has written to it. In between it resumes
     // the claim, which every transaction still verifies (STORE-27).
-    let state = match sequencing.state.take() {
-        Some(state) if state.holds(store)? => state,
-        _ => {
-            sequencing.positions.clear();
-            SequencerState::open(store, limits)?
-        }
-    };
-    let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
+    let state = sequencing.claim(store, limits)?;
+    let mut sequencer = Sequencer::resume(store, state);
     let time = time.max(sequencer.coarse_time_ms());
+    let mut written = super::Written::default();
+    if let Some((_, edit)) = &paired {
+        written.add(edit);
+    }
+    written.add(&overlay);
+    written.left.extend(&effects.left);
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
@@ -5894,14 +5996,8 @@ fn commit_batch(
                 ));
             }
             let (mut overlay, requests) = prepared.take().expect("single event");
-            for (field, entry, class) in &effects.edits {
-                commonfabric_core_exec::runtime::collaborative::durable::stage(
-                    view,
-                    &mut overlay,
-                    entry,
-                    |_| Ok(*field),
-                    |_| Ok(*class),
-                )?;
+            for write in &effects.edits {
+                write.stage(view, &mut overlay)?;
             }
             Ok((overlay, requests))
         },
@@ -5916,25 +6012,69 @@ fn commit_batch(
     {
         reviews.remove(&crate::auth::hex(&id));
     }
-    match &report {
-        Ok(batch) => {
-            let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
-            sequencing
-                .positions
-                .retain(|&(relation, _), _| !changed(relation));
-            let appended = effects.positions.iter().copied();
-            sequencing
-                .positions
-                .extend(appended.filter(|((relation, _), _)| changed(*relation)));
-        }
-        Err(_) => sequencing.positions.clear(),
-    }
+    sequencing.finish_positions(&report, &written, &effects.positions);
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.
     if matches!(report, Err(binding::Error::WalBudgetExceeded)) {
         store.write(|w| w.retire_text_sites(0))?;
     }
     report
+}
+
+/// Why a branch did not take an event. Nothing of the event remains, and the
+/// space goes on. Returns nothing for a fault of the store.
+fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+    let exceeded = |error: &binding::Error| {
+        matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
+    };
+    let history = match error {
+        AdminError::Refused(class) => return Some(*class),
+        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Store(error) => return exceeded(error),
+        AdminError::History(error) => error,
+    };
+    match history {
+        // A branch holds no row of a relation that declares authorship or
+        // writers. The check precedes any write.
+        HistoryError::PolicyUnavailable(_) | HistoryError::UnsupportedOverlay => {
+            Some(ReasonClass::Unsupported(Unsupported::Branch))
+        }
+        HistoryError::PolicyLoosening(_)
+        | HistoryError::WriteDenied(_)
+        | HistoryError::Unauthorized(_)
+        | HistoryError::Floors(_) => Some(ReasonClass::Policy),
+        // The table lacks the field (STORE-23), or the server does not know
+        // the declarations of a row (LIFE-100).
+        HistoryError::Undeclared(_)
+        | HistoryError::Undecoded(_)
+        | HistoryError::AmbiguousPlan(_) => Some(ReasonClass::Unavailable),
+        HistoryError::StaleBranch => Some(ReasonClass::NotFound),
+        HistoryError::Store(error) => exceeded(error),
+        HistoryError::InvalidBranch
+        | HistoryError::Labels(_)
+        | HistoryError::OutsideHistory { .. }
+        | HistoryError::NoEventAtGenesis
+        | HistoryError::RecoveryRefused(_) => None,
+    }
+}
+
+#[test]
+fn a_broken_branch_log_is_a_fault_and_an_unsupported_write_is_a_refusal() {
+    let refusal = |error| unrecorded(&AdminError::History(error));
+    assert_eq!(refusal(HistoryError::InvalidBranch), None);
+    assert_eq!(
+        refusal(HistoryError::UnsupportedOverlay),
+        Some(ReasonClass::Unsupported(Unsupported::Branch))
+    );
+}
+
+/// Whether the sender may not learn what became of the event.
+fn undisclosed(decision: &EventOutcome) -> bool {
+    matches!(
+        decision,
+        EventOutcome::Invocation { receipt, .. }
+            if matches!(receipt.disposition, Disposition::Undisclosed)
+    )
 }
 
 impl super::Worker {
@@ -6050,8 +6190,9 @@ impl super::Worker {
         // A role can name other people here than it did on the branch.
         if !installed.plan.policies.is_empty() {
             let mut labels = LabelStore::open(store).map_err(|_| unlabeled())?;
-            let roles =
-                store.read(|s| super::stored_roles(s, &self.plans, &installed, id, &mut labels))?;
+            let roles = store.read(|s| {
+                super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
+            })?;
             let roles = super::inputs::people(roles);
             let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
                 .map_err(|_| unlabeled())?;

@@ -2,8 +2,11 @@
 //! expression, so its failure ends the function (VIEW-79). The code alone decides
 //! this. What a collection holds in a run can depend on private data.
 
-use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use super::{
+    map::{Lookup, Visited},
+    *,
+};
+use std::collections::BTreeMap;
 
 /// Bounds the analysis of one function. With more work, every statement counts as
 /// one that can end it.
@@ -12,8 +15,8 @@ pub const MAX_WRITE_STEPS: u64 = 100_000;
 /// The statements of one function that can end it, and those that change
 /// something that is there without them.
 pub struct Writes {
-    changes: BTreeSet<*const Instruction>,
-    ends: BTreeSet<*const Instruction>,
+    changes: PlanKeys<*const Instruction>,
+    ends: PlanKeys<*const Instruction>,
     complete: bool,
     steps: u64,
 }
@@ -41,7 +44,7 @@ impl Writes {
             complete: !run.exhausted(),
             steps: run.steps,
             changes: run.changes,
-            ends: BTreeSet::new(),
+            ends: PlanKeys::new(),
         };
         for instruction in &body.instructions {
             if instruction.operation.may_leave_block() || writes.passes_failure(instruction) {
@@ -96,13 +99,13 @@ impl Writes {
 type Site = (usize, *const Instruction);
 
 /// The nodes that a value can be, or have in it without another node between.
-type Held = BTreeSet<usize>;
+type Held = PlanKeys<usize>;
 
 /// The node of everything from before the code.
 const RECEIVED: usize = 0;
 
 /// A record cannot change. It is a node so that its fields are kept apart.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Kind {
     Collection,
     Record,
@@ -111,7 +114,7 @@ enum Kind {
 /// What different runs of the same code give different values. The number is the
 /// position of the instruction that runs, so that two calls of a function in the
 /// function's own block are kept apart.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Variable {
     Local(Option<(usize, FunctionId)>, LocalId),
     Parameter(usize, *const Block, usize),
@@ -135,24 +138,26 @@ impl Done {
 struct Run<'p> {
     functions: &'p [Function],
     types: &'p [TypeDef],
-    holds: BTreeMap<TypeId, bool>,
+    holds: Lookup<TypeId, bool>,
     steps: u64,
     at: usize,
     kinds: Vec<Kind>,
-    index: BTreeMap<(Site, Kind), usize>,
+    index: Lookup<(Site, Kind), usize>,
     /// What is in each node, by field for a record.
     parts: Vec<BTreeMap<Option<u32>, Held>>,
-    values: BTreeMap<Variable, Held>,
+    values: Lookup<Variable, Held>,
     /// The blocks that the analysis is in, in the current function.
     blocks: Vec<&'p Block>,
     /// Whether something new was found, which code before can depend on.
     grew: bool,
     /// The functions that were followed since then.
-    walked: BTreeSet<FunctionId>,
+    walked: Visited<FunctionId>,
     done: Done,
-    called: BTreeMap<(usize, FunctionId), Done>,
+    // One slot per called function. Its summary is shared by all passes
+    // over the same outer instruction and expires at the next instruction.
+    called: Vec<(usize, Done)>,
     /// The instructions outside of the called functions that change something.
-    changes: BTreeSet<*const Instruction>,
+    changes: PlanKeys<*const Instruction>,
 }
 
 impl<'p> Run<'p> {
@@ -160,19 +165,19 @@ impl<'p> Run<'p> {
         Self {
             functions,
             types,
-            holds: BTreeMap::new(),
+            holds: Lookup::new(),
             steps: 0,
             at: 0,
             kinds: vec![Kind::Collection],
-            index: BTreeMap::new(),
+            index: Lookup::new(),
             parts: vec![BTreeMap::new()],
-            values: BTreeMap::new(),
+            values: Lookup::new(),
             blocks: Vec::new(),
             grew: false,
-            walked: BTreeSet::new(),
+            walked: Visited::new(),
             done: Done::default(),
-            called: BTreeMap::new(),
-            changes: BTreeSet::new(),
+            called: Vec::new(),
+            changes: PlanKeys::new(),
         }
     }
 
@@ -463,19 +468,26 @@ impl<'p> Run<'p> {
         for (index, held) in arguments.iter().enumerate() {
             self.add(Variable::Parameter(self.at, body, index), held);
         }
+        // The lookup above checked the function index before we grow the table.
+        let index = id.0 as usize;
+        if self.called.len() <= index {
+            self.called.resize_with(index + 1, Default::default);
+        }
+        if self.called[index].0 != self.at {
+            self.called[index] = (self.at, Done::default());
+        }
         if self.walked.insert(id) {
             let before = std::mem::take(&mut self.done);
             let blocks = std::mem::take(&mut self.blocks);
             self.enter(body, &[], Some((id, body)));
             self.blocks = blocks;
             let done = std::mem::replace(&mut self.done, before);
-            let known = self.called.entry((self.at, id)).or_default();
+            let known = &mut self.called[index].1;
             let before = known.clone();
             known.extend(&done);
             self.grew |= *known != before;
         }
-        self.done
-            .extend(self.called.get(&(self.at, id)).unwrap_or(&Done::default()));
+        self.done.extend(&self.called[index].1);
         self.read(&Variable::Result(self.at, body))
     }
 

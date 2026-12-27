@@ -4,8 +4,8 @@ use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, EventArgument, ExecutablePlan, Exit,
     ExportName, ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal,
-    Operation, Operator, Prediction, QueryId, Scope, SubPlanUseId, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Operation, Operator, Prediction, QueryArgument, QueryId, Scope, SubPlanUseId, TemplateNode,
+    Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -2378,6 +2378,42 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     assert_eq!(linked(&req).0, a);
 }
 
+/// A pattern whose handler `sort` has this body.
+fn sorts(body: &str) -> CompileRequest {
+    request(&format!(
+        r#"
+import {{handler,pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+type State={{ns:Default<number[],[]>;first:Default<number,0>}};
+const sort=handler<void,State>((_,s)=>{{ {body} }});
+export default pattern((s:PatternState<State>)=>({{sort:sort(s),first:s.first}}));
+"#
+    ))
+}
+
+/// Sorts by the result of a value library.
+fn sorted_by(factor: &str) -> String {
+    let scaled = format!("(b-a)*Scale({{by:{factor}}}).result");
+    format!("s.first=s.ns.toSorted((a,b)=>{scaled}).at(0)??0;")
+}
+
+#[test]
+fn several_places_in_a_handler_can_use_one_value_library() {
+    let (one, plan) = linked(&sorts(&sorted_by("3")));
+    let inputs = |plan: &ExecutablePlan| {
+        let mut entries = plan.sub_plans.values();
+        let entry = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        entry.bindings.len()
+    };
+    assert_eq!(inputs(&plan), 1);
+    for (second, bound) in [("3", 1), ("4", 0)] {
+        let (two, plan) = linked(&sorts(&[sorted_by("3"), sorted_by(second)].concat()));
+        assert_eq!(two.updated_lock, one.updated_lock);
+        assert_eq!(inputs(&plan), bound, "{second}");
+    }
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(
@@ -2589,6 +2625,50 @@ fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
         }));
     "#,
     ));
+}
+
+#[test]
+fn a_part_calls_a_verb_with_no_data_or_with_one_value() {
+    let source = |props: &str, body: &str| {
+        format!(
+            r#"import {{UI,pattern,handler,type Default,type PatternState,type Verb}} from '@commonfabric/pattern-language';
+type State = {{ n:Default<number,0>; label:Default<string,""> }};
+type Props = {{ next:Verb<void>; name:Verb<string>; note:Verb<{{text:string}}>; typed:Verb<{{detail:{{value:string}}}}> }};
+const next = handler<void,State>((_,s)=>{{s.n=s.n+1;}});
+const name = handler<string,State>((text,s)=>{{s.label=text;}});
+const typed = handler<{{detail:{{value:string}}}},State>(({{detail}},s)=>{{s.label=detail.value;}});
+const note = handler<{{text:string}},State>(({{text}},s)=>{{s.label=text;}});
+export const Part = pattern((s:PatternState<Props>)=>({{[UI]:
+  {body}
+}}));
+export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));"#
+        )
+    };
+    let props = "next={next(s)} name={name(s)} note={note(s)} typed={typed(s)}";
+    let button = |event: &str| source(props, &format!("<button onClick={{{event}}}>Go</button>"));
+    for event in [
+        "s.next",
+        "()=>s.next()",
+        r#"()=>s.name("Ada")"#,
+        r#"()=>s.note({text:"Ada"})"#,
+    ] {
+        linked(&request(&button(event)));
+    }
+    // Each refusal names the event of the button, or a place in it.
+    for (event, rule) in [
+        ("s.name", "Type error"),
+        ("s.note", "Type error"),
+        ("()=>{s.next();}", "PLAN-61"),
+        ("(at)=>s.next()", "Type error"),
+        ("()=>s.name(1)", "Type error"),
+        ("()=>s.next(1)", "Type error"),
+    ] {
+        let error = refused(&request(&button(event)), rule);
+        assert_eq!(error.line, 9, "{event}: {error:?}");
+        assert!(error.column >= 19, "{event}: {error:?}");
+    }
+    let input = "<cf-input oncf-input={s.typed}/>";
+    linked(&request(&source(props, input)));
 }
 
 #[test]
@@ -4541,6 +4621,145 @@ export const App=pattern((s:PatternState<Input>)=>({
         plan.queries
             .values()
             .any(|q| q.viewer_dependent && !q.guards.is_empty())
+    );
+}
+
+/// A page shows one place for each row of a list, so a method that gives another
+/// number of places, or a place for an index, is refused with what to write.
+#[test]
+fn a_list_on_a_page_names_the_methods_that_it_does_not_have() {
+    for (list, message) in [
+        (
+            "s.rows.flatMap(row=>row.tags).map(tag=><li>{tag}</li>)",
+            "flatten values outside JSX",
+        ),
+        (
+            "s.rows.map(row=>row.tags).flat().map(tag=><li>{tag}</li>)",
+            "flatten values outside JSX",
+        ),
+        (
+            "s.rows.entries().map(([i,row])=><li>{row.text}</li>)",
+            "use entries on an array snapshot outside JSX",
+        ),
+        (
+            "s.rows.toSorted().map(row=><li>{row.text}</li>)",
+            "provide a sorting comparator",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{pattern,UI,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type State={{rows:Default<{{text:string;tags:string[]}}[],[]>}};
+export default pattern((s:PatternState<State>)=>({{[UI]:<ul>{{{list}}}</ul>}}));"#
+        );
+        refused_with(&request(&source), message, list);
+    }
+}
+
+/// A list callback runs in a query of its own, which gets the guarded input as an
+/// argument.
+#[test]
+fn a_list_callback_asks_whether_a_wish_has_a_value() {
+    let source = r#"
+import {isReady,isRefused,isUnavailable,pattern,UI,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {rows:Default<{text:string}[],[]>;own:Wish<string,"home","name">;board:Wish<{text:string}[],"home","board">};
+export default pattern((s:PatternState<State>)=>(RESULT));
+"#;
+    for own in ["own:", "own?:"] {
+        for (result, values) in [
+            (
+                r#"{out:s.rows.map(row=>({text:isUnavailable(s.own)?"away":row.text}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.map(row=>({text:isReady(s.own)?row.text:"away"}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.map(row=>({text:isRefused(s.own)?"away":row.text}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.filter(row=>isReady(s.own)).map(row=>({text:row.text}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.filter(row=>isReady(s.board)).map(row=>({text:row.text}))}"#,
+                1,
+            ),
+            // The first stage reads the value that only the second one tests.
+            (
+                r#"{[UI]:<ul>{s.rows.map(row=>({text:s.own})).filter(row=>isReady(s.own)).map(row=><li>{row.text}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.map(row=><li>{isUnavailable(s.own)?"away":s.own}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.map(row=><li>{isReady(s.board)?s.board.length:0}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.filter(row=>isReady(s.board)).map(row=><li>{row.text}</li>)}</ul>}"#,
+                1,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.filter(row=>isReady(s.own)).map(row=><li>{s.own}</li>)}</ul>}"#,
+                2,
+            ),
+        ] {
+            let source = source.replace("own:", own).replace("RESULT", result);
+            let (_, plan) = accepted(&request(&source));
+            let arguments = plan
+                .queries
+                .values()
+                .flat_map(|query| &query.nodes)
+                .filter_map(|node| match &node.operator {
+                    Operator::Project { arguments, .. } => Some(arguments),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|argument| matches!(argument, QueryArgument::GuardedParameter { .. }));
+            assert_eq!(arguments.count(), values, "{own} {result}");
+        }
+    }
+    // The test has to be in a stage that the output reads.
+    let source = source.replace(
+        "RESULT",
+        r#"{out:s.rows.filter(row=>isReady(s.board)).map(row=>({text:row.text}))}"#,
+    );
+    let (_, mut plan) = accepted(&request(&source));
+    assert!(verify_plan(&plan).is_ok());
+    let tests = |operator: &Operator| match operator {
+        Operator::Project {
+            from, arguments, ..
+        } if matches!(
+            arguments[..],
+            [QueryArgument::GuardedParameter {
+                available: true,
+                ..
+            }]
+        ) =>
+        {
+            Some(from.clone())
+        }
+        _ => None,
+    };
+    let mut queries = plan.queries.values_mut();
+    let (nodes, stage, before) = queries
+        .find_map(|query| {
+            let mut stages = query.nodes.iter().enumerate();
+            let (stage, before) = stages.find_map(|(i, node)| Some((i, tests(&node.operator)?)))?;
+            Some((&mut query.nodes, stage, before))
+        })
+        .unwrap();
+    match &mut nodes[stage + 1].operator {
+        Operator::Project { from, .. } | Operator::Map { from, .. } => *from = before,
+        operator => panic!("{operator:?}"),
+    }
+    assert_eq!(
+        verify_plan(&plan).map(|_| ()),
+        Err(PlanRejection::InvalidInputKind)
     );
 }
 
@@ -12295,6 +12514,29 @@ export const App = pattern((s: PatternState<{}>) => {
     let d = refused(&request(src), "EFFECT-21");
     assert_eq!((d.line, d.column), (3, 3));
     assert!(d.message.contains("fetch()") && d.message.contains("handler"));
+}
+
+/// The lock names each `fetch` of a handler, and several handlers can call a
+/// function that is outside of them.
+#[test]
+fn a_function_outside_a_handler_cannot_call_fetch() {
+    let send = "const send = (text: string) => { fetch({ url: 'https://example.com/', method: 'POST', body: text }); };";
+    let source = |top: &str, inside: &str| {
+        request(&format!(
+            r#"import {{ fetch, handler, pattern, type PatternState }} from '@commonfabric/pattern-language';
+{top}
+const submit = handler<{{ text: string }}, {{}}>(({{ text }}) => {{ {inside} send(text); }});
+export default pattern((s: PatternState<{{}}>) => ({{ submit: submit(s) }}));"#
+        ))
+    };
+    let found = refused(&source(send, ""), "PLAN-61");
+    assert_eq!(found.line, 2, "{found:?}");
+    assert_eq!(
+        found.message,
+        "A function outside a handler cannot call `fetch`. Declare the function in the handler."
+    );
+    let (_, plan) = accepted(&source("", send));
+    assert_eq!(plan.effects.len(), 1);
 }
 
 #[test]

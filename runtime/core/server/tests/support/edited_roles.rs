@@ -1,6 +1,6 @@
 //! Who reads the values for a role after somebody changes its people.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::describe::Type;
@@ -383,6 +383,18 @@ async fn a_role_follows_a_binding_that_changes_its_people() {
     check(Change::Binding).await;
 }
 
+/// A branch is private to its creator. Each owner forks the same application
+/// state before anyone changes the list of bakers.
+async fn personal_branches(server: &Server, space: Space) -> BTreeMap<u8, u64> {
+    let mut branches = BTreeMap::new();
+    for who in [ANA, BEN, CARL] {
+        let mut owner = server.connect(who).await;
+        let branch = instance_bindings::fork_now(&mut owner, space, 120 + who).await;
+        branches.insert(who, branch);
+    }
+    branches
+}
+
 /// Ana gives the instance a row for Carl or any baker. Carl can always read it,
 /// Ben only while he is a baker, and Ana never.
 #[tokio::test]
@@ -404,7 +416,10 @@ export const Page = pattern((s: PatternState<State>) => ({
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut ana, space) = setup(&server).await;
-    admit(&mut ana, space).await;
+    for member in [BEN, CARL] {
+        let grant = SpaceVerb::Grant(person(member), Role::Owner);
+        commit(&mut ana, space, 30 + member, grant).await;
+    }
     let page = pattern(&mut ana, space, &source, 40).await;
     let notes = page.relations.active["entry#Page.notes"];
     let field = page.fields[&notes].active["text"];
@@ -415,8 +430,9 @@ export const Page = pattern((s: PatternState<State>) => ({
     ];
     let app = instance(&mut ana, space, &page, 41, &given).await;
     let view = page.views.active["entry#Page.shown"];
+    let branches = personal_branches(&server, space).await;
     let mut ben = server.connect(BEN).await;
-    for (n, change) in (42..).zip([None, Some("join"), Some("leave")]) {
+    for (n, change) in (43..).zip([None, Some("join"), Some("leave")]) {
         if let Some(verb) = change {
             invoke_unit(&mut ben, app, verb, n).await;
         }
@@ -433,6 +449,9 @@ export const Page = pattern((s: PatternState<State>) => ({
             };
             let expected = who == CARL || (who == BEN && change == Some("join"));
             assert_eq!(read, expected, "{who} at {n}");
+            let mut reader = server.connect(who).await;
+            let base = read_bytes(&mut reader, app, view, vec![], Some(branches[&who])).await;
+            assert_eq!(holds(&base, FIRST), expected, "{who} at {n} on branch");
         }
     }
     server.stop().await;
@@ -862,6 +881,67 @@ async fn another_pattern_does_not_change_the_people_of_a_role() {
     for (who, expected) in [(ANA, EVERYWHERE), (BEN, EVERYWHERE), (CARL, NOWHERE)] {
         let found = gets(&server, who, app, &page, FIRST).await;
         assert_eq!(found, expected, "{who}");
+    }
+    server.stop().await;
+}
+
+/// The branch has the first note but uses the people who may read it now.
+#[tokio::test]
+async fn a_branch_follows_the_live_members_of_a_role_that_protects_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    // Opening a branch requires a space owner, independently of the role.
+    for member in [BEN, CARL] {
+        let grant = SpaceVerb::Grant(person(member), Role::Owner);
+        commit(&mut ana, space, 100 + member, grant).await;
+    }
+    let page = pattern(&mut ana, space, BAKERY, 20).await;
+    let given = [("bakers", people(&[ANA, BEN]))];
+    let app = instance(&mut ana, space, &page, 21, &given).await;
+    invoke_unit(&mut ana, app, "first", 22).await;
+    let branches = personal_branches(&server, space).await;
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), BEN).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let request = request.encode_scoped(Some(branches[&BEN])).unwrap();
+    let first = open_view(&mut tab, request).await;
+    assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+    assert!(holds(&first.encode().unwrap(), FIRST));
+    let mut carl = server.connect(CARL).await;
+    for (step, expected) in [
+        [true, true, false],
+        [true, false, false],
+        [true, false, true],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        match step {
+            1 => {
+                invoke_unit(&mut ana, app, "alone", 24).await;
+                assert!(loses(&mut tab).await);
+                let size = page.views.active["entry#Page.size"];
+                let base = read_bytes(&mut ana, app, size, vec![], Some(branches[&ANA])).await;
+                let live = once(&mut ana, app, &page, "size").await;
+                assert!(holds(&base, "two bakers"));
+                assert!(holds(&live, "one baker"));
+            }
+            2 => invoke_unit(&mut carl, app, "join", 25).await,
+            _ => {}
+        }
+        for (who, may_read) in [ANA, BEN, CARL].into_iter().zip(expected) {
+            let mut reader = server.connect(who).await;
+            for name in ["open", "shown", "baked"] {
+                let view = page.views.active[&format!("entry#Page.{name}")];
+                let reply = read_bytes(&mut reader, app, view, vec![], Some(branches[&who])).await;
+                if name == "open" {
+                    assert!(holds(&reply, "open text"), "{who} at {step}");
+                } else {
+                    assert_eq!(holds(&reply, FIRST), may_read, "{who} at {step} in {name}");
+                }
+            }
+        }
     }
     server.stop().await;
 }

@@ -344,9 +344,10 @@ impl std::ops::Deref for PlanSchema<'_> {
 }
 
 impl<'a> PlanSchema<'a> {
-    /// Checks a retained predecessor against its durable identity. Prediction
-    /// eligibility has no role in row carry. All schema, binding and flow
-    /// checks still run, and no execution artifacts escape this path.
+    /// Checks a retained predecessor against its durable identity. All schema,
+    /// binding and flow checks run. The checks of its pages are left out, so
+    /// that a stricter one does not keep a space from replacing the plan
+    /// (LIFE-98). No execution artifacts escape this path.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stored(plan: &'a ExecutablePlan, expected: PlanHash) -> Admission<Self> {
         with_imports(plan, |imports| {
@@ -394,8 +395,7 @@ impl<'a> PlanSchema<'a> {
             return Err(PlanRejection::SizeLimit);
         }
         let budget = schema::Budget::default();
-        check_sections(plan, imports, &budget, true)
-            .map_err(|failure| budget.rejection(failure))?;
+        check_stored(plan, imports, &budget).map_err(|failure| budget.rejection(failure))?;
         Ok(Self { plan, hash })
     }
 
@@ -766,7 +766,7 @@ fn check_plan(
         return Err(PlanRejection::SizeLimit);
     }
     let budget = schema::Budget::default();
-    check_sections(plan, installed_schemas(imports), &budget, false)
+    check_sections(plan, installed_schemas(imports), &budget)
         .map_err(|failure| budget.rejection(failure))
 }
 
@@ -778,20 +778,48 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
 #[cfg(feature = "measure")]
 pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Checks the schema and its dependent sections against one shared work budget.
-fn check_sections(
-    plan: &ExecutablePlan,
-    imports: Vec<(PlanHash, &ExecutablePlan)>,
-    budget: &schema::Budget,
+fn open_schema<'a>(
+    plan: &'a ExecutablePlan,
+    imports: Vec<(PlanHash, &'a ExecutablePlan)>,
+    budget: &'a schema::Budget,
     predecessor: bool,
-) -> Check<Artifacts> {
+) -> Check<Schema<'a>> {
     #[cfg(feature = "measure")]
     CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports, budget, predecessor)?;
+    Schema::new(plan, imports, budget, predecessor)
+}
+
+/// Checks what a stored plan supplies to an upgrade.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_stored(
+    plan: &ExecutablePlan,
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
+    budget: &schema::Budget,
+) -> Check {
+    let mut schema = open_schema(plan, imports, budget, true)?;
+    let regexes = schema.constants()?;
+    schema.relations_and_inputs()?;
+    schema.declarations()?;
+    schema.function_bodies(&regexes)?;
+    schema.viewer_reads()?;
+    schema.queries_and_views()?;
+    schema.bindings()?;
+    schema.policies_and_labels()?;
+    // The comparison of labels relies on the flows of the stored plan.
+    schema.static_flows().map(drop)
+}
+
+/// Checks the schema and its dependent sections against one shared work budget.
+fn check_sections(
+    plan: &ExecutablePlan,
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
+    budget: &schema::Budget,
+) -> Check<Artifacts> {
+    let mut schema = open_schema(plan, imports, budget, false)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
@@ -799,7 +827,8 @@ fn check_sections(
     schema.viewer_reads()?;
     schema.queries_and_views()?;
     let person_inputs = schema.display_columns()?;
-    let editors = schema.bindings_and_templates()?;
+    let bound = schema.bindings()?;
+    let editors = schema.templates(bound)?;
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
     Ok(Artifacts {

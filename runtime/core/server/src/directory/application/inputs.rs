@@ -512,7 +512,25 @@ impl Inputs {
             // the list. Do not put those names in the initial label classes.
             let lock = store.read(|snapshot| plan_lock_in(snapshot, instance.plan))?;
             let lock = role_lock(plan, lock.as_deref());
-            for (input, place) in role_places(plan, lock.as_ref(), &self.bindings) {
+            let places = role_places(plan, lock.as_ref(), &self.bindings);
+            // A fixed audience is part of the collection input. An editable
+            // role instead follows both lists, even when they diverge.
+            for lender in lenders(plan, &self.bindings) {
+                let bindings = store.read(|s| s.bindings(lender))?;
+                let supplied = self::roles(plan, &bindings, Some(&classes)).ok_or_else(invalid)?;
+                for (&input, place) in &places {
+                    if roles.get(&input) != supplied.get(&input)
+                        && !place.as_ref().is_some_and(|field| {
+                            plan.handlers.values().any(|handler| {
+                                writes_field(plan, handler, |written| &written == field, false)
+                            })
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+            for (&input, place) in &places {
                 if place.is_none() {
                     roles.insert(input, vec![]);
                 }
@@ -807,6 +825,18 @@ fn may_write(
             fields.any(|&field| chosen(FieldUse { relation, field }))
         })
     });
+    removed || writes_field(plan, handler, chosen, true)
+}
+
+/// An unresolved parameter can require a batch boundary, but it does not
+/// declare that this handler edits a particular input.
+fn writes_field(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    chosen: impl Fn(FieldUse) -> bool,
+    unresolved: bool,
+) -> bool {
+    let effects = &handler.effects;
     // A handler gets a field of the instance as a parameter that it can write to.
     let passed = |parameter: &ParameterId| {
         let input = handler.state.get(parameter);
@@ -815,15 +845,14 @@ fn may_write(
             kind: RefKind::Writable { row_type, field },
         }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
         else {
-            return true;
+            return unresolved;
         };
         plan.relations.iter().any(|(&relation, def)| {
             let field = *field;
             def.row_type == *row_type && chosen(FieldUse { relation, field })
         })
     };
-    removed
-        || effects.writes.iter().any(|place| chosen(place.clone()))
+    effects.writes.iter().any(|place| chosen(place.clone()))
         || effects.writes_through_parameters.keys().any(passed)
 }
 
@@ -857,33 +886,6 @@ impl Present {
             .iter()
             .map(|(id, (bindings, _))| (*id.as_bytes(), bindings))
             .chain([(instance, bindings)])
-    }
-
-    /// Finds them among the rows that a branch has of `instance`. A page on a branch
-    /// does not show a collection of another instance.
-    pub fn of_rows(
-        plan: &ExecutablePlan,
-        lock: Option<&PlanLock>,
-        instance: [u8; 32],
-        bindings: &BTreeMap<InputId, Binding>,
-        rows: &[ConfirmedRow],
-    ) -> Self {
-        let mut values = People::new();
-        for (input, place) in role_places(plan, lock, bindings) {
-            let Some(place) = place else {
-                values.insert(input, None);
-                continue;
-            };
-            let mut rows = rows.iter().filter(|row| row.relation == place.relation);
-            let row = rows.find(|row| row.row.owner == instance);
-            if let Some(found) = row.and_then(|row| stored_people(&row.row, place.field)) {
-                values.insert(input, Some(found));
-            }
-        }
-        Self {
-            values,
-            lenders: BTreeMap::new(),
-        }
     }
 
     /// Reads them from the store. `lenders` are the instances that lend this one a
@@ -1157,6 +1159,7 @@ pub(crate) fn policy_roles(
     bindings: &BTreeMap<InputId, Binding>,
     present: &Present,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    mut depends: impl FnMut([u8; 32]),
 ) -> commonfabric_core_store::binding::Result<Roles> {
     let used = || policy_parameters(policies.iter().copied());
     let mut references = References::new();
@@ -1165,9 +1168,15 @@ pub(crate) fn policy_roles(
             continue;
         };
         if let Some(binding) = bindings.get(input)
-            && let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)?
+            && let Source::Reference(edge) = &binding.source
         {
-            references.insert(*input, role);
+            depends(edge.instance);
+            if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
+                for lender in &role.role_lenders {
+                    depends(*lender.as_bytes());
+                }
+                references.insert(*input, role);
+            }
         }
     }
     let now = (crate::lifecycle::now() / 1000) as i64;

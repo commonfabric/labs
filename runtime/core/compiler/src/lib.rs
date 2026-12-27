@@ -28,6 +28,7 @@ use {compat_oxc_ast as ast_lib, compat_oxc_span as spans, compat_oxc_syntax as s
 use {oxc_ast as ast_lib, oxc_span as spans, oxc_syntax as syntax_lib};
 pub mod isolated;
 mod limits;
+mod lines;
 pub mod lock;
 #[path = "table.rs"]
 mod vocabulary;
@@ -71,7 +72,7 @@ pub use frontend::{
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};
-pub use version::{VERSION, is_older, recorded_version};
+pub use version::{VERSION, is_older, lacks_installed_fix, last_installed_fix, recorded_version};
 
 /// Compiler extension for a host-resolved integrity requirement. The text
 /// parameter names the policy whose certification the reader requires.
@@ -117,21 +118,17 @@ impl Diagnostic {
         `PerSpace` belongs to the space. Neither scope sets confidentiality.";
 
     fn at(file: &str, source: &str, start: usize, rule: &str, message: impl Into<String>) -> Self {
-        let prefix = &source[..source.floor_char_boundary(start.min(source.len()))];
-        let mut line = 1;
-        let mut column = 1;
-        let mut previous_cr = false;
-        for ch in prefix.chars() {
-            match ch {
-                '\n' if previous_cr => {}
-                '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
-                    line += 1;
-                    column = 1;
-                }
-                _ => column += ch.len_utf16(),
-            }
-            previous_cr = ch == '\r';
-        }
+        let read = &source[..source.floor_char_boundary(start.min(source.len()))];
+        let position = lines::Lines::new(read).position(read, read.len());
+        Self::positioned(file, position, rule, message)
+    }
+
+    fn positioned(
+        file: &str,
+        (line, column): (usize, usize),
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             file: file.into(),
             line,
@@ -141,8 +138,9 @@ impl Diagnostic {
             message: message.into(),
         }
     }
+
     fn error(file: &str, rule: &str, message: impl Into<String>) -> Self {
-        Self::at(file, "", 0, rule, message)
+        Self::positioned(file, (1, 1), rule, message)
     }
 }
 

@@ -169,28 +169,8 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("expected an event row"));
         };
         let receiver = FieldId(fields.len() as u32);
-        let mut arguments = Map::new();
-        if let Some(c) = call {
-            for (field, value) in self.event_expressions(f, interface, verb, c)? {
-                let want = self.read_type(&fields[&field]);
-                let argument = match self.sent(f, value, &fields[&field])? {
-                    Some(sent) => sent,
-                    None => EventArgument::Column {
-                        field: p.column(self.expected(f, value, want)?),
-                    },
-                };
-                arguments.insert(field, argument);
-            }
-        } else {
-            for (i, n) in self.event_names[&(interface, verb)].iter().enumerate() {
-                arguments.insert(
-                    FieldId(i as u32),
-                    EventArgument::Payload {
-                        name: n.as_str().into(),
-                    },
-                );
-            }
-        }
+        let names = self.event_names[&(interface, verb)].clone();
+        let mut arguments = self.verb_arguments(f, p, &names, &fields, call)?;
         fields.insert(receiver, field_type(member.ty));
         arguments.insert(
             receiver,
@@ -405,6 +385,41 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// A direct binding takes the fields of the event. An arrow supplies
+    /// the arguments of its call.
+    fn verb_arguments(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        names: &[String],
+        fields: &Map<FieldId, FieldType>,
+        call: Option<&'a CallExpression<'a>>,
+    ) -> Result<Map<FieldId, EventArgument>> {
+        let mut sent = Map::new();
+        let Some(call) = call else {
+            for (i, name) in names.iter().enumerate() {
+                sent.insert(
+                    FieldId(i as u32),
+                    EventArgument::Payload {
+                        name: name.as_str().into(),
+                    },
+                );
+            }
+            return Ok(sent);
+        };
+        for (field, value) in self.event_expressions(f, names, &call.arguments)? {
+            let want = self.read_type(&fields[&field]);
+            let argument = match self.sent(f, value, &fields[&field])? {
+                Some(payload) => payload,
+                None => EventArgument::Column {
+                    field: p.column(self.expected(f, value, want)?),
+                },
+            };
+            sent.insert(field, argument);
+        }
+        Ok(sent)
+    }
+
     /// The argument that holds a value which the event arrow takes from its event.
     fn sent(
         &self,
@@ -535,7 +550,20 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Binds one event of a control. A failure that has no place of its own
+    /// names the expression that handles the event.
     fn event(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        event: &Text,
+    ) -> Result<EventBinding> {
+        self.event_binding(f, p, e, event)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    fn event_binding(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
@@ -585,44 +613,12 @@ impl<'a> Lower<'a, '_> {
                 else {
                     return Err(f.fail("expected an event row"));
                 };
-                let mut arguments = Map::new();
-                let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
-                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                let Ty::Verb(event) = self.graph.checked(&f.file, callee.span())?.clone() else {
                     return Err(f.fail("expected a verb"));
                 };
-                let names = event
-                    .fields()
-                    .ok_or_else(|| f.fail("expected a record event"))?
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let [Argument::ObjectExpression(record)] = call.arguments.as_slice() else {
-                    return Err(f.fail("pass a record event"));
-                };
-                for prop in &record.properties {
-                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                        return Err(f.fail("name each event field"));
-                    };
-                    let key = prop
-                        .key
-                        .static_name()
-                        .ok_or_else(|| f.fail("expected a named event argument"))?;
-                    let id = FieldId(
-                        names
-                            .iter()
-                            .position(|n| n == &key)
-                            .ok_or_else(|| f.fail("unknown event field"))?
-                            as u32,
-                    );
-                    let want = self.read_type(&fields[&id]);
-                    let argument = match self.sent(f, &prop.value, &fields[&id])? {
-                        Some(sent) => sent,
-                        None => EventArgument::Column {
-                            field: p.column(self.expected(f, &prop.value, want)?),
-                        },
-                    };
-                    arguments.insert(id, argument);
-                }
+                let (_, names) = self.verb_row(&event)?;
+                let arguments =
+                    self.verb_arguments(f, p, &names, &fields, invocation.map(|v| &**v))?;
                 self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
@@ -3014,7 +3010,9 @@ impl<'a> Lower<'a, '_> {
             };
             let mut nodes = vec![];
             let mut sources = vec![];
+            let mut guards = vec![];
             let live = if let Some(v) = pipeline {
+                guards = v.guards;
                 inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
                 inputs.extend(v.inputs);
                 let declared =
@@ -3081,7 +3079,15 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            self.wishes_guarded(&base, &collections, &parameters, &guard_slots, &live)?;
+            // A stage of a list that asks whether a wish has a value handles its refusal.
+            let mut unguarded = collections.clone();
+            unguarded.retain(|input, _| {
+                let test = guard_slots.get(input);
+                !guards
+                    .iter()
+                    .any(|guard| Some(&ValueId(guard.parameter.0)) == test)
+            });
+            self.wishes_guarded(&base, &unguarded, &parameters, &guard_slots, &live)?;
             let prefix = bound.len();
             let scans = self.scan_collections(
                 query,
@@ -3143,7 +3149,6 @@ impl<'a> Lower<'a, '_> {
                 .lock
                 .site_id(&format!("{path}/apply"))
                 .map_err(|_| Error::error(file, "PLAN-12", "missing projection site"))?;
-            let mut guards = vec![];
             let operator = if mapped {
                 Operator::Map {
                     from: sources.remove(0),

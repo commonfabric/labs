@@ -285,7 +285,10 @@ together. If the event is refused, none of them exist.
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `unsupported`, and
-none of its changes are saved.
+none of its changes are saved. A handler can create one in several places, such
+as the two branches of an `if`. If it creates them through a `PatternRef`, give
+the constant in each place its own name. An event that reaches more than one of
+these places is refused with `unsupported`, and none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
@@ -293,14 +296,13 @@ event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept. Two things can fail in
-them. They cannot add a row if a field that their version lacks has no default,
-or one whose readers depend on the person. A value that they show from a field
-that you removed is not available if that field had no such default. Creation is
-also refused when its view starts to need another index, for example for the
-first five rows of a list in another order. The server's log names the pattern
-or the list whose fields or indexes changed. Creation works again when you save
-the earlier version. A new list is no problem, because it gets a table of its
-own.
+them. They cannot add a row if a field that their version lacks has no default.
+A value that they show from a field that you removed is not available if that
+field had no default. Creation is also refused when its view starts to need
+another index, for example for the first five rows of a list in another order.
+The server's log names the pattern or the list whose fields or indexes changed.
+Creation works again when you save the earlier version. A new list is no
+problem, because it gets a table of its own.
 
 If you remove the created pattern from the source, its instances stay too. The
 pages that refer to them still show them. If the server cannot load the version
@@ -534,6 +536,10 @@ unavailable, while the provider's other members and a direct prefix slice
 stay readable. Publish a count or a query from a provider whose collection
 can grow past that.
 
+The provider decides the order of its list, and a new version of the provider
+can change that order. If you need a certain order, sort the list yourself.
+Sorting transfers the whole list, also if you then take only the first rows.
+
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
@@ -615,7 +621,8 @@ number needs no `default`.
 A function that declares a result needs a `return` only where its end can be
 reached. It needs none after `while (true)` without a `break`, or after a
 `switch` whose cases all return, if the `switch` has a `default` or names every
-value.
+value. A handler can also return a value from a branch or a loop, or end without
+one. What it wrote before the `return` is saved.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
@@ -676,12 +683,13 @@ row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
 instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
-The instance can use any pattern that exports the declared fields and a
-`[UI]`. Its controls work as on its own page, except for shared editors and
-`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+The instance can use any pattern that exports the declared fields. Its controls
+work as on its own page, except for shared editors and `PerSession` fields
+([their limits](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, the reader has no access to it, or its view fails,
-its place shows "This item is not available." and the rest of the page stays.
+If the instance was removed, its pattern has no `[UI]`, the reader has no access
+to it, or its view fails, its place shows "This item is not available." and the
+rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
@@ -1282,9 +1290,11 @@ is an offer of another type, or one that this person may not read, either wish
 is unavailable. An expression that uses it then shows nothing, and the rest of
 the page stays. That also holds for a comparison with `undefined`. To show
 something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. A list whose `filter`
-uses the wish shows "This list is not available." instead. Show such a list only
-where `isUnavailable` is false:
+where the wish reads as `undefined`. If the `filter` of a list uses the wish and
+no callback of that list asks `isUnavailable`, the page shows "This list is not
+available." instead. Ask in the callback, as in
+`filter((row) => !isUnavailable(s.profile) && …)`, or show the list only where
+`isUnavailable` is false:
 
 ```tsx
 // Shown at module scope.
@@ -1593,8 +1603,10 @@ When a handler changes the stored `participants` list, open pages gain or
 lose the protected values. The event runs with the people on the list before
 the change. The new list applies to the next event. If the stored list becomes
 private, nobody has the role (SIDE-271). When an instance borrows a collection
-from another instance of the same pattern, each role contains the people who
-have it in both instances.
+from another instance of the same pattern, fixed reader lists must match at
+creation. A role that a handler can edit contains the people who have it in
+both instances. A branch shows its rows to the current members of the role in
+the live space.
 
 When a pattern has one editing tier, editors hold `writer` or `owner` and
 read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
@@ -1651,6 +1663,13 @@ argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
+
+`members()` lists who belongs to the space, with the role of each. If everyone
+has a role in the space, one more entry says so. Its `subject` is `undefined`,
+so it matches no person in your own rows. The entries have a fixed order that
+means nothing to a person, with the entry for everyone last. Sort them before
+you show them, for example by role and then by the name that your own rows hold.
+The [Loom](../../../patterns/system/loom/main.tsx) does this for its roster.
 
 ## Show what depends on the time of day
 
@@ -2421,7 +2440,9 @@ confirmed result separate.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
-  the reference.
+  the reference. A handler can also return `open` from a branch or a loop. If
+  it ends without `open`, nothing is opened, and the result is `undefined`. The
+  type is then `Opened<T | undefined>`. All rows that it opens are in one list.
 - The shell displays an owned row through its instance's `[UI]`. It does
   not assign the row to a selection field. To show details in the current
   view, store the reference in a `PerSession` field with `s.selected = row`
