@@ -51,7 +51,7 @@ function bootstrap(rows: SeedRow[]) {
 export interface Sessions {
   /** Tabs in development signer order. */
   pages: Page[];
-  /** Received socket frames in arrival order for each tab. */
+  /** Received socket frames, restored, in arrival order for each tab. */
   frames: Uint8Array[][];
 
   /** Live connections for correlating gestures with receipts. */
@@ -110,6 +110,8 @@ async function verify(
     args: ["--use-mock-keychain", "--password-store=basic"],
   });
   const frames: Uint8Array[][] = [[], []];
+  /** The size of each frame. A frame from a socket counts as received. */
+  const sizes: number[][] = [[], []];
   const sockets = [0, 0];
   const connections: WebSocket[] = [];
   try {
@@ -122,6 +124,7 @@ async function verify(
       const bytes = Uint8Array.fromBase64(JSON.parse(first!).state.first);
       expect(decodeServerMessage(bytes).kind).toBe("first");
       frames[i].splice(offset, 0, bytes);
+      sizes[i].splice(offset, 0, bytes.length);
       return page.getByLabel("Development identity").inputValue();
     };
     const open = pages.map(async (page, i) => {
@@ -141,7 +144,10 @@ async function verify(
         });
         socket.on("framereceived", ({ payload }) => {
           if (typeof payload !== "string") {
-            const msg = decodeServerMessage(receivedMessage(payload));
+            const bytes = receivedMessage(payload);
+            frames[i].push(bytes);
+            sizes[i].push(payload.length);
+            const msg = decodeServerMessage(bytes);
             if (msg.kind === "frame") {
               for (const outcome of msg.outcomes) {
                 if (outcome.kind !== "committed") {
@@ -149,12 +155,11 @@ async function verify(
                 }
               }
             }
+          } else {
+            const bytes = new TextEncoder().encode(payload);
+            frames[i].push(bytes);
+            sizes[i].push(bytes.length);
           }
-          frames[i].push(
-            typeof payload === "string"
-              ? new TextEncoder().encode(payload)
-              : payload,
-          );
         });
       });
       await page.goto(origin + "/?viewer=" + i);
@@ -190,7 +195,7 @@ async function verify(
   } finally {
     console.log({
       sockets,
-      frames: frames.map((list) => list.map((b) => b.length)),
+      frames: sizes,
     });
     await browser.close();
   }

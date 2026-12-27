@@ -362,8 +362,11 @@ class Wire {
   readonly #socket: WebSocket;
   readonly #changed: (finished?: Wire, retry?: Channel) => void;
 
-  /** A compressed message that is being restored, and what arrived after it. */
-  readonly #held: (Bytes | Promise<Bytes>)[] = [];
+  /**
+   * A compressed message that is being restored, and what arrived after it.
+   * Only the first of them is restored at a time.
+   */
+  readonly #held: Bytes[] = [];
 
   #disconnected = false;
   #opening?: Channel;
@@ -532,19 +535,18 @@ class Wire {
    * that messages keep their order.
    */
   #accept(bytes: Bytes) {
-    const compressed = bytes[5] === COMPRESSED;
-    if (!compressed && !this.#held.length) return this.#receive(bytes);
-    const message = compressed ? decompress(bytes) : bytes;
-    // `#deliverHeld()` reports a failure when the message's turn comes.
-    if (message instanceof Promise) message.catch(() => {});
-    this.#held.push(message);
+    if (bytes[5] !== COMPRESSED && !this.#held.length) {
+      return this.#receive(bytes);
+    }
+    this.#held.push(bytes);
     if (this.#held.length === 1) this.#deliverHeld();
   }
 
   async #deliverHeld() {
     try {
       while (this.#held.length) {
-        const bytes = await this.#held[0];
+        const [held] = this.#held;
+        const bytes = held[5] === COMPRESSED ? await decompress(held) : held;
         if (this.#stopped || this.#draining) break;
         this.#held.shift();
         this.#receive(bytes);

@@ -15,11 +15,11 @@ import {
   FrameWriter,
 } from "../../src/protocol/mod.ts";
 
-/** Wraps a message as the server does. */
-function compress(message: Bytes): Bytes {
+/** Wraps a message as the server does, stating `size` bytes. */
+function compress(message: Bytes, size = message.length): Bytes {
   const writer = new FrameWriter();
   writer.messageKind(COMPRESSED);
-  writer.u32(message.length);
+  writer.u32(size);
   writer.blob(new Uint8Array(deflateRawSync(message)));
   return writer.finishMessage([]);
 }
@@ -37,6 +37,17 @@ describe("receivedMessage()", () => {
 
   it("restores a compressed message", () => {
     expect(receivedMessage(compress(message))).toEqual(message);
+  });
+
+  it("throws on a stream that is shorter or longer than stated", () => {
+    expect(() => receivedMessage(compress(message, message.length + 1)))
+      .toThrow("Short message");
+    expect(() => receivedMessage(compress(message, 4))).toThrow();
+  });
+
+  it("throws on a stated size above the limit of a message", () => {
+    expect(() => receivedMessage(compress(message, 1e9)))
+      .toThrow("Oversized message");
   });
 
   it("leaves the received bytes as they were, so that a count of them is the size received", () => {

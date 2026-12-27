@@ -20,7 +20,7 @@ Opening a large Topic on the live board takes about 0.8 s from a machine with a
 2. The server wraps a large message in a new message kind that holds the length
    of the original message and one DEFLATE stream. The browser restores the
    original bytes before anything else reads them, so no other code changes.
-3. Inside the stream, each text of 256 characters or more is compressed alone.
+3. Inside the stream, each text of 256 or more UTF-16 units is compressed alone.
    The compressor forgets everything between two texts. All other bytes are
    stored as they are.
 4. The server finds the texts with the decoder of the message format, never by
@@ -58,7 +58,8 @@ label rule and adds no check. It is a host arrangement in the terms of
 ## Limits
 
 - **Expansion.** The browser refuses a stated length above the existing message
-  limit of 16 MiB and stops reading when the stream exceeds the stated length.
+  limit, which is 16 MiB and 64 bytes. It stops reading when the stream exceeds
+  the stated length.
 - **Order.** The browser's decompressor answers later, not at once. Messages
   that arrive meanwhile wait, so that their order stays the same.
 - **Server work.** A message without a long text is not compressed. No state is

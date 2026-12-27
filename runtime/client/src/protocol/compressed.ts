@@ -40,7 +40,7 @@ export async function decompress(envelope: Bytes): Promise<Bytes> {
     offset += value.length;
   }
   if (offset !== size) throw new RangeError("Short compressed message");
-  if (message[5] === COMPRESSED) {
+  if (readEnvelope(message).kind === COMPRESSED) {
     throw new TypeError("Unexpected nested compression");
   }
   return message;

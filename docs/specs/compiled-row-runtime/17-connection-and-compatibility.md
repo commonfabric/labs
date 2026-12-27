@@ -470,11 +470,12 @@ struct Welcome {
   The stream is raw DEFLATE (RFC 1951). Only a message after the `welcome` is
   compressed, and a client never sends one.
 
-  Each stored text of 256 or more UTF-16 units in the rows and deltas of a
-  `first` or a `frame` is compressed alone: the compressor keeps nothing
-  from one text to the next, and stores all other bytes as they are. The
-  length of the stream is therefore a sum of terms, each of which depends on
-  one text or on the lengths of the bytes between. An observer of the network
+  Each stored text of 256 or more UTF-16 units in the rows of a `first` or the
+  deltas of a `frame` is compressed alone: the compressor keeps nothing from
+  one text to the next. All other bytes are stored as they are, among them the
+  changes that draw a `first` and the windows of child views. The length of the
+  stream is therefore a sum of terms, each of which depends on one text or on
+  the lengths of the bytes between. An observer of the network
   who sees that length learns, for each text, no more than how well that text
   compresses by itself. The length shows nothing about what two texts have in
   common, so a person who writes one text cannot use it to test a guess about
