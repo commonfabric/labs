@@ -9,11 +9,7 @@ use commonfabric_core_server::protocol::{
 use commonfabric_core_server::protocol::{Disposition, Shown, call};
 
 fn hex(bytes: &str) -> Vec<u8> {
-    bytes
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect()
+    hex::decode(bytes).unwrap()
 }
 
 fn vectors() -> Vec<RowMessage> {
@@ -82,6 +78,7 @@ fn vectors() -> Vec<RowMessage> {
             held_plan_hashes: vec![[0xaa; 32], [0xbb; 32]],
             positions: Some(positions),
             include_changes: true,
+            session_values: vec![],
         })),
         RowMessage::Client(Window(WindowMessage {
             sub_id: 1,
@@ -455,6 +452,7 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
                 minted: vec![call::Minted {
                     site: [3; 32],
                     ordinal: 1,
+                    place: None,
                     id: [4; 32],
                 }],
                 result: Shown::Value(call::Value::Ref([5; 32])),

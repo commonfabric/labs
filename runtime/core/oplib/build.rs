@@ -7,14 +7,25 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 fn main() {
     const UCD: &str = "../../../base/pattern-language/src/unicode-data.json";
     println!("cargo:rerun-if-changed={UCD}");
-    #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
-    {
-        println!("cargo:rerun-if-changed=build/compact.rs");
-        compact::generate();
-    }
-
+    const CASING: &str = "casing.json";
+    println!("cargo:rerun-if-changed={CASING}");
     let data: Value = serde_json::from_str(&fs::read_to_string(UCD).unwrap()).unwrap();
-    assert_eq!(data["version"], "17.0.0");
+    let casing: Value = serde_json::from_str(&fs::read_to_string(CASING).unwrap()).unwrap();
+    // Search reads the data, casing reads casing.json, and normalization
+    // uses unicode-normalization. All three must be one Unicode version.
+    let version = data["version"].as_str().unwrap();
+    let (major, minor, update) = unicode_normalization::UNICODE_VERSION;
+    let normalization = format!("{major}.{minor}.{update}");
+    assert!(
+        casing["version"] == version && normalization == version,
+        "{UCD} is Unicode {version}, {CASING} is Unicode {}, and \
+         unicode-normalization is Unicode {normalization}.",
+        casing["version"],
+    );
+    compact::casing(&casing);
+    #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
+    compact::generate();
+
     let mut output = String::new();
     for (source, name) in [
         ("marks", "MARKS"),
@@ -69,6 +80,5 @@ fn reference_ranges<const N: usize>(source: &Value, name: &str) -> Vec<[u32; N]>
     ranges.to_vec()
 }
 
-#[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 #[path = "build/compact.rs"]
 mod compact;

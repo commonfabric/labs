@@ -104,6 +104,14 @@ impl Clearance {
         self
     }
 
+    pub(crate) fn facts(&self) -> &[Atom] {
+        &self.requirements.facts
+    }
+
+    pub(crate) fn requires_evidence(&self) -> bool {
+        !self.requirements.required_integrity.is_empty()
+    }
+
     pub(crate) fn uses_trust_closure(&self) -> bool {
         !self.derivations.is_empty()
     }

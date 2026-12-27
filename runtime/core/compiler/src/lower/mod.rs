@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod arrays;
 mod bytes;
 mod composition;
 mod data;
@@ -31,6 +32,7 @@ mod json;
 mod null;
 mod period;
 mod query;
+mod records;
 mod removal;
 mod schema;
 mod sites;
@@ -39,7 +41,7 @@ mod text;
 mod view;
 use crate::LinkedPlan;
 use crate::types::matches::Group;
-use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
@@ -108,12 +110,26 @@ struct Lower<'a, 'b> {
     public_properties: Vec<flow::PublicProperty>,
     /// Reads that belong to some of the parts of a record or list, but not to all.
     partial_reads: Set<flow::ReadPlace>,
+    /// The inputs that a pattern around this one binds.
+    bound: Set<InputId>,
+    /// Reads that are dynamic only because some paths do not make them.
+    path_reads: Set<flow::ReadPlace>,
+    /// Reads of a row's field that can lead to another row. The label of that
+    /// row is known only at run time.
+    reference_reads: Set<flow::ReadPlace>,
     /// The value of each child input, without the conditions around the child.
     passed: Map<InputId, Trace>,
     /// The list item that is being lowered.
     item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
+    /// By the node of a reviewed control, the error if it sends a value that it
+    /// does not disclose.
+    undisclosed: Map<(TemplateId, u32), Error>,
+
     notices: Vec<Error>,
+    /// Queries that only the rules of these requests run, although each can
+    /// also hold other requests that these depend on.
+    own_queries: Map<QueryId, Set<RuleId>>,
     active: Set<Key>,
     /// The call whose sign orders the elements of a sort.
     ordering: Option<(String, Span)>,
@@ -121,6 +137,8 @@ struct Lower<'a, 'b> {
     /// The function of each `return` lowered before the end of a pure function.
     /// Its value depends on what the earlier passes of a loop around it read.
     early_returns: Vec<FunctionId>,
+    /// The type of the first `open` that `Lower::opened_type` found.
+    opened: Option<TypeId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -134,6 +152,10 @@ struct Lower<'a, 'b> {
     regions: Map<(String, u32), Vec<[String; 2]>>,
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
+    share_work: usize,
+
+    /// Whether the elements in progress are inside an `svg`.
+    drawing: bool,
 }
 
 struct Slot {
@@ -380,9 +402,10 @@ pub(crate) fn build(
                 lock::LockError::Changes(diff) => {
                     let numbered = req.lock.as_ref().is_some_and(PlanLock::numbers_sites);
                     format!(
-                        "lock differs by {} additions and {} retirements{}",
+                        "lock differs by {} additions, {} retirements and {} renames{}",
                         diff.added.len(),
                         diff.retired.len(),
+                        diff.renamed.len(),
                         if numbered {
                             ". It numbers requests, children or other calls by their order. \
                              Update it once, so that it names them"
@@ -392,8 +415,15 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
-                    edit_names(&missing), edit_names(&added)
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
+                    edit_names(&missing),
+                    edit_names(&added),
+                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
+                        ". An `interface:` name stands for the fields that this pattern expects of \
+                         another one. A type has several of them if it contains another such type"
+                    } else {
+                        ""
+                    }
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
@@ -437,6 +467,7 @@ pub(crate) fn build(
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     let mut style_work = view::STYLE_WORK;
+    let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
         let Pattern {
             origin,
@@ -487,14 +518,20 @@ pub(crate) fn build(
             guest_writes: vec![],
             public_properties: vec![],
             partial_reads: Set::new(),
+            bound: inputs.keys().copied().collect(),
+            path_reads: Set::new(),
+            reference_reads: Set::new(),
             passed: Map::new(),
             item: None,
             private_texts: vec![],
+            undisclosed: Map::new(),
             notices: vec![],
+            own_queries: Map::new(),
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
             early_returns: vec![],
+            opened: None,
             copies: Set::new(),
             sites,
             regions,
@@ -507,6 +544,8 @@ pub(crate) fn build(
             tool_signatures: Map::new(),
             tool_views: Map::new(),
             style_work,
+            share_work,
+            drawing: false,
         };
         for (key, name, _, _) in &handlers {
             l.handlers
@@ -543,7 +582,10 @@ pub(crate) fn build(
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
             let start = l.sinks.len();
-            let branch = l.handler(&key.0, id, callback, &ts)?;
+            let declared = Span::new(key.1, key.1);
+            let branch = l
+                .handler(&key, id, callback, &ts)
+                .map_err(|error| l.locate(&key.0, declared, error))?;
             let handler = reports
                 .get(&origin)
                 .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)));
@@ -583,6 +625,8 @@ pub(crate) fn build(
                 l.plan.interface.sender_handlers.insert(id);
             }
         }
+        // The view reads the applications that are left.
+        l.drop_used_applications();
         for captures in l.plan.interface.verb_captures.values() {
             for capture in captures.values() {
                 l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
@@ -609,7 +653,8 @@ pub(crate) fn build(
                 );
             }
         }
-        l.outputs(&body_file, body, &root, outputs, &output, delegate)?;
+        l.outputs(&body_file, body, &root, outputs, &output, delegate)
+            .map_err(|error| l.locate(&body_file, body.body.span, error))?;
         let named: Vec<_> = l.plan.bound_field_writers().collect();
         l.plan.interface.reviewed_writers.extend(named);
         l.link_issues()?;
@@ -648,10 +693,7 @@ pub(crate) fn build(
             l.provide(&root, &contract)?;
         }
         // A title projection can share an application with the child view.
-        l.applications.retain(|_, app| {
-            !l.pending
-                .contains_key(&SubPlanUseId(l.lock.derived_sites.active[&app.site]))
-        });
+        l.drop_used_applications();
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
                 file,
@@ -661,6 +703,7 @@ pub(crate) fn build(
             ));
         }
         l.bind_operations()?;
+        l.name_arguments(&root)?;
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
@@ -706,15 +749,18 @@ pub(crate) fn build(
         lock = l.lock;
         providers = l.providers;
         style_work = l.style_work;
+        share_work = l.share_work;
         l.notices.sort();
         l.notices.dedup();
-        lowered.push((root, l.plan, l.pending, flows, l.notices, l.private_texts));
+        let controls = (l.private_texts, l.undisclosed);
+        lowered.push((root, l.plan, l.pending, flows, l.notices, controls));
     }
 
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
     let mut primary = None;
-    for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
+    for (root, mut plan, pending, flows, diagnostics, controls) in lowered.into_iter().rev() {
+        let (private_texts, mut undisclosed) = controls;
         let mut targets = Set::new();
         for (id, child) in pending {
             let target = installed[&child.target].verified();
@@ -778,7 +824,14 @@ pub(crate) fn build(
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        .map_err(|e| match e {
+            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node))
+                if let Some(error) = undisclosed.remove(&(template, node)) =>
+            {
+                error
+            }
+            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+        })?;
         if let Some(blank) = blank {
             return Err(blank);
         }
@@ -831,6 +884,38 @@ impl Lower<'_, '_> {
         } else {
             error
         }
+    }
+
+    /// States the names of the arguments of each verb that the plan exports,
+    /// requires or provides (XSPACE-38).
+    fn name_arguments(&mut self, root: &str) -> Result<()> {
+        let interface = &mut self.plan.interface;
+        for (&verb, export) in &interface.verbs {
+            let Some(arguments) = self.events.get(&export.handler).filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            self.graph.budget.charge(root, arguments.len() * 8)?;
+            let mut names: Vec<_> = arguments.iter().map(|(name, id)| (id, name)).collect();
+            names.sort();
+            let names = names.iter().map(|(_, name)| Text::from(name.as_str()));
+            interface.verb_arguments.insert(verb, names.collect());
+        }
+        for (&(id, verb), names) in &self.event_names {
+            let declared = [&interface.requires, &interface.provides]
+                .into_iter()
+                .filter_map(|contracts| contracts.get(&id))
+                .any(|contract| contract.verbs.contains_key(&verb));
+            if declared && !names.is_empty() {
+                self.graph.budget.charge(root, names.len() * 8)?;
+                let names = names.iter().map(|name| Text::from(name.as_str()));
+                interface
+                    .member_arguments
+                    .entry(id)
+                    .or_default()
+                    .insert(verb, names.collect());
+            }
+        }
+        Ok(())
     }
 
     fn ty(&mut self, t: TypeDef) -> TypeId {

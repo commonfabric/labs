@@ -28,6 +28,11 @@ long as the deployment accepts, which is 30 days unless `acts_for_ms` in
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
+The home is private to you, so the provider opens there only when the profile's
+`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
+`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+does so in new files. What the agent reads of your data then goes to the
+gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
@@ -57,16 +62,20 @@ owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
+A home can have one collection of instances (`Members`) in each state that its
+space shares. Setup refuses an entry with a second one in the same state, or
+with one per person or session, and names the field before it makes the space.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
-Each matching follow keeps source and has no hold. Repeating setup preserves
-existing follow settings and withdrawals. To edit a followed lineage yourself,
-use `cf unfollow` before `cf save`. Custom Home sources, a different Home
-lineage, an explicit `cf dev --home-entry` and servers without system
-publications leave setup under manual control.
+The browser selects automatic updates for new Homes and for the Profile it
+creates with a new persona. Each follow keeps source and has no hold.
+Repeating setup preserves existing follow settings and withdrawals. To edit a
+followed lineage yourself, use `cf unfollow` before `cf save`. Custom Home
+sources, a different Home lineage, an explicit `cf dev --home-entry` and servers
+without system publications leave setup under manual control.
 
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
@@ -86,6 +95,8 @@ Without a binding the server has no destination for the effect. Each entry
 selects a space DID, an immutable sink ID and a connector. Use a new sink ID
 for a different destination. The HTTP transport connects to a loopback IP.
 For an external provider run a local TLS proxy that fixes the upstream.
+A server also starts when `server.json` has the field `services`, which a later
+release reads. It writes one line to the log and has no such service.
 
 For example, put the following entry in the array, substituting the actual
 space, digests and effect information. All digests are 64 lowercase hex
@@ -109,10 +120,37 @@ membership command cannot provision an outbox grant.
     "name": "orders",
     "site": "SITE_DIGEST",
     "grant": "GRANT_DIGEST",
-    "lifetime_ms": 30000
+    "lifetime_ms": 3600000
   }]
 }
 ```
+
+A binding holds for one plan, so a saved change needs a binding of its own. For
+the same reason, the server never compiles an installed pattern again by itself
+in a space that has a binding.
+The exception is a replacement map, as `cf deprecate --replacement-map` signs
+it, that pairs the request with one of the replacement. The binding then also
+holds for that request of the replacement and of its later releases. In a later
+release the publisher decides which request that is, and a pattern can compute
+an address while it runs. Treat such a binding as permission to send every
+request that the entry allows, with its credential. For `http` that is each path
+of its `url` with each of its methods.
+
+The lock names a `fetch` in a handler by its address as the source has it, and
+shows the start of that address. An operator can read a key there that stands in
+a constant path, as in the address of some webhooks. If the lock does not show
+the whole address, it has a digest of it, and a short key can be guessed from
+that. Keep the whole address in a field of the pattern instead, and send to that
+field, as in `url: s.hook`. The lock then shows only the field's name.
+
+`timeout_ms` limits how long the destination may take to answer, counted from
+the moment the server sends the request. `lifetime_ms` is counted from the event
+that made the request and includes the time it waits in the server. A request
+waits behind those that were made before it, so `lifetime_ms` must be longer than
+the longest such wait. Hundreds of requests can wait where a pattern makes one for
+each row of a long list, which is why the example allows an hour. The server has no
+default for either. A request that passes its `lifetime_ms` unsent fails as
+`Expired`, and one whose answer is too late as `Timeout`.
 
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
@@ -263,6 +301,17 @@ cf read "$app/count"
   that stays beside it. The record describes one working copy:
   keep it out of version control, and keep it with the source and lock when you
   move them. A lock whose lineage the space does not hold makes a first save.
+- When a save with a recorded or given revision ends without an answer, for
+  example because the client stopped waiting, repeat the command. Within the
+  retry window it finds the same save in the journal, asks the server for its
+  result, or sends it again if the server never got it. So a save that the
+  server did finish is not refused for the revision that it raised itself, and
+  the lock is written. This also works after `cf outcome` or `cf replay`, which
+  leave the lock as it was. A first save, one with other source or options and
+  one with `--event-id` are new ones. If the server can no longer say what
+  became of the earlier try, the command is a new save too. If that is refused
+  for its revision, the reply names the earlier one as `unanswered`, and the
+  message says that the installed source can be that of the earlier try.
 - When the space holds the lineage and there is no record, for example because
   the lock came from version control, `save` and `check` are refused with class
   `guard` and no `revision`. After either `guard` refusal over a revision, find
@@ -285,7 +334,10 @@ cf read "$app/count"
   [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
   until then, and the notice remains. A `VIEW-11` notice names a read that
   scans or searches a collection. A `PLAN-104` notice says which values and
-  grants a guest receives. A replay can return the recorded installation
+  grants a guest receives. A `stored-rows` notice names a field or list that
+  now has `CurrentPrincipal` among its readers. On a read, that is the person
+  who reads, so the rule alone closes neither the rows that are already stored
+  nor a new row. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -296,13 +348,14 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
-- An update can add a public stored column with a literal default, such as
-  `note: Default<string, "">`, to a populated record table. The store reads
+- An update can add a stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The column can be
+  confidential. The store reads
   that default without rewriting existing rows or crediting a writer.
   Changing the default later leaves those values intact. This applies to
   plain scalar columns with inline values when the update only adds
-  columns to that table. A default needing a separate blob or a policy
-  label requires migration for existing rows.
+  columns to that table. A default needing a separate blob, or a field that
+  only certain writers may write, requires migration for existing rows.
 - An update keeps the search index of a `searchText` call that searches the
   same stored fields of the same collection in the same order. The server
   builds the index again when someone next opens or writes to the pattern if
@@ -359,7 +412,11 @@ cf read "$app/count"
   server offering `lock-edits`. Apply the decisions once before starting
   `--watch`. The server still checks upgrade compatibility.
   A decision about a request in `relations` also applies to its site,
-  handlers, view, export and policy.
+  handlers, view, export and policy. A decision about an `interface:` name in
+  `exports`, which stands for the type of an `InstanceRef` or another contract,
+  also applies to the contract's verbs and policies. An update that changes only
+  one of these names needs no decision about it. They count apart from the other
+  names in `exports`, because neither can continue the other.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the
@@ -600,7 +657,9 @@ can be sent back unchanged. The Rust client returns such text as
   position, released row and reference addresses in `rows`, and hex ABI
   bytes in `projection`, `identifiers` and `labels`. `more` says whether the
   view has rows after the window, which `--after` with the last row's ID
-  reads. The `edits` array gives
+  reads. If the view no longer has that row for you, the read is refused. Then
+  use an earlier row of those that you have, or leave `--after` out, and skip
+  the rows that come again. The `edits` array gives
   each row's canonical `address`, `view`, `slot`, and operation (`op`).
   A `place` sets the row's index in `at`, and a `remove` drops the row.
   An `update` carries decoded `fields` keyed by numeric field ID and a
@@ -635,7 +694,11 @@ can be sent back unchanged. The Rust client returns such text as
     With `"labeled":true`, each `update` edit also has its `row_label` and
     `field_labels`, and `view_labels` lists the labels of whole views. Labels
     and names cannot be combined. `"compact":true` leaves out the hex
-    `projection`, `identifiers` and `labels`.
+    `projection`, `identifiers` and `labels`. Every window has the `plan_hash`
+    of the plan that numbers its fields.
+    A follow beyond the 48th uses a further session on the same connection. A
+    later request cannot use the row IDs that such a follow receives. Use the
+    row's full address.
   - `resolve` and `describe` take an `address`. `read_row` reads the row at an
     `address` that this connection has received. `lineage` and `initial_release`
     take a `space` and a `lineage`: the first returns the installed plan and
@@ -671,7 +734,8 @@ can be sent back unchanged. The Rust client returns such text as
     a write, `journaled` says whether the server may have received it. When it is
     `true`, look up the `event` with `outcome` before you retry. When it is
     `false`, nothing was sent. `journal` is `used`, `unknown` or `pending` when
-    the journal refused the event ID.
+    the journal refused the event ID. `connected` says whether the session
+    still has its connection, which means that only this request failed.
   - A `question` has a `kind`, a `challenge` and `terms`. Answer it with
     `{"id":ID,"op":"answer","challenge":"CHALLENGE","confirmed":true}`, using the
     ID of the request. Any other answer declines, and so does closing stdin.
@@ -685,8 +749,11 @@ can be sent back unchanged. The Rust client returns such text as
     outstanding event IDs with `outcome` before retrying a write.
   - `cf session --recover` replaces a lost connection instead. It requires a
     pinned deployment. It starts without a connection and writes a line with ID 0
-    and the status `ready`. `connect` opens a new connection. Each connection
-    reads the key and delegation files again.
+    and the status `ready`. `connect` opens a new connection, and every follow
+    is interrupted and continues there. With `"keep":true`, it uses the connection
+    that the session has, and opens one only if there is none. Use it to learn
+    whom the session acts as. Each connection reads the key and delegation files
+    again.
     After a loss, the session makes one attempt to connect if there is a follow
     to reopen or a request to run again. If that fails, or nothing needs the
     connection, it waits for the next request or `connect`. It does not retry on
@@ -694,7 +761,13 @@ can be sent back unchanged. The Rust client returns such text as
     A read that was cut off runs once more, and so does a write that was not
     journaled. `call_reviewed`, `read_row` and `replay` do not. A follow sends the status
     `interrupted`, then a new first window when the connection is back. The same
-    happens when the host reads so slowly that a follow misses changes.
+    happens when the host reads so slowly that a follow misses changes, when the
+    server is `busy`, and when `cf` cannot decode a window. The `error` of the
+    `interrupted` line has `connected`, as a failed line does.
+    When a pattern is updated, a follow of its view continues with a new first
+    window, whose `plan_hash` is the new plan's. A line with `"failed":true` ends
+    the follow. Its `error` says why, for example that the server refuses the view
+    or no longer has it.
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
@@ -772,7 +845,9 @@ and retry once within the server's retry window.
   `outcome_target`. An admitted event can still settle. `not-recorded` may
   mean the server trimmed the record.
 - `replay ID` resends the journaled request to the same deployment within
-  its retry window. Use this for a lost `save` or `create` reply too.
+  its retry window. Use this for a lost reply to `create` or to a `save` with
+  `--first` too. For any other lost `save` reply repeat the `save` without
+  `--event-id`, which also writes the lock.
   A committed call can still return its receipt after you lose access to
   an instance passed as an argument. A new event ID would request a separate
   action.
@@ -814,6 +889,11 @@ For independent approval, set `require_plan_endorsement` to `true` in
 hex hash in `endorsed_plans` or approve individual bindings below. A server
 with this flag set and neither kind of approval refuses the action.
 
+A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
+installed pattern again by itself, because the new plan has another hash. A plan
+that this server refuses stays unavailable until an owner saves the pattern
+again. The settings then have to list the new plan's hash.
+
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan
 hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
@@ -825,7 +905,11 @@ mounted control's inputs, the directory refuses the action. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture. When
 another instance calls a listed verb, in the same space or from another one, the
 directory refuses the call, because a call does not carry the evidence of a
-press yet.
+press yet. No press causes the run of a rule either, so a rule cannot run a
+listed verb or write a reviewed field. A `once` call returns the error. If the
+rule is for new members, the person joins, the space records the refused event,
+and the server logs it. A rule that has to run without a review needs a handler
+that is not a listed verb and writes no reviewed field.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory
@@ -892,6 +976,25 @@ confirmation prevents submission.
   A recipient may lack permission to resolve `~space`.
 - `name SPACE NAME ENTITY` assigns a name to a row address or hex ID.
   `unname SPACE NAME` removes it. `names SPACE` lists names.
+
+## Verify signed records
+
+These commands read standard input and need no key, server or connection. They
+print a reply with the status `verified`, or a refusal of class `invalid`. They
+do not decide whether to accept what was signed.
+
+- `cf verify description AUTHORITY DEPLOYMENT` reads the JSON that a server
+  returns at `/.well-known/cf-server`, up to 1 MiB. It checks that the
+  deployment with that DID signed it for that host and port. The reply holds the
+  `description` without its signature.
+- `cf verify releases` reads a stream of JSON listings. A listing has a `space`,
+  a `lineage`, a `publisher`, the hex statement in `release`, and any earlier
+  statements in `history`, oldest first.
+  Each statement must follow the one before it, and `publisher` must have signed
+  the last. The delegations of every statement must hold now. The reply has a
+  `listings` entry for each, with its `statements`. Each statement has its
+  `delegations`, whose `scope` has the form that `--grant-scope` takes. If one
+  listing does not verify, the command returns none.
 
 ## Delegation
 
@@ -1000,3 +1103,4 @@ succeeds.
 | 14 | Fresh gesture required |
 | 15 | Incomplete: `wake-followers` left a follower that is not `current` |
 | 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |
+| 30–32 | Classified refusal, in order from 30 through 32, `role`, `session`, `unsupported`. The `detail` states the needed role, `ended` or `scope`, or what the server cannot do yet |

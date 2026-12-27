@@ -23,9 +23,11 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, ViewId, ViewInput,
+    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, SubPlanTarget,
+    TemplateNode, ViewId, ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_store::events::PrincipalId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -39,7 +41,12 @@ type Evaluation = (
 
 pub(crate) struct Window {
     pub lease: super::WindowLease,
-    revision: u64,
+    /// The last change to a relation of the plan, in any instance, that was
+    /// compared with the page.
+    revision: std::cell::Cell<u64>,
+    /// The instances whose rows the page shows, and the last change to them.
+    /// `None` stands for all instances.
+    shown: Option<(BTreeSet<[u8; 32]>, u64)>,
     pub plan: Arc<PlanAsset>,
     pub session_independent: bool,
     pub delivery: Option<Delivery>,
@@ -83,7 +90,8 @@ impl ExecSpaceCore {
         lease.reattach(self);
         Some(Window {
             lease,
-            revision: 0,
+            revision: Default::default(),
+            shown: None,
             slot: ViewId(request.view),
             session_independent: cursor::session_independent(&plan),
             plan,
@@ -93,6 +101,14 @@ impl ExecSpaceCore {
             range: None,
         })
     }
+}
+
+/// How the rows of a page's relations have changed.
+pub(crate) enum Change {
+    None,
+    /// Only rows that the page does not have changed.
+    Elsewhere,
+    Shown,
 }
 
 impl Window {
@@ -108,8 +124,37 @@ impl Window {
             .unwrap_or_default()
     }
 
-    pub(crate) fn changed(&self, engine: &ExecSpaceCore) -> bool {
-        self.revision != self.revision(engine)
+    /// The last change to the rows that `person` can have in `instances`.
+    fn revision_in(
+        &self,
+        engine: &ExecSpaceCore,
+        instances: &BTreeSet<[u8; 32]>,
+        person: PrincipalId,
+    ) -> u64 {
+        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+            let key = super::key(&self.plan, id);
+            instances.iter().map(move |&instance| {
+                let owner =
+                    crate::directory::application::owner(instance, person.0, relation.scope);
+                engine.bindings.revisions.of(key, owner)
+            })
+        });
+        relations.max().unwrap_or_default()
+    }
+
+    /// What has changed since the page was computed, or since the last call.
+    pub(crate) fn change(&self, engine: &ExecSpaceCore, person: PrincipalId) -> Change {
+        let revision = self.revision(engine);
+        if self.revision.get() == revision {
+            return Change::None;
+        }
+        match &self.shown {
+            Some((instances, last)) if *last == self.revision_in(engine, instances, person) => {
+                self.revision.set(revision);
+                Change::Elsewhere
+            }
+            _ => Change::Shown,
+        }
     }
 
     pub(crate) fn observe(
@@ -117,9 +162,15 @@ impl Window {
         engine: &ExecSpaceCore,
         pins: &super::WindowTargets,
         targets: BTreeSet<super::Target>,
+        instances: Option<BTreeSet<[u8; 32]>>,
+        person: PrincipalId,
     ) {
         self.lease.update(engine, pins, targets);
-        self.revision = self.revision(engine);
+        self.revision.set(self.revision(engine));
+        self.shown = instances.map(|instances| {
+            let last = self.revision_in(engine, &instances, person);
+            (instances, last)
+        });
     }
     pub(crate) fn sources(
         &mut self,
@@ -291,7 +342,7 @@ impl Window {
                 plans: vec![],
             };
             let checked = release
-                .first_views(&first, &[], &classes, false, image)
+                .first_views(&first, &[], &classes, None, image)
                 .ok()?;
             let ServerMessage::First(f) = ServerMessage::decode(
                 &commonfabric_core_abi::encode_first_for(&checked, &|label| {
@@ -453,7 +504,7 @@ pub(crate) fn view_image(
                 (id, views::window_id(plan, window)?),
                 views::Output::default(),
             );
-            return Ok(vec![]);
+            return Ok(Ok(vec![]));
         }
         let (output, packed) = project_view(
             eval,
@@ -474,7 +525,7 @@ pub(crate) fn view_image(
             .transpose()?
             .unwrap_or_default();
         image.insert((id, slot), packed);
-        Ok(output.rows)
+        Ok(output.map(|output| output.rows))
     });
     match walked {
         Ok(_) => Ok(image),
@@ -487,6 +538,7 @@ pub(crate) fn view_image(
 
 /// The wire contract and the physical demand are independent. A template
 /// with a bounded local list can use a cursor without a resident collection.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryKind {
     Rows,
     Indexed,
@@ -532,11 +584,31 @@ pub(crate) fn retain_requests(
     });
 }
 
+/// Whether the templates of `plan` mount an instance: its view, or a pattern
+/// that a value chooses. `PlanAssets::mounts_instances` also looks at the parts.
+pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| match site {
+                TemplateNode::MemberView { .. } => true,
+                TemplateNode::Application { sub_plan, .. } => matches!(
+                    plan.sub_plans[sub_plan].target,
+                    SubPlanTarget::Reference { .. }
+                ),
+                _ => false,
+            })
+    })
+}
+
 impl DeliveryKind {
+    /// Chooses how to deliver a view. `mounts_instances` says whether the page
+    /// or one of its parts can mount an instance that the page names.
     pub(crate) fn select(
         plan: &ExecutablePlan,
         request: &SubscribeMessage,
         projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+        mounts_instances: bool,
         part_lookups: &[Lookup],
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
@@ -592,7 +664,7 @@ impl DeliveryKind {
             // A configured root gets the public singleton rows used for
             // prediction from its queue. Directory instances keep their
             // windowed projection under the same delivery contract.
-            if !single && inputs.predicts {
+            if !single && !inputs.predicted.is_empty() {
                 return Self::Directory;
             }
             return Self::Indexed;
@@ -602,15 +674,16 @@ impl DeliveryKind {
         // directory window, including providers created after the queue
         // installed its plans and cross-space handles. Roots with collaborative
         // editors stay on the queue session so editor streams stay attached
-        // while member views resolve through `mounts::Windows`.
-        let member_view = plan.interface.requires.values().any(|contract| {
-            contract
-                .queries
-                .values()
-                .any(|query| query.name.current.index_key() == b"[UI]")
-        }) && plan.templates.values().any(|template| {
-            !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
-        });
+        // while member views resolve through `mounts::Windows`. The directory
+        // evaluates a whole view after each change, so a page that names an
+        // instance and never mounts or reads it stays on the queue session too.
+        let member_view = mounts_instances
+            && plan.interface.requires.values().any(|contract| {
+                contract
+                    .queries
+                    .values()
+                    .any(|query| query.name.current.index_key() == b"[UI]")
+            });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
         if (member_view || instance || plan.reads_member_exports())
             && plan.interface.text_editors.is_empty()
@@ -624,7 +697,8 @@ impl DeliveryKind {
 
 /// Run one verified template slot. A cursor can supply either a materialized
 /// page in the world or a direct index access. Both use the same parameter
-/// binding, authored window, and packing rules as resident projections.
+/// binding, authored window, and packing rules as resident projections. A list
+/// that fails has a reason instead of rows, and any other failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_view(
     eval: &Evaluator,
@@ -640,7 +714,10 @@ pub(super) fn project_view(
     children: bool,
     missing: commonfabric_core_exec::Refusal,
 ) -> Result<
-    (commonfabric_core_exec::eval::QueryOutput, views::Output),
+    (
+        commonfabric_core_exec::availability::Outcome<commonfabric_core_exec::eval::QueryOutput>,
+        views::Output,
+    ),
     commonfabric_core_exec::Refusal,
 > {
     let plan = eval.plan();
@@ -655,14 +732,27 @@ pub(super) fn project_view(
     } else {
         &[]
     };
-    let mut output = if access.is_none() && projected_only {
-        eval.read_display(id, display, args, labels, 16_777_216, counters)?
+    let output = if access.is_none() && projected_only {
+        eval.read_display(id, display, args, labels, 16_777_216, counters)
     } else {
-        eval.read_view(id, args, access, labels, 16_777_216, counters)?
+        eval.read_view(id, args, access, labels, 16_777_216, counters)
     };
-    if let Some(w) = nested {
-        output = eval.template_window(query, w, args, &output, labels, 16_777_216, counters)?;
+    let mut output = if let Some(w) = nested {
+        let output = output.and_then(|rows| {
+            eval.template_window(query, w, args, &rows, labels, 16_777_216, counters)
+        });
+        let readers = [eval.session.clearance(), display];
+        match counters.listed(output, readers, labels)? {
+            Ok(output) => output,
+            Err(failure) => {
+                let packed = views::Output::failed(&failure, labels)?;
+                return Ok((Err(failure), packed));
+            }
+        }
     } else {
+        output?
+    };
+    if nested.is_none() {
         if let Some(after) = request.window.after {
             let at = output
                 .rows
@@ -680,7 +770,7 @@ pub(super) fn project_view(
     } else {
         views::pack(eval, display, id, &output, labels)?
     };
-    Ok((output, packed))
+    Ok((Ok(output), packed))
 }
 
 // At most four windows retain up to one MiB each of decoded rows and
@@ -815,7 +905,21 @@ impl super::Worlds {
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        let mut eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        // Such a page has no members, so its lists need no other plans.
+        let (assets, lists);
+        if let Some(views) = super::demand::input_views(plan, request.view) {
+            assets = super::PlanAssets::default();
+            lists = super::Provider::arrays(
+                &eval,
+                &assets,
+                super::Id::from_bytes(policy.instance),
+                &mut labels,
+                views.iter().map(|id| &plan.views[id]),
+            )
+            .ok()?;
+            eval.query_bindings = Some(&lists);
+        }
         let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
             Ok(image) => image,
             Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),
@@ -845,3 +949,6 @@ impl super::Worlds {
         Some(Ok(image))
     }
 }
+
+#[cfg(test)]
+mod tests;

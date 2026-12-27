@@ -35,12 +35,31 @@ workflow, including `bin/cf dev --agent`, see
 Keep the seed private and stable across restarts. Operators can mount the seed
 as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
-At startup the deployment uses its key to publish the bundled Home and Proposals
-patterns with source for everyone. Its publication space has the deployment DID
-and a separate creation allowance. A changed plan starts a new release on the
-same lineage. The signed `/.well-known/cf-server` description names both
-lineages, the publisher and the space in `system_patterns`. The catalog can park
-between requests.
+At startup the deployment uses its key to publish the bundled system patterns
+Home, Proposals and Profile with source for everyone. Its publication space has
+the deployment DID and a separate creation allowance. A changed plan starts a
+new release on the same lineage. The signed `/.well-known/cf-server` description
+names the lineages, the publisher and the space in `system_patterns`. The
+catalog can park between requests.
+
+If a bundled pattern does not compile over the installed lock, or if its save is
+refused, for example because it loosens a label, the server starts anyway. The
+installed version stays installed, and people keep the version that was last
+published. If none was published yet, the server publishes the installed one.
+The log says `<name> was not updated and keeps its installed version` with the
+reason. Until a server starts that can update the pattern, `/health` returns its
+name and the rule that refused it:
+
+```json
+{
+  "status": "ready",
+  "spaces": { "waiting": 0, "damaged": 0 },
+  "refused_updates": { "Home": "upgrade" }
+}
+```
+
+The start fails if a pattern without an installed version cannot be installed,
+if a release cannot be published, or if the storage or its checkpoint fails.
 
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
@@ -85,8 +104,35 @@ database. A space backup alone cannot restore collected bytes.
 A writer sends a raw body to `POST /api/upload` with the session token in
 `Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
 media type in `Content-Type`. Supply the returned receipt with the file in the
-event. For `POST /api/fetch`, use the same authorization header and a JSON body
-with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
+event.
+
+A session can instead send `{"address":"https://…"}` to
+`POST /api/upload/address` with the same authorization and space headers. The
+server downloads a PNG, JPEG, GIF or WebP picture of at most `max_file_bytes`
+from that address and returns the receipt of an upload. It connects only to
+public addresses, also after a redirect, and sends no cookie, credential or
+referrer. An address that is malformed or not public, more than five redirects,
+a host that does not answer within 30 seconds, and a reply with an error status
+all get 422. A host with no direct route to the internet answers 422, since the
+server uses no proxy.
+
+An agent's session can do this too. **The server does not check whether the
+address that an agent sends holds private data that the agent has read.** A tool
+that sends one makes that check first, as `web_fetch` does (EFFECT-76).
+
+| Status | Meaning                                                                       |
+| ------ | ----------------------------------------------------------------------------- |
+| 400    | The space or the body is malformed, or the body is over 10,000 bytes.         |
+| 401    | The session is not open.                                                      |
+| 403    | Uploads are off, or the role is below `writer`.                               |
+| 413    | The picture is larger than `max_file_bytes`.                                  |
+| 415    | The reply is not a picture of a listed type.                                  |
+| 422    | No picture came from the address. The answer does not say why.                |
+| 429    | The person's quota is used, a download for them is running, or 16 are in all. |
+| 503    | The space is busy. Repeat the request.                                        |
+
+For `POST /api/fetch`, use the same authorization header and a JSON body with
+the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value. If the file belongs to another
 space, the session also needs a role that reads there. The server cannot yet
@@ -116,7 +162,9 @@ the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
 which counts the entries. Back up and move both, with the files that SQLite
 keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 64-character lowercase hexadecimal ID. Readers also accept flat entries directly
-under each tree. A deleted space keeps its registration tombstone and, in the
+under each tree. The server moves the database directory of a deleted space to
+`data/.tmp-<id>` before it removes the files, and a start removes what a stop
+left there. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
 The entries keep the response of an external service for some time after its
@@ -203,14 +251,15 @@ supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
-`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
-confined `compile-worker` with an empty environment. A save whose child fails or
-passes a limit is answered `fault`, and the server logs the reason and how long
-the child ran. An explicit `compile.executable` selects a standalone framed
-compiler, which receives its memory and processor time limits as arguments and
-sets them itself, so build it from the server's revision. The compatibility
-binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
-resolves paths from the working directory.
+`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the running program again
+as a confined `compile-worker` with an empty environment. On Linux this works
+even after the program's file has been replaced or removed. A save whose child
+fails or passes a limit is answered `fault`, and the server logs the reason and
+how long the child ran. An explicit `compile.executable` selects a standalone
+framed compiler, which receives its memory and processor time limits as
+arguments and sets them itself, so build it from the server's revision. The
+compatibility binary `commonfabric-row-server` uses its sibling
+`commonfabric-compiler` and resolves paths from the working directory.
 
 | Field          | Meaning                                                                                                                                              |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -260,8 +309,11 @@ engine worker, excluding waits for the turn and the lookup queue), the
 the space's projection reader while the request was served, and under `writer`
 the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 `transactions` it counted on the space's writer connection and auxiliary
-projection readers. A line holds no content of the space. The setting has no
-field in the configuration file and is read once at startup.
+projection readers. `projections` is how often the server collected the rows of
+an instance of the space with `project_with()`. It includes the instances that a
+page refers to. It does not grow with the pages that other people have open. A
+line holds no content of the space. The setting has no field in the
+configuration file and is read once at startup.
 
 Each space decodes and verifies a plan before it first runs it, and keeps the
 verified plan in memory by its hash. Two spaces that run the same plan hold a
@@ -279,10 +331,13 @@ Each recipient still passes its own authority and release checks.
 A viewer's projection can retain up to 256 decoded storage rows with an
 estimated size of up to 1 MiB. These rows count toward the projection's existing
 limits. Each read still selects live IDs and checks visibility and references
-before building a fresh page. An edit to an inspected relation invalidates the
-projection. For a scoped ID lookup, the expiry index can prove that no row has
-expired on the same snapshot. Otherwise SQLite filters expired rows before
-applying the limit.
+before building a fresh page. An edit to a relation that is only read in this
+way invalidates the projection. If the projection has loaded the whole relation,
+the server reads the changed rows and replaces them in it. It loads the relation
+again after some changes, for example if a row that the viewer could read was
+removed, or if more rows changed than the projection holds. For a scoped ID
+lookup, the expiry index can prove that no row has expired on the same snapshot.
+Otherwise SQLite filters expired rows before applying the limit.
 
 Each release to a subscriber records the last second of the periods that its
 page or export read. A period is a date, a time bucket, a freshness interval, or
@@ -307,12 +362,20 @@ no timer for that page.
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
-bounds, or the events of the rule. It also evaluates each rule that a commit
-skips because nothing that its query reads has changed, and panics if that rule
-has an event to send. The comparison deliberately scans relations and disables
-page reuse. Leave it unset when measuring indexed read costs. It does not apply
-to projections over already resident inputs. The server reads the setting once
-at startup. It has no field in the configuration file.
+bounds, or the events of the rule. For a handler it compares the results and
+omits the set of spaces read, because a full load can read more spaces. For a
+rule it skips the event comparison if either evaluation could not read a space
+that the narrowed evaluation needed, for example because it was in use. The
+events can then differ without an error. It also evaluates each rule that a
+commit skips because nothing that its query reads has changed, and panics if
+that rule has an event to send. It also computes pages that a commit skips
+because their inputs did not change. When a change concerns only another
+instance or another person's rows, the comparison leaves out pages that depend
+on another space, which can change between reads. The server panics if a skipped
+page would change or end. The comparison deliberately scans relations and
+disables page reuse. Leave it unset when measuring indexed read costs. It does
+not apply to projections over already resident inputs. The server reads the
+setting once at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
@@ -324,11 +387,11 @@ origin, and draws patterns in its own document, lists that origin in
 `host_origins`, for example `CF_HOST_ORIGINS='["https://host.example.ts.net"]'`.
 A page there opens `/ws` at this server's authority and signs that authority in
 `open`. Its description, its build, and the token routes `/api/upload`,
-`/api/fetch` and `/spaces/{space}/api/bootstrap` answer such a page with
-`Access-Control-Allow-Origin` set to its origin, and every other origin gets no
-such header. Write an origin as a browser sends it: lowercase, and with a port
-only where it is not the scheme's default. An origin cannot be both a host
-origin and a development origin.
+`/api/upload/address`, `/api/fetch` and `/spaces/{space}/api/bootstrap` answer
+such a page with `Access-Control-Allow-Origin` set to its origin, and every
+other origin gets no such header. Write an origin as a browser sends it:
+lowercase, and with a port only where it is not the scheme's default. An origin
+cannot be both a host origin and a development origin.
 
 To allow pages on every machine in one tailnet, set
 `CF_HOST_ORIGINS='["https://*.example.ts.net"]'` with the tailnet's DNS name.
@@ -378,7 +441,10 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   only `{"status":"ready"}`.
+   the status `ready` and two counts of the spaces that the server cannot open
+   now: `{"status":"ready","spaces":{"waiting":0,"damaged":0}}`. After a refused
+   update of a system pattern it also has `refused_updates`, which maps the
+   pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.
@@ -492,8 +558,11 @@ A server without an interconnect has no gate.
 Each admission is a `WritePermit`, which the server holds until the request has
 committed, failed or been abandoned. To move a space, seal its gate, await
 `drained`, and then take the final cut: the cut holds every write the gate
-admitted, and nothing commits after it. `GateTable` is a gate the operator sets
-directly. Its epochs only grow, including after it forgets a space.
+admitted, and nothing commits after it. Before the gate forgets the space, its
+`space_location` must return where the space is now. Otherwise readers on other
+servers hide the space's values for at least a lease. `GateTable` is a gate the
+operator sets directly. Its epochs only grow, including after it forgets a
+space.
 
 `Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
 interconnect. Its `evict_space` closes every file the server holds open for a

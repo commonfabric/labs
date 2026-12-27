@@ -2,7 +2,8 @@
 //! spaces whose instances use several patterns.
 
 use super::{
-    instance_bindings::{instance, pattern},
+    instance_bindings::{FieldSource, LINKED_TITLE, instance, link, only_row, pattern},
+    observations::created,
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -43,9 +44,19 @@ export const Page = pattern((s:PatternState<State>)=>{
 });
 "#;
 
+const SOURCE: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item"});});
+const extend = handler<void,State>((_,s)=>{for(const item of s.items) item.title=`${item.title}+`;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), extend:extend(s), items:s.items, [UI]:<p>{s.items.length}</p>
+}));
+"#;
+
 /// The counters belong to the process, so each test counts in a process that
 /// runs nothing else.
-fn alone() -> bool {
+pub(super) fn alone() -> bool {
     const CHILD: &str = "CF_PLAN_LOADS_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
@@ -138,6 +149,40 @@ async fn loads(caller: &mut Caller, viewers: &mut [&mut Viewer], events: &[Event
         decoded: DECODES.load(Relaxed),
         checked: CHECKS.load(Relaxed),
     }
+}
+
+/// Counts what a server decodes to show one page after it starts on a space
+/// that holds this number of patterns.
+async fn decoded_after_restart(patterns: u8) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut socket, space) = setup(&server).await;
+    let source = |n: u8| PART.replace("NAME", &format!("page {n}"));
+    let shown = pattern(&mut socket, space, &source(0), 1).await;
+    let app = instance(&mut socket, space, &shown, 2, &[]).await;
+    for n in 1..patterns {
+        pattern(&mut socket, space, &source(n), 2 + n).await;
+    }
+    drop(socket);
+    server.stop().await;
+
+    DECODES.store(0, Relaxed);
+    let server = Server::start(dir.path(), 99).await;
+    let viewer = Viewer::open(&server, app, &shown).await;
+    let decoded = DECODES.load(Relaxed);
+    drop(viewer);
+    server.stop().await;
+    decoded
+}
+
+#[tokio::test]
+async fn opening_a_space_decodes_only_the_plans_that_it_uses() {
+    if !alone() {
+        return;
+    }
+    let one = decoded_after_restart(1).await;
+    assert!(one > 0);
+    assert_eq!(decoded_after_restart(17).await, one);
 }
 
 #[tokio::test]
@@ -249,5 +294,51 @@ async fn an_event_under_a_page_of_nine_patterns_loads_no_plan_once_all_have_run(
         "without a viewer, on the page, and on each part"
     );
     drop((caller, viewer));
+    server.stop().await;
+}
+
+/// Each instance with a linked input reads the field again after a change, and
+/// has to know whether the field is personal.
+#[tokio::test]
+async fn a_change_of_a_linked_field_loads_no_plan() {
+    if !alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut socket, space) = setup(&server).await;
+    let source = pattern(&mut socket, space, SOURCE, 1).await;
+    let linked = pattern(&mut socket, space, LINKED_TITLE, 2).await;
+    let app = instance(&mut socket, space, &source, 3, &[]).await;
+    invoke_unit(&mut socket, app, "add", 4).await;
+    let items = (app, source.views.active["entry#Page.items"]);
+    let row = only_row(&server, &mut socket, space, items).await;
+    let relation = source.relations.active["entry#Page.items"];
+    let mut pages = Vec::new();
+    for n in 5..9 {
+        let field = FieldSource {
+            instance: app.1,
+            relation,
+            row,
+            field: source.fields[&relation].active["title"],
+        };
+        let frame = link(&mut socket, space, &linked, field, n).await;
+        pages.push((space.0, created(&frame)));
+    }
+    let mut caller = Caller { socket, nonce: 10 };
+    let extend = caller.verb(app, "extend").await;
+    let unwatched = loads(&mut caller, &mut [], std::slice::from_ref(&extend)).await;
+    let mut viewers = Vec::new();
+    for page in pages {
+        viewers.push(Viewer::open(&server, page, &linked).await);
+    }
+    let mut viewers_mut = viewers.iter_mut().collect::<Vec<_>>();
+    let watched = loads(&mut caller, &mut viewers_mut, &[extend]).await;
+    assert_eq!(
+        [unwatched, watched],
+        [Loads::default(), Loads::default()],
+        "without viewers, and with a viewer of each"
+    );
+    drop((caller, viewers));
     server.stop().await;
 }

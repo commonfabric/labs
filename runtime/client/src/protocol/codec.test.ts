@@ -323,6 +323,20 @@ describe("codec", () => {
       expect(() => decodeServerMessage(bytes)).toThrow();
     });
 
+    it("keeps the reason for an instance that the server cannot run", () => {
+      for (const subId of [0, 1]) {
+        const refusal = {
+          kind: "refusal",
+          seq: 2n,
+          requestId: 9,
+          subId,
+          reason: "refused",
+          code: "unavailable",
+        } as const;
+        expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
+      }
+    });
+
     it("includes handler and owner in the target digest", () => {
       const site = { instance: "22".repeat(32), handler: 7 };
       const query = decodeOutcomeQuery(

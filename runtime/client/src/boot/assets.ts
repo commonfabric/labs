@@ -18,6 +18,7 @@ import {
 } from "../protocol/mod.ts";
 import { bindWasmCore } from "../worker/mod.ts";
 import { assetPath } from "./manifest.ts";
+import { requireOldestWebKit } from "./syntax.ts";
 
 /** Bundles a browser entry and checks its transitive runtime dependencies. */
 async function bundle(entry: string, mapPath?: string): Promise<Bytes> {
@@ -50,6 +51,7 @@ async function bundle(entry: string, mapPath?: string): Promise<Bytes> {
     }
   }
   const code = source.slice(0, offset);
+  await requireOldestWebKit("The program of " + entry, code);
   if (!mapPath) return new TextEncoder().encode(code);
   if (
     map.sources.some((path: string) =>
@@ -168,6 +170,7 @@ function prepareResponse(
         "content-encoding": "gzip",
         "cache-control": "private, no-store",
         "referrer-policy": "no-referrer",
+        "x-dns-prefetch-control": "off",
       },
     });
   };

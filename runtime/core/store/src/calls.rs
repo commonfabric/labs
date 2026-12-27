@@ -33,18 +33,25 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS outgoing_calls(
     target BLOB NOT NULL, event BLOB NOT NULL, destination BLOB NOT NULL,
     record BLOB NOT NULL, UNIQUE(principal, target, event))";
 
-const EXISTS: &str = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outgoing_calls'";
+/// The reviewed presses whose events made a call. An older backup of the space
+/// does not have the row, and nobody can use such a review there: its evidence
+/// counts only in the session that asked for it, which a restore ends.
+const REVIEWS: &str = "CREATE TABLE IF NOT EXISTS outgoing_reviews(
+    review BLOB PRIMARY KEY, sequence INTEGER NOT NULL) WITHOUT ROWID";
 
-fn exists(db: &Database) -> Result<bool> {
-    Ok(!db.query(EXISTS, [], |_| Ok(()))?.is_empty())
+fn exists(db: &Database, table: &str) -> Result<bool> {
+    let found = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?";
+    Ok(!db.query(found, [table], |_| Ok(()))?.is_empty())
 }
 
-/// Records a call and returns its sequence.
+/// Records a call and returns its sequence. `review` identifies the reviewed
+/// press that its event used, which can cause one call only.
 pub fn insert(
     writer: &Writer<'_>,
     cause: Cause<'_>,
     destination: &[u8; 32],
     record: &[u8],
+    review: Option<&[u8; 32]>,
 ) -> Result<u64> {
     writer.write_op(|db| {
         db.batch(TABLE)?;
@@ -59,18 +66,41 @@ pub fn insert(
                 record
             ],
         )?;
-        find(db, cause)?.ok_or(Error::Format("Missing recorded call"))
+        let sequence = find(db, cause)?.ok_or(Error::Format("Missing recorded call"))?;
+        if let Some(review) = review {
+            db.batch(REVIEWS)?;
+            db.execute(
+                "INSERT INTO outgoing_reviews(review, sequence) VALUES (?, ?)",
+                rusqlite::params![review.as_slice(), sequence],
+            )?;
+        }
+        Ok(sequence)
     })
 }
 
-/// Removes a call whose outcome the same transaction records.
-pub fn remove(writer: &Writer<'_>, sequence: u64) -> Result<()> {
+/// Removes a call whose outcome the same transaction records. Its review stays
+/// used if `unknown` says that the outcome does not tell whether the verb ran.
+pub fn remove(writer: &Writer<'_>, sequence: u64, unknown: bool) -> Result<()> {
     writer.write_op(|db| {
-        if exists(db)? {
+        if exists(db, "outgoing_calls")? {
             db.execute("DELETE FROM outgoing_calls WHERE sequence=?", [sequence])?;
+        }
+        if !unknown && exists(db, "outgoing_reviews")? {
+            db.execute("DELETE FROM outgoing_reviews WHERE sequence=?", [sequence])?;
         }
         Ok(())
     })
+}
+
+/// Whether this review was used by a call that waits, or by one whose outcome is
+/// not known. The policy plane records the review of a call that committed.
+pub fn reviewed(snapshot: &Snapshot<'_>, review: &[u8; 32]) -> Result<bool> {
+    let db = snapshot.db();
+    if !exists(db, "outgoing_reviews")? {
+        return Ok(false);
+    }
+    let found = "SELECT 1 FROM outgoing_reviews WHERE review=?";
+    Ok(!db.query(found, [review.as_slice()], |_| Ok(()))?.is_empty())
 }
 
 fn find(db: &Database, cause: Cause<'_>) -> Result<Option<u64>> {
@@ -90,7 +120,7 @@ fn find(db: &Database, cause: Cause<'_>) -> Result<Option<u64>> {
 /// The sequence of the call that `cause` made, while it waits for an outcome.
 pub fn waiting(snapshot: &Snapshot<'_>, cause: Cause<'_>) -> Result<Option<u64>> {
     let db = snapshot.db();
-    if !exists(db)? {
+    if !exists(db, "outgoing_calls")? {
         return Ok(None);
     }
     find(db, cause)
@@ -107,7 +137,7 @@ pub struct Waiting {
 /// The event behind every call that waits.
 pub fn causes(snapshot: &Snapshot<'_>) -> Result<Vec<Waiting>> {
     let db = snapshot.db();
-    if !exists(db)? {
+    if !exists(db, "outgoing_calls")? {
         return Ok(vec![]);
     }
     db.query(
@@ -126,7 +156,7 @@ pub fn causes(snapshot: &Snapshot<'_>) -> Result<Vec<Waiting>> {
 /// The spaces that calls wait for, each with who made the calls.
 pub fn routes(snapshot: &Snapshot<'_>) -> Result<Vec<([u8; 32], PrincipalId)>> {
     let db = snapshot.db();
-    if !exists(db)? {
+    if !exists(db, "outgoing_calls")? {
         return Ok(vec![]);
     }
     db.query(
@@ -144,7 +174,7 @@ pub fn next(
     principal: PrincipalId,
 ) -> Result<Option<PendingCall>> {
     let db = snapshot.db();
-    if !exists(db)? {
+    if !exists(db, "outgoing_calls")? {
         return Ok(None);
     }
     Ok(db

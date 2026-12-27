@@ -88,7 +88,7 @@ impl QueryDef {
         self.walk_dependencies(plan, |_, _| {})
     }
 
-    fn walk_dependencies(
+    pub(super) fn walk_dependencies(
         &self,
         plan: &ExecutablePlan,
         mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
@@ -766,7 +766,9 @@ impl ExecutablePlan {
             return None;
         }
         reads
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(elements)
             .enumerate()
             .map(|(i, (pair, slot))| {

@@ -289,6 +289,7 @@ impl MountedAction {
             held_plan_hashes: vec![],
             positions: Some(self.binding.positions),
             include_changes: true,
+            session_values: vec![],
         });
         let bytes = exchange(&mut reconnect, request.encode().unwrap()).await;
         (reconnect, ServerMessage::decode(&bytes).unwrap())
@@ -595,7 +596,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
         .find(|(_, fields)| fields.active.contains_key("draft"))
         .unwrap();
     let partition = u32::from_le_bytes(id(1)[..4].try_into().unwrap()).max(1);
-    event.session_values.insert(
+    event.session_values.fields.insert(
         (
             session_key(action.binding.owning_row, RelationId(relation), partition),
             FieldId(fields.active["draft"]),

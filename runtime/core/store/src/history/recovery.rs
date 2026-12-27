@@ -121,7 +121,7 @@ pub(super) fn restore(
             for live in snapshot.scan_relation(relation)? {
                 if rows.get(&live.id).is_none_or(expired) {
                     if let Some((policy, input)) = &mut owner {
-                        policy.delete(relation, &live, &author(*input))?;
+                        policy.delete(store, relation, &live, &author(*input))?;
                     }
                     overlay.deletes.push((relation, live.id));
                 }
@@ -140,6 +140,7 @@ pub(super) fn restore(
                 if let Some((policy, input)) = &mut owner {
                     let live = snapshot.get(relation, &id)?;
                     policy.prepare(
+                        store,
                         relation,
                         &mut row,
                         live.as_ref(),

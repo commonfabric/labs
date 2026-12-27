@@ -209,7 +209,8 @@ export function sortDecisions(rows: readonly DecisionRow[]): DecisionRow[] {
   return rows.toSorted((a, b) => {
     const ra = decisionStatusRank(a.status);
     const rb = decisionStatusRank(b.status);
-    return ra !== rb ? ra - rb : b.updatedAt - a.updatedAt;
+    if (ra !== rb) return ra - rb;
+    return normalizeEpochMs(b.updatedAt) - normalizeEpochMs(a.updatedAt);
   });
 }
 

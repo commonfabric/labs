@@ -235,10 +235,16 @@ pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
 }
 
 pub fn read_cause(read: &mut Reader) -> Result<schema::projection::AllocationCause> {
+    let event = identifier(read)?.to_vec();
+    let site = SiteId(read.fixed()?);
+    let (place, ordinal) = schema::projection::Place::split(read.u64()?);
     Ok(schema::projection::AllocationCause {
-        event: identifier(read)?.to_vec(),
-        site: SiteId(read.fixed()?),
-        ordinal: read.u64()?,
+        event,
+        creation: schema::projection::Creation {
+            site,
+            ordinal,
+            place,
+        },
     })
 }
 
@@ -283,6 +289,9 @@ pub fn field_value(
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
+    #[cfg(target_arch = "wasm32")]
+    let mut seen = commonfabric_core_kernel::index::Seen::default();
+    #[cfg(not(target_arch = "wasm32"))]
     let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
         let index = input.u32()? as usize;
@@ -304,6 +313,9 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
             let tag = r.byte()?;
             if tag == 3 {
                 return Ok(Edit::Existence(label(r)?));
+            }
+            if tag == 5 {
+                return Ok(Edit::Reason(optional(r, reason)?));
             }
             let id = id_from_bytes(&r.fixed()?);
             Ok(match tag {

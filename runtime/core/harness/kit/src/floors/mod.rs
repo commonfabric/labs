@@ -327,7 +327,9 @@ fn steps(r: &mut Report, n: usize, sync: bool) {
     assert_eq!(tool.calls().len(), n);
     let waits = tool.waits();
     let times = requests
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| {
             ms(clock::harness_time(
                 Span {

@@ -34,7 +34,14 @@ export async function chrome(
     const context = await browser.newContext();
     const page = await context.newPage();
     page.on("pageerror", (error) => console.error(error));
-    await run(page);
+    try {
+      await run(page);
+    } catch (error) {
+      // The error of a wait does not say what the page showed instead.
+      const body = page.locator("body");
+      console.error(await body.ariaSnapshot({ timeout: 1000 }).catch(String));
+      throw error;
+    }
   } finally {
     await browser.close();
   }

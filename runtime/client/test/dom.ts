@@ -304,12 +304,20 @@ class TestElement extends TestNode implements DomElement {
       }
     }
     const elements = targets.filter((node) => node instanceof TestElement);
-    for (const { captures } of elements.toReversed()) {
-      for (const listener of captures.get(event.type) ?? []) listener(event);
-    }
-    for (const { listeners } of elements) {
+    const paths = [
+      ...elements.map(({ captures }) => captures).toReversed(),
+      ...elements.map(({ listeners }) => listeners),
+    ];
+    for (const listeners of paths) {
       for (const listener of listeners.get(event.type) ?? []) listener(event);
+      if (event.cancelBubble) return;
     }
+  }
+
+  /** Sends an event as the client does. */
+  dispatchEvent(event: Event): boolean {
+    this.dispatch(event);
+    return !event.defaultPrevented;
   }
 
   /** Finds matching elements at any depth of a rendered subtree. */

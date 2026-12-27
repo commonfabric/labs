@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { fromFileUrl, join, resolve } from "@std/path";
+import { dirname, fromFileUrl, join, resolve } from "@std/path";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -44,11 +44,13 @@ async function build(dir: string) {
     if (!result.success) {
       throw new Error(new TextDecoder().decode(result.stderr));
     }
+    return new TextDecoder().decode(result.stdout);
   }
-  await run("cargo", [
+  const artifacts = await run("cargo", [
     "build",
     "--offline",
     "--locked",
+    "--message-format=json-render-diagnostics",
     "--target-dir",
     target,
     "--workspace",
@@ -65,13 +67,19 @@ async function build(dir: string) {
     dir,
   ]);
   await Deno.writeTextFile(join(dir, "fixture.rs"), fixture);
+  // Each library's dependencies sit beside the files Cargo reports for them.
+  const directories = new Set<string>();
+  for (const line of artifacts.trim().split("\n")) {
+    for (const file of JSON.parse(line).filenames ?? []) {
+      directories.add(dirname(file));
+    }
+  }
   await run("rustc", [
     "--edition=2024",
     join(dir, "fixture.rs"),
     "-o",
     join(dir, "fixture"),
-    "-L",
-    "dependency=" + join(lib, "deps"),
+    ...[...directories].flatMap((path) => ["-L", "dependency=" + path]),
     ...crates.flatMap((name) => [
       "--extern",
       "commonfabric_core_" + name + "=" +

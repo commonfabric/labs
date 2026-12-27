@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
 mod dates;
+mod row_positions;
 mod shared_rows;
 
 #[test]
@@ -1727,7 +1728,8 @@ fn array_at_and_includes_use_relative_positions_and_same_value_zero() {
         import {pattern, type PatternState} from '@commonfabric/pattern-language';
         export const Arrays = pattern((s:PatternState<{n:number}>) => ({
             last:[1,2].at(-1), first:[1,2].at(-2), before:[1,2].at(-3), after:[1,2].at(2),
-            fractional:[1,2].at(-1.9), dynamic:[1,2].at(s.n),
+            fractional:[1,2].at(-1.9), dynamic:[1,2].at(s.n), nearly:[1,2].at(-0.5),
+            unclear:[1,2].at(0/0), large:[1,2].at(1e300), endless:[1,2].at(-1/0),
             skipped:[1,2].includes(1,1), found:[1,2].includes(2,-1), early:[1,2].includes(1,-4),
             beyond:[1,2].includes(2,2), nan:[0/0].includes(0/0), zero:[-0].includes(0),
             words:["a","b"].includes("a",1), bools:[true,false].at(-1)
@@ -1742,6 +1744,10 @@ fn array_at_and_includes_use_relative_positions_and_same_value_zero() {
         ("after", Value::Undefined),
         ("fractional", number(2.)),
         ("dynamic", number(2.)),
+        ("nearly", number(1.)),
+        ("unclear", number(1.)),
+        ("large", Value::Undefined),
+        ("endless", Value::Undefined),
         ("skipped", Value::Bool(false)),
         ("found", Value::Bool(true)),
         ("early", Value::Bool(true)),
@@ -3820,6 +3826,50 @@ fn structured_claims_bind_the_issuer_and_reject_an_unlisted_writer() {
     );
 }
 
+/// A certificate says that the named writer wrote the value. Nobody wrote the
+/// declared default of a new row.
+#[test]
+fn a_default_in_a_new_row_gives_no_evidence() {
+    let mut app = Survey::source(
+        r#"import {pattern,handler,type PatternState,type Default,
+            type AddIntegrity,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Item = {title:string;seal:WriteAuthorizedBy<AddIntegrity<Default<string,"open">,"desk">,typeof settle>};
+        type State = {items:Default<Item[],[]>};
+        const settle=handler<void,State>((_,s)=>{for(const item of s.items)item.seal="closed";});
+        const add=handler<void,State>((_,s)=>{s.items.push({title:"plain"})});
+        const forge=handler<void,State>((_,s)=>{s.items.push({title:"forged",seal:"open"})});
+        export const App=pattern((s:PatternState<State>)=>({
+            items:s.items,settle:settle(s),add:add(s),forge:forge(s)}));"#,
+    );
+    let relation = app.relation("items");
+    let field = app.field(relation, "seal");
+    let seal = |app: &Survey| {
+        let mut rows = app
+            .world
+            .rows
+            .iter()
+            .filter(|(k, _)| k.relation == relation);
+        let (_, row) = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        let value = &row.fields[&field];
+        let label = app.labels.resolve(&value.label).unwrap();
+        ((*value.value).clone(), label.integrity().to_vec())
+    };
+    assert!(
+        app.invoke("forge", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+    app.send("add", vec![]);
+    assert_eq!(seal(&app), (Value::Text("open".into()), vec![]));
+    app.send("settle", vec![]);
+    let (value, claims) = seal(&app);
+    assert_eq!(value, Value::Text("closed".into()));
+    assert!(claims.contains(&IntegrityAtom::PolicyCertified {
+        policy_id: "desk".into(),
+        enforcer: None,
+    }));
+}
+
 #[test]
 fn handler_draws_advance_within_an_event_and_replay_on_retry() {
     let mut app = Survey::source(
@@ -4793,6 +4843,7 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
     let both = [first, last];
     let (first, last, both) = (&[first][..], &[last][..], &both[..]);
     use Readers::{Carol, Everyone};
+    let texts = "const texts=(ts:Task[])=>ts.map(t=>t.text);";
     let mut wrong = vec![];
     for (helper, form, expected, readers) in [
         ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
@@ -4802,6 +4853,50 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             "<<s.tasks.at(s.tasks.filter(t=>t.ready).length-1)?.text??'none'>>",
             last,
             Carol,
+        ),
+        (
+            "",
+            "<<s.tasks.map(t=>t.text).at(0)??'none'>>",
+            first,
+            Everyone,
+        ),
+        (texts, "<<texts(s.tasks).at(0)??'none'>>", first, Everyone),
+        (texts, "<<texts(s.tasks).at(-1)??'none'>>", last, Everyone),
+        (
+            texts,
+            "<<texts(s.tasks).at(s.tasks.filter(t=>t.ready).length-1)??'none'>>",
+            last,
+            Carol,
+        ),
+        (
+            texts,
+            "<<['none'].concat(texts(s.tasks)).at(1)??'none'>>",
+            first,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<['none'].concat(texts(s.tasks).at(1)??'none').at(1)??'none'>>",
+            last,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<['none'].with(0,texts(s.tasks).at(0)??'none').at(0)??'none'>>",
+            first,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<texts(s.tasks).toSpliced(0,1,'none').at(1)??'none'>>",
+            last,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<texts(s.tasks).toSorted().at(-1)??'none'>>",
+            last,
+            Everyone,
         ),
         ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
         (

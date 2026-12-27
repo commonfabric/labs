@@ -117,6 +117,13 @@ pub(super) fn explicit(instance: &mut InstanceRef) -> &mut u32 {
 
 pub(super) const CHILD: u32 = 1 << 31;
 
+#[cfg(test)]
+impl Trees {
+    pub fn windows_of(&self, id: u32) -> &projected::Windows {
+        self.trees[&id].windows.as_ref().unwrap()
+    }
+}
+
 impl Trees {
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
@@ -136,26 +143,29 @@ impl Trees {
         self.trees.remove(&id);
     }
 
+    /// Moves the embedded views of one subscription out.
+    pub fn take(&mut self, id: u32) -> Self {
+        let taken = self.trees.remove(&id).map(|it| (id, it));
+        Self {
+            trees: taken.into_iter().collect(),
+            next: 0,
+        }
+    }
+
+    /// Finds the event binding of a gesture in an embedded view of a
+    /// subscription. Returns nothing if none shows its element any more.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn event(
         &self,
+        id: u32,
         gesture: &mut Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Result<EventSource, Refusal> {
+        plans: &PlanMap<PlanHash, SharedPlan>,
+    ) -> Option<EventSource> {
+        let tree = self.trees.get(&id)?;
         let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = 'resolve: {
-            for (&id, tree) in &self.trees {
-                for (&local, global) in &tree.ids {
-                    if *global == *target {
-                        break 'resolve (id, tree, local);
-                    }
-                }
-            }
-            return Err(Refusal::Missing);
-        };
-        *target = local;
+        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            return windows.event(gesture, plans, id);
         }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
@@ -163,9 +173,8 @@ impl Trees {
                 let context = tree
                     .active
                     .iter()
-                    .find(|c| c.hash == hash && &c.key == key)
-                    .ok_or(Refusal::Missing)?;
-                return Ok(EventSource {
+                    .find(|c| c.hash == hash && &c.key == key)?;
+                return Some(EventSource {
                     id,
                     plan: hash,
                     instance: context.instance.clone(),
@@ -176,7 +185,7 @@ impl Trees {
                 });
             }
         }
-        Err(Refusal::Refused)
+        None
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -235,9 +244,11 @@ impl Trees {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         mounts: &[views::Mount],
+        undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
+        evidence: super::projected::Evidence,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
@@ -251,7 +262,9 @@ impl Trees {
             root,
             plans,
             mounts,
+            undrawn,
             confirmed,
+            evidence,
             evaluator,
             roots,
             labels,
@@ -315,8 +328,12 @@ impl Trees {
                     }
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
+                    | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
-                    Change::Refused { .. } | Change::Threw { .. } => {}
+                    Change::Refused { .. }
+                    | Change::Baseline
+                    | Change::Outdated
+                    | Change::Threw { .. } => {}
                 },
             }
             out.push(command);
@@ -340,7 +357,7 @@ pub(super) struct Paint<'a> {
 // contexts in stable pages and retain only the mounted ones after publication.
 type Page = OnceCell<Vec<OnceCell<Rc<Context>>>>;
 pub(super) struct Library<'a> {
-    plans: &'a PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &'a PlanMap<PlanHash, SharedPlan>,
     policy: &'a BrowserPolicy,
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
@@ -443,14 +460,14 @@ impl<'a> Library<'a> {
             evidence
                 .bindings
                 .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
-            evidence
-                .floors
-                .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
             // An unmounted creation site can require policies supplied only by
             // a future instance. Retain its exact refusal for any attempted
             // mount, including it in provider ambiguity checks in the meantime.
-            let base = crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)
-                .map(|_| world);
+            let base = evaluator.session.floors(plan).and_then(|floors| {
+                evidence.floors = floors;
+                crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)?;
+                Ok(world)
+            });
             bases.insert(hash, base);
         }
         let mut members = crate::runtime::RowTable::default();
@@ -512,7 +529,7 @@ impl<'a> Library<'a> {
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
                     return Err(Refusal::InvalidInput);
                 };
-                let Some(output) = delivered.get(&(def.query, slot)) else {
+                let Some(Ok(output)) = delivered.get(&(def.query, slot)) else {
                     continue;
                 };
                 for row in &output.rows {
@@ -675,7 +692,8 @@ impl render::Snapshot for Library<'_> {
             {
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
-                    if !valid_input(plan, ty, field) {
+                    // A value that the row lacks fails only where it is used.
+                    if !field.failed() && !valid_input(plan, ty, field) {
                         return Err(Refusal::InvalidInput);
                     }
                 }

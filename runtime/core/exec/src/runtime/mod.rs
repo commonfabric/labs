@@ -25,6 +25,13 @@ commonfabric_core_oplib::select_build! {
     }
 }
 
+// Membership only. The index accepts unsorted insertions and never supplies
+// the order in which values or their labels are visited.
+#[cfg(target_arch = "wasm32")]
+pub(crate) use commonfabric_core_kernel::index::Seen;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::collections::BTreeSet as Seen;
+
 pub mod collaborative;
 mod value;
 mod withheld;
@@ -41,7 +48,7 @@ pub(crate) struct DisplayReads {
 pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
-pub(crate) use machine::{ExecutionOrigin, Handed, QueryInputs, execute};
+pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
@@ -51,6 +58,7 @@ pub use world::*;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
 pub use commonfabric_core_store::schema::outcome::Limit;
+use commonfabric_core_store::schema::projection::Creation;
 
 /// Base instruction budget for an ordinary verb. A host can pass a tighter
 /// budget for a rule or a bounded subrun.
@@ -69,12 +77,14 @@ pub struct Observations {
     pub fields: PlanTable<(RowKey, FieldId), Datum>,
     pub ranges: Vec<KeyRange>,
     pub scans: PlanKeys<RelationId>,
-    pub allocations: PlanTable<Id, (SiteId, u64)>,
+    pub allocations: PlanTable<Id, Creation>,
     /// The instances whose exports the run read. The value says whether none
     /// of these exports had a confidentiality of its own where it is declared.
     pub members: PlanTable<Id, bool>,
     /// The instances that references in fields named.
     pub instances: PlanTable<(RowKey, FieldId), Id>,
+    /// Whether the run read who belongs to its own space.
+    pub people: bool,
     /// Whether the run read anything else that its own space stores. Every
     /// read counts, except those that the machine knows to be something else.
     pub stored: bool,
@@ -109,7 +119,7 @@ struct Overlay {
 impl Observations {
     /// Merges reads from a nested evaluation without adopting its allocations.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
+    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, Creation> {
         self.rows.extend(other.rows);
         self.fields.extend(other.fields);
         self.ranges.extend(other.ranges);
@@ -118,6 +128,7 @@ impl Observations {
             self.read_member(instance, plain);
         }
         self.instances.extend(other.instances);
+        self.people |= other.people;
         self.stored |= other.stored;
         other.allocations
     }

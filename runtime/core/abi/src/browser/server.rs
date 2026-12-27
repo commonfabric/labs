@@ -132,6 +132,16 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
             }
         }
     }
+    if !p.undrawn.is_empty() {
+        write.u32(u32::MAX - 3)?;
+        count(write, p.undrawn.len())?;
+        for place in &p.undrawn {
+            write.u32(place.parent)?;
+            write.u32(place.template.0)?;
+            write.bytes(place.row.as_bytes())?;
+            write.u32(place.slot)?;
+        }
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;
@@ -502,6 +512,7 @@ fn frame(
                         .map(|a| Minted {
                             site: a.site.0,
                             ordinal: a.ordinal,
+                            place: None,
                             id: a.confirmed,
                         })
                         .collect(),
@@ -640,7 +651,7 @@ mod tests {
     #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
         use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
-        use commonfabric_core_exec::client::views::Mount;
+        use commonfabric_core_exec::client::views::{Mount, Undrawn};
         use commonfabric_core_ir::plan::{PlanHash, TemplateId, ViewId};
         let window = |slot| Mount {
             parent: 0,
@@ -655,6 +666,12 @@ mod tests {
         let prior = [window(1), window(2)];
         let expected = BrowserPolicy {
             mounts: Some(vec![window(3), window(1), window(2)]),
+            undrawn: vec![Undrawn {
+                parent: 1,
+                template: TemplateId(4),
+                row: id_from_bytes(&[5; 32]),
+                slot: 6,
+            }],
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };
@@ -677,7 +694,16 @@ mod tests {
             read.finish()?;
             Ok::<_, Error>(result)
         };
-        assert!(decode(1, Some(&prior)).unwrap() == expected);
+        let decoded = decode(1, Some(&prior)).unwrap();
+        assert!(decoded == expected);
+        let mounts = decoded.mounts.unwrap();
+        for (retained, previous) in mounts[1..].iter().zip(&prior) {
+            assert!(std::sync::Arc::ptr_eq(&retained.changes, &previous.changes));
+        }
+        assert!(!std::sync::Arc::ptr_eq(
+            &mounts[0].changes,
+            &prior[0].changes
+        ));
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());

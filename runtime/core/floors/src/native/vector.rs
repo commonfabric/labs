@@ -98,7 +98,7 @@ pub(super) fn run(run: &Run, scratch: &Path) -> Result<()> {
                 let target = target(sample, per_policy);
                 let mut nearest = BinaryHeap::with_capacity(RETURNED);
                 for (class, vectors) in classes.iter().take(readable_classes).enumerate() {
-                    for (offset, vector) in vectors.chunks_exact(DIMENSIONS).enumerate() {
+                    for (offset, vector) in vectors.as_chunks::<DIMENSIONS>().0.iter().enumerate() {
                         keep(
                             &mut nearest,
                             class * per_class + offset,
@@ -123,7 +123,7 @@ pub(super) fn run(run: &Run, scratch: &Path) -> Result<()> {
         {
             let mut insert = tx.prepare("INSERT INTO vectors VALUES(?1,?2,?3)")?;
             let mut encoded = Vec::with_capacity(DIMENSIONS * 4);
-            for (id, vector) in values.chunks_exact(DIMENSIONS).enumerate() {
+            for (id, vector) in values.as_chunks::<DIMENSIONS>().0.iter().enumerate() {
                 encoded.clear();
                 for component in vector {
                     encoded.extend_from_slice(&component.to_le_bytes());
@@ -146,8 +146,10 @@ pub(super) fn run(run: &Run, scratch: &Path) -> Result<()> {
                     let blob = row.get_ref(1).unwrap().as_blob().unwrap();
                     assert_eq!(blob.len(), DIMENSIONS * 4);
                     let vector = blob
-                        .chunks_exact(4)
-                        .map(|item| f32::from_le_bytes(item.try_into().unwrap()));
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|item| f32::from_le_bytes(*item));
                     keep(&mut nearest, id, distance(probes::vector(vector), &target));
                 }
                 nearest.into_sorted_vec()

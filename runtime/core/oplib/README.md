@@ -54,14 +54,16 @@ String comparison and the binary index key both use the canonical storage bytes.
 The vector generator uses the repository's code-point comparator. A test also
 checks the key ordering against an independent code-point comparison and detects
 a UTF-16-order mutant across astral, private-use, and lone-surrogate boundaries.
-Casing and normalization use pinned Unicode 17.0.0 tables. Search shares Unicode
-17.0.0 tables with the TypeScript reference. It canonically orders combining
-marks, strips them after Latin, Greek, and Cyrillic letters, and retains their
-original UTF-16 spans. Each letter of an unspaced script has its own token with
-its attached marks. Search vectors compare BM25 score bits, including when the
-final prefix repeats an earlier exact term. Math approximation and vector square
-roots use the pinned software implementation. To move to a later Unicode
-version, follow
+Casing and normalization use pinned Unicode 18.0.0 tables, whatever the Rust
+toolchain. `generate-casing.py` writes the case mappings and final sigma
+contexts to `casing.json` from the character database, and the build encodes
+them. Search shares Unicode 18.0.0 tables with the TypeScript reference. It
+canonically orders combining marks, strips them after Latin, Greek, and Cyrillic
+letters, and retains their original UTF-16 spans. Each letter of an unspaced
+script has its own token with its attached marks. Search vectors compare BM25
+score bits, including when the final prefix repeats an earlier exact term. Math
+approximation and vector square roots use the pinned software implementation. To
+move to a later Unicode version, follow
 [Changing Unicode or time zone data](../../../docs/common/concepts/updating-patterns-and-the-runtime.md#changing-unicode-or-time-zone-data).
 
 ## Operation boundaries
@@ -74,7 +76,7 @@ version, follow
   `ASCII_Hex_Digit`, `Any`, and `White_Space`, with their supported aliases.
   With `v`, nested classes, intersection, difference, quoted strings, and the
   seven Unicode properties of strings share the same prioritized machine.
-  `generate-emoji.py` builds `emoji.bin` from Unicode 17.0 sequence data under
+  `generate-emoji.py` builds `emoji.bin` from Unicode 18.0 sequence data under
   the [Unicode license](../../../base/pattern-language/UNICODE-LICENSE.txt).
   Backreferences, lookaround, nullable repetitions, non-ASCII case-insensitive
   literals and ranges, and negated property escapes under `iu` matching are

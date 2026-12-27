@@ -214,9 +214,9 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
     assert_eq!(s.me(B).unwrap().role, Sender);
     let birth = s.me(B).unwrap().entry_id.unwrap();
-    assert_eq!(s.space(B), Err(Policy));
-    assert_eq!(s.members(B), Err(Policy));
-    assert_eq!(s.changes(B), Err(Policy));
+    assert_eq!(s.space(B), Err(NotFound));
+    assert_eq!(s.members(B), Err(NotFound));
+    assert_eq!(s.changes(B), Err(NotFound));
     drop(s);
     let mut s = dir.open();
     assert_eq!(s.me(B), Err(NotFound));
@@ -235,7 +235,8 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     assert_eq!(s.me(C).unwrap().role, Writer);
     assert_eq!(s.me(C).unwrap().entry_id, None);
     refused(reviewed(&mut s, A, 5, Grant(Everyone, Owner)), Guard);
-    refused(call(&mut s, B, 6, Revoke(Everyone), None), Policy);
+    let owner = ReasonClass::Role(Owner);
+    refused(call(&mut s, B, 6, Revoke(Everyone), None), owner);
     let left = call(&mut s, B, 7, Leave, None);
     committed(left.clone());
     assert_eq!(call(&mut s, B, 7, Leave, None), left);
@@ -471,7 +472,8 @@ fn t_space_9_only_a_sole_owner_can_confirm_deletion_and_every_message_then_misse
         s.reviews().issue_nonce(ID, delete.id(), A, false, 100, 20),
         Err(ReviewError::Refused(reason)) if reason.class() == NotFound
     ));
-    refused(call(&mut s, A, 5, delete, Some(&pending)), Policy);
+    let owner = ReasonClass::Role(Owner);
+    refused(call(&mut s, A, 5, delete, Some(&pending)), owner);
     committed(reviewed(&mut s, B, 6, Delete(ID)));
     let check = |s: &mut SpaceInstance| {
         assert!(s.deleted());
@@ -578,26 +580,21 @@ fn reject_invalid_reviews(surface_kind: ReviewSurface) {
                 },
                 A,
             ),
-            signed(
-                Review {
-                    gesture_time_ms: 99,
-                    ..valid
-                },
-                A,
-            ),
-            signed(
-                Review {
-                    gesture_time_ms: 111,
-                    ..valid
-                },
-                A,
-            ),
             signed(valid, B),
             surface,
             time,
         ];
         cases.push((verb, evidence, invalid));
-        outstanding.push((verb, signed(valid, A)));
+        // The claim lives from 100 to 120 on the server's clock. A device's
+        // clock can be behind it or ahead.
+        for gesture_time_ms in [40, 110, 180] {
+            let valid = Review {
+                surface: surface_kind,
+                gesture_time_ms,
+                ..review(&mut s, A, verb, digest)
+            };
+            outstanding.push((verb, signed(valid, A)));
+        }
     }
     let check = |s: &mut SpaceInstance| {
         for (verb, evidence, invalid) in &cases {

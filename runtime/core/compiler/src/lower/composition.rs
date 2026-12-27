@@ -24,6 +24,8 @@ pub(super) struct Application {
     pub inputs: Fields,
     pub contract: Option<Ty>,
     pub handler_fields: Set<String>,
+    /// The interfaces of the stored rows that the target refers to.
+    pub rows: Set<Key>,
     pub has_view: bool,
 }
 
@@ -359,10 +361,12 @@ pub(super) fn declarations<'a>(
                     .calls
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
+                    let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) =
-                            graph.facts.expressions.get(&(module.clone(), *start, *end))
-                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
+                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
+                        && (matches!(&**item, Ty::View)
+                            || item.nullable_view()
+                            || graph.facts.shown.contains(&place))
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;
@@ -493,6 +497,7 @@ pub(super) fn declarations<'a>(
             file: &body_file,
             body: span,
             state: sites::parameter(body.params, 0),
+            params: body.params,
         };
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
@@ -654,6 +659,7 @@ pub(super) fn declarations<'a>(
                     has_view: false,
                     contract: None,
                     handler_fields: Set::new(),
+                    rows: Set::new(),
                     site,
                     target,
                     inputs,
@@ -808,8 +814,10 @@ pub(super) fn declarations<'a>(
                 file: module,
                 body: callback.body.span,
                 state: sites::parameter(callback.params, 1),
+                params: callback.params,
             };
             let mut instances = Vec::new();
+            let mut fetches = Vec::new();
             for (key, (site, ty, _)) in graph.facts.calls.range(
                 (module.clone(), callback.body.span.start, 0)
                     ..(module.clone(), callback.body.span.end, 0),
@@ -835,12 +843,21 @@ pub(super) fn declarations<'a>(
                 {
                     let Some(Expression::CallExpression(declaration)) = graph.initializer(target)
                     else {
-                        return Err(error("PLAN-4", "missing pattern declaration".into()));
+                        return Err(graph.error(
+                            module,
+                            site.span,
+                            "PLAN-4",
+                            "The compiler cannot tell which pattern this name holds. Use the \
+                             pattern's own name, or a field that holds a reference, such as \
+                             `s.make`.",
+                        ));
                     };
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
+                    // The entry holds only the pattern, and each place has its
+                    // inputs in the plan, so all places share the entry.
                     let site = format!("{name}/instance:{target}");
-                    if fresh {
+                    if !decl.derived_sites.contains(&site) {
                         decl.derived_sites.push(site.clone());
                     }
                     let inputs = match ty {
@@ -901,54 +918,39 @@ pub(super) fn declarations<'a>(
                             inputs,
                             contract,
                             handler_fields: Set::new(),
+                            rows: Set::new(),
                             has_view: false,
                         },
                     );
                 }
-                if matches!(ty,Ty::Author(n) if n=="fetch") {
-                    let path = format!(
-                        "{name}/fetch/{}",
-                        sites
-                            .values()
-                            .filter(|s| s.starts_with(&format!("{name}/fetch/")))
-                            .count()
-                    );
-                    if fresh {
-                        decl.relations.push((path.clone(), vec![]));
-                        decl.handlers.push(format!("{path}/receive"));
-                        decl.derived_sites.push(path.clone());
-                    }
-                    counted.insert((key.0.clone(), key.1));
-                    sites.insert((key.0.clone(), key.1), path);
+                if matches!(ty, Ty::Author(n) if n == "fetch") {
+                    fetches.push((key.1, *site));
+                    counted.insert((module.clone(), key.1));
                 }
                 if matches!(ty, Ty::Method(receiver, n) if n == "push"
                     && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
                     && graph.writes(module, site)
                 {
-                    let target = site
-                        .callee
-                        .as_member_expression()
-                        .and_then(|m| m.object().as_member_expression())
-                        .and_then(|m| m.static_property_info())
-                        .map(|(_, n)| n)
+                    let list = site.callee.as_member_expression();
+                    let target = list
+                        .and_then(|m| {
+                            sites::state_field(graph, module, callback.params, m.object())
+                        })
                         .ok_or_else(|| {
                             graph.error(
                                 module,
                                 site.span,
                                 "PLAN-12",
-                                "name the allocated relation directly",
+                                "Add the row to a list of the state, as in `s.items.push(...)`, or \
+                                 as in `items.push(...)` in a handler that starts with \
+                                 `({ title }, { items }) =>`. A constant such as \
+                                 `const items = s.items` holds the rows that the list had then",
                             )
                         })?;
+                    // Each row takes the next number of the site (DATA-17),
+                    // so all places that add to one list can share it.
                     let path = format!("{name}/row-create:{target}");
-                    if sites.values().any(|s| s == &path) {
-                        return Err(graph.error(
-                            module,
-                            site.span,
-                            "PLAN-12",
-                            "indistinguishable allocation sites, use separate declarations",
-                        ));
-                    }
-                    if fresh {
+                    if !decl.derived_sites.contains(&path) {
                         decl.derived_sites.push(path.clone());
                     }
                     counted.insert((key.0.clone(), key.1));
@@ -961,6 +963,24 @@ pub(super) fn declarations<'a>(
                 // Another pattern can run the same handler.
                 if !decl.derived_sites.contains(&path) {
                     decl.derived_sites.push(path.clone());
+                }
+                sites.insert((module.clone(), site.start), path);
+            }
+            let mut requests = Vec::new();
+            for (number, (start, call)) in fetches.into_iter().enumerate() {
+                requests.push(Site {
+                    start,
+                    prefix: sites::FETCH,
+                    number,
+                    target: sites::fetch_target(graph, &owner, call)?,
+                });
+            }
+            let paths = sites::paths(graph, &owner, &requests, decl)?;
+            for (site, path) in requests.into_iter().zip(paths) {
+                if !decl.derived_sites.contains(&path) {
+                    decl.derived_sites.push(path.clone());
+                    decl.relations.push((path.clone(), vec![]));
+                    decl.handlers.push(format!("{path}/receive"));
                 }
                 sites.insert((module.clone(), site.start), path);
             }
@@ -1039,6 +1059,7 @@ pub(super) fn storage(
     graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
+    let mut given = Map::<String, Set<String>>::new();
     for root in sequence.iter().rev() {
         let pattern = patterns.get_mut(root).unwrap();
         let sources = owners.remove(root).unwrap_or_default();
@@ -1046,17 +1067,47 @@ pub(super) fn storage(
             .applications
             .keys()
             .any(|key| graph.facts.instance_args.contains_key(key));
-        pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| {
-                let (file, start) = &pattern.origin;
-                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
-            })?;
-        for app in pattern.applications.values() {
+        pattern.rows = schema::inventory(
+            &sources,
+            root,
+            &pattern.state,
+            decl,
+            &given.remove(root).unwrap_or_default(),
+            needs_owner,
+        )
+        .map_err(|message| {
+            let (file, start) = &pattern.origin;
+            graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+        })?;
+        for (place, app) in &pattern.applications {
+            let all = given.entry(app.target.clone()).or_default();
+            all.extend(graph.facts.given.get(place).into_iter().flatten().cloned());
+            // Whoever gets a bound pattern gives the inputs that `bind` leaves out,
+            // and only those that the contract names.
+            if let Some(Ty::Pattern(inputs, _)) = &app.contract {
+                let names = inputs.fields().into_iter().flat_map(|f| f.keys().cloned());
+                all.extend(names);
+            }
             owners
                 .entry(app.target.clone())
                 .or_default()
                 .inherit(&pattern.rows);
         }
+    }
+    let rows: Map<_, Set<_>> = patterns
+        .iter()
+        .map(|(root, p)| {
+            (
+                root.clone(),
+                p.rows.iter().filter_map(|r| r.key.clone()).collect(),
+            )
+        })
+        .collect();
+    for app in patterns
+        .values_mut()
+        .flat_map(|p| p.applications.values_mut())
+    {
+        app.rows.clone_from(&rows[&app.target]);
     }
     Ok(())
 }
@@ -1134,6 +1185,14 @@ pub(super) fn output_policies(
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Removes each application whose site has an entry in `pending`. No code
+    /// used the others.
+    pub(super) fn drop_used_applications(&mut self) {
+        let sites = &self.lock.derived_sites.active;
+        self.applications
+            .retain(|_, app| !self.pending.contains_key(&SubPlanUseId(sites[&app.site])));
+    }
+
     /// Projects a pure library result in the caller's query. The library plan
     /// remains independently installed, and the caller retains the arguments'
     /// source influences while evaluating the result.
@@ -1245,13 +1304,18 @@ impl<'a> Lower<'a, '_> {
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
         // A title is a projection of the same child. Its captures must not
         // replace the bindings of an already mounted application.
-        self.pending.entry(sub_plan).or_insert(PendingUse {
+        let used = self.pending.entry(sub_plan).or_insert_with(|| PendingUse {
             site,
             mode: SubPlanMode::Once,
             target: app.target,
-            bindings: captures,
+            bindings: captures.clone(),
             element: None,
         });
+        // Several places in a handler can share the entry. If their inputs
+        // differ, it has none, as for an instance that a handler creates.
+        if !title && used.bindings != captures {
+            used.bindings.clear();
+        }
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
@@ -1445,10 +1509,20 @@ impl<'a> Lower<'a, '_> {
                 trace,
             ));
         }
+        // Each call of a function in the handler lowers its body again.
         let app = self
             .applications
-            .remove(&(f.file.clone(), c.span.start))
-            .ok_or_else(|| f.fail("expected a static pattern target"))?;
+            .get(&(f.file.clone(), c.span.start))
+            .cloned()
+            .ok_or_else(|| {
+                self.graph.error(
+                    &f.file,
+                    c.span,
+                    "PLAN-61",
+                    "A function outside a handler cannot create an instance or bind a pattern. \
+                     Declare the function in the handler.",
+                )
+            })?;
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;

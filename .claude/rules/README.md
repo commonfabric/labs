@@ -95,4 +95,5 @@ hold the ones only a reviewer will catch.
 | `skills.md`                       | `skills/`                                      |
 | `pattern-visible-declarations.md` | `base/api`, and what mirrors it                |
 | `iframe-guests.md`                | iframe guest sources and their bundles         |
+| `runtime-layers.md`               | the Rust sources in `runtime/core/`, and `src/` of the client, the shell, `lib-shell` and `ui`: checks, refusals, and which layer decides what |
 | `cfc.md`                          | the CFC runtime sources and tests, the render boundaries, the host read gate, the harness's CFC enforcement, `runtime/agent-browsing/src/`, and `docs/specs/cfc-*.md` |

@@ -6,7 +6,7 @@ use crate::{
     compile::{CompileConfig, CompileMode},
     directory::Directory,
     exec_core::fixture,
-    protocol::{EventMessage, SubscribeMessage, ViewWindow},
+    protocol::{EventMessage, FirstMessage, SubscribeMessage, ViewWindow},
 };
 use commonfabric_core_client::{
     Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
@@ -20,6 +20,8 @@ use serde_json::json;
 use socket::key;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "first_drawing.rs"]
+mod first_drawing;
 #[allow(dead_code)]
 #[expect(
     clippy::duplicate_mod,
@@ -37,13 +39,42 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 const SCOPED: &str = r#"
-import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
-type State = {title:string;items:Default<{name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>}[],[]>};
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,type Text,UI} from "@commonfabric/pattern-language";
+type Item = {name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>;
+  note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"nothing">>;
+  body:PerUser<Default<Text,"nothing">>;sketch:PerSession<Default<Text,"nothing">>};
+type State = {title:string;items:Default<Item[],[]>};
 const change = handler<{},State>((_,s)=>{
   s.items.push({name:"item"});
   for (const item of s.items) {
     item.selected=true;
     item.open=true;
+    for (const text of ["private", "private text"]) {
+      item.note=text;
+      item.draft=text;
+      item.body=text;
+      item.sketch=text;
+    }
+  }
+});
+export const Page = pattern((s:PatternState<State>)=>({
+  [UI]: <section><button onClick={change(s)}>{s.title}</button>
+    {s.items.map(item=><p>{item.open?"changed":item.selected?"selected":"clear"}</p>)}</section>
+}));
+"#;
+
+/// The handler gives both rows their scoped fields with the row itself. Those of
+/// the second row are the defaults.
+const PUSHED: &str = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,type Text,UI} from "@commonfabric/pattern-language";
+type Item = {name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>;
+  note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"nothing">>;
+  body:PerUser<Default<Text,"nothing">>;sketch:PerSession<Default<Text,"nothing">>};
+type State = {title:string;items:Default<Item[],[]>};
+const change = handler<{},State>((_,s)=>{
+  for (const on of [true,false]) {
+    const text = on ? "private" : "nothing";
+    s.items.push({name:"item", selected:on, open:on, note:text, draft:text});
   }
 });
 export const Page = pattern((s:PatternState<State>)=>({
@@ -55,6 +86,11 @@ export const Page = pattern((s:PatternState<State>)=>({
 #[tokio::test]
 async fn occurrence_columns_use_the_engine_and_isolate_same_user_sessions() -> HostResult<()> {
     exercise(SCOPED, false).await
+}
+
+#[tokio::test]
+async fn a_new_row_keeps_the_scoped_fields_that_its_creator_gave() -> HostResult<()> {
+    exercise(PUSHED, false).await
 }
 
 #[tokio::test]
@@ -100,8 +136,21 @@ async fn an_unsubscribed_call_returns_its_result_through_the_engine() -> HostRes
 }
 
 const PRIVATE: &str = r#"
-import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
-type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
+import {pattern,type Default,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[]; others:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>;
+  link:Confidential<Default<string,"https://example.org/restricted">,readonly [UserRole<"others">]>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}<a href={s.link}>Link</a></p>}));
+"#;
+/// The rule adds each reader of the space to the label of the title.
+const RELEASED: &str = r#"
+import {cfcPattern,exchangeRule,exchangeRules,pattern,THIS_POLICY,v,type Confidential,type PatternState,type PolicyOf,UI} from "@commonfabric/pattern-language";
+export const read = exchangeRule({
+  appliesTo: THIS_POLICY,
+  pre: {integrity: [cfcPattern.hasRole(v("who"), THIS_POLICY.subject, "reader")]},
+  post: {addAlternatives: [cfcPattern.user(v("who"))]},
+});
+export const rules = exchangeRules([read]);
+type State = {title:Confidential<string,readonly [PolicyOf<typeof rules>]>};
 export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}</p>}));
 "#;
 const LIST: &str = r#"
@@ -125,6 +174,25 @@ async fn role_rosters_limit_the_same_view_independently() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn a_module_policy_admits_a_reader_of_the_space_to_the_page() -> HostResult<()> {
+    exercise(RELEASED, false).await
+}
+
+#[tokio::test]
+async fn the_browser_core_draws_a_partly_hidden_page_as_the_directory_does() -> HostResult<()> {
+    exercise_on(PRIVATE, false, Route::Directory).await
+}
+
+/// The directory does not give the space of an instance to the policies that
+/// its pattern exports (change 2 in
+/// `docs/plans/runtime-layers/02-space-label-and-writes.md`). So it refuses the
+/// page also to the owner, and sends no drawing.
+#[tokio::test]
+async fn the_directory_refuses_a_page_with_a_module_policy() -> HostResult<()> {
+    exercise_on(RELEASED, false, Route::Directory).await
+}
+
+#[tokio::test]
 async fn collection_and_member_contracts_use_the_engine() -> HostResult<()> {
     exercise(LIST, false).await
 }
@@ -142,7 +210,45 @@ fn contains(bytes: &[u8], text: &str) -> bool {
     bytes.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 
+/// What delivers the first view of a page to a browser.
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Engine,
+    /// The directory delivers a page that reads an instance.
+    Directory,
+}
+
+impl Route {
+    /// Adds a lookup that finds nothing to a page for the directory.
+    fn page(self, source: &str) -> String {
+        if self == Self::Engine {
+            return source.into();
+        }
+        let mut page = source.to_owned();
+        for (from, to) in [
+            (
+                "type PatternState",
+                "type PatternState,type Wish,type InstanceRef",
+            ),
+            (
+                "type State = {",
+                "type Profile = {name:string};\ntype State = {profile?:Wish<InstanceRef<Profile>,\"space\",\"profile\">; ",
+            ),
+            ("{s.title}", "{s.title}{s.profile?.name}"),
+        ] {
+            assert_eq!(page.matches(from).count(), 1, "{from}");
+            page = page.replace(from, to);
+        }
+        page
+    }
+}
+
 async fn exercise(source: &str, follow: bool) -> HostResult<()> {
+    exercise_on(source, follow, Route::Engine).await
+}
+
+async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()> {
+    let scoped = source == SCOPED || source == PUSHED;
     let dir = tempfile::tempdir()?;
     let directory = Directory::open(
         dir.path(),
@@ -195,7 +301,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             Save {
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
-                    modules: [("main.tsx".into(), source.into())].into(),
+                    modules: [("main.tsx".into(), route.page(source))].into(),
                     lock: None,
                 },
                 condition: Condition::First,
@@ -253,7 +359,10 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
     for (i, text) in ["first-title", "second-title"].into_iter().enumerate() {
         let bindings = match source {
             PRIVATE => {
-                json!({(input("team")):[key(i as u8+1).did().to_string()],(input("title")):text})
+                // The first person may read only the first title, which the
+                // second may read too, and neither link.
+                let people = [1, 2, 3].map(|n| key(n).did().to_string());
+                json!({(input("team")):people[i..2],(input("others")):people[2..],(input("title")):text})
             }
             LIST => json!({(input("cards")):[],(input("items")):[],(input("title")):text}),
             _ => json!({(input("title")):text}),
@@ -294,19 +403,34 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 },
                 held_plan_hashes: vec![],
                 positions: None,
-                include_changes: false,
+                include_changes: true,
+                session_values: vec![],
             })
             .encode()?
             .into(),
         ))
         .await?;
         let reply = socket::receive(&mut tab).await;
+        if let ServerMessage::First(first) = &reply {
+            assert!(first.changes.is_some());
+            // The page numbers the deliveries of a core from 1.
+            let first = FirstMessage {
+                seq: 1,
+                ..first.clone()
+            };
+            first_drawing::check(&ServerMessage::First(first).encode()?);
+        }
         Ok((tab, reply))
+    };
+    let refused = |i| match source {
+        PRIVATE => i == 1,
+        RELEASED => route == Route::Directory,
+        _ => false,
     };
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
         let (tab, reply) = subscribe(instance, 1).await?;
-        if source == PRIVATE && i == 1 {
+        if refused(i) {
             assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
         } else {
             let ServerMessage::First(first) = reply else {
@@ -318,14 +442,25 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             assert!(contains(&first.rows, ["first-title", "second-title"][i]));
             assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
             assert!(!contains(&first.rows, "restricted"));
+            if [PRIVATE, RELEASED].contains(&source) {
+                assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
+            }
+            if source == PRIVATE {
+                assert!(first_drawing::withholds_an_address(&first.rows));
+            }
         }
         sockets.push(tab);
     }
     let plan = {
         let turn = shared.turn(space).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
-        assert!(live.subscribers.is_empty());
-        assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        let demands: usize = live.subscribers.values().map(|s| s.demands.len()).sum();
+        if route == Route::Engine {
+            assert_eq!(demands, 0);
+            assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        } else {
+            assert_eq!(demands, (0..2).filter(|&i| !refused(i)).count());
+        }
         let store = live.core.store();
         let row = store
             .read(|s| s.instance(commonfabric_core_ir::identity::Id::from_bytes(instances[0])))?
@@ -405,7 +540,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         }
     }
     let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    if source == CALL || source == SCOPED {
+    if source == CALL || scoped {
         let count = observed.clone();
         shared
             .turn(space)
@@ -434,7 +569,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         };
         assert!(frame.deltas.iter().any(|d| contains(&d.delta, "called")));
     }
-    if source != PRIVATE && source != ROSTER {
+    if ![PRIVATE, RELEASED, ROSTER].contains(&source) {
         let event = ClientMessage::Event(EventMessage {
             space: space.to_vec(),
             instance: instances[1].to_vec(),
@@ -459,7 +594,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             frame.deltas.iter().any(|d| contains(&d.delta, "changed")),
             "{frame:?}"
         );
-        if source == SCOPED {
+        if scoped {
             assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
             let (_tab, reply) = subscribe(instances[1], 1).await?;
             let ServerMessage::First(first) = reply else {
@@ -483,15 +618,44 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             }
             Ok(rows)
         })?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].owner, instances[1]);
-        if source == SCOPED {
+        assert_eq!(rows.len(), if source == PUSHED { 2 } else { 1 });
+        assert!(rows.iter().all(|row| row.owner == instances[1]));
+        if scoped {
             let fields = &lock.fields[&lock.relations.active["entry#Page.items"]].active;
-            for name in ["selected", "open"] {
-                assert_eq!(
-                    rows[0].fields[&fields[name]],
-                    commonfabric_core_store::schema::Value::Bool(false)
-                );
+            use commonfabric_core_store::schema::Value;
+            for (name, default) in [
+                ("selected", Value::Bool(false)),
+                ("open", Value::Bool(false)),
+                ("note", Value::Text(b"nothing".to_vec())),
+                ("draft", Value::Text(b"nothing".to_vec())),
+                ("body", Value::Text(b"nothing".to_vec())),
+                ("sketch", Value::Text(b"nothing".to_vec())),
+            ] {
+                for row in &rows {
+                    assert_eq!(row.fields[&fields[name]], default, "{name}");
+                }
+            }
+            // Only one row has values of the person who pressed.
+            use commonfabric_core_ir::{
+                identity::Id,
+                plan::{FieldId, FieldUse, LineageId, RelationId, decode_executable},
+            };
+            let plan = decode_executable(&live.core.executable_bytes(plan)?.unwrap()).unwrap();
+            let ids: Vec<_> = rows.iter().map(|row| Id::from_bytes(row.id)).collect();
+            for name in ["selected", "note"] {
+                let column = FieldUse {
+                    relation: RelationId(lock.relations.active["entry#Page.items"]),
+                    field: FieldId(fields[name]),
+                };
+                let own = live.core.store().read(|s| {
+                    let key = commonfabric_core_store::instances::StateKey {
+                        site: crate::exec_core::columns::flag_key(&plan, &column),
+                        lineage: LineageId(lineage),
+                        partition: &key(1).did().digest(),
+                    };
+                    s.owned_state(key, &ids)
+                })?;
+                assert_eq!(own.len(), 1, "{name} {own:?}");
             }
         }
     }

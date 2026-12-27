@@ -168,6 +168,32 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The value of each `return` in the body, without those of the functions
+    /// inside it.
+    pub fn return_values(self) -> Vec<&'a Expression<'a>> {
+        let mut values = vec![];
+        let mut pending: Vec<_> = self.body.statements.iter().collect();
+        while let Some(statement) = pending.pop() {
+            match statement {
+                Statement::ReturnStatement(st) => values.extend(&st.argument),
+                Statement::BlockStatement(st) => pending.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    pending.push(&st.consequent);
+                    pending.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    pending.extend(st.cases.iter().flat_map(|case| &case.consequent));
+                }
+                Statement::ForStatement(st) => pending.push(&st.body),
+                Statement::ForOfStatement(st) => pending.push(&st.body),
+                Statement::WhileStatement(st) => pending.push(&st.body),
+                Statement::DoWhileStatement(st) => pending.push(&st.body),
+                _ => {}
+            }
+        }
+        values
+    }
+
     /// The value of the `return` that ends the body, also inside a block.
     pub fn last_returned(self) -> Option<&'a Expression<'a>> {
         let mut statements = &self.body.statements;
@@ -191,6 +217,14 @@ impl<'a> Body<'a> {
 }
 
 impl<'a> Graph<'a, '_> {
+    /// The name in the source of the interface that declares a row.
+    pub(crate) fn interface_name(&self, (file, id): &Key) -> &'a str {
+        match self.sources[file.as_str()].decls.get(id) {
+            Some(AstKind::TSInterfaceDeclaration(row)) => row.id.name.as_str(),
+            _ => "Row",
+        }
+    }
+
     pub fn error(
         &self,
         file: &str,
@@ -212,7 +246,12 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn target(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
-        let key = self.symbol(file, id)?;
+        self.target_at(file, id.span.start)
+    }
+
+    /// The declaration of the name that starts here.
+    pub fn target_at(&self, file: &str, start: u32) -> Option<Key> {
+        let key = (file.into(), *self.sources[file].refs.get(&start)?);
         match self.sources[file].origins.get(&key.1) {
             Some(Origin::Local(module, s)) => Some((module.clone(), *s)),
             _ => Some(key),

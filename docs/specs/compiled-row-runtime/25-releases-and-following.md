@@ -83,6 +83,11 @@ following space has none in the publisher's.
   plan with source to everyone. The receiving space checks these statements
   like any other. It builds and signs no evidence it then verifies
   ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  A system pattern that does not compile over its installed lock, or whose
+  save is refused, keeps its installed version, and the deployment serves. It
+  logs the reason, and `/health` names the pattern and the rule that refused
+  it. The start fails if a pattern without an installed version cannot be
+  installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
   an owner of the source whose session's principal is the publisher and
@@ -316,10 +321,12 @@ following space has none in the publisher's.
   event changes nothing, in any instance: where one row of one instance
   cannot be migrated, every instance of the lineage stays on the plan it
   ran. The follow's state becomes `refused`, with the class and what a
-  `check` reports (LIFE-67), readable by owners. The same release is not
-  submitted again until an owner sends `apply` or a later release is
-  staged. Nothing about the refusal is sent to the source or the
-  publisher.
+  `check` reports (LIFE-67), readable by owners. The space records which
+  version of the comparison refused it. The same release is not submitted
+  again until an owner sends `apply`, a later release is staged, or the server
+  has a later version of the comparison. The core raises that version in a
+  change that can accept a release which was refused before. Nothing about the
+  refusal is sent to the source or the publisher.
 - **FOLLOW-25.** The verb `apply` takes a lineage and a release number. It
   is admitted from an owner, with or without a follow. It installs the
   staged release as that owner's own upgrade: the owner is the acting
@@ -446,7 +453,8 @@ rows is computed, recorded, and shown, and none of it is held back.
   difference in reach between the release before and the plan offered. An
   incompatible type and a broken consumer are refused for every upgrade
   (LIFE-12), an owner's included, and so is a loosened label where the
-  upgrade brings new source. None of them is reach.
+  upgrade brings new source. For an owner's save, a label counts as
+  loosened only where the source did it (LIFE-96). None of them is reach.
 
 ### What carries to a successor
 
@@ -552,7 +560,9 @@ statement.
   ones and the follow's installed number, in the monotone plane, is the
   later one ([SERVER-48](11-server-host.md)). The server then installs
   again, in order, each release up to the installed number, whatever the
-  mode: the record of the owner's `apply` was kept as well.
+  mode: the record of the owner's `apply` was kept as well. Where a record
+  names a plan that the server had compiled from the release before (LIFE-90),
+  the server installs that plan first. It keeps such plans for this.
 - **FOLLOW-47.** An owner who finds a release harmful has these, in order
   of reach. A hold delays every release. The mode `review` installs none
   without an owner. `unfollow` stops every later one. To run earlier
@@ -798,7 +808,8 @@ claim that a follower is safe from a publisher it chose to follow.
   on a branch changes the branch alone. A release that one instance's row
   cannot pass is refused: every instance runs the earlier plan, the state
   is `refused` with the class, the source's log is unchanged, and the
-  release is not submitted again on the next ten occasions. After the
+  release is not submitted again on the next ten occasions. A server with
+  a later version of the comparison submits it once more. After the
   row is corrected, an owner's `apply` of the same release runs the
   upgrade and commits, and does not return the recorded refusal. In a
   second run, a later release that the row passes is installed

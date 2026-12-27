@@ -297,6 +297,14 @@
       "function count(){const [[a,b=a]=[1,2]]=[[1,2]];return b}"
     ],
     [
+      "ok",
+      "function count(){const [a,[b]]=['x',[2,true]];const n:number=b;return a+n.toString()}"
+    ],
+    [
+      "Type error",
+      "function count(){const [a,b=a]=[1,2].slice();return b}"
+    ],
+    [
       "Type error",
       "const price=1; function cost(){if(true){return price} let price=2;return price}"
     ],
@@ -337,8 +345,12 @@
       "const box={weight:1}; const crate={weight:2,...box}"
     ],
     [
+      "ok",
+      "function weigh(box:{weight?:number}):{weight:string|number}{return {weight:'heavy',...box}}"
+    ],
+    [
       "Type error",
-      "function weigh(box:{weight?:number}){return {weight:'heavy',...box}}"
+      "function weigh(box:{weight?:number}):{weight:string}{return {weight:'heavy',...box}}"
     ],
     [
       "ok",
@@ -542,7 +554,7 @@
     ],
     [
       "ok",
-      "function first<T>(values:T[]):T{return values[0]} const count=first([1,2]); const name=first(['cake'])"
+      "function first<T>(values:T[]):T|undefined{return values[0]} const count=first([1,2]); const name=first(['cake'])"
     ],
     [
       "ok",
@@ -568,6 +580,10 @@
   "substitutions_and_guards": [
     [
       "ok",
+      "function f<T,U>(a:T[],g:(x:T|undefined)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x?.length??0);"
+    ],
+    [
+      "Type error",
       "function f<T,U>(a:T[],g:(x:T)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x.length);"
     ],
     [

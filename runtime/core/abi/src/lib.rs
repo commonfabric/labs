@@ -70,7 +70,7 @@ pub use browser::server::{encode_first, encode_first_for, encode_frame, encode_f
 pub use browser::server::{join_frame_identifiers, join_frame_policies};
 #[cfg(feature = "tooling")]
 pub use browser::source;
-pub use browser::{event_arguments, view_parameters};
+pub use browser::{NewRows, event_arguments, view_parameters};
 #[cfg(feature = "tooling")]
 pub use flows::check_flows;
 #[cfg(feature = "tooling")]
@@ -204,13 +204,17 @@ pub fn decode_projection(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use commonfabric_core_ir::plan::{self as ir, ProfileHash};
 
     use super::*;
 
-    fn install_frame(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
-        let plan = ir::ExecutablePlan {
+    /// Returns a plan that declares nothing.
+    pub(crate) fn plan(
+        language_version: u32,
+        execution_profile: ProfileHash,
+    ) -> ir::ExecutablePlan {
+        ir::ExecutablePlan {
             header: ir::Header {
                 format_version: 1,
                 language_version,
@@ -232,8 +236,11 @@ mod tests {
             policies: Default::default(),
             labels: Default::default(),
             interface: Default::default(),
-        };
-        encode_install(&plan)
+        }
+    }
+
+    fn install_frame(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
+        encode_install(&plan(language_version, execution_profile))
     }
 
     fn encode_install(plan: &ir::ExecutablePlan) -> Vec<u8> {

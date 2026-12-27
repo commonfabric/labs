@@ -4,8 +4,10 @@ use std::{path::PathBuf, process::Command, sync::OnceLock};
 
 use commonfabric_core_compiler::{CompileRequest, LockMode};
 
-pub fn artifacts() -> &'static std::collections::HashMap<String, PathBuf> {
-    static FILES: OnceLock<std::collections::HashMap<String, PathBuf>> = OnceLock::new();
+/// The first file Cargo reports for each artifact of the compiler build, in
+/// build order. A crate built twice, such as for a build script, appears twice.
+pub fn artifacts() -> &'static [(String, PathBuf)] {
+    static FILES: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
     FILES.get_or_init(|| {
         let mut cargo = Command::new(env!("CARGO"));
         cargo.args([
@@ -39,8 +41,17 @@ pub fn artifacts() -> &'static std::collections::HashMap<String, PathBuf> {
     })
 }
 
+/// The first file of the last artifact Cargo reported for `name`.
+pub fn artifact(name: &str) -> &'static PathBuf {
+    &artifacts()
+        .iter()
+        .rfind(|(target, _)| target == name)
+        .unwrap_or_else(|| panic!("Cargo reported no artifact named {name}"))
+        .1
+}
+
 pub fn binary() -> PathBuf {
-    artifacts()["commonfabric-compiler"].clone()
+    artifact("commonfabric-compiler").clone()
 }
 
 pub fn request(source: &str) -> CompileRequest {

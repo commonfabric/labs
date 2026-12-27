@@ -343,6 +343,12 @@ pub(crate) fn whole(
     Ok(value)
 }
 
+/// Whether a declared policy lets everyone read.
+pub(crate) fn is_public(policy: &PolicyDef) -> bool {
+    lower_bound(policy, true)
+        .is_some_and(|label| kernel::can_write(&label, &kernel::Label::default()))
+}
+
 /// A property of a component that takes public data only.
 pub(crate) struct PublicProperty {
     pub name: String,
@@ -862,6 +868,7 @@ pub(crate) fn derive(
                     let e = &plan.functions[function.0 as usize].effects;
                     effects.context.extend(e.context.iter().cloned());
                     effects.creates.extend(&e.creates);
+                    effects.creates_instances.extend(&e.creates_instances);
                     effects.effects.extend(&e.effects);
                     effects.sends.extend(e.sends.iter().cloned());
                     effects.writes.extend(e.writes.iter().cloned());

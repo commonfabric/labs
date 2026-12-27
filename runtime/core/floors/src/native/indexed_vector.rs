@@ -60,8 +60,10 @@ fn nearest(
             let blob = row.get_ref(1).unwrap().as_blob().unwrap();
             assert_eq!(blob.len(), vector::DIMENSIONS * 4);
             let vector = blob
-                .chunks_exact(4)
-                .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()));
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_ne_bytes(*bytes));
             vector::keep(&mut heap, id, vector::distance(vector, target));
             last = row.get(2).unwrap();
             count += 1;

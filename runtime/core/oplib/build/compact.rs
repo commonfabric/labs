@@ -1,10 +1,9 @@
-//! Generates the browser's sparse Unicode mappings from the pinned tables.
+//! Generates sparse Unicode mappings from the pinned tables: casing for
+//! every build, and normalization for the browser's.
 
 use std::{env, fmt::Write, fs, path::PathBuf};
 
-use unicode_normalization::char::{
-    canonical_combining_class, compose, decompose_canonical, decompose_compatible,
-};
+use serde_json::Value;
 
 /// Each page restarts the delta stream. Adjacent scalars often have
 /// identical marks and consecutive base letters in their decompositions.
@@ -91,8 +90,12 @@ impl Mapping {
 
 /// Stores only the compatibility mappings that differ from canonical ones.
 /// Hangul syllables use the arithmetic decomposition in the runtime.
+#[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 pub(super) fn generate() {
-    assert_eq!(unicode_normalization::UNICODE_VERSION, (17, 0, 0));
+    use unicode_normalization::char::{
+        canonical_combining_class, compose, decompose_canonical, decompose_compatible,
+    };
+
     let mut compositions = Vec::new();
     let mut classes = Vec::new();
     let mut canonical = Mapping::default();
@@ -139,12 +142,16 @@ pub(super) fn generate() {
     canonical.write(&mut output, "CANONICAL");
     compatibility.write(&mut output, "COMPATIBILITY");
     property(&mut output, "CLASSES", classes);
-    casing(&mut output);
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("compact.rs");
+    write(&output, "compact.rs");
+}
+
+fn write(output: &str, name: &str) {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name);
     fs::write(out, output).unwrap();
 }
 
 /// Stores the first scalar of each constant run with its property byte.
+#[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 fn breakpoint(runs: &mut Vec<u32>, c: char, value: u8) {
     if runs.last().is_none_or(|&last| last as u8 != value) {
         runs.push((c as u32) << 8 | u32::from(value));
@@ -171,37 +178,46 @@ fn property(output: &mut String, name: &str, runs: Vec<u32>) {
     .unwrap();
 }
 
-/// Extracts the three contexts relevant to final sigma from Rust's default
-/// lowercase conversion. An ignorable scalar passes the preceding letter's
-/// context through, while a cased scalar supplies its own.
-fn sigma_context(c: char) -> u8 {
-    if format!("{c}Σ").to_lowercase().ends_with('ς') {
-        1
-    } else if format!("A{c}Σ").to_lowercase().ends_with('ς') {
-        2
-    } else {
-        0
+/// Encodes the default case mappings and the final sigma contexts of
+/// `casing.json`. ASCII scalars are cased inline by the runtime.
+pub(super) fn casing(data: &Value) {
+    let mut output = String::new();
+    for (name, table) in [("upper", "UPPER"), ("lower", "LOWER")] {
+        let mut mapping = Mapping::default();
+        let mut entries: Vec<(char, &str)> = data[name]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(point, text)| {
+                (
+                    char::from_u32(point.parse().unwrap()).unwrap(),
+                    text.as_str().unwrap(),
+                )
+            })
+            .filter(|(c, _)| !c.is_ascii())
+            .collect();
+        entries.sort_unstable();
+        for (c, text) in entries {
+            // The runtime bounds the output of a case conversion by this.
+            assert!(
+                text.chars().count() <= 3,
+                "U+{:04X} expands past three scalars",
+                c as u32
+            );
+            mapping.add(c, text.chars());
+        }
+        mapping.write(&mut output, table);
     }
-}
-
-fn casing(output: &mut String) {
-    assert_eq!(char::UNICODE_VERSION, (17, 0, 0));
-    let mut upper = Mapping::default();
-    let mut lower = Mapping::default();
-    let mut contexts = Vec::new();
-    for c in char::MIN..=char::MAX {
-        breakpoint(&mut contexts, c, sigma_context(c));
-        if c.is_ascii() {
-            continue;
-        }
-        if c.to_uppercase().ne([c]) {
-            upper.add(c, c.to_uppercase());
-        }
-        if c.to_lowercase().ne([c]) {
-            lower.add(c, c.to_lowercase());
-        }
-    }
-    upper.write(output, "UPPER");
-    lower.write(output, "LOWER");
-    property(output, "CONTEXTS", contexts);
+    let runs = data["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| {
+            let point = u32::try_from(run[0].as_u64().unwrap()).unwrap();
+            let value = u32::try_from(run[1].as_u64().unwrap()).unwrap();
+            point << 8 | value
+        })
+        .collect();
+    property(&mut output, "CONTEXTS", runs);
+    write(&output, "casing.rs");
 }

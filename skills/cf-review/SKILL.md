@@ -127,12 +127,14 @@ before reading the author's classification: host arrangement, conforming
 implementation, or semantic gap. A semantic gap with no linked specs pull
 request, a kernel function given an input the pseudocode lacks, or a rule stated
 with MUST force in a labs document is Blocking. Count the `SPEC-PENDING` markers
-the diff adds: each names a specs pull request, the tree holds at most forty,
-and marked code runs at the strict default only when it is fail-closed.
-Reviewing a specs ruling pull request instead, check that its body says whether
-the entry was already answered at specs `main`, states the runtime's conformance
-under the current and the applied text, carries its proof, and, where it defers
-one, says why and names the `FUTURE-SPEC-WORK.md` entry.
+the diff adds: each names a specs pull request, the tree holds at most sixty,
+and marked code at the strict default refuses nothing that worked before, admits
+nothing that was refused before and stores nothing new, unless that pull request
+states a ruling of the owner. Reviewing a specs ruling pull request instead,
+check that its body says whether the entry was already answered at specs `main`,
+states the runtime's conformance under the current and the applied text, carries
+its proof, and, where it defers one, says why and names the
+`FUTURE-SPEC-WORK.md` entry.
 
 `docs/history/` is exempt from the coherence sweep: those are frozen
 point-in-time records and are supposed to describe old behavior. The reverse
@@ -188,7 +190,12 @@ recurring). Tells (seeds, drawn from `docs/development/DEVELOPMENT.md`):
   receive outside the engine.
 
 For pattern behavior use `bin/cf test PATH` and `deno task check-row-patterns`.
-Compare any refusal with the language and policy contracts.
+Compare any refusal, check or error reason in the runtime with
+`docs/development/runtime-layers.md`. A check on who may read, write or act is
+Blocking if it fails the four questions there, or rests on one of the reasons
+that the guide lists as not holding. So is the removal of a check that prevents
+a leak, a forged author or an act without its evidence, unless the same change
+repairs the cause.
 
 ### 5. Changeset hygiene
 

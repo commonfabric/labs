@@ -50,6 +50,7 @@ mod effects;
 mod facts;
 mod flows;
 mod imports;
+pub(crate) use imports::StoredTypes;
 mod member_query;
 pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;
@@ -59,7 +60,11 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url, url_parameter};
+pub(crate) use sections::is_svg_number;
+pub use sections::{
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_property, safe_url,
+    url_parameter,
+};
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};
 
@@ -194,6 +199,8 @@ rejections! {
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
     InvalidEventBinding,
+    // The template and the node of the reviewed control.
+    UndisclosedArgument(TemplateId, u32),
     DuplicateReviewedTemplate,
     InvalidBoundHandler(HandlerId),
     EventLookups,
@@ -337,9 +344,10 @@ impl std::ops::Deref for PlanSchema<'_> {
 }
 
 impl<'a> PlanSchema<'a> {
-    /// Checks a retained predecessor against its durable identity. Prediction
-    /// eligibility has no role in row carry. All schema, binding and flow
-    /// checks still run, and no execution artifacts escape this path.
+    /// Checks a retained predecessor against its durable identity. All schema,
+    /// binding and flow checks run. The checks of its pages are left out, so
+    /// that a stricter one does not keep a space from replacing the plan
+    /// (LIFE-98). No execution artifacts escape this path.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stored(plan: &'a ExecutablePlan, expected: PlanHash) -> Admission<Self> {
         with_imports(plan, |imports| {
@@ -382,9 +390,12 @@ impl<'a> PlanSchema<'a> {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
+        #[cfg(feature = "measure")]
+        if UNDECLARED.lock().expect("refused plans").contains(&hash) {
+            return Err(PlanRejection::SizeLimit);
+        }
         let budget = schema::Budget::default();
-        check_sections(plan, imports, &budget, true)
-            .map_err(|failure| budget.rejection(failure))?;
+        check_stored(plan, imports, &budget).map_err(|failure| budget.rejection(failure))?;
         Ok(Self { plan, hash })
     }
 
@@ -399,17 +410,23 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
-    /// Applies the rules that only a plan entering a space must meet: the
-    /// attribute list, and a stored file for every `src`. A space verifies its
-    /// stored plans whenever it opens, so a plan that an earlier compiler
-    /// produced must still verify there. The renderer refuses what such a plan
-    /// sets against these rules.
+    /// Checks a new plan for listed elements and attributes, a stored file
+    /// for every `src`, and response handlers without state or effects
+    /// (EFFECT-88). Stored plans must still verify when a space opens.
+    /// The renderer checks elements, attributes and file sources even then.
     pub fn admit_new(&self) -> Admission<()> {
-        if self.checks.get().listed_attributes {
-            Ok(())
-        } else {
-            Err(PlanRejection::InvalidTemplate)
+        if !self.checks.get().listed_attributes {
+            return Err(PlanRejection::InvalidTemplate);
         }
+        // The server runs these handlers without the session that made the request,
+        // so they would have more access than it.
+        for effect in self.plan.effects.values() {
+            let receiver = &self.plan.handlers[&effect.receiver];
+            if !receiver.state.is_empty() || receiver.effects != EffectSummary::default() {
+                return Err(PlanRejection::InvalidBinding);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the function uses the entry slot, including passing it to another block.
@@ -544,6 +561,33 @@ impl<'a> VerifiedPlan<'a> {
     }
 }
 
+/// An owned plan that passed the checks for a stored predecessor, which leave
+/// out some that a running plan must pass. It has no way to run, so it can
+/// stand for a plan that this build refuses.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct StoredPlan {
+    plan: ExecutablePlan,
+    hash: PlanHash,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StoredPlan {
+    /// Decodes a stored frame and checks its hash and declarations.
+    pub fn read(bytes: &[u8], expected: PlanHash, imports: &[&StoredPlan]) -> Admission<Self> {
+        let (plan, hash) = decode_hashed_executable(bytes).map_err(|error| error.rule)?;
+        let imports = imports.iter().map(|p| (p.hash, &p.plan)).collect();
+        PlanSchema::stored_schema(&plan, expected, imports)?;
+        Ok(Self { plan, hash })
+    }
+
+    pub fn schema(&self) -> PlanSchema<'_> {
+        PlanSchema {
+            plan: &self.plan,
+            hash: self.hash,
+        }
+    }
+}
+
 /// An owned executable plan admitted against a supplied content hash.
 #[derive(Debug)]
 pub struct InstalledPlan {
@@ -583,8 +627,14 @@ impl InstalledPlan {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
-        let checks = Checks::Owned(check_plan(&plan, imports)?);
+        let checks = Checks::Owned(check_plan(&plan, hash, imports)?);
         Ok(Self { plan, hash, checks })
+    }
+
+    /// Whether this host endorsed an operation of the plan. Another host that
+    /// installs the same plan may not.
+    pub fn endorses_operations(&self) -> bool {
+        !self.checks.get().endorsed.is_empty()
     }
 
     /// Applies trusted host measurements for this exact executable. Each measurement
@@ -688,16 +738,35 @@ pub fn verify_plan_with_imports<'a>(
     imports: &[&InstalledPlan],
 ) -> Admission<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
-    let checks = Checks::Owned(check_plan(plan, imports)?);
+    let checks = Checks::Owned(check_plan(plan, hash, imports)?);
     Ok(VerifiedPlan {
         schema: PlanSchema { plan, hash },
         checks,
     })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
+/// Plans that a test has this build refuse, as a build with a stricter rule
+/// would. A stored plan still supplies its declarations to an upgrade.
+#[cfg(feature = "measure")]
+pub static REFUSED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Plans whose declarations a test has this build refuse as well.
+#[cfg(feature = "measure")]
+pub static UNDECLARED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn check_plan(
+    plan: &ExecutablePlan,
+    #[cfg_attr(not(feature = "measure"), expect(unused_variables))] hash: PlanHash,
+    imports: &[&InstalledPlan],
+) -> Admission<Artifacts> {
+    #[cfg(feature = "measure")]
+    if REFUSED.lock().expect("refused plans").contains(&hash) {
+        return Err(PlanRejection::SizeLimit);
+    }
     let budget = schema::Budget::default();
-    check_sections(plan, installed_schemas(imports), &budget, false)
+    check_sections(plan, installed_schemas(imports), &budget)
         .map_err(|failure| budget.rejection(failure))
 }
 
@@ -709,20 +778,48 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
 #[cfg(feature = "measure")]
 pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Checks the schema and its dependent sections against one shared work budget.
-fn check_sections(
-    plan: &ExecutablePlan,
-    imports: Vec<(PlanHash, &ExecutablePlan)>,
-    budget: &schema::Budget,
+fn open_schema<'a>(
+    plan: &'a ExecutablePlan,
+    imports: Vec<(PlanHash, &'a ExecutablePlan)>,
+    budget: &'a schema::Budget,
     predecessor: bool,
-) -> Check<Artifacts> {
+) -> Check<Schema<'a>> {
     #[cfg(feature = "measure")]
     CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports, budget, predecessor)?;
+    Schema::new(plan, imports, budget, predecessor)
+}
+
+/// Checks what a stored plan supplies to an upgrade.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_stored(
+    plan: &ExecutablePlan,
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
+    budget: &schema::Budget,
+) -> Check {
+    let mut schema = open_schema(plan, imports, budget, true)?;
+    let regexes = schema.constants()?;
+    schema.relations_and_inputs()?;
+    schema.declarations()?;
+    schema.function_bodies(&regexes)?;
+    schema.viewer_reads()?;
+    schema.queries_and_views()?;
+    schema.bindings()?;
+    schema.policies_and_labels()?;
+    // The comparison of labels relies on the flows of the stored plan.
+    schema.static_flows().map(drop)
+}
+
+/// Checks the schema and its dependent sections against one shared work budget.
+fn check_sections(
+    plan: &ExecutablePlan,
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
+    budget: &schema::Budget,
+) -> Check<Artifacts> {
+    let mut schema = open_schema(plan, imports, budget, false)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
@@ -730,7 +827,8 @@ fn check_sections(
     schema.viewer_reads()?;
     schema.queries_and_views()?;
     let person_inputs = schema.display_columns()?;
-    let editors = schema.bindings_and_templates()?;
+    let bound = schema.bindings()?;
+    let editors = schema.templates(bound)?;
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
     Ok(Artifacts {
@@ -774,6 +872,7 @@ mod kind {
     pub const INDEX: u16 = INT | NUMBER;
     pub const NUMERIC: u16 = INDEX | DECIMAL;
     pub const ORDERED: u16 = BOOL | NUMERIC | STRING | DATE_TIME_ENUM | OPAQUE;
+    pub const DRAWN: u16 = BOOL | INDEX | STRING | DATE_TIME_ENUM;
     pub const NATIVE: u16 = UNIT | BOOL | INDEX | STRING | PRINCIPAL | DATE_TIME_ENUM | REASON;
 
     pub fn accepts(ty: &TypeDef, mask: u16) -> bool {

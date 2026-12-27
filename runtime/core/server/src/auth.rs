@@ -384,7 +384,7 @@ pub(crate) fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut output = [0; N];
-    for (pair, byte) in bytes.chunks_exact(2).zip(&mut output) {
+    for (pair, byte) in bytes.as_chunks::<2>().0.iter().zip(&mut output) {
         *byte = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(output)

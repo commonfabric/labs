@@ -1,6 +1,7 @@
 //! Exercises the portable receipt independently of subscriptions and server logs.
 
 use commonfabric_core_abi::outcome::*;
+use commonfabric_core_store::schema;
 
 #[test]
 fn t_call_8_closed_classes_and_separate_observations() {
@@ -26,6 +27,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
             minted: vec![Minted {
                 site: [1; 32],
                 ordinal: 4,
+                place: None,
                 id: [3; 32],
             }],
         },
@@ -49,6 +51,9 @@ fn t_call_8_closed_classes_and_separate_observations() {
         (Evidence, Some(Detail::Field(2))),
         (Budget, None),
         (Unavailable, None),
+        (Role(schema::Role::Owner), None),
+        (Session(SessionReason::Scope), None),
+        (Unsupported(schema::outcome::Unsupported::Proposal), None),
     ] {
         let reason = Reason::new(class);
         assert_eq!(reason.detail(), None);
@@ -113,8 +118,39 @@ fn unknown_class_skips_the_complete_detail() {
             reason: Reason::new(ReasonClass::Unavailable)
         })
     );
-    bytes[1] = ReasonClass::NotFound as u8;
+    bytes[1] = ReasonClass::NotFound.code();
     assert_eq!(Response::decode(None, &bytes), None);
+}
+
+#[test]
+fn an_unknown_case_keeps_its_class() {
+    use schema::outcome::{SessionReason, Unsupported};
+    for (class, shown) in [
+        (
+            ReasonClass::Role(schema::Role::Sender),
+            ReasonClass::Unavailable,
+        ),
+        (
+            ReasonClass::ENDED,
+            ReasonClass::Session(SessionReason::Other),
+        ),
+        (
+            ReasonClass::Unsupported(Unsupported::Branch),
+            ReasonClass::Unsupported(Unsupported::Other),
+        ),
+    ] {
+        let reason = Reason::new(class);
+        let mut bytes = Response::Rejected { reason }.encode().unwrap();
+        // Tag, class and the length of the case, which is one byte.
+        assert_eq!(bytes[2..7], [1, 0, 0, 0, 0]);
+        bytes[6] = 255;
+        let reason = Reason::new(shown);
+        assert_eq!(
+            Response::decode(None, &bytes),
+            Some(Response::Rejected { reason })
+        );
+        assert_eq!(shown.case(), None);
+    }
 }
 
 #[cfg(feature = "tooling")]
@@ -125,7 +161,9 @@ fn t_call_18_shared_outcome_envelopes() {
         serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
     let hex = |s: &str| {
         s.as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect::<Vec<_>>()
     };
@@ -170,6 +208,7 @@ fn t_call_18_shared_outcome_envelopes() {
                                         &[Minted {
                                             site: [0x55; 32],
                                             ordinal: 0,
+                                            place: None,
                                             id: [0x44; 32]
                                         }]
                                     );

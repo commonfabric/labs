@@ -97,10 +97,13 @@ async function link(
   // Cargo may report both a build dependency and a normal library for a
   // crate. Give rustc a single explicit path for each extern name.
   const libraries = new Map<string, string>();
+  // Each library's dependencies sit beside the files Cargo reports for them.
+  const directories = new Set<string>();
   let executable = "";
   for (const line of output.split("\n")) {
     const artifact = JSON.parse(line);
     const name = artifact.target?.name;
+    for (const file of artifact.filenames ?? []) directories.add(dirname(file));
     if (name === binary && artifact.executable) {
       executable = artifact.executable;
     }
@@ -115,6 +118,7 @@ async function link(
         "commonfabric_core_server",
         "commonfabric_core_kernel",
         "commonfabric_core_exec",
+        "commonfabric_core_fetch",
         "tokio",
         "serde_json",
       ].includes(name)
@@ -133,13 +137,13 @@ async function link(
   }
   if (!executable) throw new Error("Missing executable " + binary);
   for (const [name, lib] of libraries) args.push("--extern", name + "=" + lib);
-  args.push("-L", "dependency=" + join(executable, "../deps"));
+  for (const path of directories) args.push("-L", "dependency=" + path);
   await run("rustc", args);
   return executable;
 }
 
 // Capture the exact rlibs for the three executables before packaging the
-// fixtures. Two tools named members.rs live under different source roots.
+// fixtures.
 if (import.meta.main) {
   if (Deno.args.length !== 1) {
     throw new Error("Usage: native-fixture.ts OUTPUT_DIRECTORY");
@@ -163,12 +167,12 @@ if (import.meta.main) {
     const path of [
       "runtime/client/demo/fixtures.rs",
       "runtime/client/integration/members.rs",
+      "runtime/client/integration/pictures.rs",
       "runtime/client/integration/review.rs",
       "runtime/client/integration/source.rs",
       "runtime/client/scripts/rust-compiler.rs",
       "runtime/core/server/tests/driver.rs",
       "runtime/shell/test/row-interface.rs",
-      "base/pattern-language/fabrichat/members.rs",
     ]
   ) {
     const target = join(out, "fixtures", path);

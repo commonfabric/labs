@@ -574,12 +574,13 @@ fn save(
                 compiler_version: "commonfabric-core-compiler",
                 lock: &lock,
                 previous_lock: None,
+                recompiled: None,
                 consumers: &[],
                 diagnostics: vec![],
             })
         })
         .map_err(|e| format!("save: {e:?}"))?;
-    if !matches!(result, SaveResult::Saved(_)) {
+    if !matches!(result, SaveResult::Saved(..)) {
         return Err(format!("save: {result:?}"));
     }
     Ok(())

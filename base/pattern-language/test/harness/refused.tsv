@@ -1,11 +1,5 @@
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	handler	fixture.tsx	1	Unresolved type	write a parameter type
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	view	fixture.tsx	1	Unresolved type	write a parameter type
-VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	handler	fixture.tsx	1	PLAN-61	use named record fields
-VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	view	fixture.tsx	1	PLAN-61	use named record fields
-ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	handler	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
-ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	view	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
-ObjectBindingPattern ArrayBindingPattern BindingElement	handler	fixture.tsx	1	PLAN-61	use a fixed binding
-ObjectBindingPattern ArrayBindingPattern BindingElement	view	fixture.tsx	1	PLAN-61	use a fixed binding
 ArrowFunction FunctionExpression CallExpression	handler	fixture.tsx	1	PLAN-61	use an inline or named array callback
 ArrowFunction FunctionExpression CallExpression	view	fixture.tsx	1	PLAN-61	use an inline or named array callback
 PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	an assignment is a statement and not a value, write it on a line of its own
@@ -16,12 +10,8 @@ AmpersandAmpersandToken	handler	fixture.tsx	1	Unresolved type	write a scalar, re
 AmpersandAmpersandToken	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 BarBarToken	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 BarBarToken	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
-QuestionQuestionEqualsToken	handler	main.tsx	5	Type error	Optional is not assignable to Number
-QuestionQuestionEqualsToken	view	main.tsx	5	Type error	Optional is not assignable to Number
 AmpersandAmpersandEqualsToken	handler	main.tsx	5	Type error	invalid unary operator
 AmpersandAmpersandEqualsToken	view	main.tsx	5	Type error	invalid unary operator
-BarBarEqualsToken	handler	fixture.tsx	3	PLAN-61	unsupported comparison
-BarBarEqualsToken	view	fixture.tsx	3	PLAN-61	unsupported comparison
 TypeOfExpression VoidExpression	handler	fixture.tsx	1	Type error	invalid unary operator
 TypeOfExpression VoidExpression	view	fixture.tsx	1	Type error	invalid unary operator
 SwitchStatement CaseBlock CaseClause DefaultClause	handler	fixture.tsx	6	Unresolved type	write a scalar, record or array type
@@ -46,31 +36,7 @@ ReadonlyKeyword SymbolKeyword UniqueKeyword	handler	fixture.tsx	4	Unresolved typ
 ReadonlyKeyword SymbolKeyword UniqueKeyword	view	fixture.tsx	4	Unresolved type	write a scalar, record or array type
 AssertsKeyword	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 AssertsKeyword	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
-JsxSpreadAttribute	pattern	fixture.tsx	1	PLAN-61	name each JSX attribute
-Array.pop	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.pop	view	fixture.tsx	1	PLAN-61	write a state field
-Array.shift	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.shift	view	fixture.tsx	1	PLAN-61	write a state field
-Array.unshift	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.unshift	view	fixture.tsx	1	PLAN-61	write a state field
-Array.splice	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.splice	view	fixture.tsx	1	PLAN-61	write a state field
-Array.sort	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.sort	view	fixture.tsx	1	PLAN-61	write a state field
-Array.reverse	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.reverse	view	fixture.tsx	1	PLAN-61	write a state field
-Array.fill	handler	fixture.tsx	1	PLAN-61	write a state field
-Array.fill	view	fixture.tsx	1	PLAN-61	write a state field
-ObjectConstructor.assign	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.assign	view	main.tsx	7	Type error	A view or derived value cannot call a function that writes state. Move the call to a handler.
-ObjectConstructor.entries	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.entries	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.values	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.values	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-Map.delete	handler	fixture.tsx	1	PLAN-61	Cannot read `size` on `Map<string, number>`.
-Map.delete	view	fixture.tsx	1	PLAN-61	Cannot read `size` on `Map<string, number>`.
-Map.size	handler	fixture.tsx	1	PLAN-61	Cannot read `size` on `Map<string, number>`.
-Map.size	view	fixture.tsx	1	PLAN-61	Cannot read `size` on `Map<string, number>`.
+JsxSpreadAttribute	pattern	fixture.tsx	2	PLAN-61	name each JSX attribute
 Collection.insertBefore	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.insertAfter	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.moveBefore	pattern	fixture.tsx	9	PLAN-61	write one value
@@ -78,20 +44,6 @@ Available Unavailable UnavailableReason unavailable isUnavailable isReady isPend
 Available Unavailable UnavailableReason unavailable isUnavailable isReady isPending isSyncing isRefused hasError isObsolete	view	fixture.tsx	6	PLAN-61	unsupported authoring call
 toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	handler	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
 toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	view	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
-array index	handler	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
-array index	view	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
-array index assignment	handler	fixture.tsx	1	PLAN-61	dynamic assignment
-array index assignment	view	main.tsx	7	Type error	A view or derived value cannot call a function that writes state. Move the call to a handler.
-array destructuring	handler	fixture.tsx	1	PLAN-61	use a fixed binding
-array destructuring	view	fixture.tsx	1	PLAN-61	use a fixed binding
-spread arguments	handler	fixture.tsx	1	Unresolved type	write positional arguments
-spread arguments	view	fixture.tsx	1	Unresolved type	write positional arguments
-record spread	handler	fixture.tsx	1	PLAN-61	use named record fields
-record spread	view	fixture.tsx	1	PLAN-61	use named record fields
-rest of a record	handler	main.tsx	5	Type error	invalid unary operator
-rest of a record	view	main.tsx	5	Type error	invalid unary operator
-a Map made from entries	handler	fixture.tsx	1	PLAN-61	unsupported constructor
-a Map made from entries	view	fixture.tsx	1	PLAN-61	unsupported constructor
 branch program 1	handler	fixture.tsx	4	PLAN-61	expected a union
 branch program 1	view	fixture.tsx	4	PLAN-61	expected a union
 branch program 2	handler	fixture.tsx	4	PLAN-61	expected a union

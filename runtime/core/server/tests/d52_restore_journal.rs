@@ -227,6 +227,7 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     }
     .encode_read(&ReadOptions {
         once: true,
