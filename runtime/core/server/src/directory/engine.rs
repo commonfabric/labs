@@ -42,6 +42,58 @@ struct Client {
     presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
+/// A retired queue cannot resume its mounts. Until the write permit finishes,
+/// the sockets still own their subscription IDs and have received no ends.
+#[derive(Default)]
+pub(super) struct BrowserEnds(Vec<BrowserEnd>);
+
+struct BrowserEnd {
+    peer: Arc<Peer>,
+    requests: Vec<(u32, u32)>,
+}
+
+impl BrowserEnds {
+    fn take(&mut self, engine: &mut Engine) {
+        let core = engine.core.borrow();
+        for client in std::mem::take(&mut engine.clients).into_values() {
+            if let Some(peer) = client.peer.upgrade() {
+                let requests = core.subscription_requests(client.session.acting.id);
+                self.0.push(BrowserEnd { peer, requests });
+            }
+        }
+    }
+
+    pub(super) fn release(mut self, live: &Live) {
+        for BrowserEnd { peer, requests } in self.0.drain(..) {
+            peer.update_presence(live.core.space_id(), |reads| reads.engine.clear());
+            // Queue the end before another space can reuse the same ID.
+            let mut subs = peer.subs.lock().unwrap();
+            forget_mounts(&peer, &mut subs, &requests);
+            live.end_subscriptions(&peer, &requests);
+        }
+    }
+}
+
+impl Drop for BrowserEnds {
+    fn drop(&mut self) {
+        // As in Engine::drop, reconnect clients whose mounts the server lost.
+        // No frame from a refused write may reach them.
+        for end in &self.0 {
+            if !end.requests.is_empty() {
+                end.peer.closed.cancel();
+            }
+        }
+    }
+}
+
+fn forget_mounts(peer: &Peer, subs: &mut BTreeMap<u32, Vec<u8>>, ended: &[(u32, u32)]) {
+    let mut rooms = peer.rooms.lock().unwrap();
+    for &(sub, _) in ended {
+        subs.remove(&sub);
+        rooms.retain(|e| e.sub_id != sub);
+    }
+}
+
 // A projection contains Rc values. Keep it on one worker even when the
 // next directory turn arrives on a different thread. The space turn bounds
 // each engine to one outstanding job and stays held through publication.
@@ -236,7 +288,7 @@ pub(super) struct Engine {
     upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
-    membership_reply: Option<(SpaceId, FrameDelivery)>,
+    administrative_reply: Option<(SpaceId, FrameDelivery)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -1731,14 +1783,7 @@ impl Live {
                 .core
                 .borrow()
                 .subscription_requests(client.session.acting.id);
-            {
-                let mut subs = peer.subs.lock().unwrap();
-                let mut rooms = peer.rooms.lock().unwrap();
-                for &(sub, _) in ended.iter() {
-                    subs.remove(&sub);
-                    rooms.retain(|e| e.sub_id != sub);
-                }
-            }
+            forget_mounts(peer, &mut peer.subs.lock().unwrap(), ended);
         }
     }
 
@@ -1760,6 +1805,41 @@ impl Live {
         }
     }
 
+    /// Designation binds the space's open wishes to this instance. As with
+    /// a membership change, keep the caller's deltas for its receipt.
+    pub(super) fn root_designated(
+        mut self,
+        policy: &CreationPolicy,
+        author: &Peer,
+        frames: &mut BrowserFrames,
+        ended: &mut BrowserEnds,
+    ) -> HostResult<Self> {
+        let Some(engine) = &mut self.engine else {
+            return self.advance_image(policy);
+        };
+        let root = self.core.store().read(|s| s.root_instance())?;
+        if !root.is_some_and(|root| engine.writer().can_publish_root(root.plan)) {
+            // A plan installed only as a library needs a new set of assets.
+            // Keep the old mounts until the permit confirms the change.
+            ended.take(engine);
+            self.retire_engine()?;
+            return self.advance_image(policy);
+        }
+        engine.administrative_reply = Some((author.id, Default::default()));
+        self = self.bindings_changed(policy)?;
+        self.take_administrative_reply(author.id, frames);
+        Ok(self)
+    }
+
+    fn take_administrative_reply(&mut self, author: SpaceId, frames: &mut BrowserFrames) {
+        if let Some(engine) = &mut self.engine
+            && let Some((_, pending)) = engine.administrative_reply.take()
+            && !pending.deltas.is_empty()
+        {
+            frames.insert(author, pending);
+        }
+    }
+
     pub(super) fn membership_changed(
         mut self,
         policy: &CreationPolicy,
@@ -1767,7 +1847,7 @@ impl Live {
         frames: &mut BrowserFrames,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
-            engine.membership_reply = Some((author, Default::default()));
+            engine.administrative_reply = Some((author, Default::default()));
         }
         let store = self.core.store();
         let change = store
@@ -1811,12 +1891,7 @@ impl Live {
             let (store, resume) = self.core.pause_rows()?;
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         }
-        if let Some(engine) = &mut self.engine
-            && let Some((_, pending)) = engine.membership_reply.take()
-            && !pending.deltas.is_empty()
-        {
-            frames.insert(author, pending);
-        }
+        self.take_administrative_reply(author, frames);
         Ok(self)
     }
 
@@ -1838,6 +1913,25 @@ impl Live {
         let mut live = self.refresh_sessions(|_, expiry, _| expiry.passed(now))?;
         live.publish_clock(now)?;
         Ok(live)
+    }
+
+    /// Evaluates the pages again that ask for one of the `responses`, whose
+    /// requests could not be made. No commit tells them.
+    pub(super) fn refresh_unsent(
+        self,
+        responses: &std::collections::BTreeSet<crate::connectors::UnsentKey>,
+    ) -> HostResult<Self> {
+        let Some(engine) = &self.engine else {
+            return Ok(self);
+        };
+        let core = engine.core.borrow();
+        let clients = engine.clients.iter();
+        let asking = clients
+            .filter(|(_, client)| core.asks_for(client.session.acting.id, responses))
+            .map(|(&id, _)| id)
+            .collect::<std::collections::BTreeSet<_>>();
+        drop(core);
+        self.refresh_sessions(|peer, _, _| asking.contains(&peer.id))
     }
 
     /// The last second for which every subscription's release is current.
@@ -2042,7 +2136,7 @@ impl Engine {
         }
         core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
-        core.bind_effects(directory.effects_for(id));
+        core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
@@ -2065,7 +2159,7 @@ impl Engine {
         Ok((
             Engine {
                 journal_gap_gen: 0,
-                membership_reply: None,
+                administrative_reply: None,
                 id,
                 landing: root,
                 queue,
@@ -2321,9 +2415,9 @@ impl Engine {
                     if let Some(packet) = client.session.next_write(Some(wake)) {
                         let mut bytes = packet.bytes;
                         let mut message = ServerMessage::decode(&bytes);
-                        // Join the author's checked roster delta to the
+                        // Join the author's checked queue delta to the
                         // directory receipt before advancing its visible IDs.
-                        if let Some((author, pending)) = &mut self.membership_reply
+                        if let Some((author, pending)) = &mut self.administrative_reply
                             && *author == peer.id
                             && packet.baseline.is_none()
                             && let Ok(ServerMessage::Frame(frame)) = &mut message
@@ -2896,7 +2990,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let pool = WorldPool::new(1)?;
     let mut engine = Engine {
         journal_gap_gen: 0,
-        membership_reply: None,
+        administrative_reply: None,
         id: [1; 32],
         landing: Some(Instance {
             id,
@@ -3014,7 +3108,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
     );
     let mut engine = Engine {
         journal_gap_gen: 0,
-        membership_reply: None,
+        administrative_reply: None,
         id: space_id,
         landing: Some(Instance {
             id: instance_id,
@@ -3238,7 +3332,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     plan,
                     owner: None,
                 };
-                store = suspend_connector(store, peer.session.principal, root, None)?.0;
+                store = suspend_connector(store, peer.session.principal, root, None, 0)?.0;
             }
             assert!(store.read(pending_internal)?.is_empty());
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
@@ -3276,12 +3370,11 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         single_response: bool,
     ) -> HostResult<Vec<(usize, usize)>> {
         use super::super::routing::tests::{connect, create_space};
-        use crate::connectors::{Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply};
-        use commonfabric_core_exec::outbox::SinkSpec;
-        use commonfabric_core_store::{
-            events::pending_internal,
-            labels::{Grant, LabelStore},
+        use crate::connectors::{
+            Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply, test_service,
         };
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_store::events::pending_internal;
 
         /// Keeps the channel of each request open.
         #[derive(Clone, Default)]
@@ -3305,16 +3398,16 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let sent = Silent::default();
         let mut registry = Registry::default();
         let spec = SinkSpec {
-            sink_id: sent.sink_id(),
-            ceiling: vec![],
-            integrity: vec![],
-            response_confidentiality: vec![],
-            repeatable: false,
             idempotent: false,
-            max_retries: 0,
             max_response_bytes: 1,
+            ..test_service(5, false)
         };
-        registry.register(spec, sent.clone(), vec![])?;
+        registry.register(
+            "silent",
+            std::time::Duration::from_secs(60),
+            spec,
+            sent.clone(),
+        )?;
 
         let host =
             crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -3341,26 +3434,17 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 owner: None,
             };
             for _ in 0..responses {
-                store = suspend_connector(store, principal, root, None)?.0;
+                store = suspend_connector(store, principal, root, None, 0)?.0;
             }
-            // This one has no connector, so it records a response for each.
+            // Without a service, each expired request gets a response.
             let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
             let long = std::time::Duration::from_secs(60);
-            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
+            let waker = std::task::Waker::noop();
+            dispatcher.drive(id, &Default::default(), 0, waker, long)?;
             let mut store = dispatcher.into_store();
             assert_eq!(store.read(pending_internal)?.len(), responses);
-            let user = commonfabric_core_kernel::Atom::User(crate::auth::did(&principal.0));
-            LabelStore::open(&store)?.write(&mut store, |tx| {
-                tx.record_grant(Grant {
-                    id: [6; 32],
-                    kind: "send".into(),
-                    resource: [5; 32],
-                    grantee: user,
-                    deadline: None,
-                })
-            })?;
             for _ in 0..requests {
-                store = suspend_connector(store, principal, root, None)?.0;
+                store = suspend_connector(store, principal, root, None, i64::MAX)?.0;
             }
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
             shared.policy.configure(&mut live.core);
@@ -3726,6 +3810,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         principal: PrincipalId,
         root: Instance,
         publish: Option<u8>,
+        expires_at_ms: i64,
     ) -> HostResult<(Store, crate::connectors::OutboxDispatcher, u64)> {
         use commonfabric_core_store::{
             events::{Admission, EventAdmission, EventTarget, reserved_bound},
@@ -3755,9 +3840,9 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         };
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        // An unavailable destination produces a terminal reply without row changes.
+        // Without a service, the request gets its reply when it expires, and the
+        // reply changes no rows.
         let binding = Binding {
-            grant: [6; 32],
             idempotent: false,
             response_label: Default::default(),
             instance,
@@ -3795,7 +3880,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     payload: vec![],
                     label: 0,
                     principal: principal.0,
-                    expires_at_ms: i64::MAX,
+                    expires_at_ms,
                 });
                 Ok(overlay)
             },
@@ -4128,7 +4213,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             turn.slot.wake(shared, id)?;
             turn.slot.update(|mut live| {
                 let (store, dispatcher, previous) =
-                    suspend_connector(live.core.into_store()?, principal, root, None)?;
+                    suspend_connector(live.core.into_store()?, principal, root, None, 0)?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -4549,10 +4634,10 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             turn.slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
                 if matches!(case, Case::TwoBatches) {
-                    store = suspend_connector(store, principal, root, Some(76))?.0;
+                    store = suspend_connector(store, principal, root, Some(76), 0)?.0;
                 }
                 let (store, dispatcher, previous) =
-                    suspend_connector(store, principal, root, Some(77))?;
+                    suspend_connector(store, principal, root, Some(77), 0)?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -4603,7 +4688,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     if refused {
                         let store = live.core.into_store()?;
                         let (store, dispatcher, previous) =
-                            suspend_connector(store, principal, root, None)?;
+                            suspend_connector(store, principal, root, None, 0)?;
                         suspended = Some((dispatcher, previous));
                         live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                         shared.policy.configure(&mut live.core);

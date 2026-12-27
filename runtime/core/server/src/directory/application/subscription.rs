@@ -559,6 +559,7 @@ impl Subscription {
                     named,
                     &windows,
                     Some(super::Capture::Window(publication.take())),
+                    true,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -604,10 +605,15 @@ impl Subscription {
             .as_ref()
             .map_or_else(|| crate::lifecycle::now() / 1000, |f| f.time);
         let evaluate = || {
-            commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, || {
-                self.window.evaluate(plan, names, compute)
-            })
-            .ok()
+            let compare = || {
+                self.window.evaluate(plan, names, compute, |asked| {
+                    // A tab can close during a refresh. A later read of an
+                    // instance then lacks the session of the first read.
+                    live.application.comparable(asked) && peer.registered()
+                })
+            };
+            commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
+                .ok()
         };
         let (rendered, failure, dependencies) = if let Some(cache) = fanout
             && !check_loads()

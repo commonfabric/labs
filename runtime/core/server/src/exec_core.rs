@@ -745,6 +745,18 @@ impl BrowserBindings {
         actor: ActingSession,
         time: i64,
     ) -> HostResult<Option<BrowserPolicy>> {
+        self.input_policy(instance, plan, labels, actor, time, false)
+    }
+
+    fn input_policy(
+        &self,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+        root_read: bool,
+    ) -> HostResult<Option<BrowserPolicy>> {
         let state = self
             .installations
             .get(&instance)
@@ -755,7 +767,7 @@ impl BrowserBindings {
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             let admits = self.roots.admits(actor, labels, policy.time);
-            if !directory.readable(&subject(actor.principal), admits, labels, policy.time) {
+            if !directory.readable(&name, admits, labels, policy.time, root_read) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -2327,6 +2339,12 @@ impl BrowserBindings {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
+                        #[cfg(feature = "measure")]
+                        crate::directory::measurement::record(
+                            crate::directory::measurement::Observation::QueuedProjection(
+                                peer.actor.principal.0,
+                            ),
+                        );
                         read.project(&verified, demand, worlds)
                     };
                     let (mut current, applied, mounts) = match projected {
@@ -2797,6 +2815,10 @@ impl Bindings for BrowserBindings {
         if let Some(peer) = self.peers.get_mut(&id) {
             for demand in peer.demand.values_mut() {
                 demand.links = Default::default();
+                if !demand.missing_requests.is_empty() {
+                    // Whether a request was sent is no row that the cache follows.
+                    demand.cache.park();
+                }
             }
         }
         let delivery_time = policy_time(read.sequencer)?;
@@ -2816,6 +2838,7 @@ impl Bindings for BrowserBindings {
                 }) || !d.targets_read.is_empty()
                     || !d.children.is_empty()
                     || !d.applied.is_empty()
+                    || !d.missing_requests.is_empty()
                     || d.expiry.passed(delivery_time.div_euclid(1000))
             })
         }) {
@@ -3893,6 +3916,20 @@ impl ExecSpaceCore {
             .map(|d| (&d.subscription, d.missing_requests.as_slice()))
     }
 
+    /// Whether a page of the session asks for one of the `responses`.
+    pub(crate) fn asks_for(
+        &self,
+        id: SessionId,
+        responses: &BTreeSet<crate::connectors::UnsentKey>,
+    ) -> bool {
+        let peer = self.bindings.peers.get(&id);
+        let demands = peer.into_iter().flat_map(|peer| peer.demand.values());
+        demands
+            .filter(|demand| demand.withdrawn.is_none())
+            .flat_map(|demand| &demand.missing_requests)
+            .any(|missing| responses.contains(&(missing.response, missing.label.clone())))
+    }
+
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
         &mut self.bindings.worker
     }
@@ -4176,6 +4213,11 @@ impl ExecSpaceCore {
             }
         }
         Some(reads)
+    }
+
+    /// Whether this queue already has the plan as an independent root.
+    pub(crate) fn can_publish_root(&self, hash: PlanHash) -> bool {
+        self.assets.root(hash).is_some()
     }
 
     /// Returns an installed plan for the exact bytes read under this writer turn.

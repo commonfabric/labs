@@ -269,7 +269,6 @@ pub async fn run(
         system: "Organize captured text into notes.".into(),
         model: Destination {
             sink: SINK,
-            grant: GRANT,
             site: SiteId([13; 32]),
             receiver: 20,
             expires_at_ms: 100_000,
@@ -286,6 +285,7 @@ pub async fn run(
         rule: 2,
         stop: 3,
         approve: 4,
+        subject: did,
         verify_gesture: |e, p| (e.evidence.as_deref() == Some(&p.id)).then_some(AUTHOR),
     };
     let fire = || Action::Fire(vec![NOTE], 0);

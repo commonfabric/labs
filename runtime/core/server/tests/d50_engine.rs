@@ -418,7 +418,10 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
         };
         assert_eq!(value(&old.root), Value::Int(1));
         assert_eq!(value(&current.root), Value::Int(-(turn as i64)));
-        assert!(seq.store().take_work().rows_decoded <= 50 * actors.len() as u64);
+        // Checked loads also evaluate a fresh window for every subscriber.
+        let windows = 1 + u64::from(std::env::var_os("CF_CHECK_LOADS").is_some());
+        let decoded = seq.store().take_work().rows_decoded;
+        assert!(decoded <= windows * 50 * actors.len() as u64, "{decoded}");
     }
     Ok(())
 }
