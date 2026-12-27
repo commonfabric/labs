@@ -356,7 +356,8 @@ A nightly comparison that fails lists the slow actions in its run's summary, wit
 the commits that can be the cause. When the search ended at one commit, the Pull
 Request Comments workflow also comments on the pull request that merged as that
 commit. When several commits are left, or the commit has no pull request, it
-comments nowhere. `tasks/benchmark-comment.ts` writes both texts.
+comments nowhere. `tasks/benchmark-comment.ts` writes both texts. A comparison that
+runs with `--report-only` never fails, so it gets neither text.
 
 A pull request gets one comment for each benchmark. A later run that finds the
 same cause edits the comment, and GitHub notifies nobody of an edit. The comment

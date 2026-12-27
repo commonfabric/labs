@@ -167,6 +167,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: >-
-          deno run --frozen --allow-net=api.github.com --allow-env --allow-read
+          deno run --frozen --allow-net --allow-env --allow-read
           --allow-write --allow-run=unzip
           tasks/benchmark-comment.ts comment "$RUN_ID"
