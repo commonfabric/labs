@@ -521,11 +521,25 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
     let (socket, mut peer) = pair().await?;
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));
+    let (started, reading) = tokio::sync::oneshot::channel();
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
         welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
-        for seq in 1..=2 {
-            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+        let (ClientMessage::Subscribe(canceled), _) =
+            ClientMessage::decode_read(&binary(&mut peer).await?)?
+        else {
+            panic!()
+        };
+        started.send(()).unwrap();
+        assert_eq!(
+            ClientMessage::decode(&binary(&mut peer).await?)?,
+            ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: canceled.sub_id
+            })
+        );
+        for seq in 1..=3 {
+            let (ClientMessage::Subscribe(sub), options) =
+                ClientMessage::decode_read(&binary(&mut peer).await?)?
             else {
                 panic!()
             };
@@ -545,6 +559,10 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
                 .encode()?,
             )
             .await?;
+            assert_eq!(options.once, seq == 1);
+            if options.once {
+                continue;
+            }
             assert_eq!(
                 ClientMessage::decode(&binary(&mut peer).await?)?,
                 ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
@@ -563,6 +581,16 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
         )
         .await?;
         let base = client.home_address()?;
+        tokio::select! {
+            _ = client.open_read(&base, [7; 32], 1, Default::default(), true) => panic!("no reply"),
+            result = reading => result?,
+        }
+        // A completed one-time read needs no unsubscribe.
+        drop(
+            client
+                .open_read(&base, [7; 32], 1, Default::default(), true)
+                .await?,
+        );
         for explicit in [true, false] {
             let mut sub = client
                 .open_read(&base, [7; 32], 1, Default::default(), false)

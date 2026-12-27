@@ -162,6 +162,14 @@ const refused = (clientEventId: string, reason: Reason): Change => ({
   event: id(clientEventId),
   reason,
 });
+
+/** Returns the refusal of a gesture for which the page made no event. */
+const refusedGesture = (reason: Reason): Change => ({
+  kind: "Refused",
+  event: undefined,
+  reason,
+});
+
 const oldHash = "a".repeat(64);
 const newHash = "b".repeat(64);
 const rootTemplate = template({
@@ -571,16 +579,20 @@ function fixture(
     typing = false;
   }
 
+  /** Presses the button, which can hand over a way to `restore` its text. */
   function submit(
     result: RenderBatch & { readonly event?: EventMessage },
     subId = 1,
+    restore?: () => void,
   ): void {
     if (result.event) gestures.push({ ...result, event: result.event, subId });
     else {gestures.push({
         changes: result.changes,
         templates: result.templates,
       });}
-    root.elements("button")[0]!.dispatch(new Event("click"));
+    root.elements("button")[0]!.dispatch(
+      new CustomEvent("click", { detail: { restore } }),
+    );
   }
 
   return {
@@ -831,6 +843,84 @@ describe("host", () => {
       expect(f.text()).toBe("confirmed");
       expect(f.transport.events()).toEqual([]);
       expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+  });
+
+  describe("texts that a component has sent", () => {
+    /** Sends a text, and returns how often the component has it back. */
+    function send(result: Parameters<ReturnType<typeof fixture>["submit"]>[0]) {
+      const f = fixture();
+      f.show();
+      const texts = { restored: 0 };
+      f.submit(result, 1, () => texts.restored++);
+      let seq = 2n;
+      const answer = (outcome: EventOutcome, ...changes: Change[]) => {
+        f.stage(changes);
+        f.transport.receive(frame(seq++, [outcome]));
+        f.scheduler.paint();
+      };
+      return { ...f, texts, answer };
+    }
+
+    it("returns the text when the page refuses to send it", async () => {
+      const f = send({
+        changes: [refusedGesture({ class: "handler" })],
+      });
+      expect(f.texts.restored).toBe(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns the text once when the server refuses it", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      const outcome: EventOutcome = {
+        kind: "refused",
+        clientEventId: id("mine"),
+        generation: 1n,
+        reason: { class: "policy" },
+      };
+      f.answer({ kind: "busy", clientEventId: id("mine"), retryAfterMs: 5 });
+      expect(f.texts.restored).toBe(0);
+      f.answer(outcome, refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(1);
+      f.answer(outcome, refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns no text that the server has taken", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      f.answer(committed("mine"));
+      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(0);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("returns no text whose result the server does not disclose", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      f.answer({
+        kind: "undisclosed",
+        clientEventId: id("mine"),
+        generation: 1n,
+      });
+      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(0);
+      await f.host.close();
+    });
+
+    it("returns no text to a handler that only changes the page", async () => {
+      // The reply also has the late refusal of another message.
+      const f = send({
+        changes: [
+          refused("other", { class: "policy" }),
+          setHole(1, 0, "local"),
+        ],
+      });
+      expect(f.text()).toBe("local");
+      expect(f.texts.restored).toBe(0);
       await f.host.close();
     });
   });
@@ -2862,7 +2952,7 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([...events, ...events]);
     });
 
-    it("preserves replay order across spaces without shortening an active busy delay", () => {
+    it("sends the events of all spaces again as soon as it reconnects", () => {
       const f = fixture();
       f.show();
       f.open(2, "other space");
@@ -2877,9 +2967,6 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([slow, other]);
       f.transport.setConnected(false);
       f.transport.setConnected(true);
-      f.scheduler.advance(9);
-      expect(f.transport.events()).toEqual([slow, other]);
-      f.scheduler.advance(1);
       expect(f.transport.events()).toEqual([slow, other, slow, other]);
     });
 
@@ -3033,7 +3120,7 @@ describe("host", () => {
       expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
     });
 
-    it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
+    it("opens a view whose window was busy again as soon as it reconnects", () => {
       const f = fixture();
       f.show();
       const newWindow = { cursor: Uint8Array.of(7), count: 5 };
@@ -3052,11 +3139,9 @@ describe("host", () => {
       });
       f.transport.setConnected(false);
       f.scheduler.advance(10);
-      f.transport.setConnected(true);
-      f.scheduler.advance(19);
       expect(f.transport.subscriptions()).toHaveLength(1);
       expect(f.text()).toBe("confirmed");
-      f.scheduler.advance(1);
+      f.transport.setConnected(true);
       expect(f.transport.subscriptions()[1]?.window).toEqual(newWindow);
     });
 
@@ -4247,6 +4332,8 @@ for (
       },
     });
     f.show();
+    let restored = 0;
+    const returned = Promise.withResolvers<void>();
     f.root.elements("button")[0]!.dispatch(new Event("focusin"));
     f.transport.listener!.receive(encodeSpaceMessage({
       kind: "nonce",
@@ -4261,8 +4348,13 @@ for (
     }
     f.submit(
       action === "refuse"
-        ? { changes: [refused("approved", { class: "evidence" })] }
+        ? { changes: [refusedGesture({ class: "evidence" })] }
         : { event: event("approved"), changes: [] },
+      1,
+      () => {
+        restored++;
+        returned.resolve();
+      },
     );
     await opened.promise;
     const pending = () =>
@@ -4304,6 +4396,10 @@ for (
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     const sent = !canceled && action !== "refuse";
     expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
+    // A view that has ended has no field for the text.
+    const kept = !sent && !left;
+    if (kept) await returned.promise;
+    expect(restored).toBe(kept ? 1 : 0);
     if (action === "reconnect") {
       expect(f.notices).toEqual([{
         kind: "Refused",

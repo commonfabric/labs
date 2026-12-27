@@ -90,7 +90,7 @@ T-EFFECT-24
 T-CORE-20
 
 # Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
-# LIFE-93), which are not built.
+# LIFE-93), which are not built except for LIFE-99.
 T-LIFE-26
 T-LIFE-27
 
@@ -108,6 +108,10 @@ T-LIFE-29
 # verify/tests/upgrade.rs.
 T-LIFE-30
 
+# Lifecycle and migration: compiling an installed plan again (LIFE-99). Run by
+# server/tests/support/recompiled_plans.rs.
+T-LIFE-31
+
 # Which slots of a page stay without a view, and what stands there.
 T-CLIENT-40
 
@@ -120,9 +124,12 @@ T-STORE-33
 # server/src/directory/remote/tests.rs.
 T-STORE-34
 
-# A long read beside saves (STORE-95). Run by the tests in
-# store/src/binding/mod.rs and by server/src/directory/remote/tests.rs.
+# The entries of the change index. Run by `cargo test -p commonfabric-core-store`.
 T-STORE-35
+
+# A long read beside saves (STORE-96). Run by the tests in
+# store/src/binding/mod.rs and by server/src/directory/remote/tests.rs.
+T-STORE-36
 
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,

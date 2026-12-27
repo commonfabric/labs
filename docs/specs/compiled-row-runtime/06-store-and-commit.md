@@ -254,13 +254,13 @@ CREATE TABLE upstream_watermarks (
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `sender_rows` | Creating sender and current encoded byte count by lineage, relation and live row identifier | This module, for [SHARE-25](23-sharing-and-invitations.md) |
 | `batch_log` | One record per batch | This module |
-| `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
+| `change_index` | Committed changes by the owner of the row, and by the key of each other index that a reader has named (STORE-95). Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
 | `signers` | Interned ML-DSA-65 signing public keys for session-submitted event, `save`, and batch-seal signatures, independent of the event's acting principal (STORE-86) | This module, verified by [09](09-client-and-rendering.md) and [17](17-connection-and-compatibility.md) |
 | `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, next expiry or date-bucket bound, and transitive authority positions (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
-| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
+| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82). The index `plans_header` holds the start of each executable with its lineage. If building the index exceeds the bulk commit limit, the store records `plans_header_too_large` in `meta` and reads the headers from the table on each open. | [03](03-compiler-and-plan.md) |
 | `text_ops` | The committed edits of each text field: the row, the field, the version, the changes, and the position | [05](05-data-model.md) |
 | `anchors` | Each stored anchor by the text field it names, with its offset and side | [05](05-data-model.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
@@ -448,9 +448,9 @@ keeps.
   rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
   read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
-  with their recorded times and seeds, on a core with the data versions they
-  ran with (CORE-113), reproduces the rows and labels of the
-  head. Only inputs are logged: a value that can be recomputed from earlier
+  with their recorded times and seeds, reproduces the rows and labels of the
+  head when the core uses the same data versions (CORE-113) and identity
+  recipe (DATA-20). Only inputs are logged: a value recomputed from earlier
   records is not in a record. The log does not record data versions, and a
   core with later ones may compute other rows from the same events. So
   nothing that restores stored state depends on replay: undo, a rehearsal
@@ -621,6 +621,16 @@ A _position_ is a point in a space's order of commits.
   own turn reads a sequenced root that is not yet durable, in this space or
   from another
   ([XSPACE-14](12-across-spaces-and-servers.md#two-commits)).
+- **STORE-95.** Each write of a row has an entry in `change_index` under the
+  owner of the row. A change of owner, partition, or visibility class records
+  both the departure and the arrival. The entry
+  serves undo and every reader that needs the changed rows of one collection.
+  The key of a row in another index is recorded only from the time when a
+  reader names that index, because each such entry costs every later write of
+  the relation. For an index that nobody has named, and for a position before
+  it was named, the change index does not reach back (VIEW-59). An index that a
+  later plan defines differently has to be named again. The server itself names
+  none yet: undo and the groups of a list read by the owner.
 - **STORE-70.** A space has a _generation_, stored in `meta`. It is raised
   when the space's file is restored from a backup
   ([Server host](11-server-host.md), SERVER-46). A position means something
@@ -752,11 +762,12 @@ A _position_ is a point in a space's order of commits.
   what is left and empties it. While a read or a copy is running, it goes on
   instead, as long as the log cannot pass 36,864 pages with it. A batch of
   events may write 12,288 pages, the most that STORE-83 allows, so it goes on
-  only below 24,576 pages. A step of the store's own work, such as a merge, may
-  write 512 pages and goes on below 36,352. A transaction that passes its bound
-  fails before it writes the page. A large event, of more than 32 KiB, such as a
-  batch of an import, starts only while the log has less than 12,288 pages.
-  Otherwise it waits outside the space's turn until the log is copied, so that
+  only below 24,576 pages. An ordinary step of a text index merge
+  may write 512 pages and goes on below 36,352. A retry for a single term
+  uses the batch budget. A transaction that passes its bound
+  fails before it writes the page. At 12,288 pages or more, a queued
+  event larger than 32 KiB, such as a batch of an import, waits outside the
+  space's turn for a copy of the log, so that
   the events of other sessions go on. Later events of its own session wait behind
   it and keep their order, within the bounds that
   [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
@@ -767,13 +778,14 @@ A _position_ is a point in a space's order of commits.
   While a copy runs, the space's maintenance waits too if the log is full,
   because merges of the text index would take the room from the small events, or
   if few reserved admissions are left, because a reservation waits for the copy.
-  Merges also wait while a read runs and the log is full. The size of an event is
-  what it takes in the queue: its arguments and evidence, and 512 bytes. The log
+  Merges also wait while a read runs and the log is full. The queue counts
+  the bytes of the arguments, paired data, session values, evidence, dependency
+  identifiers, client event identifier and signature, plus 512 bytes. The log
   never has more than 36,864 pages. A server refuses to open a longer one, so it
   can open each log that another version leaves behind. This holds for the events
   in a space's queue. Rules, merges and events on a branch do not wait outside
   the turn.
-- **STORE-95.** A read keeps the log from being emptied until it has ended. A
+- **STORE-96.** A read keeps the log from being emptied until it has ended. A
   read that can take long and does not hold its space's turn can therefore be
   ended by a commit. Its result is then an error of its own, whatever it has
   gathered, and it can start again. A transaction tells such reads to end if it
@@ -980,7 +992,7 @@ Every table that only grows has a rule that shortens it.
 | The write-ahead log is never checkpointed and grows to hundreds of megabytes, and no busy timeout is set | STORE-52, STORE-53 | T-STORE-8 | C-109 |
 | One space imports, the disk gets a thousand page writes at once, and a commit in another space waits behind them | STORE-92 | T-STORE-32 | |
 | A person saves into a space while a batch of an import waits there for the log to be copied, and waits as long as the batch | STORE-94 | T-STORE-34 | |
-| Somebody reads a long view, the log cannot be emptied meanwhile, and a person who saves waits for the read | STORE-95 | T-STORE-35 | |
+| Somebody reads a long view, the log cannot be emptied meanwhile, and a person who saves waits for the read | STORE-96 | T-STORE-36 | |
 | The disk loses a page of the database file, a later copy hears of it, and the log is discarded because the copy after that one succeeds | STORE-93 | T-STORE-33 | |
 | One row write touches five tables and stores the row's bytes several times, in a history table, in each index, and in a postings table | STORE-7, STORE-26, STORE-33 | T-STORE-2 | C-110, A-026 |
 | History, postings, and log tables grow without bound | STORE-64 to STORE-68 | T-STORE-15 | C-111 |
@@ -1008,6 +1020,7 @@ Every table that only grows has a rule that shortens it.
 | A file restored from a backup hands out an identifier a second time, so an outside reference resolves to another row | STORE-13, SERVER-48 | T-SERVER-14 | D-004 |
 | A replay cannot reproduce an event that was accepted on evidence, because the record holds only its arguments | STORE-77 | T-STORE-22 | D-005 |
 | An index led by confidentiality alone walks every row whose existence, key, or reference is withheld, or hides a row some of whose fields the viewer may read | STORE-73 | T-STORE-24 | D-022 |
+| A reader follows an index whose changes nobody recorded, and takes no entries for no changes | STORE-95 | T-STORE-35 | Review |
 | Catch-up reads one partition's changes at another partition's position | The `part` column of `change_index` | T-VIEW-7 | D-022 |
 | A change to one small field of a row rewrites its large field into the table and the log, and a trim never shrinks the file | STORE-76, STORE-64 | T-STORE-23 | D-027 |
 | The first commit after a wake pays a second sync to create the log | Parking step 2 | T-STORE-2 | D-027 |
@@ -1219,10 +1232,16 @@ after the database is closed and reopened.
   not count as one that left almost nothing. A large event that follows one its
   session has to repeat is answered `busy` at once. After the copy has gone on,
   the first session's events commit in their order, and the log has room again.
-- **T-STORE-35. A long read beside saves.** While two reads keep a full log from
+- **T-STORE-35. One entry for a change.** A write of a row in a relation with
+  three indexes adds one entry until a reader names another index, and two
+  after that. A reader of that index gets no changes, and is told to read the
+  index itself, from a position before it was named. The changed rows of an
+  owner include a deleted row and one that went to another owner or class
+  (STORE-95).
+- **T-STORE-36. A long read beside saves.** While two reads keep a full log from
   being emptied, a small transaction commits, and both reads go on. A transaction
   without room ends a read that would never end by itself, inside one statement
-  and between two, and the read returns the error of STORE-95 although the
+  and between two, and the read returns the error of STORE-96 although the
   evaluation ignored the store's. The log is then empty. Such a read also ends
   before the log is full, without a wait of the transaction that ends it. The
   second try of the read gets through while commits do not stop. A read that
