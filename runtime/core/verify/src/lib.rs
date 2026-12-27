@@ -7,10 +7,6 @@ pub use css::{refused_declaration, safe_style};
 
 mod plan;
 pub mod ref_writes;
-
-// RULING-PENDING(LABEL-97).
-pub mod succession;
-
 pub mod upgrade;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -404,6 +400,25 @@ fn require(types: &[Type], index: ValueId, expected: Type) -> Result<(), Rejecti
         return Err(Rejection::OperandType);
     }
     Ok(())
+}
+
+/// A plan's identity and bundle from the space's retained source records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanSource {
+    pub lineage: commonfabric_core_ir::plan::LineageId,
+    pub plan_hash: commonfabric_core_ir::plan::PlanHash,
+    pub bundle_hash: [u8; 32],
+}
+
+impl PlanSource {
+    /// Takes lineage and executable identity from the checked plan.
+    pub fn new(plan: &VerifiedPlan<'_>, bundle_hash: [u8; 32]) -> Self {
+        Self {
+            lineage: plan.header.lineage,
+            plan_hash: plan.hash(),
+            bundle_hash,
+        }
+    }
 }
 
 #[cfg(test)]

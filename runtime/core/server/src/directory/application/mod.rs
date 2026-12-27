@@ -639,20 +639,14 @@ impl Worker {
         Ok(None)
     }
 
-    pub(super) fn engine(policy: &CreationPolicy) -> HostResult<ExecSpaceCore> {
+    pub(super) fn engine(policy: &CreationPolicy) -> ExecSpaceCore {
         let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
-        for (target, ceiling) in &policy.outcome_policies {
-            core.set_outcome_policy(
-                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
-                *ceiling,
-            );
-        }
         core.require_reviews(policy.reviewed_verbs());
-        Ok(core)
+        core
     }
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
-        let core = Self::engine(policy)?;
+        let core = Self::engine(policy);
         store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);

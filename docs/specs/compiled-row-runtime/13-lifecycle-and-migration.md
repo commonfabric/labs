@@ -497,9 +497,10 @@ source with the plan.
   installed and the upgrade record of
   [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
   The `bundle` message does not carry yet what admitted an upgrade.
-  It is a record of what the space did. It is not a statement of trust.
-  What carries trust from a plan to its successor is LABEL-126 for a
-  recompilation and LABEL-97 for new source.
+  The record says which plan replaced which. A source edit that changes
+  the plan hash needs its own endorsement where CLIENT-70 requires one.
+  LABEL-126 specifies a separate rule for recompiling the same bundle
+  that the runtime does not yet implement.
 
 ### Plan upgrades
 
