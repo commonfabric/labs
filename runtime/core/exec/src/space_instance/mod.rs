@@ -9,6 +9,7 @@ pub mod following;
 mod invitations;
 mod projection;
 mod published;
+mod recompile;
 pub use published::PublishedRoles;
 pub mod requests;
 mod sender;
@@ -31,6 +32,7 @@ pub use commonfabric_core_store::{
 };
 pub use evidence::*;
 pub use invitations::*;
+pub use recompile::*;
 pub use sender::*;
 pub use transaction::Call;
 pub use verbs::*;

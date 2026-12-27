@@ -427,7 +427,9 @@ and this section is built on its proposal.
   export can show the comparison, needs a ruling.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
-  configuration says so. Removing one is an event of the store.
+  configuration says so. Removing one is an event of the store. The skills
+  the session acquired go with it, except content that another session also
+  acquired.
 
 ### The harness's home and its keys
 

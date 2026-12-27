@@ -1718,6 +1718,14 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../../patterns/system/fabrichat/profile-view.ts"),
         ),
         (
+            "fabrichat/catalog.tsx",
+            include_str!("../../../../patterns/system/fabrichat/catalog.tsx"),
+        ),
+        (
+            "fabrichat/note.tsx",
+            include_str!("../../../../patterns/system/fabrichat/note.tsx"),
+        ),
+        (
             "fabrichat/pieces.tsx",
             include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
         ),
@@ -4649,7 +4657,11 @@ async fn t_conn_13_one_form() {
         .parse()
         .unwrap();
     let health = socket::get(addr, "/health").await;
-    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(health.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&health.1).unwrap(),
+        serde_json::json!({"status": "ready", "spaces": {"waiting": 0, "damaged": 0}})
+    );
     assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
     let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
         panic!()
@@ -5526,7 +5538,16 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
         .encode()
         .unwrap()
     };
-    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    // The first question makes the server trim, which happens after the answer. Until
+    // then the server still finds the old outcome.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let old = loop {
+        let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+        if !matches!(old.state, SettledState::Found(_)) {
+            break old;
+        }
+        assert!(std::time::Instant::now() < limit, "The server did not trim");
+    };
     assert!(
         matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
         "{old:?}"
@@ -6627,14 +6648,22 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/given_records.rs"]
+mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/linked_notes.rs"]
+mod linked_notes;
+#[path = "support/list_positions.rs"]
+mod list_positions;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
 #[path = "support/page_limits.rs"]
 mod page_limits;
+#[path = "support/pages_of_others.rs"]
+mod pages_of_others;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6643,6 +6672,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/recompiled_plans.rs"]
+mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
@@ -6653,6 +6684,12 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/shared_text_edits.rs"]
+mod shared_text_edits;
+#[path = "support/stricter_labels.rs"]
+mod stricter_labels;
+#[path = "support/typed_fields.rs"]
+mod typed_fields;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
@@ -7388,14 +7425,35 @@ async fn a_runtime_update_of_a_lock_with_numbers_is_no_loosening_by_the_source()
 }
 
 #[tokio::test]
-async fn a_label_that_the_runtime_tightened_still_needs_a_row_rewrite() {
+async fn a_label_that_the_runtime_tightened_closes_stored_rows() {
     let mut notes = Notes::install(84, looser).await;
-    let refused = notes.update(&format!("{NOTES}// edited\n")).await;
-    assert!(refused.unwrap_err().contains("requires a migration"));
-
-    // Source that undoes what the compiler tightened changes no row.
-    let public = NOTES.replace(", Members>;", ", readonly []>;");
-    notes.update(&public).await.unwrap();
+    let (app, view) = (notes.app, notes.view("readNote"));
+    invoke_unit(&mut notes.owner, app, "write", 5).await;
+    let mut reader = notes.server.connect(3).await;
+    let mut stranger = notes.server.connect(4).await;
+    commit(
+        &mut notes.owner,
+        notes.target,
+        6,
+        SpaceVerb::Grant(person(4), Role::Reader),
+    )
+    .await;
+    let written = Value::text(&"a constant".into());
+    for socket in [&mut reader, &mut stranger] {
+        assert_value(&rows(socket, app, view, None).await, written.clone());
+    }
+    let changes = notes.update(&format!("{NOTES}// edited\n")).await.unwrap();
+    assert!(!changes.is_empty());
+    assert!(
+        changes
+            .iter()
+            .all(|c| c.contains("TightenedConfidentiality") && c.ends_with("(runtime update)")),
+        "{changes:?}"
+    );
+    let mut reader = notes.server.connect(3).await;
+    assert_value(&rows(&mut reader, app, view, None).await, written);
+    let mut stranger = notes.server.connect(4).await;
+    assert_hidden(&mut stranger, app, view).await;
     notes.server.stop().await;
 }
 
@@ -7605,3 +7663,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
     server.stop().await;
 }
+
+#[path = "support/referenced_rows.rs"]
+mod referenced_rows;
