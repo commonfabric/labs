@@ -20,6 +20,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 - [Look up the rows of a filtered list on a page](lookups-in-views.md) counts
   the filters on pages that no index serves and extends the forms that an index
   can serve.
+- [Compress large messages to the browser](message-compression.md) shortens the
+  wait for large messages, and compresses each long text alone so that message
+  sizes do not reveal private text.
 - [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
   build after the switch and says how they run, how their timings stay
   comparable, and how a slowdown fails a check.
