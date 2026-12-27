@@ -62,6 +62,9 @@ owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
+A home can have one collection of instances (`Members`) in each state that its
+space shares. Setup refuses an entry with a second one in the same state, or
+with one per person or session, and names the field before it makes the space.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 
@@ -121,7 +124,9 @@ membership command cannot provision an outbox grant.
 }
 ```
 
-A binding holds for one plan, so a saved change needs a binding of its own.
+A binding holds for one plan, so a saved change needs a binding of its own. For
+the same reason, the server never compiles an installed pattern again by itself
+in a space that has a binding.
 The exception is a replacement map, as `cf deprecate --replacement-map` signs
 it, that pairs the request with one of the replacement. The binding then also
 holds for that request of the replacement and of its later releases. In a later
@@ -328,7 +333,10 @@ cf read "$app/count"
   [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
   until then, and the notice remains. A `VIEW-11` notice names a read that
   scans or searches a collection. A `PLAN-104` notice says which values and
-  grants a guest receives. A replay can return the recorded installation
+  grants a guest receives. A `stored-rows` notice names a field or list that
+  now has `CurrentPrincipal` among its readers. On a read, that is the person
+  who reads, so the rule alone closes neither the rows that are already stored
+  nor a new row. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -339,13 +347,14 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
-- An update can add a public stored column with a literal default, such as
-  `note: Default<string, "">`, to a populated record table. The store reads
+- An update can add a stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The column can be
+  confidential. The store reads
   that default without rewriting existing rows or crediting a writer.
   Changing the default later leaves those values intact. This applies to
   plain scalar columns with inline values when the update only adds
-  columns to that table. A default needing a separate blob or a policy
-  label requires migration for existing rows.
+  columns to that table. A default needing a separate blob, or a field that
+  only certain writers may write, requires migration for existing rows.
 - An update keeps the search index of a `searchText` call that searches the
   same stored fields of the same collection in the same order. The server
   builds the index again when someone next opens or writes to the pattern if
@@ -878,6 +887,11 @@ For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
 hex hash in `endorsed_plans` or approve individual bindings below. A server
 with this flag set and neither kind of approval refuses the action.
+
+A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
+installed pattern again by itself, because the new plan has another hash. A plan
+that this server refuses stays unavailable until an owner saves the pattern
+again. The settings then have to list the new plan's hash.
 
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan

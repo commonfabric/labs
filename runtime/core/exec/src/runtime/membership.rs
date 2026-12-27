@@ -95,7 +95,7 @@ impl World {
             },
             Some(Value::Reference(Reference::Handle(id))) => match self.instance_roles.get(id) {
                 Some((reader, role, audience)) if session.is_reader(reader) => {
-                    (Some(*role), Some(audience.clone()))
+                    (*role, Some(audience.clone()))
                 }
                 None if self.withheld.withholds(id) => {
                     self.withheld.read_instance(id);
@@ -149,7 +149,7 @@ impl World {
                 let Some((reader, role, audience)) = self.instance_roles.get(id) else {
                     return Err(Refused);
                 };
-                if !session.is_reader(reader) || *role < Role::Reader {
+                if !session.is_reader(reader) || role.is_none_or(|role| role < Role::Reader) {
                     return Err(Refused);
                 }
                 let mut members = session.members.clone().ok_or(Refused)?;
@@ -184,7 +184,7 @@ impl World {
         })?;
         self.instance_members.remove(&instance);
         self.instance_roles
-            .insert(instance, (reader.into(), Role::Sender, viewer));
+            .insert(instance, (reader.into(), Some(Role::Sender), viewer));
         Ok(())
     }
 
@@ -219,8 +219,10 @@ impl World {
             return Err(Refused);
         }
         let snapshot = MemberSnapshot::for_role(store, role, labels)?;
-        self.instance_roles
-            .insert(instance, (reader.into(), role, snapshot.label.clone()));
+        self.instance_roles.insert(
+            instance,
+            (reader.into(), Some(role), snapshot.label.clone()),
+        );
         self.instance_members
             .insert(instance, (reader.into(), snapshot));
         Ok(())
@@ -394,9 +396,10 @@ mod tests {
         let handle = Value::Reference(Reference::Handle(id));
         let mut world = World::default();
         for (reader, role, expected, label) in [
-            ("Ada", Role::Reader, Some(Role::Reader), &source),
-            ("Ada", Role::Sender, Some(Role::Sender), &viewer),
-            ("Bob", Role::Writer, None, &viewer),
+            ("Ada", Some(Role::Reader), Some(Role::Reader), &source),
+            ("Ada", Some(Role::Sender), Some(Role::Sender), &viewer),
+            ("Ada", None, None, &viewer),
+            ("Bob", Some(Role::Writer), None, &viewer),
         ] {
             let mut read = ReferenceRead::new(
                 reader.into(),
@@ -405,7 +408,7 @@ mod tests {
                     label: local.clone(),
                 }),
             );
-            read.role = Some(role);
+            read.role = role;
             world.references.insert(key.clone(), read);
             let (_, missing) = world.my_role(&session, Some(&row), &mut labels).unwrap();
             assert_eq!(missing, viewer);

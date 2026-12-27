@@ -318,6 +318,9 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub use application::COMPOSITIONS;
 pub use application::{Child, attach};
 mod calls;
 pub mod catalog;
@@ -385,7 +388,7 @@ pub mod measurement {
 
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
-pub(crate) use create::{Shared, Turn, rewind_files};
+pub(crate) use create::{Shared, Turn, retry_ms, rewind_files};
 pub(crate) use left::Left;
 pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
 mod admin;

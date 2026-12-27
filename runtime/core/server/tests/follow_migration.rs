@@ -4,7 +4,9 @@
 
 #[path = "support/release_cli.rs"]
 mod release_cli;
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_exec::upgrade::COMPARISON;
+use commonfabric_core_identity::releases::SignedStatement;
+use commonfabric_core_store::{binding::Store, space::follow::Refusal};
 use release_cli::{Server, database, did, setup};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -85,7 +87,7 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
 
 /// Publishes a list, and returns its source space, a space that follows it,
 /// and the reply that saved it.
-fn follower(s: &Server, root: &Path, audience: &str) -> (String, String, Value) {
+fn follower(s: &Server, root: &Path, code: &str, audience: &str) -> (String, String, Value) {
     let create = || {
         s.call(1, &["create"])["address"]
             .as_str()
@@ -94,7 +96,7 @@ fn follower(s: &Server, root: &Path, audience: &str) -> (String, String, Value) 
     };
     let source = create();
     let space = create();
-    fs::write(root.join("main.tsx"), CODE).unwrap();
+    fs::write(root.join("main.tsx"), code).unwrap();
     let first = s.call(1, &["save", &source, "main.tsx", "--first"]);
     let lineage = first["lineage"].as_str().unwrap();
     fs::write(root.join("lock"), first["lock"].as_str().unwrap()).unwrap();
@@ -144,6 +146,18 @@ fn release(s: &Server, root: &Path, source: &str, lineage: &str, number: u32) ->
         .map(|n| format!(";extra{n}:Default<number,{n}>"))
         .collect();
     let code = CODE.replace("{title:string}[]", &format!("{{title:string{fields}}}[]"));
+    release_code(s, root, source, lineage, number, &code)
+}
+
+/// Saves `code` and publishes it as release `number`.
+fn release_code(
+    s: &Server,
+    root: &Path,
+    source: &str,
+    lineage: &str,
+    number: u32,
+    code: &str,
+) -> Value {
     fs::write(root.join("main.tsx"), code).unwrap();
     let revision = (number - 1).to_string();
     let saved = s.call(
@@ -160,7 +174,139 @@ fn release(s: &Server, root: &Path, source: &str, lineage: &str, number: u32) ->
         ],
     );
     s.call(1, &["publish", source, lineage, "--base", &revision]);
+    let lock = saved["lock"].as_str().unwrap();
+    fs::write(root.join("lock"), lock).unwrap();
     saved
+}
+
+/// A list with the text of a person's private field in each row. The text brings
+/// the label of that person. The rule of the list alone keeps nobody out,
+/// because in a read `CurrentPrincipal` is the reader.
+const PRIVATE: &str = r#"import {handler,pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSpace,type PerUser} from '@commonfabric/pattern-language';
+type Private<T> = Confidential<T,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:CurrentPrincipal}]>;
+interface Note {title:string}
+type State = {draft:PerUser<Private<Default<string,''>>>; items:PerSpace<Private<Default<Note[],[]>>>};
+const write = handler<{title:string},Pick<State,'draft'>>(({title},s)=>{s.draft=title;});
+const append = handler<void,State>((_,s)=>{s.items.push({title:s.draft});});
+export const List = pattern((s:PatternState<State>)=>({
+    write:write(s),
+    add:append(s),
+    titles:s.items.map(i=>({title:i.title}))
+}));"#;
+
+/// A release copies the rows of a list for a new field and a new index. No
+/// person takes part in that, so `CurrentPrincipal` names nobody, and each row
+/// keeps the readers that it has.
+#[test]
+fn a_release_keeps_a_private_list_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let (source, space, first) = follower(&s, root, PRIVATE, "everyone");
+    let lineage = first["lineage"].as_str().unwrap();
+    s.wake(&source, lineage, &json!({"current":1}));
+    s.call(1, &["grant", &space, &did(2), "writer", "--confirm-stdin"]);
+    let app = s.call(1, &["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let title = json!({"title":"first"}).to_string();
+    s.call(1, &["call", &format!("{app}/write"), &title]);
+    s.call(1, &["call", &format!("{app}/add"), "{}"]);
+    let private = |s: &Server, app: &str| {
+        for (person, reads) in [(1, true), (2, false)] {
+            s.call(person, &["describe", app]);
+            let titles = format!("{app}/titles");
+            let output = s
+                .command(person, &["read", &titles, "--named"])
+                .output()
+                .unwrap();
+            let read: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if reads {
+                assert!(output.status.success(), "{read}");
+                assert_eq!(read["status"], "first", "{read}");
+                let edits = read["edits"].as_array().unwrap();
+                let update = edits.iter().find(|edit| edit["op"] == "update").unwrap();
+                assert_eq!(update["fields"]["titles"]["title"], "first", "{read}");
+            } else {
+                assert!(!output.status.success(), "{read}");
+                assert_eq!(read["status"], "refused", "{read}");
+                assert_eq!(read["class"], "not-found", "{read}");
+                assert!(read.get("edits").is_none(), "{read}");
+            }
+        }
+    };
+    private(&s, &app);
+
+    // Each release uses its predecessor as its base.
+    let field = PRIVATE.replace(
+        "{title:string}\n",
+        "{title:string; done:Default<boolean,false>}\n",
+    );
+    assert_ne!(field, PRIVATE);
+    release_code(&s, root, &source, lineage, 2, &field);
+    s.wake(&source, lineage, &json!({"current":1}));
+    private(&s, &app);
+    let index = field.replace("s.items.map", "s.items.filter(i=>i.title === 'first').map");
+    assert_ne!(index, field);
+    let last = release_code(&s, root, &source, lineage, 3, &index);
+    s.wake(&source, lineage, &json!({"current":1}));
+    assert_eq!(
+        s.call(1, &["describe", &app])["plan_hash"],
+        last["plan_hash"]
+    );
+    private(&s, &app);
+    drop(s);
+    let s = Server::start(root, &cli);
+    private(&s, &s.address(&app));
+}
+
+/// FOLLOW-24. The release is one that this server accepts, as if an earlier
+/// server had refused it.
+#[test]
+fn a_follow_tries_a_release_again_that_an_earlier_comparison_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let (source, space, first) = follower(&s, root, CODE, "everyone");
+    let lineage = first["lineage"].as_str().unwrap();
+    s.wake(&source, lineage, &json!({"current":1}));
+    drop(s);
+
+    // Publish with the follower closed so it cannot take the release before
+    // the fixture records the refusal.
+    let s = Server::start(root, &cli);
+    release(&s, root, &s.address(&source), lineage, 2);
+    drop(s);
+
+    let catalog = Store::open(database(root, &source)).unwrap();
+    let key = first["lineage"].as_str().map(hex::decode).unwrap().unwrap();
+    let statements = catalog
+        .list_release_statements(key.try_into().unwrap())
+        .unwrap();
+    let release = SignedStatement::decode_stored(&statements.last().unwrap().bytes).unwrap();
+    let release = release.digest().unwrap();
+    catalog.park().unwrap();
+    for (comparison, state) in [(COMPARISON, "refused"), (COMPARISON - 1, "current")] {
+        let mut db = Store::open(database(root, &space)).unwrap();
+        let follow = db.list_follows().unwrap()[0];
+        assert_eq!(follow.installed_number, 1);
+        let id = follow.follow_id;
+        let refusal = Refusal {
+            reason: "guard".into(),
+            changes: None,
+            difference: None,
+        };
+        db.refuse_release(id, release, comparison, refusal).unwrap();
+        db.park().unwrap();
+        // The second start finds what the first one kept.
+        for _ in 0..2 {
+            let s = Server::start(root, &cli);
+            s.wake(&s.address(&source), lineage, &json!({state:1}));
+        }
+    }
 }
 
 /// FOLLOW-17 with an idle limit that parks a space at the first turn between
@@ -173,7 +319,7 @@ fn t_follow_5_idle_limit_does_not_interrupt_upgrades() {
     let parking = json!({"idle_ms":0,"sweep_ms":1}).to_string();
     fs::write(root.join("spaces/parking.json"), parking).unwrap();
     let s = Server::start(root, &cli);
-    let (source, space, first) = follower(&s, root, "everyone");
+    let (source, space, first) = follower(&s, root, CODE, "everyone");
     let lineage = first["lineage"].as_str().unwrap();
     let current = json!({"current":1});
     s.wake(&source, lineage, &current);
@@ -215,7 +361,7 @@ fn t_follow_12_unavailable_source_does_not_keep_a_space_loaded() {
     let parking = json!({"idle_ms":0,"sweep_ms":1}).to_string();
     fs::write(root.join("spaces/parking.json"), parking).unwrap();
     let s = Server::start(root, &cli);
-    let (source, space, first) = follower(&s, root, "members");
+    let (source, space, first) = follower(&s, root, CODE, "members");
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
     // Another owner follows as a member of the source, and then leaves it.
@@ -234,7 +380,7 @@ fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
     let root = dir.path();
     let cli = setup(root);
     let s = Server::start(root, &cli);
-    let (source, space, first) = follower(&s, root, "everyone");
+    let (source, space, first) = follower(&s, root, CODE, "everyone");
     let path = database(root, &space);
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
