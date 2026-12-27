@@ -245,7 +245,7 @@ projection. The trial raised the row limit to measure the larger lists.
 Two drawings of 1,000 rows would already take over 16 ms. The initial
 limit of 50 leaves time for the second drawing in step 2, DOM updates
 and slower devices. In `bench-pages`, both Counter buttons predict with
-these inputs. Habit Tracker has no predicted control, so its lists stay
+these inputs. No button of Habit Tracker is predicted, so its lists stay
 finished windows. A tick still needs the handler and drawing work of step 2.
 
 ### 2. Choices, ticks, new rows and removed rows
