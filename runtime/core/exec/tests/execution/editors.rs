@@ -374,6 +374,15 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "private",
         ),
         (
+            "cf-select",
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
             "cf-copy-button",
             "text",
             SinkClass::ComponentProperty {

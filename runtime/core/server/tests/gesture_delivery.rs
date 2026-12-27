@@ -5723,6 +5723,57 @@ interface State"#,
     }
 }
 
+#[tokio::test]
+async fn a_private_text_column_only_shows_the_field_its_active_handler_edits() {
+    for scope in ["PerSession", "PerUser"] {
+        let source = PRIVATE_DRAFT
+            .replace("SCOPE", scope)
+            .replace("VALUE", "s.draft")
+            .replace(
+                "ANSWER",
+                r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
+            )
+            .replace(
+                "interface State {",
+                &format!(
+                    "interface State {{ other: {scope}<Confidential<string, Mine> | undefined>;"
+                ),
+            )
+            .replace(
+                "export default",
+                r#"const other = handler<{ detail: { value: string } }, Pick<State, "other">>(
+  ({ detail }, s) => { s.other = detail.value; }
+);
+export default"#,
+            )
+            .replace(
+                "oncf-input={edit(s)}",
+                "oncf-input={s.turns % 2 ? other(s) : edit(s)}",
+            );
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        for (viewer, value) in [(0, "Milk"), (1, "Eggs")] {
+            app.fire(viewer, edit(value)).await;
+            assert_eq!(app.view(viewer).one("cf-input").value, value, "{scope}");
+        }
+        assert!(app.commands_hold(0, "Milk"));
+        assert!(app.commands_hold(1, "Eggs"));
+        app.fire(0, click("Next")).await;
+        for (viewer, value) in [(0, "Milk"), (1, "Eggs")] {
+            assert_eq!(app.view(viewer).one("cf-input").value, "", "{scope}");
+            app.reconnect(viewer).await;
+            assert_eq!(app.view(viewer).one("cf-input").value, "", "{scope}");
+            assert!(!app.commands_hold(viewer, value), "{scope}");
+        }
+        app.fire(1, click("Next")).await;
+        for (viewer, value) in [(0, "Milk"), (1, "Eggs")] {
+            assert_eq!(app.view(viewer).one("cf-input").value, value, "{scope}");
+            assert!(!app.received(1 - viewer, value), "{scope}");
+            assert!(!app.commands_hold(1 - viewer, value), "{scope}");
+        }
+        app.shutdown().await;
+    }
+}
+
 /// The renderer hands its commands to the control. They hold the text only
 /// while the handler in use edits the field, and nobody else receives it.
 #[tokio::test]

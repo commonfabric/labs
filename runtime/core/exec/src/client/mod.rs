@@ -250,6 +250,14 @@ fn session_payload(
     Ok(fields)
 }
 
+/// The field must restore at least the confidentiality of the draft on every read.
+fn draft_fits(
+    draft: &[commonfabric_core_kernel::Clause],
+    field: &[commonfabric_core_kernel::Clause],
+) -> bool {
+    commonfabric_core_kernel::is_more_restrictive_cnf(draft, field)
+}
+
 /// The values of a tab's own fields.
 pub type SessionFields = PlanTable<(crate::RowKey, FieldId), Datum>;
 
@@ -721,8 +729,7 @@ impl BrowserCore {
             let declared = world.field_labels.get(&(key.relation, field));
             let declared = declared.and_then(|label| self.labels.resolve(label).ok());
             let kept = declared.is_some_and(|declared| {
-                let mut clauses = label.confidentiality.iter();
-                clauses.all(|clause| declared.confidentiality().contains(clause))
+                draft_fits(&label.confidentiality, declared.confidentiality())
             });
             if refers_to_row(value) || !kept {
                 lost.insert((key, field));
@@ -4023,6 +4030,16 @@ mod tests {
         core.tick(10_000.).unwrap();
         assert!(core.shows_current(10) && core.shows_current(11));
         assert!(!core.shows_current(9));
+    }
+
+    #[test]
+    fn a_private_text_draft_can_resume_in_a_field_with_fewer_readers() {
+        let ada = Atom::User("ada".into());
+        let ben = Atom::User("ben".into());
+        let both = [vec![ada.clone(), ben]];
+        let own = [vec![ada]];
+        assert!(draft_fits(&both, &own));
+        assert!(!draft_fits(&own, &both));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

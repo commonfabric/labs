@@ -70,7 +70,7 @@ dedicated worker.
   a view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
   evaluated with them. They carry no labels, so the client leaves out a
-  value that has a confidentiality clause which its field does not declare,
+  value whose field does not protect it at least as strictly as its label,
   or that refers to a row, and forgets it. It keeps, but does not send,
   values that are too large for the message, and a value that an event may
   have replaced, if the event has no outcome yet or ended without the client
@@ -1205,10 +1205,9 @@ the server and in the browser.
     on its reads gets the same answer with and without a stored text. If a
     condition chooses the handler, the rule holds for each handler by itself:
     the control shows the text while its handler is one that edits the field.
-    On server-computed rows without the field inputs, the check can compare
-    only the declared readers. If two arms edit different fields with the
-    same readers, the control can stay blank or show the other field to
-    that reader.
+    When two arms edit different fields, the server checks the field of
+    the selected arm before sending the column, even if both fields have
+    the same readers.
     The compiler refuses such a control if its `value` is a private field of
     the pattern's state, with or without a literal for an empty one, and none
     of its conditional handlers meets this rule. It accepts a value that it

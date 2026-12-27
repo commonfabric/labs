@@ -49,8 +49,8 @@ pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
-/// Visits list windows in the plan's slot order, rightmost child first.
-fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+/// Visits regions and lists in slot order, rightmost child first.
+fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
     let mut nodes = vec![root];
     std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
@@ -58,11 +58,18 @@ fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. } => nodes.extend(children),
-                TemplateNode::List { window, .. } => return Some(window),
+                TemplateNode::Region { .. } | TemplateNode::List { .. } => return Some(node),
                 _ => {}
             }
         }
         None
+    })
+}
+
+fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+    regions_and_lists(root).filter_map(|node| match node {
+        TemplateNode::List { window, .. } => Some(window),
+        _ => None,
     })
 }
 
@@ -645,6 +652,54 @@ fn wrapped_label(datum: &Datum, labels: &mut LabelDictionary) -> Result<TimedLab
     Ok(label)
 }
 
+/// A list supplies the template of its items on the list node itself.
+fn row_templates(plan: &ExecutablePlan, id: ViewId) -> Vec<TemplateId> {
+    let mut roots: Vec<_> = plan.views[&id].template.into_iter().collect();
+    for template in plan.templates.values() {
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::List { view, item, .. } = node
+                && *view == id
+            {
+                roots.push(*item);
+            }
+        }
+    }
+    roots
+}
+
+/// The arms of a conditional event share a column. Only the selected arm
+/// can say which field the control edits.
+fn selected_templates(
+    plan: &ExecutablePlan,
+    roots: &[TemplateId],
+    row: &OutputRow,
+) -> Result<PlanSet<TemplateId>, Refusal> {
+    let fields = row.fields()?;
+    let mut pending = roots.to_vec();
+    let mut selected = PlanSet::new();
+    while let Some(id) = pending.pop() {
+        if !selected.insert(id) {
+            continue;
+        }
+        let template = &plan.templates[&id];
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::Region {
+                selector,
+                arms,
+                default,
+            } = node
+            {
+                let field = template.holes[selector].field;
+                let arm = fields
+                    .get(&field.0)
+                    .map_or(*default, |value| render::selected(value, arms, *default));
+                pending.extend(arm);
+            }
+        }
+    }
+    Ok(selected)
+}
+
 fn pack_output(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -677,6 +732,8 @@ fn pack_output(
     // Intersect all template destinations here, while the tags are available.
     let mut restricted = PlanTable::<_, Vec<_>>::new();
     let mut edited = PlanSet::new();
+    let mut bindings = PlanTable::new();
+    let mut conditional = PlanSet::new();
     let mut display_only = PlanSet::new();
     let mut members = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
@@ -711,12 +768,20 @@ fn pack_output(
                     .entry(hole.field)
                     .or_default()
                     .push((template_id, *key));
-                if plan.text_editor(template_id, *key).is_some() {
+                if let Some(editor) = plan.text_editor(template_id, *key) {
                     edited.insert(hole.field);
+                    let slot = (editor.input, editor.field);
+                    if bindings
+                        .insert(hole.field, slot)
+                        .is_some_and(|other| other != slot)
+                    {
+                        conditional.insert(hole.field);
+                    }
                 }
             }
         }
     }
+    let roots = (!conditional.is_empty()).then(|| row_templates(plan, id));
     let rows: Vec<Row> = output
         .rows
         .iter()
@@ -729,6 +794,10 @@ fn pack_output(
                     return Err(crate::cfc::Cause::Clearance.refused());
                 }
             }
+            let selected = roots
+                .as_deref()
+                .map(|templates| selected_templates(plan, templates, row))
+                .transpose()?;
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
@@ -757,6 +826,13 @@ fn pack_output(
                 let targets = restricted.get(&FieldId(id));
                 let mut shown = targets.is_none();
                 for &(template, hole) in targets.into_iter().flatten() {
+                    if conditional.contains(&FieldId(id))
+                        && selected
+                            .as_ref()
+                            .is_some_and(|active| !active.contains(&template))
+                    {
+                        continue;
+                    }
                     let target = render::Target::default();
                     if target
                         .display(template, hole, datum, evaluator, display, labels)?

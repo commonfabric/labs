@@ -106,6 +106,7 @@ fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictio
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
+    text_value: bool,
     pub native: bool,
     pub local: bool,
     pub style: bool,
@@ -120,7 +121,8 @@ impl Target {
         while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
             ty = value;
         }
-        !self.local
+        self.text_value
+            && !self.local
             && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
             && plan.types[ty.0 as usize] == TypeDef::String
     }
@@ -240,7 +242,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
             return;
         }
         TemplateNode::Hole { hole } => {
-            targets.entry(*hole).or_default();
+            targets.entry(*hole).or_default().text_value = false;
             return;
         }
         _ => return,
@@ -253,6 +255,9 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                 let ordinary = commonfabric_core_verify::safe_property(name);
                 let name = name.index_key();
                 let style = name.eq_ignore_ascii_case(b"style");
+                let text_value = matches!(node, TemplateNode::Component { .. })
+                    && matches!(tag, b"cf-input" | b"cf-textarea" | b"cf-code-editor")
+                    && name == b"value";
                 let local = if name.eq_ignore_ascii_case(b"href") {
                     tag.eq_ignore_ascii_case(b"a")
                 } else if native && !tag.contains(&b'-') {
@@ -263,12 +268,14 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     commonfabric_core_verify::viewer_property(text(tag), text(name))
                 };
                 if let Some(target) = targets.get_mut(&hole) {
+                    target.text_value &= text_value;
                     target.native |= native;
                     target.local &= local;
                 } else {
                     targets.insert(
                         hole,
                         Target {
+                            text_value,
                             native,
                             local,
                             style,
