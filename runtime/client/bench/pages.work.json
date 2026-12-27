@@ -25,8 +25,8 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 95241,
-      "rows": 328,
+      "bytes": 108205,
+      "rows": 277,
       "syncs": 0,
       "transactions": 0
     },
