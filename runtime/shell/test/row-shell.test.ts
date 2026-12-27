@@ -1229,6 +1229,37 @@ describe("startSession()", () => {
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(page.location.href).toBe(next);
   });
+
+  it("gives the history entry of another fragment the tab's ID until the page ends", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(`https://server.invalid/${space}/~space`);
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    const { state } = history;
+    expect(state).toEqual({ cfTab: expect.any(String) });
+    const open = (hash: string) => {
+      history.replaceState(null, "", page.location.href.split("#")[0] + hash);
+      globalThis.dispatchEvent(new Event("hashchange"));
+    };
+    open("#topic=1");
+    expect(history.state).toEqual(state);
+    expect(page.location.hash).toBe("#topic=1");
+    globalThis.dispatchEvent(new Event("pagehide"));
+    open("#topic=2");
+    expect(history.state).toBe(null);
+  });
 });
 
 describe("openingAddress()", () => {

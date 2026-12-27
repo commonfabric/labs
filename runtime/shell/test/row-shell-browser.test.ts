@@ -1619,6 +1619,10 @@ describe("directory instances", { ignore: unavailable }, () => {
         await input.pressSequentially("Milk");
         await page.locator('span:text-is("Milk")').waitFor();
         await settled(page);
+        // The pattern does not use the fragment, so the page stays.
+        await page.evaluate(() => {
+          location.hash = "#topic=1";
+        });
         const { end } = await lose(() =>
           page.getByRole("button", { name: "Add item" }).click()
         );
@@ -1631,18 +1635,21 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
-  it("asks before another fragment loads an interrupted page again, and not once the session has ended and kept the action", async () => {
+  it("asks before another fragment loads an interrupted page again, and commits the action that an ended page kept", async () => {
     await exerciseInstance(
       new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
       async (page) => {
         const questions = browserQuestions(page);
         const lose = await loseAction(page);
-        const name = page.getByLabel("Display name").locator("input");
-        await name.waitFor();
+        await page.getByText("New Topic", { exact: true }).waitFor();
         await page.reload();
-        await name.waitFor();
+        await page.getByText("New Topic", { exact: true }).click();
+        await page.getByLabel("Title").locator("input").fill("Lunch");
+        await page.getByLabel("Body").locator("input").fill("Text");
         await settled(page);
-        const { cut } = await lose(() => name.fill("Ada"));
+        const { cut } = await lose(() =>
+          page.getByRole("button", { name: "File Topic", exact: true }).click()
+        );
         const open = (topic: number) =>
           page.evaluate((hash) => {
             location.hash = hash;
@@ -1652,14 +1659,24 @@ describe("directory instances", { ignore: unavailable }, () => {
         await open(2);
         await asked;
         end({ kind: "refused", reason: "authentication", features: [] });
-        const kept = page.getByText(/kept in this tab/);
-        await kept.waitFor();
+        await page.getByText(/kept in this tab/).waitFor();
         await open(1);
-        await kept.waitFor({ state: "detached" });
-        await name.waitFor();
-        await settled(page);
-        expect(await name.inputValue()).toBe("Ada");
+        const topic = page.getByRole("button", { name: "#1 Lunch · " });
+        await topic.waitFor();
         expect(questions.asked).toEqual(["beforeunload"]);
+        // Each entry of the page's history leads to the same stored actions.
+        const tab = () => page.evaluate(() => history.state.cfTab);
+        const kept = await tab();
+        for (const fragment of ["#topic=2", ""]) {
+          await settled(page);
+          const loaded = page.waitForEvent("load");
+          await page.goBack();
+          await loaded;
+          await topic.waitFor();
+          expect(new URL(page.url()).hash).toBe(fragment);
+          expect(await tab()).toBe(kept);
+          expect(await topic.count()).toBe(1);
+        }
       },
       false,
       ["audit.ts", "board.ts"],
