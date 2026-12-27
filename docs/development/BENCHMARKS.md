@@ -276,6 +276,9 @@ The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times
 table to the run's summary. `deno task bench-topics-guard` runs the same
 comparison locally. It builds both versions, discards one run of each and times
 each version twice. It compares each version's lowest time and lowest byte count.
+The summary names the machine's processor, because CI machines differ in speed.
+Compare the times of two nights only when both name the same processor and the
+same number of logical processors.
 
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over

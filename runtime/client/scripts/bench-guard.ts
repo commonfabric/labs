@@ -4,6 +4,7 @@
  * searches for the commit that made it slower.
  */
 
+import { cpus } from "@node/os";
 import { fromFileUrl, join, resolve } from "@std/path";
 
 import { type Cause, findCause } from "./bench-cause.ts";
@@ -363,6 +364,14 @@ export function finding(
   };
 }
 
+/** Names the model and the number of a machine's logical processors. */
+export function describeProcessors(processors: { model: string }[]): string {
+  const models = new Set(processors.map(({ model }) => model.trim()));
+  const names = [...models].filter(Boolean).join(" and ");
+  return (names || "unknown processor") +
+    `, logical processors: ${processors.length}`;
+}
+
 async function git(root: string, ...args: string[]) {
   const { success, stdout } = await new Deno.Command("git", {
     args,
@@ -492,15 +501,23 @@ export async function guard(benchmark: Benchmark, options: Options) {
     const { before, after } = await runVersions(benchmark, old, root);
     const changes = compareRuns(benchmark, before, after);
     const limits = describeLimits(benchmark);
+    const machine = describeProcessors(cpus());
     await report(
       `${benchmark.name} against ${baseline}, limits ${
         limits.join(" and ")
-      }\n\n` + table(benchmark, changes),
+      }\n\nMachine: ${machine}\n\n` + table(benchmark, changes),
     );
     if (options.output) {
       await Deno.writeTextFile(
         options.output,
-        JSON.stringify({ baseline, limits, changes, before, after }) + "\n",
+        JSON.stringify({
+          baseline,
+          machine,
+          limits,
+          changes,
+          before,
+          after,
+        }) + "\n",
       );
     }
     if (options.reportOnly || !changes.some(isOver)) return;
