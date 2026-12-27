@@ -441,12 +441,16 @@ pub(crate) fn project_label(
     declared: &TimedLabel,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if let Some(floor) = ty.requires_integrity
-        && !labels
-            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
+    if let Some(floor) = ty.requires_integrity {
+        let required = world.integrity.get(&floor).ok_or(Refusal::Refused)?;
+        // A guard can read the reason even when this check stops the projection.
+        labels.note(stored);
+        if !labels
+            .satisfies_integrity_id(required, stored)
             .map_err(|_| Refusal::Refused)?
-    {
-        return Err(Cause::Integrity.refused());
+        {
+            return Err(Cause::Integrity.refused());
+        }
     }
     declare(labels, stored, declared)
 }
