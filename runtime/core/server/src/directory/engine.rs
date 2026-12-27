@@ -1370,7 +1370,7 @@ impl Live {
             Some(engine) if engine.head_reader().load().is_none() => engine,
             previous => {
                 self.application.space.replace(previous);
-                super::application::Worker::engine(&directory.policy)?
+                super::application::Worker::engine(&directory.policy)
             }
         };
         engine.open_directory(self.core.store(), id)?;
@@ -2127,12 +2127,6 @@ impl Engine {
         #[cfg(test)]
         {
             core.before_invoke = policy.before_invoke.clone();
-        }
-        for (target, ceiling) in &policy.outcome_policies {
-            core.set_outcome_policy(
-                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
-                *ceiling,
-            );
         }
         core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
