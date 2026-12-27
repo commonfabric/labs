@@ -1393,10 +1393,6 @@ impl Live {
                     .as_ref()
                     .ok()
                     .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
-                let applied = |disposition: &Disposition| {
-                    matches!(disposition, Disposition::Committed { .. })
-                        || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
-                };
                 let mut resume_rows = None;
                 let creates_child = prepared
                     .as_ref()
@@ -1409,60 +1405,76 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((overlay, _, _)), Some((view, _))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
-                        let mut queued = queued;
-                        if ui.is_some() {
-                            let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let mut decision = overlay.commit_decision.clone();
+                        let provenance = peer.provenance();
+                        let mut record = |mut queued: QueuedEvent,
+                                          mut overlay: EventOverlay|
+                         -> HostResult<_> {
+                            // A refusal keeps the input for replay and has no
+                            // contextual edits or candidate rows of its own.
+                            if ui.is_some() {
+                                let edits = super::context::extract(&installed.plan, &mut overlay);
+                                queued.arguments.push(LoggedArgument {
+                                    value: crate::persistence::encode(&edits)?,
+                                    label: 0,
+                                });
+                            }
+                            let candidates = overlay
+                                .upserts
+                                .iter()
+                                .map(|(key, row)| (row.owner, key.relation.0, row.id))
+                                .collect::<Vec<_>>();
                             queued.arguments.push(LoggedArgument {
-                                value: crate::persistence::encode(&edits)?,
+                                value: crate::persistence::encode(&candidates)?,
                                 label: 0,
                             });
-                        }
-                        let candidates = overlay
-                            .upserts
-                            .iter()
-                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                            .collect::<Vec<_>>();
-                        queued.arguments.push(LoggedArgument {
-                            value: crate::persistence::encode(&candidates)?,
-                            label: 0,
-                        });
-                        let committed = self.core.branch_event_with_signer(
-                            peer.session,
-                            id,
-                            queued,
-                            overlay,
-                            signed,
-                            peer.provenance(),
-                        );
-                        // A branch holds no row of a relation that declares
-                        // authorship or writers. The check precedes any write.
-                        // The server may not know the declarations of a row
-                        // (LIFE-100).
-                        let refused = match &committed {
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Unsupported(Unsupported::Branch))
-                            }
-                            Err(AdminError::History(
-                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
-                            )) => Some(ReasonClass::Unavailable),
-                            _ => None,
+                            Ok(self.core.branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed.clone(),
+                                provenance.clone(),
+                            ))
                         };
-                        if let Some(class) = refused {
-                            release(&mut self.application)?;
-                            return Ok((self, Some(rejected(class)), None));
+                        let mut recorded = record(queued.clone(), overlay)?;
+                        if let Err(error) = &recorded
+                            && let Some(class) = unrecorded(error)
+                        {
+                            // The refusal can depend on what the handler read,
+                            // so it is delivered like any outcome (CALL-15).
+                            decision.refuse(match class {
+                                ReasonClass::Budget => RefusalReason::CommitPages,
+                                class => RefusalReason::class(class),
+                            });
+                            if !undisclosed(&decision) {
+                                crate::auth::log_error("Refused event on a branch", error);
+                            }
+                            recorded = record(queued, EventOverlay::new(decision))?;
                         }
+                        // Without the writes, only the branch can be at fault.
                         // The store can refuse a proposed overlay under live floors.
-                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let decision = match recorded {
+                            Ok(decision) => decision,
+                            Err(error) => {
+                                let class = unrecorded(&error)
+                                    .ok_or_else(|| format!("Branch commit failed: {error}"))?;
+                                release(&mut self.application)?;
+                                return Ok((self, Some(rejected(class)), None));
+                            }
+                        };
+                        // An undisclosed receipt can represent a refusal. Only a
+                        // committed event may install the tab's edits.
+                        let applied = decision.applied();
                         let EventOutcome::Invocation { receipt, .. } = decision else {
                             return Err("Missing branch receipt".into());
                         };
-                        let applied = applied(&receipt.disposition);
                         changed = writes_rows && applied;
                         (self.core.into_store()?, Outcome::Receipt(receipt), applied)
                     }
@@ -1598,7 +1610,7 @@ impl Live {
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
                         self.application.pending |= changed && queue.is_some();
-                        let applied = applied(&receipt.disposition);
+                        let applied = matches!(receipt.disposition, Disposition::Committed { .. });
                         if applied {
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
@@ -5995,6 +6007,62 @@ fn commit_batch(
         store.write(|w| w.retire_text_sites(0))?;
     }
     report
+}
+
+/// Why a branch did not take an event. Nothing of the event remains, and the
+/// space goes on. Returns nothing for a fault of the store.
+fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+    let exceeded = |error: &binding::Error| {
+        matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
+    };
+    let history = match error {
+        AdminError::Refused(class) => return Some(*class),
+        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Store(error) => return exceeded(error),
+        AdminError::History(error) => error,
+    };
+    match history {
+        // A branch holds no row of a relation that declares authorship or
+        // writers. The check precedes any write.
+        HistoryError::PolicyUnavailable(_) | HistoryError::UnsupportedOverlay => {
+            Some(ReasonClass::Unsupported(Unsupported::Branch))
+        }
+        HistoryError::PolicyLoosening(_)
+        | HistoryError::WriteDenied(_)
+        | HistoryError::Unauthorized(_)
+        | HistoryError::Floors(_) => Some(ReasonClass::Policy),
+        // The table lacks the field (STORE-23), or the server does not know
+        // the declarations of a row (LIFE-100).
+        HistoryError::Undeclared(_)
+        | HistoryError::Undecoded(_)
+        | HistoryError::AmbiguousPlan(_) => Some(ReasonClass::Unavailable),
+        HistoryError::StaleBranch => Some(ReasonClass::NotFound),
+        HistoryError::Store(error) => exceeded(error),
+        HistoryError::InvalidBranch
+        | HistoryError::Labels(_)
+        | HistoryError::OutsideHistory { .. }
+        | HistoryError::NoEventAtGenesis
+        | HistoryError::RecoveryRefused(_) => None,
+    }
+}
+
+#[test]
+fn a_broken_branch_log_is_a_fault_and_an_unsupported_write_is_a_refusal() {
+    let refusal = |error| unrecorded(&AdminError::History(error));
+    assert_eq!(refusal(HistoryError::InvalidBranch), None);
+    assert_eq!(
+        refusal(HistoryError::UnsupportedOverlay),
+        Some(ReasonClass::Unsupported(Unsupported::Branch))
+    );
+}
+
+/// Whether the sender may not learn what became of the event.
+fn undisclosed(decision: &EventOutcome) -> bool {
+    matches!(
+        decision,
+        EventOutcome::Invocation { receipt, .. }
+            if matches!(receipt.disposition, Disposition::Undisclosed)
+    )
 }
 
 impl super::Worker {

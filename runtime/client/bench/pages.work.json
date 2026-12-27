@@ -89,14 +89,14 @@
       "green": {
         "local": true,
         "bytes": 6343,
-        "rows": 146,
+        "rows": 64,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote": {
         "local": true,
         "bytes": 6260,
-        "rows": 150,
+        "rows": 67,
         "syncs": 1,
         "transactions": 1
       },
