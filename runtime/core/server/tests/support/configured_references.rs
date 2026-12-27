@@ -966,7 +966,7 @@ async fn a_private_offer_is_painted_only_for_its_reader() {
     let ServerMessage::Refusal(page) = page else {
         panic!("{page:?}")
     };
-    // This is today's rule for a page that shows a private value without a guard.
+    // The page shows a private value without a guard, so it is unavailable.
     assert_eq!(page.reason, Refusal::NotFound);
     let names = lock.views.active["entry#Page.names"];
     let names = rows(&mut reader, *app, names, None).await;

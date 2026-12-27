@@ -1,6 +1,6 @@
 //! Converts between JSON text and the values of a type with a JSON shape.
 
-use std::collections::BTreeMap;
+use super::map::Lookup;
 
 use commonfabric_core_oplib::{
     Fault, Fuel,
@@ -63,7 +63,7 @@ impl ExecutablePlan {
         fuel: &mut Fuel,
     ) -> Result<Literal> {
         let text_places = TextPlaces { plan: self };
-        let holds = text_places.held_by(shape, &mut BTreeMap::new(), fuel)?;
+        let holds = text_places.held_by(shape, &mut Lookup::new(), fuel)?;
         let forms = holds.then_some((&text_places as &dyn Forms, shape.0));
         let read = collections::read_json_as(units, forms, fuel).map_err(|(error, read)| {
             let problem = match error {
@@ -246,7 +246,7 @@ impl TextPlaces<'_> {
     fn held_by(
         &self,
         id: ConstantId,
-        known: &mut BTreeMap<ConstantId, bool>,
+        known: &mut Lookup<ConstantId, bool>,
         fuel: &mut Fuel,
     ) -> Result<bool, Error> {
         if let Some(&holds) = known.get(&id) {

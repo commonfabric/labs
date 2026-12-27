@@ -264,6 +264,7 @@ pub fn child() -> bool {
                         | Observation::IngressReplenished => unreachable!(),
                         Observation::Wake(id) => w.wakes.push(id),
                         Observation::Refresh(id) => w.refreshes.push(id),
+                        Observation::QueuedProjection(_) => {}
                         Observation::Checkpoint(bytes) => {
                             w.other_syncs += 1;
                             w.directory_bytes += bytes

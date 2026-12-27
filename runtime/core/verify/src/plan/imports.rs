@@ -220,9 +220,10 @@ pub(super) enum References<'a> {
     Supplied,
 }
 
-/// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all. The names
-/// of record fields count only if `named` is set.
+/// Compares two types, apart from the pairs in `accepted`. It adds the pairs
+/// it compares in the original direction to `accepted`, even on failure. It
+/// remembers reversed pairs for this call alone. The names of record fields
+/// count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
     references: References<'_>,
@@ -498,7 +499,7 @@ fn reference(
         (RefKind::PatternRef { interface: li }, RefKind::PatternRef { interface: ri }) => {
             return Ok(
                 compatible_interface(budget, plan, *li, imported, *ri, pairs)?
-                    && names_inputs(plan, *li, imported, *ri),
+                    && names_inputs(budget, plan, *li, imported, *ri)?,
             );
         }
         _ => return Ok(local == remote),
@@ -509,15 +510,18 @@ fn reference(
 /// Whoever gets a pattern reference supplies the inputs that are left. So its
 /// contract has to name each one that the pattern requires (DATA-73, DATA-74).
 fn names_inputs(
+    budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: InterfaceId,
     imported: &ExecutablePlan,
     remote: InterfaceId,
-) -> bool {
+) -> Check<bool> {
     let (Ok(expected), Ok(supplied)) = (contract(plan, local), contract(imported, remote)) else {
-        return local == remote;
+        return Ok(local == remote);
     };
-    supplied.inputs.values().all(|have| {
+    let work = field_work(&supplied.inputs).saturating_mul(1 + expected.inputs.len());
+    budget.charge(1 + scan_work(work))?;
+    Ok(supplied.inputs.values().all(|have| {
         let mut named = expected.inputs.values();
         have.ty.optional
             || matches!(
@@ -525,7 +529,7 @@ fn names_inputs(
                 Some(TypeDef::Optional { .. })
             )
             || named.any(|want| have.name.accepts(&want.name))
-    })
+    }))
 }
 
 /// Checks the contract of an instance or pattern reference across independently

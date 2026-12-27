@@ -151,6 +151,35 @@ fn wants(export: &str, ty: FieldType) -> ContractField {
     }
 }
 
+#[test]
+fn a_pattern_reference_counts_the_search_for_each_required_input() {
+    let mut plan = fixture();
+    let mut page = contract(wants("title", field(STRING)));
+    for id in 0..32 {
+        let input = wants(&format!("input{id}"), field(INT));
+        page.inputs.insert(ExportFieldId(id), input);
+    }
+    plan.interface.requires.insert(PAGE, page);
+    let mut units = |kind| {
+        let ty = add(&mut plan, TypeDef::Reference { kind });
+        let budget = schema::Budget::default();
+        let result = imports::compatible_unless(
+            &mut TypePairs::new(),
+            imports::References::Whole,
+            &budget,
+            (&plan, ty),
+            (&plan, ty),
+            true,
+        );
+        assert_eq!(result, Ok(true));
+        budget.used()
+    };
+    let instance = units(RefKind::Instance { interface: PAGE });
+    let pattern = units(RefKind::PatternRef { interface: PAGE });
+    // Only the pattern checks the inputs in the other direction too.
+    assert!(pattern >= instance + schema::scan_work(32 * 32));
+}
+
 fn input(ty: TypeId, kind: InputKind) -> InputDef {
     InputDef {
         ty,

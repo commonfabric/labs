@@ -33,11 +33,17 @@ use futures_util::{
 };
 use tokio::sync::{mpsc, watch};
 
-/// Reports that the server runs, and names each system pattern whose installed
-/// version stays in use because this server's update of it was refused.
+/// Reports that the server runs, how many spaces it cannot open now, and each
+/// system pattern whose installed version stays in use because this server's
+/// update of it was refused.
 pub(super) async fn alive(State(state): State<Arc<HttpState>>) -> Response {
-    let mut body = serde_json::json!({"status":"ready"});
-    if let Some(refused) = state.directory.shared.policy.supplied.refused() {
+    let shared = &state.directory.shared;
+    let (waiting, damaged) = shared.fenced_counts();
+    let mut body = serde_json::json!({
+        "status": "ready",
+        "spaces": {"waiting": waiting, "damaged": damaged},
+    });
+    if let Some(refused) = shared.policy.supplied.refused() {
         body["refused_updates"] = serde_json::json!(refused);
     }
     Json(body).into_response()
@@ -252,8 +258,10 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
+            (lease.parts, session::PARTS),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -727,7 +735,7 @@ impl Routing {
                         signature: verified.signature,
                         seal: false,
                         paired,
-                        render_deadline: render.map(|r| r.at.saturating_add(auth.validity)),
+                        render_deadline: render.map(|r| r.until),
                     },
                 ));
                 Some((
@@ -1027,6 +1035,7 @@ pub(crate) fn register(
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
     verified.list_reason = lease.list_reason;
+    verified.parts = lease.parts;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
@@ -1954,7 +1963,7 @@ async fn multiplex(
                 let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
                 write(socket, number, Some(limit), bytes).await?;
                 let (tx, rx) = mpsc::channel(32);
-                let inbox = first_view::Inbox::new(rx, first);
+                let inbox = first_view::Inbox::new(rx, first, lease.first_drawing);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
             }
@@ -2274,7 +2283,7 @@ pub(super) async fn routed(
         lease,
         client_kind,
         routing,
-        first_view::Inbox::new(mailbox, None),
+        first_view::Inbox::new(mailbox, None, false),
         outgoing,
     ));
     let served = {
