@@ -175,10 +175,13 @@ the profile. A harness that has its limit of runs in flight claims nothing until
 one ends. So where two harnesses of one person list different profiles, set
 `unlisted_ms` in both to more than the longest wait for a free place.
 
-A prompt part is a direct command when the handler stores the text the requester
+Only an unquoted part of a structured request in the server-signed request
+pattern can be a direct command. The handler must store the text the requester
 gave by the press that started the run, either intact or after `trim()`, in a
-field that declares it (`LABEL-129`). The run can then make changing calls. A
-press counts for one run: the harness records it in its store. If one press
+field that declares `CommandByAction` (`LABEL-129`). The command lets the run
+make changing calls. Plain queue text carries no command.
+
+A press counts for one run. The harness records it in its store. If one press
 starts two runs, two harnesses with separate stores can each accept it once. The
 same holds if a second harness takes over a request after the lease of the first
 one has ended. Its prompt then says that an earlier run may have acted on the

@@ -7388,6 +7388,51 @@ pub(super) mod tests {
         }
     }
 
+    /// A publication can leave presses pending until a writer retries it.
+    /// Only the live space can still publish them.
+    #[tokio::test]
+    async fn retiring_a_space_forgets_only_its_own_pending_presses() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+        )?;
+        let shared = &directory.shared;
+        let (live, _) = create_seeded(&directory, &peer, 2)?;
+        let (closed, _) = create_seeded(&directory, &peer, 3)?;
+        let (deleted, _) = create_seeded(&directory, &peer, 4)?;
+        let active = shared.turn(live).await.unwrap();
+        let mut closing = shared.turn(closed).await.unwrap();
+        closing.slot.wake(shared, closed)?;
+        let mut deleting = shared.turn(deleted).await.unwrap();
+        let retired = [8; 32];
+        let press = ((0, 1), "pending".to_owned());
+        for source in [live, closed, deleted, retired] {
+            shared
+                .pressed
+                .lock()
+                .unwrap()
+                .insert(source, [press.clone()].into());
+        }
+        shared.close(closing)?;
+        assert!(!shared.pressed.lock().unwrap().contains_key(&closed));
+        shared.delete(deleted, &mut deleting.slot)?;
+        assert!(!shared.pressed.lock().unwrap().contains_key(&deleted));
+        drop(deleting);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        assert_eq!(
+            *shared.pressed.lock().unwrap(),
+            [(live, [press].into())].into()
+        );
+        drop(active);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
         // The graph holds the watcher lock, and the provider can block.

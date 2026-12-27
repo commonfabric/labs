@@ -131,10 +131,10 @@ impl Projection {
 }
 
 /// Explains why the verifier refuses a control whose press no field declares.
-pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<String> {
+pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<((TemplateId, u32), String)> {
     let name = |c: &UiContract| format!("`{}` on `{}`", c.action, c.trusted_pattern);
-    for template in plan.templates.values() {
-        for site in template.reviewed_sites().values() {
+    for (&id, template) in &plan.templates {
+        for (node, site) in template.reviewed_sites() {
             let EventBindingTarget::Reviewed { handler, .. } = site.event.target else {
                 continue;
             };
@@ -147,12 +147,13 @@ pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<String> {
             if !declared.is_empty() && !declared.contains(&control) {
                 let declared: Set<_> = declared.iter().map(name).collect();
                 let declared: Vec<_> = declared.into_iter().collect();
-                return Some(format!(
+                let message = format!(
                     "no field that this handler writes declares the control {}. The declared \
                      control is {}. Its name, its surface and the evidence have to be the same",
                     name(&control),
                     declared.join(" or ")
-                ));
+                );
+                return Some(((id, node), message));
             }
         }
     }

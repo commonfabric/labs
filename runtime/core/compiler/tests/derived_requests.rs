@@ -1566,6 +1566,9 @@ fn a_declared_control_has_a_fixed_name() {
     let CompileResponse::Rejected(errors) = &response else {
         panic!("{response:?}")
     };
+    assert_eq!(errors[0].rule, "LANG-122");
+    assert_eq!(errors[0].file, "main.tsx");
+    assert_eq!((errors[0].line, errors[0].column), (9, 5));
     let hint = "declares the control `Orders` on `Bakery`. The declared control is `Order` on";
     assert!(errors[0].message.contains(hint), "{errors:?}");
 }

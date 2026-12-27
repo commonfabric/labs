@@ -1809,6 +1809,55 @@ mod tests {
 
     use super::*;
 
+    /// An input to a run keeps the request's space and the response label,
+    /// whether the input is one row, a collection or an instance.
+    #[test]
+    fn a_run_gets_the_labeled_handles_of_its_inputs() {
+        let space = commonfabric_core_identity::SigningKey::from_seed(&[7; 32])
+            .did()
+            .to_string();
+        let target = client::parse_lenient(&format!("cf://127.0.0.1:8000/{space}"), None).unwrap();
+        let response = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        let id = "01".repeat(32);
+        for (input, kind, shape, path) in [
+            (
+                json!({"row":id,"relation":5,"space":space}),
+                "row",
+                "relation/5",
+                vec![],
+            ),
+            (
+                json!({"collection":6,"instance":id,"path":"orders"}),
+                "collection",
+                "relation/6",
+                vec!["orders".into()],
+            ),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let handle = input_handle(&target, &input, &response).unwrap();
+            let address = client::at(&target, client::Entity::Row([1; 32]), path).unwrap();
+            assert_eq!(handle.identity, address.to_string());
+            assert_eq!(handle.kind, kind);
+            assert_eq!(handle.shape, shape);
+            assert_eq!(handle.space.as_deref(), Some(space.as_str()));
+            assert_eq!(handle.label.as_ref(), Some(&response));
+        }
+        for invalid in [
+            json!({"row":id,"relation":5,"space":"other"}),
+            json!({"row":id,"space":space}),
+            json!({"collection":6,"instance":id,"path":""}),
+            json!({"instance":"short"}),
+        ] {
+            assert!(
+                input_handle(&target, &invalid, &response).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn a_completed_run_keeps_its_label_without_report_fields() {
         let conversation = Label(commonfabric_core_kernel::Label {

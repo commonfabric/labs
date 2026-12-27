@@ -2612,6 +2612,10 @@ impl Shared {
             .lock()
             .unwrap()
             .retain(|id, _| registry.slots.contains_key(id));
+        self.pressed
+            .lock()
+            .unwrap()
+            .retain(|id, _| registry.slots.contains_key(id));
         self.chains
             .lock()
             .unwrap()
@@ -2789,6 +2793,7 @@ impl Shared {
         let root = self.space_root(id);
         publish(&root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
+        self.pressed.lock().unwrap().remove(&id);
         self.following.deleted(id);
         self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
@@ -3299,6 +3304,7 @@ impl Shared {
         self.ingress.lock().unwrap().remove(&id);
         self.file_deadlines.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
+        self.pressed.lock().unwrap().remove(&id);
         self.catalog.credit(id)?;
         if matches!(
             self.admit_local(id),
