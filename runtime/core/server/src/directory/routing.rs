@@ -18138,16 +18138,20 @@ export const Pages=pattern((s:PatternState<State>)=>{
         /// Creates another instance of the same pattern in the space for event `n`.
         fn another(&self, turn: &mut Turn, peer: &Peer, n: u8) -> HostResult<Self> {
             let live = turn.slot.live.as_mut().unwrap();
-            let instance = live.core.instantiate_event(
-                peer.session,
-                self.plan.header.lineage,
-                &Default::default(),
-                false,
-                self.created as i64,
-                Some((&[n; 32], live.position + 1)),
-            );
+            let instance = live
+                .core
+                .instantiate_event(
+                    peer.session,
+                    self.plan.header.lineage,
+                    &Default::default(),
+                    false,
+                    self.created as i64,
+                    Some((&[n; 32], live.position + 1)),
+                )
+                .unwrap();
+            live.position += 1;
             Ok(Self {
-                instance: *instance.unwrap().instance_id.as_bytes(),
+                instance: *instance.instance_id.as_bytes(),
                 plan: self.plan.clone(),
                 lock: self.lock.clone(),
                 ..*self

@@ -11,6 +11,27 @@ pub(super) type Field<'a> = dyn Fn(u32) -> Option<Value> + 'a;
 /// Selects a stored row by its header and single fields.
 pub(super) type Wanted<'a> = dyn Fn(&Row, &Field<'_>) -> bool + 'a;
 
+/// A missing field can rule a row out. An unreadable field must fail the read.
+pub(super) fn try_wanted<E>(
+    wanted: &Wanted<'_>,
+    row: &Row,
+    read: impl Fn(u32) -> Result<Option<Value>, E>,
+) -> commonfabric_core_store::binding::Result<bool> {
+    let failed = std::cell::Cell::new(false);
+    let matches = wanted(row, &|id| {
+        read(id).unwrap_or_else(|_| {
+            failed.set(true);
+            None
+        })
+    });
+    if failed.get() {
+        return Err(commonfabric_core_store::binding::Error::Format(
+            "Unreadable directory row",
+        ));
+    }
+    Ok(matches)
+}
+
 /// The instance and the person that a read is for.
 pub(super) struct Selected<'a> {
     pub plan: &'a ExecutablePlan,
@@ -65,6 +86,19 @@ mod tests {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+
+    #[test]
+    fn a_missing_ownership_field_differs_from_a_failed_read() {
+        let row = Row::default();
+        let wanted: &Wanted<'_> = &|_, field| field(0).is_some();
+        assert!(!try_wanted(wanted, &row, |_| Ok::<_, ()>(None)).unwrap());
+        assert!(matches!(
+            try_wanted(wanted, &row, |_| Err(())),
+            Err(commonfabric_core_store::binding::Error::Format(
+                "Unreadable directory row"
+            ))
+        ));
+    }
 
     /// Has a list of the space, a list of each person, a call of each scope and
     /// a request.

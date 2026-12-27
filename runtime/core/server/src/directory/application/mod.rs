@@ -1395,7 +1395,7 @@ impl Execution<'_> {
             let mut rows = Vec::new();
             for slot in source.slots() {
                 let header = source.row_header(slot).ok_or_else(unreadable)?;
-                if wanted(&header, &|id| source.field(slot, id)) {
+                if selected::try_wanted(wanted, &header, |id| source.try_field(slot, id))? {
                     #[cfg(test)]
                     DECODED.set(DECODED.get() + 1);
                     rows.push(source.unindexed_row(slot).ok_or_else(unreadable)?);
@@ -2081,7 +2081,7 @@ impl Execution<'_> {
                 delegated: &|label| peer.verified.admits_read_label(label),
             };
             let prefix = cursor::prefix(plan, &window, &policy, &rows, &viewer);
-            let shared: &Wanted<'_> = &|row, _| owns(relation, row.owner) && row.partition == 0;
+            let wanted: &Wanted<'_> = &|row, field| belongs(key, row, field);
             let selected = reader
                 .read(|snapshot| {
                     if configured {
@@ -2096,7 +2096,7 @@ impl Execution<'_> {
                         {
                             return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
-                        return relation_rows(snapshot, key, shared).map(Some);
+                        return relation_rows(snapshot, key, wanted).map(Some);
                     }
                     if !viewer.projection_admitted(
                         snapshot,
@@ -2107,7 +2107,7 @@ impl Execution<'_> {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
-                            return relation_rows(snapshot, key, shared).map(Some);
+                            return relation_rows(snapshot, key, wanted).map(Some);
                         }
                         return Ok(None);
                     }
@@ -2144,7 +2144,7 @@ impl Execution<'_> {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
-                    relation_rows(snapshot, key, shared).map(Some)
+                    relation_rows(snapshot, key, wanted).map(Some)
                 })
                 .ok()??;
             rows.extend(
