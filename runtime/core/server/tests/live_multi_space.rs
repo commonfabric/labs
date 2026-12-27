@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/host.rs"]
+mod host;
+#[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;
 
@@ -517,4 +520,128 @@ fn t_data_24_only_the_owner_can_change_the_durable_root() {
             .unwrap()
             .is_none()
     );
+}
+
+/// LANG-136, VIEW-90. A writer changes a board while the creator's own session
+/// is closed. Each rule records each key once, also after both spaces reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_follow_committed_changes_across_spaces_and_restarts() {
+    use commonfabric_core_client::{Entity, Read, TypedEdit, TypedValue, at, parse_lenient};
+    use commonfabric_core_exec::space_instance::Role;
+    use host::{Host, OWNER, administer, call, grant};
+    use serde_json::json;
+
+    const WRITER: u8 = 2;
+    let mut host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let board = host
+        .install(
+            &mut owner,
+            10,
+            r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {word: Default<string, "">};
+const set = handler<{word: string}, State>(({word}, s) => { s.word = word; });
+export const Board = pattern((s: PatternState<State>) => ({word: s.word, set: set(s)}));
+"#,
+        )
+        .await;
+    let list = host
+        .install(
+            &mut owner,
+            20,
+            r#"
+import {pattern, handler, once, type InstanceRef, type PatternState, type Default}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{word: string}>;
+type State = {board?: Board; saved: Default<string, "">};
+const connect = handler<{board: Board}, State>(({board}, s) => { s.board = board; });
+const save = handler<{word: string}, State>(({word}, s) => { s.saved = s.saved + word; });
+export const List = pattern((s: PatternState<State>) => {
+    const {board} = s;
+    const word = board === undefined ? "" : board.word;
+    const send = save(s);
+    return {
+        connect: connect(s), send, saved: s.saved,
+        first: once(send, word === "" ? undefined : {word: word + "1"}, word === "again" ? "a" : word).pending,
+        second: once(send, word === "" ? undefined : {word: word + "2"}, word).pending,
+    };
+});
+"#,
+        )
+        .await;
+    // The rules can store a public board's words in the other space.
+    // The empty subject names everyone.
+    administer(
+        &mut owner,
+        &format!("{}/grant", board.base),
+        json!({"subject": "", "role": Role::Reader as u8}),
+        29,
+    )
+    .await;
+    grant(&mut owner, &board, WRITER, Role::Writer, 30).await;
+    grant(&mut owner, &list, WRITER, Role::Reader, 31).await;
+    call(
+        &mut owner,
+        &format!("{}/connect", list.instance),
+        json!({"board": board.instance.to_string()}),
+        32,
+    )
+    .await;
+    drop(owner);
+
+    // The compiler assigns rule identifiers. Whichever rule runs first
+    // keeps its place after the restart. Only the second key is fresh for
+    // "again", and "b" supplies a fresh key for both.
+    let mut orders = vec![
+        ["a1a2", "a1a2again2", "a1a2again2b1b2"],
+        ["a2a1", "a2a1again2", "a2a1again2b2b1"],
+    ];
+    for (step, word) in ["a", "again", "b"].into_iter().enumerate() {
+        let address = |app: &host::Installed, field: &str| {
+            let base = format!("cf://localhost:{}/{}", host.addr.port(), app.name());
+            at(
+                &parse_lenient(&base, None).unwrap(),
+                Entity::Row(app.row()),
+                vec![field.into()],
+            )
+            .unwrap()
+        };
+        let mut writer = host.client(WRITER).await;
+        let set = address(&board, "set").to_string();
+        let saved = address(&list, "saved");
+        let mut changes = writer.follow_handle(&saved, Read::default()).await.unwrap();
+        call(&mut writer, &set, json!({"word": word}), 40 + step as u8).await;
+        timeout(host::LIMIT, async {
+            loop {
+                let next = changes.next().await.unwrap();
+                for edit in next.changes.values().flatten() {
+                    let TypedEdit::Update(row) = edit else {
+                        continue;
+                    };
+                    for field in &row.fields {
+                        if let Some(TypedValue::Text(value)) = &field.value {
+                            orders.retain(|order| order[step].starts_with(value));
+                            assert!(!orders.is_empty(), "{word} produced {value:?}");
+                            if value == orders[0][step] {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Expected the rules to record {word:?}"));
+        drop(changes);
+        drop(writer);
+        if word == "a" {
+            let dir = host.stop().await;
+            host = Host::start_in(dir, None, None).await;
+            for app in [&board, &list] {
+                host.gate.open(app.name(), 1);
+            }
+        }
+    }
+    host.stop().await;
 }

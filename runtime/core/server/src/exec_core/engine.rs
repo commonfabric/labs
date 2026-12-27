@@ -743,7 +743,9 @@ impl ExecSpaceCore {
                 image.publish_durable();
             }
         }
-        self.bindings.root = Some(image.sequenced().clone());
+        let changed: Vec<_> = changed.into_iter().collect();
+        self.bindings
+            .advance_root(image.sequenced(), head.batch, &changed);
         Ok(Some(BatchReport {
             durable: commonfabric_core_store::sequencer::SpacePositions {
                 generation: head.generation,
@@ -755,7 +757,7 @@ impl ExecSpaceCore {
                     .map(|(&id, &position)| (id, position))
                     .collect(),
             },
-            changed: changed.into_iter().collect(),
+            changed,
             ..Default::default()
         }))
     }
@@ -798,9 +800,11 @@ impl ExecSpaceCore {
         let state = &mut self.bindings.publication;
         state.changed(image.sequenced(), &report.changed);
 
-        for &(key, _) in &report.changed {
-            self.bindings.revisions.insert(key, report.durable.batch);
-        }
+        self.bindings
+            .advance_root(image.sequenced(), report.durable.batch, &report.changed);
+        self.bindings
+            .revisions
+            .commit(report.durable.batch, &report.changed);
         let space = self.bindings.roots.space;
         if let Some(snapshot) = self.bindings.roots.local.get(&space)
             && let Some(next) =
@@ -808,12 +812,8 @@ impl ExecSpaceCore {
         {
             Arc::make_mut(&mut self.bindings.roots.local).insert(space, Arc::new(next));
         } else {
-            self.bindings.publish_roots(
-                store,
-                &labels,
-                image.sequenced(),
-                Some(&report.changed),
-            )?;
+            self.bindings
+                .publish_roots(store, &labels, image, Some(&report.changed))?;
         }
         self.bindings.publish(image.sequenced());
         Ok(())
@@ -916,7 +916,7 @@ impl ExecSpaceCore {
         labels: &LabelStore,
         changed: &[Subject],
     ) -> HostResult<()> {
-        let image = self.image.as_ref().ok_or("Missing image")?;
+        let image = self.image.as_mut().ok_or("Missing image")?;
         let state = &mut self.bindings.publication;
         let position = labels.position();
         if position.policy < state.position.policy || position.grants < state.position.grants {
@@ -939,7 +939,7 @@ impl ExecSpaceCore {
         }
         state.position = position;
         self.bindings
-            .publish_roots(store, labels, image.sequenced(), Some(&[]))?;
+            .publish_roots(store, labels, image, Some(&[]))?;
         self.bindings.publication.authority_unavailable = false;
         self.bindings
             .publication
@@ -1060,7 +1060,7 @@ impl ExecSpaceCore {
     /// recipients advance through the ordinary incremental release path.
     pub fn row_committed(
         &mut self,
-        resources: SpaceResources,
+        mut resources: SpaceResources,
         report: &BatchReport,
         exports: BTreeMap<Text, PublishedExport>,
     ) -> HostResult<BatchDelivery> {
@@ -1082,7 +1082,6 @@ impl ExecSpaceCore {
         {
             return Err("Noncontiguous row batch".into());
         }
-        let prepare = !exports.is_empty() && !self.bindings.root_required();
         let state = &self.bindings.publication;
         let mut exports_changed = false;
         for (key, next) in &exports {
@@ -1104,10 +1103,6 @@ impl ExecSpaceCore {
             }
         }
         install_report(image, resources.sequencer, report)?;
-        if prepare {
-            self.bindings
-                .prepare_exports(resources.sequencer.store(), image)?;
-        }
         if !exports.is_empty() {
             let state = &mut self.bindings.publication;
             for (name, export) in &exports {
@@ -1127,21 +1122,19 @@ impl ExecSpaceCore {
                 .mark_changed(report.changed.iter().copied());
             resources.worlds.committed(report);
         }
-        self.bindings.root = Some(image.sequenced().clone());
-        self.bindings.release_batch(
-            resources,
-            &[],
-            BatchReport {
-                durable: head.clone(),
-                changed: if advance {
-                    report.changed.clone()
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
+        let report = BatchReport {
+            durable: head.clone(),
+            changed: if advance {
+                report.changed.clone()
+            } else {
+                Vec::new()
             },
-            exports_changed,
-        )
+            ..Default::default()
+        };
+        self.bindings
+            .stage_release(&mut resources, image, &report)?;
+        self.bindings
+            .release_batch(resources, &[], report, exports_changed)
     }
 }
 

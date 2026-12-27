@@ -65,7 +65,7 @@ the save is refused, it keeps the earlier version, and only its log and
 compiles the versions of the base commit with that commit's compiler, installs
 each in an empty deployment, and then updates it with the code that the start of
 the changed server runs. It also makes an instance of the earlier version in a
-space of its own, calls each verb that takes plain values, and lets the space
+person's own space, calls each verb that takes plain values, and lets the space
 follow the update, which rewrites rows. The task fails where an update is
 refused. It prints the pattern, the reason, and the fields and numbers that
 differ. It runs where a
@@ -78,12 +78,13 @@ have it, or where the changed server would update the earlier plan but not
 install it. If the server cannot even read the earlier plan, the update is
 `refused`, as in a deployment.
 
-Three cases are not covered. A deployment can run a version from before the base
+Two cases are not covered. A deployment can run a version from before the base
 commit, for example where its last releases failed. It then skips the versions
 between, and an update that the check accepts can be refused there. And a Home
 can hold data that the calls of the check do not make, and that does not fit the
-update. The calls give an instance of Proposals no rows yet. For each pattern
-that the update changed, the output says how many relations had rows.
+update. For each pattern that the update changed, the output says how many
+relations had rows. The check fails if any changed pattern had no rows in any
+of its relations.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:

@@ -286,7 +286,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &trail.apart(),
+            &trail.detached(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
