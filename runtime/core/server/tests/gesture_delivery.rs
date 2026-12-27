@@ -15,12 +15,16 @@ mod socket;
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/collection_reads.rs"]
+mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/private_conditions.rs"]
+mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -92,6 +96,50 @@ async fn check_counter(source: &str, public: bool) {
 #[tokio::test]
 async fn exported_click_commits_broadcasts_and_survives_reload() {
     check_counter(COUNTER, true).await;
+}
+
+/// CORE-111. After the first write, eight more cost 990,400 units.
+/// Losing either credit would put this press over the fuel limit.
+#[tokio::test]
+async fn a_press_that_sends_the_same_text_twice_predicts_and_commits_both_copies() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { kept: Default<string[], []> };
+const save = handler<{ texts: string[]; writes: number }, State>(({ texts, writes }, s) => {
+  for (let i = 0; i < writes; i++) s.kept = texts;
+});
+export default pattern((s: PatternState<State>) => {
+  const keep = save(s);
+  const part = "TEXT";
+  return { [UI]: <div>
+    <button onClick={() => keep({ texts: [part, part], writes: 10 })}>Too many</button>
+    <button onClick={() => keep({ texts: [part, part], writes: 9 })}>Save</button>
+    <span>{s.kept.length}</span>
+  </div> };
+});
+"#
+    .replace("TEXT", &"x".repeat(61_900));
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    let stopped = app.fire(0, click("Too many")).await;
+    assert!(stopped.submission.predicted.refused);
+    assert!(stopped.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "0");
+    let result = app.fire(0, click("Save")).await;
+    assert_eq!(result.submission.predicted.one("span").text, "2");
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "2");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_readable_text_property_allows_the_count_to_change_before_the_reply() {
+    let source = COUNTER.replace("<span>", r#"<input value={`Count ${s.count}`} /><span>"#);
+    check_counter(&source, true).await;
 }
 
 #[tokio::test]
@@ -1516,6 +1564,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let [_, source] = draft_pages();
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, edit("Bread")).await;
+    assert!(has_text(&app.resumed_values(0).unwrap(), "Bread"));
     let save = app.submit(0, click("Save draft"));
     app.lose_reply(&save).await;
     assert_eq!(app.view(0).one("span").text, "");
@@ -1523,7 +1572,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
-    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
+    assert!(!has_text(&kept, "Bread"), "{kept:?}");
     app.shutdown().await;
 }
 

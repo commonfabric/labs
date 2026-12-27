@@ -8,7 +8,7 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
     binding::{Row, Store},
-    history::Branch,
+    history::{Branch, HOST},
     instances::{Binding, Link},
     labels::LabelStore,
     log::{EventOutcome, read_batch},
@@ -144,6 +144,8 @@ fn main() -> Result<()> {
     let mut versions = Vec::new();
     let writer_updates;
     let mut worker_links = BTreeMap::new();
+    // Who installed each upgrade: the server, or a person.
+    let mut installers = BTreeMap::<_, Vec<bool>>::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -164,11 +166,38 @@ fn main() -> Result<()> {
         }
         let actor = PrincipalId(owner);
         writer_updates = following::writer_updates(&space, actor)?;
+        // Source history has one entry for adjacent saves of the same
+        // plan. A follow has its own log, so a server compile of a release
+        // can be the first source entry of its lineage.
+        let mut latest = BTreeMap::new();
+        for (saved, _) in SpaceInstance::worker_approvals(space.store())? {
+            let lineage = saved.lineage.0;
+            let plan = saved.plan_hash.0;
+            let version = (lineage, plan, saved.bundle_id);
+            let previous = latest.insert(lineage, version);
+            if previous == Some(version) {
+                continue;
+            }
+            // record_install replaces the bundle in place when a source
+            // edit keeps the executable. Only that occurrence changes.
+            if let Some(prior) = previous.filter(|(_, old, _)| *old == plan) {
+                installers.get_mut(&prior).and_then(Vec::pop);
+            }
+            installers
+                .entry(version)
+                .or_default()
+                .push(saved.actor == HOST);
+        }
         for item in space
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
         {
-            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"execution":execution(item.lineage, item.plan_hash, |hash| space.executable_bytes(hash))?}));
+            // The last try of the server to compile this plan again.
+            let recompile = space.recompile(item.lineage)?;
+            let recompile = recompile.map(
+                |last| json!({"build":last.build,"starts":last.starts,"refused":last.refused}),
+            );
+            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"recompile":recompile,"execution":execution(item.lineage, item.plan_hash, |hash| space.executable_bytes(hash))?}));
         }
         for item in space
             .instances(actor)
@@ -225,6 +254,10 @@ fn main() -> Result<()> {
                         .and_then(Vec::pop);
                     let mut entry = json!({"lineage":lineage, "position":position,
                         "plan":hex(&plan.0),"bundle":hex(&bundle), "writerChanges":null});
+                    let version = (p.header.lineage.0, plan.0, Some(bundle));
+                    if installers.get_mut(&version).and_then(Vec::pop) == Some(true) {
+                        entry["admittedBy"] = json!("server");
+                    }
                     if let Some(record) = record {
                         entry["writerChanges"] = record["writerChanges"].clone();
                         entry["revision"] = record["revision"].clone();

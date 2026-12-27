@@ -107,7 +107,8 @@ export interface SessionOptions {
   onEnd?: (message: EndSession) => void;
 }
 
-type Invocation = EventMessage | SavePattern;
+/** A write that the session signs for its space. */
+export type Invocation = EventMessage | SavePattern;
 
 interface Write {
   invocation: Invocation;
@@ -117,6 +118,13 @@ interface Write {
 interface Lookup {
   space: string;
   ready: PromiseWithResolvers<void>;
+}
+
+/** The server cannot open the space of a write now, so its key is not known. */
+class SpaceClosed extends Error {
+  constructor(readonly retryAfterMs: number) {
+    super("The space cannot be opened now");
+  }
 }
 
 /** Checks a SPACE-1 key against the digest used for routing. */
@@ -138,6 +146,9 @@ class SocketSigner {
   #request = 0xffff_ffff;
   readonly queue = new SigningQueue();
   skipped?: (seq: bigint) => void;
+
+  /** The number of events and saves that wait for signing coordinates. */
+  held = 0;
 
   constructor(
     readonly socket: WebSocket,
@@ -177,12 +188,15 @@ class SocketSigner {
         if (reply.reservedPlan) this.#plans.set(space, reply.reservedPlan);
       }
       if (!pending) return;
-      if (!reply.spaceKey) {
+      const { result } = reply;
+      if (!reply.spaceKey && result.kind !== "unavailable") {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
       this.skipped?.(reply.seq);
-      pending.ready.resolve();
+      if (!reply.spaceKey && result.kind === "unavailable") {
+        pending.ready.reject(new SpaceClosed(result.retryAfterMs));
+      } else pending.ready.resolve();
       return true;
     } else if (bytes[5] === 6) {
       const reply = decodeServerMessage(bytes);
@@ -357,6 +371,15 @@ const authorities = new WeakMap<WebSocket, string>();
 /** Returns the deployment authority associated with a socket, if pinned. */
 export function socketAuthority(socket: WebSocket) {
   return authorities.get(socket);
+}
+
+/**
+ * Whether an event or a save that a transport of `socket` has accepted waits for
+ * signing coordinates, or a message for its signature. The server does not have
+ * it yet.
+ */
+export function holdsWrites(socket: WebSocket): boolean {
+  return !!signers.get(socket)?.held || !!signingQueue(socket)?.pending;
 }
 
 /** Sends `bytes` on an open socket after the messages it is still signing. */
@@ -798,6 +821,12 @@ export interface RowTransportListener {
 
   receive(bytes: Bytes): void;
   fail(error: Error): void;
+
+  /**
+   * Reports a write that was not sent, because its space cannot be opened now.
+   * The host sends it again after `retryAfterMs`, as after a `busy` answer.
+   */
+  busy?(request: Invocation, retryAfterMs: number): void;
 }
 
 /** A reconnectable, binary, ordered connection owned by one host. */
@@ -811,8 +840,16 @@ export interface RowTransport {
   /** Registers the listener and reports the initial connection state inline. */
   listen(listener: RowTransportListener): () => void;
 
-  /** Sends one message if connected and returns whether it was accepted. */
-  send(bytes: Bytes, createdAtMs?: bigint): boolean;
+  /**
+   * Sends one message if connected and returns whether it was accepted. For
+   * an event, `independentOf` names the earlier ones that it can run before.
+   * A transport that keeps the events itself needs it to order them.
+   */
+  send(
+    bytes: Bytes,
+    createdAtMs?: bigint,
+    independentOf?: readonly string[],
+  ): boolean;
 
   /** Releases the connection permanently. */
   close(): void;
@@ -1074,12 +1111,14 @@ export class WebSocketRowTransport implements RowTransport {
         const queued = this.#writes.get(space);
         if (queued) {
           queued.push({ invocation, createdAtMs });
+          signer.held++;
           return true;
         }
         const pending = signer.prepare(invocation);
         if (pending) {
           const writes = [{ invocation, createdAtMs }];
           this.#writes.set(space, writes);
+          signer.held++;
           this.#drain(signer, writes, pending).catch((error) => {
             if (socket === this.#socket) this.#listener?.fail(error);
           });
@@ -1118,6 +1157,7 @@ export class WebSocketRowTransport implements RowTransport {
   async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
     const { socket } = signer;
     const { space } = writes[0].invocation;
+    let sent = 0;
     try {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
         const ready = index === 0 ? first : signer.prepare(invocation);
@@ -1125,16 +1165,27 @@ export class WebSocketRowTransport implements RowTransport {
         if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN) {
           return;
         }
-        const sent = signer.sign(
+        const signed = signer.sign(
           invocation,
-          (signed) => this.#sendSigned(socket, signed),
+          (bytes) => this.#sendSigned(socket, bytes),
           false,
           createdAtMs,
         );
-        if (sent instanceof Promise) await sent;
+        if (signed instanceof Promise) await signed;
+        sent = index + 1;
+      }
+    } catch (error) {
+      const listener = this.#listener;
+      if (!(error instanceof SpaceClosed) || !listener?.busy) throw error;
+      if (socket !== this.#socket) return;
+      // The host can send a write again while it handles the report.
+      this.#writes.delete(space);
+      for (const { invocation } of writes.slice(sent)) {
+        listener.busy(invocation, error.retryAfterMs);
       }
     } finally {
       if (this.#writes.get(space) === writes) this.#writes.delete(space);
+      signer.held -= writes.length;
     }
   }
 
