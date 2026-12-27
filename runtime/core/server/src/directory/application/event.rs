@@ -2488,6 +2488,7 @@ impl Execution<'_> {
             if !super::cursor::check_loads() {
                 return prepare(false);
             }
+            let _sources = super::compose::CheckedSources::new(self.application);
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
             let selected = prepare(false);

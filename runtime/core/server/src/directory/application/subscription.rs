@@ -606,7 +606,19 @@ impl Subscription {
         let fan_out = fanout.is_some();
         let evaluate = || {
             let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
-            let compare = || self.window.evaluate(plan, names, compute);
+            let compare = || {
+                if !check_loads() || names.is_none() {
+                    return self.window.evaluate(plan, names, compute);
+                }
+                let sources = super::compose::CheckedSources::new(&live.application);
+                self.window.evaluate(plan, names, |named| {
+                    let result = compute(named.clone());
+                    if named.is_some() && sources.republished() {
+                        return compute(named);
+                    }
+                    result
+                })
+            };
             if pin {
                 commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
                     .ok()
