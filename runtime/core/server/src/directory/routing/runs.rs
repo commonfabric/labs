@@ -163,7 +163,7 @@ impl Attempt {
                 return Ok((live, none, failed));
             }
         };
-        let live = live.replace_causes(&causes, &directory.policy)?;
+        let live = live.replace_causes(&causes, &cause)?;
         let depths = causes.iter().map(|cause| cause.depth);
         cause.depth = depths.fold(cause.depth, u32::min);
         let (id, depth) = (cause.id, cause.depth);
@@ -484,6 +484,10 @@ impl Shared {
         }
         #[cfg(test)]
         let ran = matches!(refreshed, Refreshed::Done);
+        #[cfg(test)]
+        if ran {
+            waves.tried.extend(causes.iter().map(|cause| cause.id));
+        }
         let mut failed = None;
         let causes = match refreshed {
             // The fence has ended since. Reopening the space resumed no rules of a
