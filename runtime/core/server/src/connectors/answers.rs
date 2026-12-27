@@ -7,7 +7,11 @@ use crate::{
     auth::{decode_hex, parse_did},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 #[derive(Deserialize)]
 struct Sink {
@@ -117,6 +121,28 @@ impl Answers {
         }
     }
 
+    /// A page can ask again by name while its reservation stays with the
+    /// sink. Each binding of that sink in the space needs its own service.
+    pub(super) fn migrated(
+        &self,
+        configured: impl Fn(SinkId) -> bool,
+    ) -> BTreeSet<([u8; 32], SinkId)> {
+        let mut present = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for (site, dest) in &self.0 {
+            if let Some(dest) = dest {
+                let key = (site.space, dest.sink);
+                if configured(dest.service) {
+                    present.insert(key);
+                } else {
+                    missing.insert(key);
+                }
+            }
+        }
+        present.retain(|key| !missing.contains(key));
+        present
+    }
+
     pub(crate) fn get(
         &self,
         space: [u8; 32],
@@ -166,7 +192,10 @@ mod tests {
         let lookup =
             |answers: &Answers, id| answers.get([1; 32], 3, [4; 32], b"one", id).map(|d| d.sink);
         assert_eq!(lookup(&first, None), Some([7; 32]));
-        let next = Answers::open(data.path(), None)?;
+        let mut next = Answers::open(data.path(), None)?;
+        let migrated = |answers: &Answers| answers.migrated(|id| id == service);
+        assert_eq!(migrated(&next), BTreeSet::from([([1; 32], [7; 32])]));
+        assert!(next.migrated(|_| false).is_empty());
         assert_eq!(lookup(&next, Some(service)), Some([7; 32]));
         for other in [
             service_id("two", "http", Some(&headers)),
@@ -182,6 +211,13 @@ mod tests {
                     .is_none()
             );
         }
+        next.add(serde_json::from_value(json!({
+            "space": did(&[1; 32]),
+            "sink_id": "07".repeat(32),
+            "connector": {"http": {}},
+            "bindings": [{"effect": 5, "site": "06".repeat(32), "name": "other"}]
+        }))?);
+        assert!(migrated(&next).is_empty());
         Ok(())
     }
 }

@@ -5128,8 +5128,13 @@ impl Live {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
         let unsent;
-        (*deadline, unsent) =
-            dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
+        (*deadline, unsent) = dispatcher.drive(
+            space,
+            &registry,
+            now() as i64,
+            waker,
+            settings.response_share(),
+        )?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
         let only_sends = self.application.response_turns.only_sends(unsent);

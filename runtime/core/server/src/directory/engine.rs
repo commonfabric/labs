@@ -3346,7 +3346,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
             let long = std::time::Duration::from_secs(60);
             let waker = std::task::Waker::noop();
-            dispatcher.drive(&Default::default(), 0, waker, long)?;
+            dispatcher.drive(id, &Default::default(), 0, waker, long)?;
             let mut store = dispatcher.into_store();
             assert_eq!(store.read(pending_internal)?.len(), responses);
             for _ in 0..requests {

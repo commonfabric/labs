@@ -290,13 +290,16 @@ pub async fn serve(
         release_by_gesture: config.release_by_gesture,
         skip_for_integrity: config.skip_for_integrity,
     };
-    if config.sinks.is_some() {
+    if config.sinks.is_some() && config.services.is_empty() {
         eprintln!(
             "The field \"sinks\" of the configuration only identifies stored answers. Use \"services\"."
         );
     }
     let mut services = services::registry(config.services, base, &public)?;
-    services.answers = crate::connectors::answers::Answers::open(&data, config.sinks)?;
+    services.set_answers(crate::connectors::answers::Answers::open(
+        &data,
+        config.sinks,
+    )?);
     let services = Arc::new(services);
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
