@@ -175,13 +175,14 @@ the profile. A harness that has its limit of runs in flight claims nothing until
 one ends. So where two harnesses of one person list different profiles, set
 `unlisted_ms` in both to more than the longest wait for a free place.
 
-A prompt part is a direct command where the requester gave exactly this text by
-the press that started the run, in a field that declares it (`LABEL-129`). The
-run can then make changing calls. A press counts for one run: the harness
-records it in its store. If one press starts two runs, two harnesses with
-separate stores can each accept it once. The same holds if a second harness
-takes over a request after the lease of the first one has ended. Its prompt then
-says that an earlier run may have acted on the request.
+A prompt part is a direct command when the handler stores the text the requester
+gave by the press that started the run, either intact or after `trim()`, in a
+field that declares it (`LABEL-129`). The run can then make changing calls. A
+press counts for one run: the harness records it in its store. If one press
+starts two runs, two harnesses with separate stores can each accept it once. The
+same holds if a second harness takes over a request after the lease of the first
+one has ended. Its prompt then says that an earlier run may have acted on the
+request.
 
 No other part is a command, whoever wrote its text. A part whose label names
 another person or an outside source is quoted material, and every other part is

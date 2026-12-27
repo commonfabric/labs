@@ -3345,6 +3345,8 @@ impl Shared {
         Ok(targets)
     }
 
+    /// The engine queue accepts no reviewed event. A press goes through the
+    /// directory even on a mounted engine, and publishes through `invalidate_from`.
     pub(super) fn stage_engine_rules(
         self: &Arc<Self>,
         store: &commonfabric_core_store::binding::Store,
@@ -3376,14 +3378,6 @@ impl Shared {
         mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
-        let presses = self.pressed.lock().unwrap().remove(&home);
-        if let (Some(cause), Some(presses)) = (&mut writer, presses) {
-            // The readers already know the changes up to this position.
-            let known = self.published.lock().unwrap().get(&home).copied();
-            let new = presses.into_iter().filter(|(at, _)| Some(*at) > known);
-            let new: Vec<_> = new.map(|(_, press)| press).collect();
-            super::catalog::add_presses(&mut cause.writer.presses, &new);
-        }
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
         let (mut mounted, mut targets) = Default::default();
         if writer.is_some() && cut.is_some() {
@@ -3392,6 +3386,29 @@ impl Shared {
         }
         // Publication and admission to overlapping waves follow queue order.
         let mut waves = self.waves.lock().unwrap();
+        // A refresh without a writer can see the head before the writer has
+        // queued its rules. Leave those presses and their position for the
+        // writer. A later head can already have presses of its own.
+        let known = self.published.lock().unwrap().get(&home).copied();
+        let cut = cut.filter(|&cut| {
+            if Some(cut) <= known {
+                return false;
+            }
+            let pressed = self.pressed.lock().unwrap();
+            let Some(presses) = pressed.get(&home) else {
+                return true;
+            };
+            let mut new = presses
+                .iter()
+                .filter(|(at, _)| at.0 == cut.0 && Some(*at) > known && *at <= cut);
+            let Some(cause) = &mut writer else {
+                return new.next().is_none();
+            };
+            for (_, press) in new {
+                super::catalog::add_presses(&mut cause.writer.presses, std::slice::from_ref(press));
+            }
+            true
+        });
         let mut pending = Vec::new();
         if let Some(cut) = cut {
             if let Some(cause) = &writer
@@ -3410,6 +3427,17 @@ impl Shared {
             }
             self.published.lock().unwrap().insert(home, cut);
             self.end_chain(home);
+        }
+        // A failed queue write leaves the presses for a retry. An edit to
+        // personal rows alone can leave the shared position unchanged.
+        if let Some(through) = cut.or(known) {
+            let mut pressed = self.pressed.lock().unwrap();
+            if let Some(presses) = pressed.get_mut(&home) {
+                presses.retain(|(at, _)| *at > through);
+                if presses.is_empty() {
+                    pressed.remove(&home);
+                }
+            }
         }
         let peer = writer.and_then(|cause| cause.peer);
         let pending = self.start_runs(&mut waves, pending, &mounted, &peer);
@@ -23955,6 +23983,12 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let mut turn = shared.turn(source).await.unwrap();
                     turn.slot.wake(shared, source)?;
                     shared.published.lock().unwrap().insert(source, (0, 0));
+                    let press = ((0, 1), "pending".to_owned());
+                    shared
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .insert(source, [press.clone()].into());
                     let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
                     db.execute_batch(
                         "CREATE TRIGGER refuse_queue BEFORE INSERT ON rule_queue
@@ -23976,6 +24010,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     assert!(output.try_recv().is_err());
                     assert_eq!(shared.published.lock().unwrap()[&source], (0, 0));
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert!(shared.pressed.lock().unwrap()[&source].contains(&press));
                     db.execute_batch("DROP TRIGGER refuse_queue")?;
                 } else {
                     if let Some((damaged, from, to)) = damage {
@@ -24008,10 +24043,17 @@ export const Work=pattern((s:PatternState<State>)=>{
                     turn.slot.wake(shared, space)?;
                     shared.published.lock().unwrap().insert(space, (0, 0));
                     // The readers already know the change of the first press.
-                    let presses = [((0, 0), "known".into()), ((0, 1), "new".into())];
-                    let mut pressed = shared.pressed.lock().unwrap();
-                    pressed.insert(space, presses.into());
-                    drop(pressed);
+                    let later = ((0, 2), "later".to_owned());
+                    let presses = [
+                        ((0, 0), "known".into()),
+                        ((0, 1), "new".into()),
+                        later.clone(),
+                    ];
+                    shared.pressed.lock().unwrap().insert(space, presses.into());
+                    // A refresh races the publication by the writer.
+                    shared.invalidate_from(space, None)?;
+                    assert_eq!(shared.published.lock().unwrap()[&space], (0, 0));
+                    assert_eq!(shared.pressed.lock().unwrap()[&space].len(), 2);
                     shared.invalidate_from(
                         space,
                         Some(RuleCause {
@@ -24019,7 +24061,20 @@ export const Work=pattern((s:PatternState<State>)=>{
                             peer: None,
                         }),
                     )?;
-                    assert!(!shared.pressed.lock().unwrap().contains_key(&space));
+                    assert_eq!(
+                        shared.pressed.lock().unwrap()[&space],
+                        [later.clone()].into()
+                    );
+                    // A personal edit leaves the shared position unchanged.
+                    shared
+                        .pressed
+                        .lock()
+                        .unwrap()
+                        .get_mut(&space)
+                        .unwrap()
+                        .insert(((0, 1), "personal".into()));
+                    shared.invalidate_from(space, None)?;
+                    assert_eq!(shared.pressed.lock().unwrap()[&space], [later].into());
                 }
                 let pending = shared.catalog.pending_rules(None)?;
                 let presses: Vec<_> = pending.iter().map(|rule| &rule.writer.presses).collect();

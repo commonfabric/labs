@@ -939,8 +939,8 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    /// Names each control that is declared to give a command and has no text
-    /// that can be one (LABEL-129).
+    /// Explains when a control's full text cannot be a command (LABEL-129).
+    /// A value that the control discloses can still be one on its own.
     fn explain_words(&mut self, template: &TemplateDef, controls: &[(String, Span)]) {
         let mut silent = vec![];
         for (node, site) in &template.reviewed_sites() {
@@ -956,13 +956,11 @@ impl<'a> Lower<'a, '_> {
             let control = CommandControl::new(*handler, &contract);
             let mut arguments = site.event.arguments.values();
             let typed = arguments.any(|a| matches!(a, EventArgument::Payload { .. }));
-            if typed
-                || !discloses.is_empty()
-                || !self.plan.interface.commands.contains_key(&control)
-            {
+            if typed || !self.plan.interface.commands.contains_key(&control) {
                 continue;
             }
-            if site.words(&self.plan.constants, &|_| None).is_some() {
+            let shown = |hole| discloses.contains(&hole).then(String::new);
+            if site.words(&self.plan.constants, &shown).is_some() {
                 continue;
             }
             let values = site.words(&self.plan.constants, &|_| Some(String::new()));
@@ -973,7 +971,7 @@ impl<'a> Lower<'a, '_> {
             };
             let (action, name) = (contract.action, "data-ui-action");
             let message = format!(
-                "a press on the control with `{name}=\"{action}\"` gives no command, because \
+                "a press on the control with `{name}=\"{action}\"` does not give its whole text as a command, because \
                  beside its words it shows {other}"
             );
             silent.push((controls[*node as usize].clone(), message));

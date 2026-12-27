@@ -831,8 +831,10 @@ pub(crate) fn build(
             {
                 error
             }
-            (_, Some(message)) => error("LANG-122", message),
-            (e, None) => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (emit::EmitError::Invalid(PlanRejection::InvalidEventBinding), Some(message)) => {
+                error("LANG-122", message)
+            }
+            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
         })?;
         if let Some(blank) = blank {
             return Err(blank);

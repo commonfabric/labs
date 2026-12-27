@@ -188,11 +188,27 @@ impl Machine<'_, '_, '_> {
     fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
         let plan = self.plan;
         let ty = ty.and_then(|ty| plan.types.get(ty.0 as usize));
-        let Some(TypeDef::Record { fields }) = ty else {
-            return Ok(value);
+        let content = match ty {
+            Some(TypeDef::Record { fields }) => {
+                let field = fields.get(&id).ok_or_else(Failure::invalid_plan)?;
+                crate::eval::types::content(plan, field, &value)
+            }
+            // A partial row can supply a required column conditionally.
+            // Keep the presence label when the handler supplies its value.
+            Some(TypeDef::Row { fields }) if matches!(*value.value, Value::Some(_)) => {
+                let field = fields.get(&FieldId(id)).ok_or_else(Failure::invalid_plan)?;
+                if field.optional {
+                    return Ok(value);
+                }
+                let column = FieldType {
+                    optional: true,
+                    ..field.clone()
+                };
+                crate::eval::types::content(plan, &column, &value)
+            }
+            _ => None,
         };
-        let field = fields.get(&id).ok_or_else(Failure::invalid_plan)?;
-        let Some(content) = crate::eval::types::content(plan, field, &value) else {
+        let Some(content) = content else {
             return Ok(value);
         };
         let mut content = content.clone();

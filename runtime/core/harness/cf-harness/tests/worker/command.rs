@@ -162,6 +162,49 @@ async fn a_press_in_a_private_space_lets_the_run_change_a_row() {
     assert_eq!(ran.baked, "rye", "{ran:?}");
 }
 
+/// The engine supplies a default that happens to match the button. The handler
+/// writes only the urgency of the order.
+#[tokio::test]
+async fn an_omitted_field_carries_no_command() {
+    for (push, written) in [
+        ("s.orders.push({ urgent: true });", false),
+        ("s.orders.push({ text: undefined, urgent: true });", false),
+        (
+            r#"s.orders.push({ text: s.order === "" ? undefined : s.order, urgent: true });"#,
+            false,
+        ),
+        (
+            r#"const item = { text: s.order === "" ? undefined : s.order, urgent: true }; s.orders.push(item);"#,
+            false,
+        ),
+        (
+            r#"s.orders.push({ text: s.order === "" ? "Order bread" : undefined, urgent: true });"#,
+            true,
+        ),
+    ] {
+        let ran = run(Case::new(&[
+            (
+                "{ text: string; urgent: boolean }",
+                r#"{ text: Default<string, "Order bread">; urgent: boolean }"#,
+            ),
+            (r#"s.order = "Order bread";"#, push),
+            (
+                "const command = s.order;",
+                r#"const last = s.orders.at(0);
+        const command = last === undefined ? "" : last.text;"#,
+            ),
+        ]))
+        .await;
+        assert_eq!(ran.text, "Order bread", "{push}");
+        assert_eq!(ran.command.is_some(), written, "{push}");
+        if written {
+            assert_eq!(ran.baked, "rye", "{ran:?}");
+        } else {
+            ran.assert_no_command();
+        }
+    }
+}
+
 /// Another person wrote the text that the control shows. The press makes it the
 /// command of the person who pressed. It goes through a list and a condition.
 #[tokio::test]

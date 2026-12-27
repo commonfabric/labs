@@ -258,6 +258,36 @@ fn a_new_row_can_leave_out_a_field_with_a_default() {
         instructions.push(creation(ValueId(4)));
     });
 
+    // An optional operand also needs a default and cannot pass for a
+    // complete row even though the field occurs in the record.
+    let mut conditional = plan.clone();
+    let optional = TypeId(conditional.types.len() as u32);
+    conditional.types.push(TypeDef::Optional { value: INT });
+    conditional.functions[0].body.instructions = vec![
+        instruction(Some(optional), Operation::OptionalNone),
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: FIELD.0,
+                    value: ValueId(3),
+                }],
+            },
+        ),
+        creation(ValueId(4)),
+    ];
+    mutation(&conditional, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.functions[0].body.instructions[2] =
+            instruction(Some(ROW), Operation::Copy { value: ValueId(4) });
+    });
+    mutation(&conditional, OperandType, |plan| {
+        plan.types[optional.0 as usize] = TypeDef::Optional { value: BOOL };
+    });
+
     // A nested block receives the record too, and can only create the row.
     let next = |arguments| Exit::Branch {
         target: Branch {

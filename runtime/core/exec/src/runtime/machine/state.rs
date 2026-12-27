@@ -882,13 +882,15 @@ impl Machine<'_, '_, '_> {
         }
         collect_files(&datum.value, &mut evidence);
         #[cfg(not(target_arch = "wasm32"))]
-        evidence.extend(self.command(
-            FieldUse {
-                relation: key.relation,
-                field,
-            },
-            datum,
-        )?);
+        if !(creating && self.is_default(key, field)) {
+            evidence.extend(self.command(
+                FieldUse {
+                    relation: key.relation,
+                    field,
+                },
+                datum,
+            )?);
+        }
         self.add_evidence(datum, evidence)
     }
 
@@ -1659,7 +1661,11 @@ impl Machine<'_, '_, '_> {
                 }
                 (Some(value), _) => value.clone(),
                 (None, Some(constant)) => {
-                    if definition.write_ceiling.is_some() {
+                    // A command can be declared on the list even when its text
+                    // column has no write condition of its own.
+                    if definition.write_ceiling.is_some()
+                        || !self.plan.interface.commands.is_empty()
+                    {
                         self.defaults.insert((key.clone(), *field));
                     }
                     self.constant(constant)?

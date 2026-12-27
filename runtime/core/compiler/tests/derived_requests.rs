@@ -1570,6 +1570,23 @@ fn a_declared_control_has_a_fixed_name() {
     assert!(errors[0].message.contains(hint), "{errors:?}");
 }
 
+/// A disclosure covers only the value it names.
+#[test]
+fn the_whole_text_requires_every_shown_value() {
+    let source = bakery("CommandByAction", "s.order")
+        .replace(
+            "interface State {",
+            r#"interface State { kind: Default<string,"rye">; count: Default<string,"two">;"#,
+        )
+        .replace("onClick=", "discloses={[s.kind]} onClick=")
+        .replace(">Order bread<", ">Order {s.count} {s.kind}<");
+    let warnings = notices(&source);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("List it, and"), "{warnings:?}");
+    let all = source.replace("[s.kind]", "[s.kind, s.count]");
+    assert!(notices(&all).is_empty());
+}
+
 /// Words beside a value that the control does not disclose are not all that the
 /// person saw. The name of the action counts only for a control without words.
 #[test]

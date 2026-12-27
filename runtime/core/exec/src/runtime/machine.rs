@@ -370,8 +370,8 @@ struct Machine<'p, 'e, 'k> {
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
 
-    /// Fields of new rows that name who may write them and hold the default
-    /// that the plan declares, because the handler gave no value.
+    /// Fields of new rows for which the engine supplied a default. Writer
+    /// conditions and command evidence distinguish those from handler writes.
     defaults: super::Seen<(crate::RowKey, FieldId)>,
 
     handler: Option<HandlerId>,
