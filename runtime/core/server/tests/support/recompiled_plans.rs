@@ -45,8 +45,10 @@ fn earlier_title(plan: &mut ExecutablePlan) {
 }
 
 /// Saves `source` as the second version of `app` with an older compiler.
+/// It has every fix for installed patterns.
 async fn save_with_older_compiler(desk: &mut Desk, app: App, source: &str) -> App {
-    other_compiler::select(&app.lock.lineage, "1", earlier_title);
+    let version = commonfabric_core_compiler::last_installed_fix().to_string();
+    other_compiler::select(&app.lock.lineage, &version, earlier_title);
     saved(desk, app, source).await
 }
 
@@ -166,7 +168,7 @@ fn save_with_other_files(
         diagnostics: vec![],
     };
     let saved = space.save(session, request, || Ok(compiled)).unwrap();
-    let Kept::Saved(saved) = saved else {
+    let Kept::Saved(saved, _) = saved else {
         panic!("{saved:?}")
     };
     App {
@@ -239,7 +241,8 @@ async fn a_refused_plan_is_replaced_by_what_a_later_compiler_gives() {
         let running = space.running(lineage(&app)).unwrap();
         let old = space.installed_source(app.plan).unwrap().unwrap();
         let new = space.installed_source(running.plan_hash).unwrap().unwrap();
-        assert_eq!(old.compiler_version, "1");
+        let older = commonfabric_core_compiler::last_installed_fix().to_string();
+        assert_eq!(old.compiler_version, older);
         let version = commonfabric_core_compiler::VERSION.to_string();
         assert_eq!(new.compiler_version, version);
         assert_eq!((new.bundle_hash, new.bytes), (old.bundle_hash, old.bytes));
@@ -584,6 +587,72 @@ async fn a_plan_is_not_replaced_for_its_age() {
     })
     .await;
     desk.server.stop().await;
+}
+
+/// The compiler has a list of fixes that installed patterns get (LIFE-99). The
+/// compile gives another plan, the same one, or one that the space does not take.
+#[tokio::test]
+async fn a_plan_from_before_a_fix_is_compiled_again_once() {
+    for (name, refusal) in [
+        ("1", None),
+        ("2", Some("the same plan")),
+        ("3", Some("cannot be compared")),
+    ] {
+        let source = PAGE.replace("NAME", &format!("neighbor y{name}"));
+        let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", &format!("root y{name}"))).await;
+        let app = desk.install(&source).await;
+        let source = source.replace("neighbor", "second neighbor");
+        let same = refusal == Some("the same plan");
+        let edit = move |plan: &mut ExecutablePlan| {
+            if !same {
+                earlier_title(plan);
+            }
+        };
+        other_compiler::select(&app.lock.lineage, "0.0.0", edit);
+        let app = saved(&mut desk, app, &source).await;
+        if refusal == Some("cannot be compared") {
+            UNDECLARED.lock().unwrap().insert(app.plan);
+        }
+
+        // The server looks at the plan once a page uses it. It runs meanwhile.
+        let mut desk = desk.restart().await;
+        let (_tab, reply) = desk.page(&app).await;
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        let state = |space: &SpaceInstance| {
+            let running = space.running(lineage(&app)).unwrap();
+            (running, space.recompile(lineage(&app)).unwrap())
+        };
+        if let Some(refusal) = refusal {
+            let last = ended(&desk, &app).await;
+            assert!(last.refused.as_ref().unwrap().contains(refusal), "{last:?}");
+            assert_eq!(read_copy(&desk, state).0.plan_hash, app.plan);
+            UNDECLARED.lock().unwrap().remove(&app.plan);
+
+            // An older compiler with every fix has given this answer as well.
+            let fix = commonfabric_core_compiler::last_installed_fix();
+            let rules = last.build.split_once('.').unwrap().1;
+            let build = format!("{fix}.{rules}");
+            let earlier = Recompile { build, ..last };
+            let write = |space: &mut SpaceInstance| {
+                space.record_recompile(lineage(&app), &earlier).unwrap();
+            };
+            (desk, ()) = between_servers(desk, write).await;
+        } else {
+            found(&desk, |space| {
+                Some(state(space)).filter(|(running, _)| running.actor == HOST)
+            })
+            .await;
+            assert_ne!(read_copy(&desk, state).0.plan_hash, app.plan);
+            desk = desk.restart().await;
+        }
+
+        // The next server leaves the plan alone.
+        let before = read_copy(&desk, state);
+        desk.works(&app, 0).await;
+        assert_eq!(read_copy(&desk, state), before);
+        desk.works(&root, 0).await;
+        desk.server.stop().await;
+    }
 }
 
 #[tokio::test]

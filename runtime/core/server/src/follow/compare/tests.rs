@@ -16,6 +16,24 @@ use commonfabric_core_ir::plan::{Constant, Literal};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
+#[tokio::test]
+async fn a_refused_plan_waits_behind_at_most_one_queued_background_compile() {
+    let compiler = Compiler::new(Weak::new());
+    let running = compiler.turn(false).await.unwrap();
+    let mut first = std::pin::pin!(compiler.turn(false));
+    let mut second = std::pin::pin!(compiler.turn(false));
+    let mut urgent = std::pin::pin!(compiler.turn(true));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(futures_util::poll!(&mut urgent).is_pending());
+
+    drop(running);
+    drop(first.await.unwrap());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    drop(urgent.await.unwrap());
+    drop(second.await.unwrap());
+}
+
 const PAGE: &str = r#"
 import {pattern, type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s: PatternState<{title: string}>) => ({title: s.title, greeting: "hello"}));
@@ -231,3 +249,6 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
     host.wait_for_compiler(automatic, plan, &version).await;
     host.stop().await;
 }
+
+#[path = "tests/privacy.rs"]
+mod privacy;

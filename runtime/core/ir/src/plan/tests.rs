@@ -994,6 +994,146 @@ fn a_plan_that_only_queries_an_instance_reads_its_exports() {
     assert!(!plan.reads_member_exports());
 }
 
+// The server evaluates a page that shows a value of another instance. A page
+// that only refers to one, or reads one in a handler, stays with its reader.
+#[test]
+fn a_view_shows_the_exports_that_it_reaches() {
+    const OTHER: ViewId = ViewId(900);
+    let mut plan = generated_plan(0).executable;
+    let read = LibraryOpId::member(LibraryOpId::MEMBER_VALUE, ROW, ExportFieldId(0)).unwrap();
+    let reader = FunctionId(plan.functions.len() as u32);
+    let caller = FunctionId(reader.0 + 1);
+    let mut function = plan.functions[1].clone();
+    function.calls.clear();
+    function.effects = Default::default();
+    plan.functions.push(function.clone());
+    plan.functions.push(function);
+    plan.functions[reader.0 as usize]
+        .body
+        .instructions
+        .push(Instruction {
+            result: Some(TypeId(6)),
+            operation: Operation::Library {
+                op: read,
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        });
+    assert!(plan.reads_member_exports());
+    let shown = |plan: &ExecutablePlan| plan.shows_member_exports([VIEW]);
+    // A handler can be the only function that reads the instance.
+    assert!(!shown(&plan));
+
+    // The view's query calls the function, also through another one.
+    let sort = |function| QueryNode {
+        row_type: ROW,
+        operator: Operator::Sort {
+            from: edge(2),
+            compare: function,
+        },
+    };
+    for direct in [true, false] {
+        let mut plan = plan.clone();
+        plan.functions[caller.0 as usize].calls.insert(reader);
+        let node = sort(if direct { reader } else { caller });
+        plan.queries.get_mut(&QUERY).unwrap().nodes.push(node);
+        assert!(shown(&plan));
+        assert!(!plan.shows_member_exports([]));
+        plan.interface.requires.clear();
+        assert!(!shown(&plan));
+    }
+
+    // Another query does, which the view reads through a function or a view.
+    let other = QueryId(900);
+    let mut query = plan.queries[&QUERY].clone();
+    query.nodes.push(sort(reader));
+    plan.queries.insert(other, query);
+    let mut through = plan.clone();
+    let reads = &mut through.functions[caller.0 as usize].effects.reads;
+    reads.queries.insert(other);
+    through
+        .queries
+        .get_mut(&QUERY)
+        .unwrap()
+        .nodes
+        .push(sort(caller));
+    assert!(shown(&through));
+    let mut view = plan.views[&VIEW].clone();
+    view.query = other;
+    // Two views can read each other in an unverified plan.
+    view.inputs.insert(ViewInput::View { view: VIEW });
+    plan.views.insert(OTHER, view);
+    assert!(!shown(&plan));
+    let input = ViewInput::View { view: OTHER };
+    plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
+    assert!(shown(&plan));
+}
+
+// Such a value shows no export, but it needs the instance all the same.
+#[test]
+fn a_view_that_asks_whether_an_instance_can_be_drawn_reads_through_the_reference() {
+    let mut plan = generated_plan(0).executable;
+    let reader = FunctionId(plan.functions.len() as u32);
+    let mut function = plan.functions[1].clone();
+    function.calls.clear();
+    function.effects = Default::default();
+    plan.functions.push(function);
+    let node = QueryNode {
+        row_type: ROW,
+        operator: Operator::Sort {
+            from: edge(2),
+            compare: reader,
+        },
+    };
+    plan.queries.get_mut(&QUERY).unwrap().nodes.push(node);
+    assert!(!plan.reads_through_references([VIEW], |_| false));
+    for kind in [
+        LibraryOpId::MEMBER_VERSION,
+        LibraryOpId::VIEW_UNAVAILABLE,
+        LibraryOpId::MEMBER_VIEW,
+    ] {
+        let mut plan = plan.clone();
+        let op = LibraryOpId::member(kind, ROW, ExportFieldId(0)).unwrap();
+        let read = Instruction {
+            result: Some(TypeId(6)),
+            operation: Operation::Library {
+                op,
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        };
+        let body = &mut plan.functions[reader.0 as usize].body;
+        body.instructions.push(read);
+        assert!(plan.reads_through_references([VIEW], |_| false));
+        assert!(!plan.reads_through_references([], |_| false));
+        assert!(!plan.shows_member_exports([VIEW]));
+    }
+}
+
+// A part gets the exports of an instance that its page passes as inputs.
+#[test]
+fn a_view_shows_the_exports_that_its_page_passes() {
+    let mut plan = generated_plan(0).executable;
+    let [instance, title] = [InputId(900), InputId(901)];
+    let member = MemberInput {
+        instance,
+        export: ExportFieldId(0),
+    };
+    plan.interface.member_inputs.insert(title, member);
+    let mut shown = |input| {
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.inputs.insert(ViewInput::Binding { input });
+        // The plan of an entry does not say which inputs these are.
+        let held = std::mem::take(&mut plan.interface.member_inputs);
+        let reads = plan.reads_through_references([VIEW], |input| held.contains_key(input));
+        plan.interface.member_inputs = held;
+        (plan.shows_member_exports([VIEW]), reads)
+    };
+    // A link reads only the instance.
+    assert_eq!(shown(instance), (false, false));
+    assert_eq!(shown(title), (true, true));
+}
+
 /// The first type a test appends to the generated plan.
 const ADDED: TypeId = TypeId(12);
 
@@ -3223,6 +3363,26 @@ fn an_instruction_reports_whether_a_view_can_end_there() {
     };
     let writes = Writes::of(&functions, &types, &body);
     assert!(!writes.can_end(&body.instructions[0]));
+    // Calls of the same function in different outer statements do not
+    // share their writes. The second call changes only a list it just made.
+    let mut callee = functions[0].clone();
+    callee.body = body;
+    let remove = || Instruction {
+        result: None,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![value],
+        },
+    };
+    let fresh = list(Operation::ArrayNew { elements: vec![] });
+    let own = inside(&block(vec![fresh, remove()], done()), None);
+    let body = Block {
+        parameters: vec![TypeId(0)],
+        ..block(vec![remove(), own], done())
+    };
+    let writes = Writes::of(&[callee], &types, &body);
+    assert!(writes.changes(&body.instructions[0]));
+    assert!(!writes.changes(&body.instructions[1]));
     // A loop starts with a list of its own and goes on with the received one.
     for (kind, given, expected) in [
         (BranchKind::Continue, 2, false),

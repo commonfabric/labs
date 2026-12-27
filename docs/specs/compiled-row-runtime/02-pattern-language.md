@@ -563,10 +563,11 @@ ends.
   after a `break`, a `continue`, a `return`, the test of a loop, or a
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
-  A handler that gives a value returns only in its last statement. It can
-  return the call of a function, which can return in several places. A handler
-  without a value can stop early with `return;`, or with a call that gives no
-  value, as in `if (s.open) return close(s);`.
+  A handler returns a value in the same places. Its result has the joined type
+  of all its ends, and an end without a value adds `undefined` to it. Such an
+  end is `return;`, `return undefined`, the end of the body, or the call of a
+  function that gives no value, as in `if (s.open) return close(s);`. A handler
+  that gives a value elsewhere cannot return an assignment or a change itself.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -905,7 +906,11 @@ ends.
   other caller, a rule, another handler, a row client, or an agent, the result
   is the reference and nothing more. `open` is written only as the operand of
   a handler's `return`. Anywhere else it is a compile error, so a derived
-  value, a rule, and a handler that does not return it open nothing.
+  value, a rule, and a handler that does not return it open nothing. A handler
+  can return `open` in several places and end without a value in others. The
+  result type is then `Opened<T | undefined>`. If one of its `return`
+  statements has `open`, every other one with a value has it too, with a row
+  of the same list or an instance of the same type.
 - **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
   record it returns, beside `[UI]`: a derived `string`, or `undefined` for
   none. Like `[UI]`, it is a key of an object literal and of no written type.
@@ -1248,7 +1253,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
-  the reference names. If its label is unavailable, the result stays
+  the reference names. A reference shows at most the role that the session's
+  delegation allows. If its label is unavailable, the result stays
   confidential to the viewer. The reference's own label joins the result
   in every case. A call in a handler or in a rule is a compile error.
   What a principal may send is the role its verb declares
@@ -1265,10 +1271,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
-  keyed by it keeps a row's state while the entry's role changes. A
-  view, a derived value, a handler, and a rule read it as they read any
-  collection, each as its reader: the viewer in a view, and the acting
-  principal in a handler and in a rule. A commit that changes the member
+  keyed by it keeps a row's state while the entry's role changes. The
+  rows have a stable order: no change of a role moves a row, so a view of
+  them can be read in pages (READ-21). The order means nothing to a person,
+  and a pattern that shows members sorts them itself. A view, a derived
+  value, a handler, and a rule read it as they read any collection, each
+  as its reader: the viewer in a view, and the acting principal in a
+  handler and in a rule. A commit that changes the member
   relation is a change to it for every view, derived value, and rule
   that reads it. For a reader whose role in that space is below `reader`
   it is unavailable as `refused` (XSPACE-56), and a handler that reads

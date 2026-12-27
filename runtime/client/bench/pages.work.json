@@ -1,22 +1,22 @@
 {
   "counter": {
     "load": {
-      "bytes": 67223,
+      "bytes": 68479,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "+ Increment": {
-        "local": false,
-        "bytes": 5818,
+        "local": true,
+        "bytes": 5790,
         "rows": 22,
         "syncs": 1,
         "transactions": 1
       },
       "- Decrement": {
-        "local": false,
-        "bytes": 5818,
+        "local": true,
+        "bytes": 5790,
         "rows": 22,
         "syncs": 1,
         "transactions": 1
@@ -25,15 +25,15 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 106662,
-      "rows": 326,
+      "bytes": 95241,
+      "rows": 328,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Toggle Read": {
         "local": false,
-        "bytes": 6163.5,
+        "bytes": 5920,
         "rows": 23,
         "syncs": 1,
         "transactions": 1

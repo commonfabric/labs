@@ -6726,6 +6726,109 @@ fn plan_99_no_unguarded_wished_rows() {
     });
 }
 
+/// A stage of a list tests the wish. It counts only if the output reads that stage.
+#[test]
+fn plan_99_a_stage_of_a_list_guards_a_wished_list() {
+    let mut p = query_fixture();
+    let ty = TypeId(p.types.len() as u32);
+    let (available, signature) = (TypeId(ty.0 + 1), TypeId(ty.0 + 2));
+    p.types.extend([
+        TypeDef::Array { element: STRING },
+        TypeDef::Available { value: ty },
+        TypeDef::Signature {
+            parameters: vec![available, ROW],
+            result: BOOL,
+        },
+    ]);
+    let input = InputId(33);
+    p.inputs.insert(
+        input,
+        InputDef {
+            ty,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Space,
+                name: "fruit".into(),
+            }),
+        },
+    );
+    let consumer = FunctionId(p.functions.len() as u32);
+    let mut keeps = p.functions[3].clone();
+    keeps.signature = signature;
+    keeps.body.parameters = vec![available, ROW];
+    keeps.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(1),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(2),
+                right: ValueId(2),
+            },
+        ),
+    ];
+    keeps.body.exit = Exit::Return {
+        value: Some(ValueId(3)),
+    };
+    p.functions.push(keeps);
+    let wished = ParameterId(34);
+    let edge = |index| QueryEdge {
+        node: NodeId(index),
+        row_type: ROW,
+    };
+    let query = p.queries.get_mut(&QUERY).unwrap();
+    query.parameters.push(Parameter {
+        id: wished,
+        ty,
+        source: ParameterSource::Input { input },
+    });
+    query.guards.push(GuardedInput {
+        parameter: wished,
+        path: vec![],
+        consumer,
+    });
+    let stage = QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(0),
+            sources: vec![],
+            arguments: vec![QueryArgument::GuardedParameter {
+                id: wished,
+                path: vec![],
+                available: true,
+            }],
+            function: consumer,
+            filter: true,
+            first: false,
+        },
+    };
+    query.nodes.insert(1, stage);
+    let filter = |from| Operator::Filter {
+        from: edge(from),
+        predicate: FunctionId(3),
+    };
+    query.nodes[2].operator = filter(1);
+    query.output = edge(2);
+    query.evaluation = Evaluation::Recompute;
+    query.inputs.insert(ViewInput::Binding { input });
+    p.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    mutation(&p, InvalidInputKind, |p| {
+        p.queries.get_mut(&QUERY).unwrap().nodes[2].operator = filter(0);
+    });
+    mutation(&p, InvalidInputKind, |p| {
+        p.queries.get_mut(&QUERY).unwrap().guards.clear();
+    });
+}
+
 #[test]
 fn byte_length_has_an_integer_result_and_does_not_make_bytes_mutable() {
     let mut plan = fixture();

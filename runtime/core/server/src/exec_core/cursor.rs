@@ -53,6 +53,12 @@ pub(crate) struct Named {
     arguments: BTreeSet<[u8; 32]>,
     /// Whether the request evaluates a view. Any call in it reads its marker.
     evaluates: bool,
+    /// Whether the request also needs the rows that refer to an instance and
+    /// that it does not name.
+    composes: bool,
+    /// Whether the shared texts come with all their kept edits. A handler reads
+    /// from the store the edits that it needs.
+    pub(crate) text_edits: bool,
 }
 
 impl Named {
@@ -69,6 +75,8 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: false,
+            composes: true,
+            text_edits: false,
         }
     }
 
@@ -109,6 +117,8 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: self.evaluates,
+            composes: self.composes,
+            text_edits: true,
         })
     }
 
@@ -125,6 +135,28 @@ impl Named {
             windows: Default::default(),
             search: None,
             ..self
+        }
+    }
+
+    /// A position can connect a text to a row with further references.
+    /// Include its targets in the ordinary reference traversal. A lazy seek
+    /// would return an original offset, and an extra row from outside a
+    /// grouped window could change the visible groups.
+    pub(crate) fn include_positions(&mut self, positions: &BTreeSet<RelationId>) {
+        self.references.extend(positions);
+        if let Some((_, relation)) = self.search
+            && positions.contains(&relation)
+        {
+            self.relations.insert(relation);
+            self.search = None;
+        }
+        for &relation in positions {
+            if self.windows.remove(&relation).is_some()
+                || self.seeks.iter().any(|(r, _)| *r == relation)
+            {
+                self.relations.insert(relation);
+                self.seeks.retain(|(r, _)| *r != relation);
+            }
         }
     }
 
@@ -392,10 +424,10 @@ pub fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
 #[derive(Default)]
 pub(super) struct BrowserInputs {
     pub provider: bool,
-    pub predicts: bool,
+    pub predicted: BTreeSet<ViewId>,
 }
 
-fn inspect(
+pub(super) fn inspect(
     plan: &ExecutablePlan,
     root: ViewId,
     resolve_relations: bool,
@@ -425,10 +457,11 @@ fn inspect(
             if let TemplateNode::Element { events, .. }
             | TemplateNode::Component { events, .. }
             | TemplateNode::Guest { events, .. } = node
-            {
-                inputs.predicts |= events
+                && events
                     .values()
-                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }));
+                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }))
+            {
+                inputs.predicted.insert(template.view);
             }
             match node {
                 TemplateNode::Fragment { children }
@@ -677,6 +710,8 @@ pub(super) fn browser_view(
         references,
         arguments: BTreeSet::new(),
         evaluates: true,
+        composes: true,
+        text_edits: false,
     };
     Some((named, browser))
 }
@@ -696,11 +731,13 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 /// What an event of `handler` names: the relations that it scans or removes
 /// rows of, and those of which it reads rows by reference. `arguments` holds the
 /// rows that its argument refers to. A handler that sends an event or creates an
-/// instance is not bounded.
+/// instance is not bounded. Unresolved instance handles in the argument
+/// require the stored rows that refer to those instances.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
     arguments: BTreeSet<[u8; 32]>,
+    unresolved: bool,
 ) -> Option<Named> {
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
@@ -790,6 +827,8 @@ pub(crate) fn handler(
         references,
         arguments,
         evaluates: reviewed,
+        composes: reviewed || unresolved,
+        text_edits: reviewed,
     })
 }
 
@@ -845,6 +884,8 @@ fn scans(relations: BTreeSet<RelationId>) -> Named {
         references: BTreeSet::new(),
         arguments: BTreeSet::new(),
         evaluates: false,
+        composes: true,
+        text_edits: true,
     }
 }
 
@@ -961,6 +1002,11 @@ impl Loaded {
     pub(crate) fn include_references(
         &self,
         rows: &mut Vec<ConfirmedRow>,
+        mut positions: impl FnMut(
+            &ConfirmedRow,
+        ) -> commonfabric_core_store::binding::Result<
+            Vec<(RelationId, [u8; 32])>,
+        >,
         mut get: impl FnMut(
             RelationId,
             &[u8; 32],
@@ -993,22 +1039,46 @@ impl Loaded {
             }
         }
         let mut remaining = SUPPORT_LOOKUPS;
-        while let Some(id) = pending.pop_first() {
+        let mut follow = |relation,
+                          id,
+                          pending: &mut BTreeSet<_>,
+                          rows: &mut Vec<ConfirmedRow>|
+         -> commonfabric_core_store::binding::Result<bool> {
+            if !known.insert((relation, id)) {
+                return Ok(true);
+            }
+            if remaining == 0 {
+                return Ok(false);
+            }
+            remaining -= 1;
+            if let Some(row) = get(relation, &id)? {
+                if !enqueue(&row, pending) {
+                    return Ok(false);
+                }
+                rows.push(ConfirmedRow { relation, row });
+            }
+            Ok(true)
+        };
+        let mut next = 0;
+        loop {
+            // A holder can itself supply a text, and either endpoint can
+            // refer to other rows. Both kinds of lookup share the same budget.
+            while next < rows.len() {
+                for (relation, id) in positions(&rows[next])? {
+                    if self.referenced.contains(&relation)
+                        && !follow(relation, id, &mut pending, rows)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                next += 1;
+            }
+            let Some(id) = pending.pop_first() else { break };
             // Stored references carry only an ID. The same ID can occur in
             // different relations, so a hit in one cannot rule out another.
             for &relation in &self.referenced {
-                if !known.insert((relation, id)) {
-                    continue;
-                }
-                if remaining == 0 {
+                if !follow(relation, id, &mut pending, rows)? {
                     return Ok(false);
-                }
-                remaining -= 1;
-                if let Some(row) = get(relation, &id)? {
-                    if !enqueue(&row, &mut pending) {
-                        return Ok(false);
-                    }
-                    rows.push(ConfirmedRow { relation, row });
                 }
             }
         }
@@ -1039,6 +1109,8 @@ pub(crate) fn loaded(
         references,
         arguments,
         evaluates,
+        composes,
+        text_edits: _,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);
@@ -1063,6 +1135,16 @@ pub(crate) fn loaded(
         relations.extend(seeks.iter().map(|(r, _)| *r));
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
+    }
+    // Without a configured binding table, composition discovers providers
+    // from stored handles. Their dependencies include the target space even
+    // when the selected view reads a different relation.
+    if composes && inputs.is_none() && !plan.interface.requires.is_empty() {
+        for (&id, relation) in &plan.relations {
+            if super::demand::carries_instances(plan, relation)? {
+                relations.insert(id);
+            }
+        }
     }
     // A row outside the groups that a view shows would add a group to it.
     let whole = windows.values().filter(|w| w.first.is_some());
@@ -1373,16 +1455,6 @@ fn scanned(
         inputs.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
     named.extend(&inputs);
-    // Without a configured binding table, composition discovers providers
-    // from stored handles. Their dependencies include the target space even
-    // when the selected view reads a different relation.
-    if !configured && !plan.interface.requires.is_empty() {
-        for (&id, relation) in &plan.relations {
-            if super::demand::carries_instances(plan, relation)? {
-                named.insert(id);
-            }
-        }
-    }
     for captures in plan.interface.verb_captures.values() {
         include_type_targets(
             plan,

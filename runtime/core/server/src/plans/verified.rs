@@ -7,6 +7,7 @@
 
 use crate::{
     HostResult,
+    directory::application::owner_readers,
     exec_core::{cursor, lookups::Parts},
     http::PlanAssets,
 };
@@ -237,9 +238,15 @@ pub(crate) struct SpacePlans {
     /// Plans that this build cannot run. The hash of a plan fixes that,
     /// because it covers the hashes of the imports.
     refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
+    /// Running plans that lack a fix for installed patterns.
+    pub(crate) unfixed: BTreeSet<PlanHash>,
+    /// Only a refused or outdated import also requires replacing its parent.
+    used_unfixed: RefCell<BTreeSet<PlanHash>>,
     /// Refused and outdated plans that the server has not looked at yet.
     unreplaced: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
+    /// Rules that were looked up in earlier versions of a list's owner.
+    owners: RefCell<BTreeMap<owner_readers::Key, Arc<owner_readers::Rules>>>,
 }
 
 impl SpacePlans {
@@ -274,6 +281,8 @@ impl SpacePlans {
     pub(crate) fn keep(&self, hash: PlanHash, plan: PlanAsset) -> Arc<PlanAsset> {
         if outdated(&plan) {
             self.unreplaced.borrow_mut().insert(hash);
+        } else if self.unfixed.contains(&hash) {
+            self.used_unfixed.borrow_mut().insert(hash);
         }
         let plan = Arc::new(plan);
         self.server.keep(self.space, hash, plan.clone());
@@ -281,6 +290,20 @@ impl SpacePlans {
         used.retain(|_, plan| plan.strong_count() > 0);
         used.insert(hash, Arc::downgrade(&plan));
         plan
+    }
+
+    /// Returns the rules for `key`, and finds them the first time.
+    pub(crate) fn owner_rules<E>(
+        &self,
+        key: owner_readers::Key,
+        find: impl FnOnce() -> Result<owner_readers::Rules, E>,
+    ) -> Result<Arc<owner_readers::Rules>, E> {
+        if let Some(rules) = self.owners.borrow().get(&key) {
+            return Ok(rules.clone());
+        }
+        let rules = Arc::new(find()?);
+        self.owners.borrow_mut().insert(key, rules.clone());
+        Ok(rules)
     }
 
     /// Returns why this build cannot run a plan that the space has tried.
@@ -308,11 +331,15 @@ impl SpacePlans {
     }
 
     pub(crate) fn has_unreplaced(&self) -> bool {
-        !self.unreplaced.borrow().is_empty()
+        !self.unreplaced.borrow().is_empty() || !self.used_unfixed.borrow().is_empty()
     }
 
-    /// Returns the plans that were refused, or read and found outdated, since
-    /// the last call.
+    /// Returns the plans used since the last call that lack a listed fix.
+    pub(crate) fn take_unfixed(&self) -> BTreeSet<PlanHash> {
+        self.used_unfixed.take()
+    }
+
+    /// Returns the plans refused or found outdated since the last call.
     pub(crate) fn take_unreplaced(&self) -> BTreeSet<PlanHash> {
         self.unreplaced.take()
     }

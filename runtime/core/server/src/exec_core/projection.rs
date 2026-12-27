@@ -93,6 +93,42 @@ pub(super) struct Read<'a> {
     pub store: &'a Store,
 }
 
+/// An external read can lose the recipient between loads of a refresh.
+/// Start both again after that transition, which is final.
+fn for_recipient<T>(departed: impl Fn() -> bool, mut load: impl FnMut() -> T) -> T {
+    let left = departed();
+    let result = load();
+    if !left && departed() {
+        return load();
+    }
+    result
+}
+
+#[test]
+fn a_departure_invalidates_both_loads_of_a_refresh() {
+    use std::cell::Cell;
+    let gone = Cell::new(false);
+    let mut reads = 0;
+    let mut loads = 0;
+    let mut load = || {
+        loads += 1;
+        if gone.get() {
+            return None;
+        }
+        reads += 1;
+        gone.set(true);
+        Some(1)
+    };
+    let pair = for_recipient(|| gone.get(), || (load(), load()));
+    assert_eq!(pair, (None, None));
+    assert_eq!(loads, 4);
+    assert_eq!(reads, 1);
+
+    // Without an interrupted read the comparison sees both original values.
+    let pair = for_recipient(|| false, || (Some(1), Some(2)));
+    assert_eq!(pair, (Some(1), Some(2)));
+}
+
 impl Read<'_> {
     /// Whether the viewer's page can show why a list has no rows.
     pub(super) fn list_reasons(&self) -> bool {
@@ -294,7 +330,7 @@ impl Read<'_> {
     /// The batch of the last change to `relation`. A commit without a list of
     /// its rows makes the space load its image again, which counts as a change
     /// to each relation.
-    fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+    pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
         let changed = self.revisions.get(&key(plan, relation)).copied();
         changed.unwrap_or(0).max(self.host.loaded)
     }
@@ -394,6 +430,7 @@ impl Read<'_> {
             bindings: _,
             controls: _,
             prediction: _,
+            holds: _,
             projected_editors: _,
             expiry,
             // `unchanged` or its caller compares these.
@@ -517,7 +554,10 @@ impl Read<'_> {
             && basis.positions.current(&self.page_positions(plan, demand))
             && self.check_existence().is_ok();
         if same && cursor::check_loads() {
-            let fresh = self.fresh(verified, demand).map(|(image, ..)| image);
+            let fresh = self.fresh(verified, demand).map(|(mut image, ..)| {
+                demand.holds.omit(&mut image);
+                image
+            });
             assert!(
                 fresh.is_ok_and(|image| Some(&image) == shown),
                 "A page that was not computed again has changed"
@@ -560,10 +600,19 @@ impl Read<'_> {
         demand: &mut Demand,
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
-        let actual = self.project_at(verified, demand, worlds, ProjectionMode::Live);
-        if cursor::check_loads() {
+        let (actual, expected) = for_recipient(
+            || self.departed(),
+            || {
+                let actual = self.to_recipient(|| {
+                    self.project_at(verified, demand, worlds, ProjectionMode::Live)
+                });
+                let expected = cursor::check_loads()
+                    .then(|| self.to_recipient(|| self.fresh(verified, demand)));
+                (actual, expected)
+            },
+        );
+        if let Some(expected) = expected {
             // Compare complete checked windows, including child mounts.
-            let expected = self.fresh(verified, demand);
             assert!(
                 actual.as_ref().map_err(ToString::to_string)
                     == expected.as_ref().map_err(ToString::to_string),
@@ -571,6 +620,23 @@ impl Read<'_> {
             );
         }
         actual
+    }
+
+    fn departed(&self) -> bool {
+        self.host
+            .directory_links
+            .get(&self.actor.id)
+            .is_some_and(|links| links.departed())
+    }
+
+    fn to_recipient(
+        &self,
+        load: impl FnOnce() -> HostResult<world::Output>,
+    ) -> HostResult<world::Output> {
+        if self.departed() {
+            return Err(UnavailableProjection.into());
+        }
+        load()
     }
 
     fn project_at(
@@ -694,8 +760,9 @@ impl Read<'_> {
             // A changed position invalidates views of its holder even when
             // only the text row changed in the ordinary image.
             demand.cache.park();
+            let edits = mode == ProjectionMode::Reference;
             self.store
-                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+                .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
@@ -1570,6 +1637,12 @@ impl ExecSpaceCore {
             installation.selection.directory.is_some(),
             (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
+        // A retained position cannot distinguish an input hold from a
+        // finished window after an earlier withdrawal. A diff cannot erase
+        // that window. Send the fresh checked baseline in either case.
+        if !demand.holds.is_empty() {
+            return Err("Input holds require a fresh baseline".into());
+        }
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
         // reader sees the difference and may have no access to the input.

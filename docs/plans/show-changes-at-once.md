@@ -9,8 +9,7 @@ how they were made.
 - [x] Step 0: a sign on a control that waits
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
 - [x] Exact count from the compiled plans
-- [ ] Step 1: send the rows of a short list instead of its finished views. It
-      measures the drawing, and the bound for "short" follows from that
+- [x] Step 1: send the rows of a short list for eligible views of shared data
 - [ ] Step 2: draw choices, ticks, new rows and removed rows at once
 - [ ] Step 3: time in a new row
 - [ ] Step 4: handlers that read a whole list
@@ -21,7 +20,7 @@ how they were made.
 | Step | Today | After the step |
 | --- | --- | --- |
 | 0. A sign | A press on most controls changes nothing until the answer | After 150 ms the pressed control pulses until the answer, in every pattern |
-| 1. Rows of a short list | The server computes every list. A choice of this tab, such as the selected row, also waits | A choice of this tab shows at once, except inside the rows of a list. The page of a short list needs fewer bytes |
+| 1. Rows of a short list | A finished view waits for the server even for a choice of this tab | A choice can show at once outside the rows of a list when the page holds the inputs |
 | 2. Choices, ticks, new and removed rows | A tick changes the box, and the page still says "1 left, 0 done". "Edit" on a row waits | The row, the count, the list and the editor change at once |
 | 3. New rows with a time | The row appears with the answer | The row appears at once. Its time can change by some seconds with the answer |
 | 4. Handlers that read a whole list | "Clear completed" waits | It shows at once if the page holds the whole list |
@@ -61,13 +60,10 @@ helps it.
    of the pattern's own state, or changes nothing but this tab and reads no
    stored row (`event_prediction` in `runtime/core/compiler/src/lower/view.rs`).
    A handler that reads or writes a row of a list is never predicted.
-2. **The page has no rows of its lists.** It gets its own fields, the rows that
-   those fields refer to, and _finished views_, which are the results that the
-   server computed (`Demand::new` in
-   `runtime/core/server/src/exec_core/demand.rs`). A handler that changes a row
-   has nothing to run on. In a check list with two items, the first message
-   holds one stored row, the page's own fields. Both items are only in finished
-   views.
+2. **The page can lack the rows a handler needs.** A finished view
+   contains the server's result. For example, a list can show the titles
+   of two items without giving the page either stored row. An input hold
+   gives the page the complete inputs of that view instead.
 3. **The page draws single values only.** Where a prediction runs,
    `Scene::predict` copies the predicted holes and regions of one template into
    the confirmed page. It adds, moves and removes no row of a list.
@@ -75,12 +71,12 @@ helps it.
    refresh in `runtime/core/exec/src/client/mod.rs` leaves that branch before
    the pending events run.
 
-For most pages the server decides cause 2 for the whole page and not for each
-view (`projected_only` in `demand.rs`). Every instance that was not created as
-the root of its space gets finished views only. That is each check list, Topics
-board and chat that somebody adds to a space. A root page does too if the
-pattern has one private field per person, one computed link, title or image, or
-one trusted control.
+The server first decides which views it must compute (`Demand::new` in
+`runtime/core/server/src/exec_core/demand.rs`). The count below measures that
+decision before choosing input holds. An instance added to a space begins
+with finished views for the whole page. So does a root with a field private
+to one person, a computed link, title or image, or a reviewed control.
+`exec_core/holds.rs` then tests which individual views can use rows.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
@@ -98,7 +94,7 @@ Everywhere else "not the root of its space" is one more reason, for all 143
 pages. So step 1 narrows that reason first, together with the rule for text
 fields, which concerns 52 of the 378 views. Then come the addresses.
 
-There is one exception, only on such a root page (`!directory` in
+There is a separate rule for a root page (`!directory` in
 `demand.rs`): `prediction_rows` sends a stored row of a list that has an index
 and a fixed length, if every field of the row is already on the page.
 
@@ -150,10 +146,9 @@ a page can already mix both kinds. Later changes of rows that a page holds
 already arrive as changes of single rows. So the message format stays. The
 server has to do these things:
 
-- **Decide for each view.** A private field, a computed link or an instance that
-  is not the root then makes only those views finished views that need it. Each
-  reason in `projected_only` is examined before it is narrowed. For example, a
-  row can contain the source of a link that the person may not see.
+- **Decide for each view.** A shared list can be independent of the page's
+  private fields. A checked link can depend on a field of the same list,
+  so the server keeps the whole page in that case.
   "Not the root of its space" protects values that are not in the instance's own
   rows. The pattern that creates an instance passes inputs to it, and a field
   can be linked to a value of another instance. The server adds an input where
@@ -161,15 +156,14 @@ server has to do these things:
   value with its label for this reader in the place of the stored one
   (`apply_references`, both in `exec_core/install.rs`). An instance can also
   lend a list. With the stored row of its fields alone, the browser would
-  compute from another value or from none. So the rule stays for the page's own
-  fields and for lent lists.
-  A list that the instance stores itself holds no such value, but the rule
-  protects it in another way. If the person may no longer read one of the
-  inputs, the server empties the whole page and keeps the subscription, and it
-  can do that only for finished views (`reader_policy` in `exec_core.rs`). So
-  the server sends rows of such a list only while the person may read every
-  input, and it takes them back together with the views. A test covers that
-  change.
+  compute from another value or from none. Lent lists and fields with supplied
+  or linked inputs stay on the server. Where no one supplied or linked an
+  input, a shared singleton can use its stored values and plan defaults.
+  The server checks every field before and after applying those defaults.
+  If the person loses access to an instance input, the server empties
+  the whole page and keeps the subscription (`reader_policy` in
+  `exec_core.rs`). It withdraws even the rows of independent lists in the
+  same frame as the views.
 - **Send the rows of a list** if all of this holds:
   - The person and the display may read every row of the list and all of its
     fields, also a field that a row lacks. `Admission::admits` decides this, as
@@ -177,33 +171,82 @@ server has to do these things:
     stays a finished view, because a count over the other rows would be wrong.
   - The list is short. The bound follows from the measurement of the drawing,
     and not from the number of bytes alone.
-  - The view reads no other space, wish or search.
-- **Leave out the finished views** that read only such rows. Today a view with a
-  text field (`value={item.title}`) always comes from the server. A check list
-  has one, so that rule has to change too.
+  - The view reads no other space, wish or search. A view that reads an
+    ordered index keeps its window even if a later installation removes
+    the index.
+- **Leave out the finished views** that read only such rows. This includes
+  ordinary native text fields such as `value={item.title}`. A component
+  that can require public text keeps the server's checked result.
+
+The server keeps its projection for checking the next change. A prediction
+updates holes in its own template. A view without a predicted control or
+a checked text property keeps its window, even when a sibling view has a
+predicted control. This avoids reading a list again when it changes.
+The server can omit a window on an added instance or a page that
+otherwise gets only finished views. On an ordinary configured root, the
+exception is for a view with checked text. The other windows retain delta
+resume. Pages with checked addresses, reviewed controls, projected parts or
+editors stay with the server for now. On an ordinary root, a field of the
+tab can open a region locally. Such a page keeps its finished windows so
+the server can always supply the right one when a hold ends.
+
+A reconnect tells the server the position of the page. That position
+cannot tell it whether an earlier frame replaced rows with a window.
+Where the choice can vary, the server sends a fresh first message.
+
+For an instance added to a directory, the server can reuse the list it
+confirmed for that reader when the owner, generation and revision are
+unchanged. It checks each row against the current selection, labels and
+limits. It reads a singleton before filling defaults so the check covers
+the stored absence of a field.
+
+A scan of the in-memory table visits at most 51 slots. If the scan
+cannot finish there, an ordinary root keeps its window. For an instance
+added to a directory, the server can instead seek that instance's rows
+by owner in the store. A configured collection in a directory can have
+several authors as owners, so it keeps its window without a scan. A
+sibling instance's size cannot change the choice.
+
+The limit across the page is 50 rows and 512 KiB of decoded field values.
+Positions start at zero and have no gaps. A large value or an unreadable
+row keeps the entire list on the server. The byte test comes after the
+clearance checks.
 
 If a later change breaks one of the conditions, the server sends finished views
 from then on. The owner decided on December 25, 2026 that it may do so without a
 further rule. For example, Ada and Ben share a list, and Ben's ticks show at
 once. Ada adds an item that Ben may not read. Ben's page does not show it, but
 from then on each tick waits for the server. Ben can conclude that the list
-holds something withheld, but not what it is. The list then works as it does
-today. This step writes the decision into REPLICA-10 and adds no refusal for the
-case.
+holds something withheld, but not what it is. REPLICA-10 permits this
+switch without any further refusal.
 
-The decision answers the second question of
-[specs#143](https://github.com/commonfabric/specs/pull/143), whether a local view
-may switch to the server when a withheld row arrives. That request proposes a
-stricter rule and is open. Until it records the decision, the code of this step
-carries `// SPEC-PENDING https://github.com/commonfabric/specs/pull/143`.
+[Spec proposal 143](https://github.com/commonfabric/specs/pull/143) records
+the decision in §8.17.8. Where the collection declares `skip`, one withheld
+row and many cause the same switch. A further hidden arrival causes no
+frame by itself. A strict read keeps its ordinary refusal. The check covers
+the entire collection before any filter. The code carries
+`// SPEC-PENDING https://github.com/commonfabric/specs/pull/143` until the
+ruling lands. The durable audit of omitted rows remains an
+[open problem](language-and-runtime-features.md).
 
-A browser that holds the rows does the same work as the server. The bound for
-"short" is therefore measured in the browser module, on a page that gets its
-rows: the time and the counted steps with 50, 200 and 1,000 rows, also where
-each row looks for its own position in the list (`indexOf`). The positions of
-one list are found once for all of its rows
-([#11307](https://github.com/commonfabric/labs/pull/11307)), so that work grows
-with the length and not with its square.
+The trial on December 26, 2026 delivered a first message with the rows
+and drew a title for each. The second view added the position of each row
+with `indexOf`. Times are medians of 13 runs of `deliver` and `tick` in the
+browser's WebAssembly module under V8 after five warmups. They exclude
+DOM work. Steps count function evaluation in the corresponding server
+projection. The trial raised the row limit to measure the larger lists.
+
+| Rows | Title | Steps | Position and title | Steps |
+| ---: | ---: | ---: | ---: | ---: |
+| 50 | 1.21 ms | 358 | 0.81 ms | 1,108 |
+| 200 | 2.70 ms | 1,408 | 2.64 ms | 4,808 |
+| 1,000 | 9.54 ms | 7,008 | 11.62 ms | 26,008 |
+
+Two drawings of 1,000 rows would already take over 16 ms. The initial
+limit of 50 leaves time for the second drawing in step 2, DOM updates
+and slower devices. In `bench-pages`, both Counter buttons predict with
+these inputs. Opening Habit Tracker reads two more rows on the server
+(326 to 328). A tick still needs the handler and drawing work of step 2.
 
 ### 2. Choices, ticks, new rows and removed rows
 
