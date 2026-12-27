@@ -350,6 +350,31 @@ When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
 
+## When the nightly comparison comments on a pull request
+
+A nightly comparison that fails lists the slow actions in its run's summary, with
+the commits that can be the cause. When the search ended at one commit, the Pull
+Request Comments workflow also comments on the pull request that merged as that
+commit. When several commits are left, or the commit has no pull request, it
+comments nowhere. `tasks/benchmark-comment.ts` writes both texts.
+
+A pull request gets one comment for each benchmark. A later run that finds the
+same cause edits the comment, and GitHub notifies nobody of an edit. The comment
+stays when the slowdown is repaired.
+
+If your pull request got such a comment, do one of these:
+
+- **Repair the slowdown** in a new pull request. `deno task bench-topics-guard` or
+  `deno task bench-server-guard` runs the same comparison locally. The nightly run
+  passes again when the action is within its limit.
+- **Accept the cost.** Move the accepted version forward to a commit that contains
+  your change, in `runtime/client/bench/topics-timing-baseline.json` or
+  `server-timing-baseline.json` beside it. State the timings before and after in
+  the pull request.
+- **Say that it is not the cause**, in a reply. The search names the first version
+  over the limit, and the limit is measured from the accepted version. Smaller
+  slowdowns that merged earlier can therefore be part of the change.
+
 ## Constraints on bench files
 
 **Stdout must stay pure JSON.** The workflow redirects all of stdout to
