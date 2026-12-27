@@ -522,7 +522,7 @@ impl Inputs {
                     if roles.get(&input) != supplied.get(&input)
                         && !place.as_ref().is_some_and(|field| {
                             plan.handlers.values().any(|handler| {
-                                writes_field(plan, handler, |written| &written == field, false)
+                                may_write(plan, handler, |written| &written == field, false)
                             })
                         })
                     {
@@ -698,7 +698,11 @@ pub(crate) fn names_reader(policy: &PolicyDef) -> bool {
 }
 
 pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
-    parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
+    plan.policies.values().any(names_role)
+}
+
+pub(super) fn names_role(policy: &PolicyDef) -> bool {
+    policy_parameters(std::iter::once(policy)).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
 fn resolve_roles<'a>(
@@ -804,7 +808,7 @@ pub(crate) fn may_change_a_role(
             };
             pending.push(*handler);
         }
-        if may_write(plan, handler, &names_people) {
+        if may_write(plan, handler, &names_people, true) {
             return true;
         }
     }
@@ -812,10 +816,13 @@ pub(crate) fn may_change_a_role(
 }
 
 /// Whether a handler can write one of these fields or remove its row.
+/// An unresolved parameter can require a batch boundary, but it does not
+/// declare that this handler edits a particular input.
 fn may_write(
     plan: &ExecutablePlan,
     handler: &HandlerDef,
     chosen: impl Fn(FieldUse) -> bool,
+    unresolved: bool,
 ) -> bool {
     let effects = &handler.effects;
     let removed = effects.removes.iter().any(|&relation| {
@@ -825,18 +832,6 @@ fn may_write(
             fields.any(|&field| chosen(FieldUse { relation, field }))
         })
     });
-    removed || writes_field(plan, handler, chosen, true)
-}
-
-/// An unresolved parameter can require a batch boundary, but it does not
-/// declare that this handler edits a particular input.
-fn writes_field(
-    plan: &ExecutablePlan,
-    handler: &HandlerDef,
-    chosen: impl Fn(FieldUse) -> bool,
-    unresolved: bool,
-) -> bool {
-    let effects = &handler.effects;
     // A handler gets a field of the instance as a parameter that it can write to.
     let passed = |parameter: &ParameterId| {
         let input = handler.state.get(parameter);
@@ -852,7 +847,8 @@ fn writes_field(
             def.row_type == *row_type && chosen(FieldUse { relation, field })
         })
     };
-    effects.writes.iter().any(|place| chosen(place.clone()))
+    removed
+        || effects.writes.iter().any(|place| chosen(place.clone()))
         || effects.writes_through_parameters.keys().any(passed)
 }
 
@@ -988,8 +984,11 @@ pub(crate) fn lenders(
 
 /// Reads the lock once for the instance and the collections it borrows.
 pub(crate) fn role_lock(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Option<PlanLock> {
-    let bytes = lock.filter(|_| uses_roles(plan))?;
-    PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+    stored_lock(lock.filter(|_| uses_roles(plan)))
+}
+
+pub(super) fn stored_lock(bytes: Option<&[u8]>) -> Option<PlanLock> {
+    PlanLock::parse(std::str::from_utf8(bytes?).ok()?).ok()
 }
 
 /// The stored fields that say who has a role. An unknown, private, per-person or
@@ -1005,6 +1004,35 @@ fn role_places(
             used.insert(*input);
         }
     }
+    places_for(plan, lock, bindings, used)
+}
+
+/// A retained rule still depends on the current visibility of its list,
+/// even when no policy of the current plan uses the list as a role.
+pub(super) fn keep_visible_roles(
+    plan: &ExecutablePlan,
+    lock: Option<&PlanLock>,
+    bindings: &BTreeMap<InputId, Binding>,
+    roles: &mut Roles,
+) {
+    let retained = roles
+        .keys()
+        .filter(|id| plan.inputs.contains_key(id))
+        .copied()
+        .collect();
+    for (input, place) in places_for(plan, lock, bindings, retained) {
+        if place.is_none() {
+            roles.insert(input, None);
+        }
+    }
+}
+
+fn places_for(
+    plan: &ExecutablePlan,
+    lock: Option<&PlanLock>,
+    bindings: &BTreeMap<InputId, Binding>,
+    used: BTreeSet<InputId>,
+) -> BTreeMap<InputId, Option<FieldUse>> {
     if used.is_empty() {
         return BTreeMap::new();
     }
@@ -1944,6 +1972,46 @@ pub(in crate::directory) fn rebind(
 mod tests {
     use super::*;
     use commonfabric_core_ir::plan::{Confidentiality, IntegrityExpr, PolicyAtom, PolicyClause};
+
+    /// A removal edits only its own relation. An unknown write needs a
+    /// batch boundary without making a fixed audience editable.
+    #[test]
+    fn an_edit_can_remove_the_row_that_names_the_people() {
+        let source = r#"
+import {handler, pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = { rows: { name: string }[] };
+const drop = handler<void, State>((_, s) => {
+    const row = s.rows.at(0);
+    if (row !== undefined) s.rows.remove(row);
+});
+export const Page = pattern((s: PatternState<State>) => ({drop: drop(s), [UI]: <p/>}));
+"#;
+        let (_, compiled) = crate::directory::remote::tests::compile(source);
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
+        let mut handler = plan
+            .handlers
+            .values()
+            .find(|h| !h.effects.removes.is_empty())
+            .unwrap()
+            .clone();
+        let relation = *handler.effects.removes.iter().next().unwrap();
+        let field = *plan.relations[&relation].fields.keys().next().unwrap();
+        let chosen = |place: FieldUse| place == FieldUse { relation, field };
+        assert!(may_write(&plan, &handler, chosen, false));
+        assert!(!may_write(
+            &plan,
+            &handler,
+            |place| place.relation != relation,
+            false
+        ));
+        handler.effects = Default::default();
+        handler
+            .effects
+            .writes_through_parameters
+            .insert(ParameterId(u32::MAX), [field].into());
+        assert!(!may_write(&plan, &handler, chosen, false));
+        assert!(may_write(&plan, &handler, chosen, true));
+    }
 
     // A role that is a field of another row ends with that row, for each policy that
     // uses it and for no other.

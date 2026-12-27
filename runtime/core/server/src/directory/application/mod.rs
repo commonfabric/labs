@@ -891,6 +891,8 @@ fn stored_roles(
     labels: &mut LabelStore,
     mut depends: impl FnMut([u8; 32]),
 ) -> commonfabric_core_store::binding::Result<inputs::Roles> {
+    use commonfabric_core_exec::space_instance::following::{executable_bytes, plan_lock_in};
+
     let plan = &installed.plan;
     let bindings = snapshot.bindings(id)?;
     let lenders = inputs::lenders(plan, &bindings);
@@ -902,12 +904,25 @@ fn stored_roles(
     let present = inputs::Present::stored(snapshot, plan, lock, id, &bindings, &lenders)?;
     let policies: Vec<_> = plan.policies.values().collect();
     let declared = |hash| {
-        let bytes = snapshot.plan_bytes(hash)?;
+        let bytes = executable_bytes(snapshot, hash)?;
         Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
     };
-    inputs::policy_roles(
+    let mut roles = inputs::policy_roles(
         snapshot, labels, &policies, &bindings, &present, declared, depends,
-    )
+    )?;
+    if !roles.is_empty()
+        && let Some(owner) = snapshot.instance(id)?
+        && owner.plan != installed.hash
+    {
+        let lock = plan_lock_in(snapshot, owner.plan)?;
+        let lock = inputs::stored_lock(lock.as_deref());
+        if let Some(current) = declared(owner.plan)? {
+            inputs::keep_visible_roles(&current, lock.as_ref(), &bindings, &mut roles);
+        } else {
+            roles.values_mut().for_each(|people| *people = None);
+        }
+    }
+    Ok(roles)
 }
 
 /// The audiences that the policies of a plan name for this person and that the store
