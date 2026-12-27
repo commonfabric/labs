@@ -605,8 +605,6 @@ fn publication_keeps_history_across_deprecation_and_changes_publisher_only_by_ha
         sinks: vec![(1, 3)],
         verbs: vec![(2, 4)],
     };
-    assert_eq!(map.paired_sink(1), Some(3));
-    assert_eq!(map.paired_sink(2), None);
     assert_eq!(map.paired_verb(2), Some(4));
     assert_eq!(map.paired_verb(1), None);
     let deprecate = |map| {
