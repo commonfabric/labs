@@ -2,7 +2,11 @@
 //! the row key, so recovery can resume a reservation after either commit.
 
 use super::*;
-use crate::{auth::hex, directory::system::REQUESTS, protocol::ReasonClass};
+use crate::{
+    auth::hex,
+    directory::system::REQUESTS,
+    protocol::{ReasonClass, Unsupported},
+};
 use commonfabric_core_exec::{RowKey, World, runtime::Destination};
 use commonfabric_core_ir::{
     identity::Id,
@@ -59,7 +63,7 @@ fn requester(principal: PrincipalId) -> Value {
 }
 
 /// The request of an `agent` call, as the outbox keeps it for the harness.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct AgentPayload {
     #[serde(default)]
     pub unbounded: bool,
@@ -75,9 +79,36 @@ impl AgentPayload {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(bytes.strip_prefix(&[2])?).ok()
     }
+
+    /// The task of any request for a harness. An effect with a plain text asks
+    /// with a prompt of one part, and names no profile and no schema. `asked`
+    /// is the label of the request.
+    pub(crate) fn of(request: &Request, asked: &Label) -> Option<Self> {
+        let (kind, text) = request.payload_bytes.split_first()?;
+        if *kind > 1 {
+            return Self::decode(&request.payload_bytes);
+        }
+        let author = (*kind == 1).then(|| IntegrityAtom::AuthoredBy {
+            sender: did(&request.principal.0),
+            message_id: None,
+        });
+        let label = Label {
+            confidentiality: asked.confidentiality.clone(),
+            integrity: author.into_iter().collect(),
+        };
+        // A stored text can hold unpaired surrogates, which no JSON has.
+        let text = commonfabric_core_ir::plan::Text::from_index_key(text).ok()?;
+        let text = String::from_utf16_lossy(&text.to_utf16());
+        Some(Self {
+            parts: vec![(text, label)],
+            ..Self::default()
+        })
+    }
 }
 
-/// Only a host constructs this envelope, from the admitted typed event.
+/// Only a host constructs this envelope, from the admitted typed event. A press
+/// counts only for the run that it started, and the request does not say which
+/// press that is. So the evidence of a press stays here (LABEL-129).
 pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
@@ -120,7 +151,11 @@ pub fn agent_bytes(
                     // VIEW-68 applies to the firing. Authorship belongs to
                     // the bytes of this part alone (AGENT-50).
                     confidentiality: label.join(trigger).confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
+                    integrity: {
+                        let mut claims = label.integrity().to_vec();
+                        claims.retain(|claim| !matches!(claim, IntegrityAtom::PromptSlotBound(_)));
+                        claims
+                    },
                 },
             ))
         })
@@ -244,7 +279,7 @@ impl Registry {
         if spec.repeatable
             || !spec.idempotent
             || spec.integrity.is_empty()
-            || spec.integrity.iter().any(IntegrityAtom::is_authorship)
+            || spec.integrity.iter().any(IntegrityAtom::is_of_one_value)
             || target.workers.is_empty()
             || !(1..=9_007_199_254_740_991).contains(&target.max_lease_ms)
             || self.harness_target(target.instance).is_some()
@@ -279,10 +314,10 @@ impl Registry {
         let lock = &REQUESTS.compiled.updated_lock;
         let verbs = lock.verb_fields();
         let Some(names) = verbs.get(&verb) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
         };
         let Some(args) = commonfabric_core_abi::space::read_arguments(arguments) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let argument = |name: &str| {
             names
@@ -291,28 +326,31 @@ impl Registry {
                 .and_then(|slot| args.get(&(slot as u32)))
         };
         let Some(Value::Text(key)) = argument("requestId") else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(id) = std::str::from_utf8(key)
             .ok()
             .and_then(crate::auth::decode_hex)
         else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(request) = Outbox::lookup(store, id)? else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
         let Some(target) = self.harnesses.get(&request.sink_id) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
+        if target.instance != instance || request.principal != actor {
+            return Ok(Err(ReasonClass::NotFound));
+        }
         if verb == REQUESTS.verb("claim") || verb == REQUESTS.verb("renew") {
             let lease = match argument("leaseMs") {
                 None => 30_000.0,
                 Some(Value::Number(bits)) => f64::from_bits(*bits),
-                _ => return Ok(Err(ReasonClass::Policy)),
+                _ => return Ok(Err(ReasonClass::Invalid)),
             };
             if !(lease > 0.0 && lease <= target.max_lease_ms as f64) {
-                return Ok(Err(ReasonClass::Policy));
+                return Ok(Err(ReasonClass::Invalid));
             }
         }
         // RULING-PENDING(IDENT-26) A run with no declared ceiling may
@@ -328,23 +366,22 @@ impl Registry {
             );
         }
         let own = ends_request(verb);
-        if target.instance != instance
-            || !own && request.state != State::Reserved
-            || request.principal != actor
-            || floor.is_some_and(|bound| !can_write(bound, &response))
-        {
+        if !own && request.state != State::Reserved {
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
+        }
+        if floor.is_some_and(|bound| !can_write(bound, &response)) {
             return Ok(Err(ReasonClass::Policy));
         }
         let relation = requests();
         let fields = &lock.fields[&relation.relation.0].active;
         let Some(row) = store.reader()?.read(|s| s.get(relation, &id))? else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
         if row.owner != instance
             || row.fields.get(&fields["requestId"]) != argument("requestId")
             || row.fields.get(&fields["requester"]) != Some(&requester(actor))
         {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         }
         let check = OutboxCheck {
             sinks: &self.specs,
@@ -763,6 +800,49 @@ mod tests {
         ] {
             assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
         }
+    }
+
+    #[test]
+    fn the_evidence_of_a_press_does_not_reach_a_harness() {
+        use commonfabric_core_kernel::{CommandCapture, FactoredLabel};
+
+        let mut labels = LabelDictionary::new();
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:ada".into(),
+            message_id: None,
+        };
+        let press = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "e1".into(),
+            value_digest: [2; 32],
+        }));
+        let label = Label {
+            confidentiality: vec![],
+            integrity: vec![author.clone(), press],
+        };
+        let label = labels
+            .intern(FactoredLabel::new(label, vec![]).unwrap())
+            .unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| V::Text(Text::from(v));
+        let payload = datum(V::Record(
+            [
+                (
+                    0,
+                    datum(V::Array(vec![Datum::new(text("Order rye"), label)])),
+                ),
+                (1, datum(V::Array(vec![]))),
+                (2, datum(text(""))),
+                (3, datum(V::Bool(false))),
+                (4, datum(text("{}"))),
+            ]
+            .into(),
+        ));
+        let bytes = agent_bytes(&payload, &labels, [1; 32], true).unwrap();
+        let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(task.parts[0].1.integrity, [author]);
     }
 
     #[test]

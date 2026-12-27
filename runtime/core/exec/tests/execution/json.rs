@@ -87,6 +87,15 @@ impl App {
         }
     }
 
+    /// Installs a changed copy of the plan, such as one that the compiler does
+    /// not give.
+    pub(super) fn change_plan(&mut self, change: impl FnOnce(&mut ExecutablePlan)) {
+        let mut plan = self.plan().clone();
+        change(&mut plan);
+        let hash = executable_hash(&plan).unwrap();
+        self.installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    }
+
     pub(super) fn field(&self, name: &str) -> FieldId {
         FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
     }
@@ -107,6 +116,18 @@ impl App {
         event: Value,
         viewer: &str,
     ) -> (Run, Option<Disposition>) {
+        let (run, outcome) = self.outcome(handler, event, viewer);
+        (run, outcome.err())
+    }
+
+    /// Runs a handler as Alice. Returns the run, and the outcome that `viewer`
+    /// receives.
+    pub(super) fn outcome(
+        &mut self,
+        handler: &str,
+        event: Value,
+        viewer: &str,
+    ) -> (Run, Result<Disposition, Disposition>) {
         let handler = self.handler(handler);
         let verified = self.installed.verified();
         let sender = session(&self.labels, "alice", 0);
@@ -131,7 +152,7 @@ impl App {
         let clearance = clearance(viewer);
         let outcome = eval
             .invoke(handler, args, 1, &mut self.labels, 1_000_000, &clearance)
-            .err();
+            .map(|(_, outcome)| outcome);
         (run, outcome)
     }
 

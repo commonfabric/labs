@@ -31,33 +31,40 @@ for the viewer and for the display, and evaluates the scene again, twice if
 there are support rows. It does so for each recipient and each change. A refusal
 in it withholds the whole page without a reason (`bindings.rs:1589`, `:1661`).
 
-**Rows for prediction are chosen by three rules.**
+**One function chooses the rows for prediction**, `Admission::admits`
+(`exec/src/client/release.rs`). A row goes to the browser only if the viewer and
+the display may read its existence and each of its fields, with the label that
+the plan declares, and also if the row lacks the field. Each kind of page first
+chooses which rows it needs. On the page of a space's root, those are the rows
+whose values the page shows. On a branch, they are the rows of the page's own
+inputs and those that they refer to, without the ones that lead to a withheld
+row.
 
-| Where | Rule |
-| --- | --- |
-| `directory/application/mod.rs:1662`; then `bindings.rs:1445` | The stored classes, for the viewer, not for the display. Then each value has to equal a shown value |
-| `prediction_rows` (`exec_core/demand.rs:260`) | The stored classes, for viewer and display, and equal values |
-| `local_rows` on a branch (`bindings.rs:175`); `reader_rows` (`exec_core/seed.rs:206`); `Demand::support` (`demand.rs:778`) | Partition and owner. No label |
-
-For the third row, `Release::rows` is the only check of labels. It asks more
-than the stored classes: it adds the bound of the relation (`row_membership`),
-and the declared label and required integrity of each field (`project_field`).
+Three places send rows that the page itself needs. `reader_rows` sends the
+single rows that the inputs of the page are bound to, and `Demand::support` the
+rows that a sent row refers to. Both choose by partition and owner. The browser
+cannot decode the page without these rows, so leaving one out closes the page
+too, and `Release::rows` stays the only check of their labels until the server
+sends no rows for them. It checks the fields that a row has. So on these two
+paths a page opens while a row lacks its private field, and is refused once the
+row has one: its reader learns that there is a value, and not which one. Change 7
+of plan 5 ends that. `editor_rows` sends only the fields that a control shows.
 
 ## Target
 
 ### Changes to the CFC specification, in order
 
-L and A to F are new. The first six serve the changes that give people the most.
-B and F come next, because 10.2 and 8.9 land early. The others are written when
-their plan starts.
+A to G are new, and A is written. The first six serve the changes that give
+people the most. B and F come next, because 10.2 and 8.9 land early. The others
+are written when their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
-| 1 | L, small: specs#172 | Following a link is the person's act (CFC §8.10.8) | 14.1 for private bookmarks, 14.3 |
+| 1 | specs#172, open | Following a link is the person's act | LABEL-109 for typed links, 14.3 |
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, as it is | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and a member of X may lift `Space(X)` | 3.2, 3.4 |
-| 5 | A | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit (text in plan 2). A declaration that names the acting person is bound at the write | 2.5, 13.1 |
+| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 2.5b, 13.1 |
 | 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
 | 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
@@ -66,11 +73,12 @@ their plan starts.
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
 | 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
+| 14 | G | A space answers only people who have a role in it. An entry in its member list can name a group. The fact that admitted a write is part of what decided it, and joining releases it ([plan 16](16-groups.md)) | 16.1, 16.3 to 16.9 |
 
 Most changes follow specs#158, so it states only what 3.2 and 3.4 need.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
 whether it can move. The code conforms to specs#165 already. specs#168 uses the
-gate of A and follows it. L comes first because 14.1 has to land before 2.2.
+gate of A and follows it.
 
 Each pull request has one marker, at the function of the kernel that decides.
 Change 1 frees three, and the merge of specs#126 frees 25. A change of what CFC
@@ -81,11 +89,11 @@ that CFC already forbids needs neither a ruling nor a marker.
 
 | Check | Afterwards |
 | --- | --- |
-| Rows for prediction | One function, `Release::admits`, wherever they are chosen |
+| Rows for prediction | One function, `Admission::admits`, wherever they are chosen |
 | Labels of the page | `views::check`. With change 5 of plan 1 it withholds one value and not the page, so `Frame::releasing` goes |
 | `Release::rows`, first loop: partition, expiry, scope, evidence in the header, and `used` for `check_table` | Stays and always runs |
 | `may_hold`: what an event left in the tab | Stays. Nothing else checks these values |
-| The rest of `Release::rows` | Under `CF_CHECK_LOADS`, if change 6 is done. It asserts that every row sent passes `Release::admits`, and that the scene evaluates from the rows sent |
+| The rest of `Release::rows` | Under `CF_CHECK_LOADS`, if change 6 is done. It asserts that every row sent for prediction passes `Admission::admits`, and that the scene evaluates from the rows sent |
 
 ## Changes
 
@@ -97,11 +105,11 @@ that CFC already forbids needs neither a ruling nor a marker.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
 3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the label
-   of the row", not "the grant check"), and DATA-57 (the owner of a space
-   removes a statement if the pattern declares it). Remove the repeats LANG-24,
-   EFFECT-2, XSPACE-42 and VIEW-28. The other texts change in the pull request
-   that changes the code:
+   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the role
+   of the viewer in the space, and the label of the row", not "the grant
+   check"), and DATA-57 (the owner of a space removes a statement if the pattern
+   declares it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28.
+   The other texts change in the pull request that changes the code:
 
    | With | Requirement | New text |
    | --- | --- | --- |
@@ -123,24 +131,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    without a section goes into a table "No section yet" at the end, with the
    pull request that will say it, or "none". No specs pull request is opened for
    a requirement alone, and no code waits for this.
-5. **One function chooses the rows for prediction.** Move the loop at
-   `release.rs:531` into `Release::admits(world, key) -> bool`: existence joined
-   with `row_membership`, each field through `project_field`, for the viewer and
-   the display. Evidence in the header gives false. `Release::rows` calls it,
-   and so does every place that chooses rows, which sends a row only if the
-   answer is true: `local_rows`; the filter at `mod.rs:1662` and
-   `prediction_rows`, whose tests of classes it replaces; `reader_rows` and
-   `Demand::support`, until 5.7 removes them. The comparison of values at
-   `bindings.rs:1445` stays as a second condition off a branch. It does not
-   check labels: alone, it would let Ben's bytes depend on Ada's value. Answers
-   are kept for each pair of label classes. _Tests_ call the function that
-   chooses the rows and compare what it returns: a row with one field private to
-   Ada, on a branch and on a page. In one pair of states the private field
-   equals a shown field of the row, in the other it differs. Ben's bytes are the
-   same, and Ben's page opens. An agent with a read grant gets the rows it gets
-   today. _A person notices:_ on a branch, a page with such a row opens; a press
-   that needs the row waits for the server, as elsewhere today. +220 −120.
-   Depends on nothing. Worth doing whatever change 6 measures.
+5. This change has landed. "Today" describes the result.
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of
    `Release::rows`: the processor time of the server for each delivered page and
@@ -156,7 +147,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    test at `exec/tests/execution.rs:4087` asks `admits`; the one at line 4160
    stays. Delete `Verified::read` and `Verified::event`, which only
    `server/tests/delegations.rs` calls. _A person notices:_ typing in a long
-   list is faster. +350 −250. Depends on 5 and 1.5.
+   list is faster. +350 −250. Depends on 1.5.
 7. **Review.** Add `docs/specs/compiled-row-runtime/**`,
    `base/pattern-language/**` and `runtime/fuse/**` to
    `.claude/rules/runtime-layers.md`. Add to `skills/cf-review/SKILL.md`: "A new

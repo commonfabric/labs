@@ -1108,6 +1108,67 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
 }
 
 #[tokio::test]
+async fn a_save_adds_a_field_to_an_entity_that_other_entities_refer_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    // The fields of `Body`, an extra one of `Post`, and what a new row gives them.
+    let frame = |[body, posted]: [&str; 2], [post, pinned]: [&str; 2], lock: Option<PlanLock>| {
+        let source = format!(
+            r#"import {{handler,pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
+interface Body {{ {body} }}
+interface Post {{ body?: Body; root?: Post; {post} }}
+interface State {{ bodies: Default<Body[], []>; posts: Default<Post[], []> }}
+const add = handler<{{text: string}}, State>(({{text}}, s) => {{
+  s.bodies.push({{text, {posted}}});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.posts.push({{body, {pinned}}});
+}});
+export const Room = pattern((s: PatternState<State>) => ({{count: s.posts.length, add: add(s)}}));"#
+        );
+        let mut request = compiler::request(&source);
+        if lock.is_some() {
+            request.lock_mode = LockMode::Update;
+        }
+        request.lock = lock;
+        request.encode().unwrap()
+    };
+    let first = service
+        .save(owner, &frame(["text: string;", ""], ["", ""], None))
+        .await
+        .unwrap();
+
+    // `Post` refers to `Body` and to itself. A new field without a value is
+    // refused in either, as it is in an entity that nothing refers to.
+    for (body, post) in [
+        (["text: string; posted: number;", "posted: 1"], ["", ""]),
+        (["text: string;", ""], ["pinned: boolean;", "pinned: true"]),
+    ] {
+        let refused = service
+            .save(owner, &frame(body, post, Some(first.lock.clone())))
+            .await;
+        assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
+    }
+    // Both take an optional one, and a required field can become optional.
+    let both = service
+        .save(
+            owner,
+            &frame(
+                ["text?: string; posted?: number;", "posted: 1"],
+                ["pinned?: boolean;", "pinned: true"],
+                Some(first.lock.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(both.source.plan_hash, first.source.plan_hash);
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn recompiling_with_another_compiler_replaces_the_plan_and_keeps_the_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);
@@ -1537,7 +1598,8 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     assert_eq!(&payload[..8], &[0; 8]);
     assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
     let len = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    assert_eq!(payload[17 + len..], [0; 4]);
+    // It names no earlier event that it can run before, and no presence.
+    assert_eq!(payload[17 + len..], [0; 8]);
     let message = ClientMessage::decode(&payload[17..17 + len]).unwrap();
     let ClientMessage::Event(event) = &message else {
         panic!()
@@ -2673,7 +2735,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             dependencies: vec![],
         };
         let field = FieldId(lock.fields[&relation].active[name]);
-        event.session_values.insert(
+        event.session_values.fields.insert(
             (key.clone(), field),
             Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
         );
@@ -3488,9 +3550,9 @@ export const Notes = pattern((s: PatternState<State>) => ({
     )
     .unwrap();
     installed::create(root, 7, &key(1), &plan);
-    // Half the WAL bound is available to one commit. On small stores, give
+    // One commit may write `COMMIT_PAGES`. On small stores, give
     // the argument log, row blob and search postings 8 MiB in this test space.
-    if commonfabric_core_store::binding::WAL_PAGE_BOUND / 2 * 4096 < 8 * 1024 * 1024 {
+    if i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096 < 8 * 1024 * 1024 {
         rusqlite::Connection::open(installed::path(root, 7))
             .unwrap()
             .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=16384; VACUUM;")

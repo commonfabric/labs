@@ -323,6 +323,44 @@ pub struct Egress {
     pub retry: bool,
 }
 
+impl Egress {
+    /// What is left of this record once its request was removed.
+    fn emptied(&self) -> Self {
+        Self {
+            response: REMOVED,
+            ..self.clone()
+        }
+    }
+}
+
+/// The stored answer to a request that its person removed.
+const REMOVED: OutboxResponse = OutboxResponse::Error(Failure::Canceled);
+
+/// Deletes what a request says and what answered it. The keys, the times and
+/// the labels stay.
+pub(crate) fn empty(db: &crate::binding::Database, id: RequestId) -> Result<()> {
+    db.execute(
+        "UPDATE outbox SET payload=x'' WHERE idempotency_key=?",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE outbox_responses SET response=? WHERE request_id=?",
+        params![encode(&REMOVED)?, id],
+    )?;
+    let outcomes = db.query(
+        "SELECT attempt,outcome FROM outbox_egress WHERE request_id=?",
+        [id],
+        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )?;
+    for (attempt, outcome) in outcomes {
+        db.execute(
+            "UPDATE outbox_egress SET outcome=? WHERE request_id=? AND attempt=?",
+            params![encode(&decode::<Egress>(&outcome)?.emptied())?, id, attempt],
+        )?;
+    }
+    Ok(())
+}
+
 /// A response is a labeled argument of exactly one internal event.
 #[derive(Clone, Debug)]
 pub struct ResponseEvent {
@@ -347,6 +385,20 @@ pub struct Attempt {
     pub number: u32,
     pub reservation: Reservation,
     pub egress: Option<Egress>,
+}
+
+impl Attempt {
+    /// Whether two records of an attempt name the same end. The space forgets
+    /// the answer of a request that was removed, and the restore journal keeps
+    /// it until its own retention ends.
+    pub fn agrees(&self, other: &Self) -> bool {
+        self.number == other.number
+            && self.reservation == other.reservation
+            && match (&self.egress, &other.egress) {
+                (Some(a), Some(b)) => a == b || a.emptied() == *b || b.emptied() == *a,
+                (a, b) => a == b,
+            }
+    }
 }
 
 /// The requests that have ended and whose time was over at a given moment.
@@ -714,7 +766,7 @@ impl Outbox {
             if existing.reservation != record.reservation
                 || (existing.egress.is_some()
                     && record.egress.is_some()
-                    && existing.egress != record.egress)
+                    && !existing.agrees(record))
             {
                 return Err(Error::Format("Conflicting outbox history"));
             }
@@ -875,5 +927,99 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
         );
         assert_eq!(result.is_ok(), fits, "{:?}", result.err());
     }
+    Ok(())
+}
+
+/// The directory's journal gives a restored space the attempts that it forgot.
+/// It refuses a record that does not follow from what the space holds.
+#[test]
+fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
+    let id: RequestId = [4; 32];
+    let binding = Binding {
+        grant: [7; 32],
+        idempotent: true,
+        response_label: Default::default(),
+        instance: [8; 32],
+        handler: 1,
+        owning_row: None,
+    };
+    let store = Store::open_in_memory()?;
+    let admission = EventAdmission::open(store, Default::default(), 0, |_| Ok(()))?;
+    let mut outbox = Outbox::open(admission)?;
+    outbox.store_mut().write(|w| {
+        w.write_op(|db| {
+            db.execute(
+                "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,
+                    principal,enqueued_at_ms,expires_at_ms,repeatable,state,binding)
+                 VALUES(?,1,?,?,?,0,?,500,9000,0,0,?)",
+                params![
+                    id,
+                    [5u8; 32],
+                    b"words",
+                    [6u8; 32],
+                    [1u8; 32],
+                    encode(&binding)?
+                ],
+            )
+        })
+    })?;
+    let record = |number, response: Option<OutboxResponse>| Attempt {
+        number,
+        reservation: Reservation {
+            idempotency_key: id,
+            sink_id: [5; 32],
+            digest: [6; 32],
+            principal: [1; 32],
+            binding: binding.clone(),
+            reserved_at_ms: 1000,
+        },
+        egress: response.map(|response| Egress {
+            retry: response == OutboxResponse::Error(Failure::Timeout),
+            response,
+            recorded_at_ms: 2000,
+        }),
+    };
+    let refused = |outbox: &mut Outbox, record: &Attempt, why: &str| {
+        let result = outbox.restore_attempt(record);
+        assert!(
+            matches!(&result, Err(Error::Format(found)) if *found == why),
+            "{why}: {result:?}"
+        );
+    };
+
+    refused(&mut outbox, &record(2, None), "Gap in outbox attempts");
+    let mut foreign = record(1, None);
+    foreign.reservation.digest = [9; 32];
+    refused(&mut outbox, &foreign, "Outbox reservation mismatch");
+    foreign.reservation.idempotency_key = [3; 32];
+    refused(&mut outbox, &foreign, "Missing request");
+
+    // The first attempt ended with a retry, and the second one was open.
+    let first = record(1, Some(OutboxResponse::Error(Failure::Timeout)));
+    outbox.restore_attempt(&first)?;
+    outbox.restore_attempt(&record(2, None))?;
+    let request = outbox.recover(id)?;
+    assert_eq!((request.state, request.attempt), (State::Reserved, 2));
+
+    let done = record(2, Some(OutboxResponse::Ok(b"done".to_vec())));
+    let other = record(2, Some(OutboxResponse::Ok(b"other".to_vec())));
+    for again in [&done, &done, &record(2, None), &first] {
+        outbox.restore_attempt(again)?;
+    }
+    assert_eq!(outbox.recover(id)?.state, State::Sent);
+    refused(&mut outbox, &other, "Conflicting outbox history");
+    let mut later = done.clone();
+    later.reservation.reserved_at_ms = 1001;
+    refused(&mut outbox, &later, "Conflicting outbox history");
+    assert_eq!(outbox.attempt(id, 2)?.as_ref(), Some(&done));
+
+    // The journal keeps the answer of a removed request for some time. It does
+    // not bring the answer back into the space.
+    outbox
+        .store_mut()
+        .write(|w| w.write_op(|db| empty(db, id)))?;
+    outbox.restore_attempt(&done)?;
+    let kept = outbox.attempt(id, 2)?.and_then(|attempt| attempt.egress);
+    assert_eq!(kept.map(|egress| egress.response), Some(REMOVED));
     Ok(())
 }

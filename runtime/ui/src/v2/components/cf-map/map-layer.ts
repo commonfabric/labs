@@ -148,6 +148,8 @@ export function mountMap(host: CFMap, container: HTMLDivElement) {
   update();
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 18,
+    // The site refuses tiles to a page that names no origin.
+    referrerPolicy: "origin",
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
   }).addTo(map);

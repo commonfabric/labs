@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use commonfabric_core_kernel::{
-    Atom, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label, PinnedSource,
-    RuntimeEnvironment,
+    Atom, CommandCapture, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label,
+    PinnedSource, RuntimeEnvironment,
 };
 use commonfabric_core_store::schema::{key::Kind, packed::Layout};
 
@@ -146,6 +146,14 @@ record!(
 );
 record!(Delta<Lease>, lease, from, labels, edits);
 record!(Dependency, source_space, generation, mirror_position);
+record!(
+    CommandCapture,
+    kernel_name,
+    subject,
+    surface,
+    event_id,
+    value_digest
+);
 record!(RepairRequest, previous, lease, projection, after, through);
 
 impl Wire for Edit {
@@ -550,6 +558,10 @@ impl Wire for IntegrityAtom {
                 principal.write(w)?;
                 delegate.write(w)
             }
+            Self::PromptSlotBound(capture) => {
+                w.put(&[6])?;
+                capture.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -577,6 +589,7 @@ impl Wire for IntegrityAtom {
                 principal: Wire::read(r)?,
                 delegate: Wire::read(r)?,
             },
+            6 => Self::PromptSlotBound(Box::new(Wire::read(r)?)),
             _ => return Err(Refusal),
         })
     }
@@ -658,6 +671,13 @@ fn every_claim_that_may_travel_arrives_unchanged() {
             subject: "did:alice".into(),
         },
         IntegrityAtom::RuntimeImage { image_hash: text() },
+        IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "did:server".into(),
+            subject: "did:alice".into(),
+            surface: text(),
+            event_id: text(),
+            value_digest: [1; 32],
+        })),
     ]);
     let readers = [
         Atom::User("did:alice".into()),

@@ -3,7 +3,7 @@
 //! Each type here is the stored record of the same name without the members
 //! a caller is never sent: a label, the raw record of a tool's input and
 //! output, the labels and the evidence a decision was made on, how a
-//! resource is found, and the operator's detail of a failure. A stored record is not part of any of these types, so
+//! resource is found, what a run read, and the operator's detail of a failure. A stored record is not part of any of these types, so
 //! a message of the control protocol has nowhere to hold such a member. The
 //! conversions from the stored records copy the members both forms have and
 //! decide nothing.
@@ -305,7 +305,8 @@ impl From<&RunOutcome> for SentRunOutcome {
 
 /// The terminal report of a run as a caller is sent it (RUN-10). It names
 /// each resource by its kind, how long it is kept, and how it is removed,
-/// and a failure without the operator's detail.
+/// and a failure without the operator's detail. It does not say what the run
+/// read, which can be more private than its result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SentReport {
     /// The session.

@@ -3,6 +3,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod files;
+mod gaps;
+pub use gaps::{GapSubject, Gaps};
 mod passages;
 pub use passages::{CitedResult, cited_passages};
 mod references;
@@ -41,6 +43,9 @@ pub struct Verified {
     /// process that ended between storing a file and recording its event
     /// leaves one, so a count above zero is no failure (AUD-3).
     pub unreferenced_outputs: usize,
+    /// The failed checks that `observe` let pass, by check, subject and tool.
+    /// An enforcing mode records none.
+    pub gaps: Vec<Gaps>,
 }
 
 /// Verify an export without opening a home, store or gateway. Failures
@@ -65,6 +70,7 @@ fn verify(directory: &Path, signer: Option<&str>) -> Result<(Verified, Records)>
         reduced_assurance: false,
         missing_parent: false,
         unreferenced_outputs: 0,
+        gaps: Vec::new(),
     };
     let root = session(&mut files, "", None, &mut verified)?;
     verified.missing_parent = root.snapshot.parent.is_some();
@@ -181,7 +187,7 @@ fn session(
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
     let usage: UsageLedger = files::decode(&take("usage.json")?)?;
     require(
-        matches!(snapshot.schema.revision, 2..=7)
+        matches!(snapshot.schema.revision, 2..=8)
             && matches!(handles.schema.revision, 1 | 2)
             && usage.schema == Stamp::current()
             && handles.session == snapshot.session
@@ -191,6 +197,7 @@ fn session(
     )?;
     verified.sessions += 1;
     verified.events += events.len();
+    gaps::count(&events, &mut verified.gaps);
     verified.reduced_assurance |= !snapshot.reduced_assurance.is_empty();
     let mut outputs = BTreeMap::new();
     let mut children = BTreeSet::new();

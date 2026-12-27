@@ -33,6 +33,8 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 // RULING-PENDING(LABEL-101) One invocation only.
                 #[cfg(not(target_arch = "wasm32"))]
                 IntegrityAtom::PromptSlotInfluence(_) => false,
+                // Bound to one value under §18.3.1.
+                IntegrityAtom::PromptSlotBound(_) => false,
             };
             hereditary && b.contains(atom)
         })

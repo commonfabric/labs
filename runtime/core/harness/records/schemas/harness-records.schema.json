@@ -886,6 +886,42 @@
       "pattern": "^[a-z][a-z0-9-]*$",
       "type": "string"
     },
+    "CommandCapture": {
+      "additionalProperties": false,
+      "description": "Evidence that a person gave this text by a press.",
+      "properties": {
+        "event_id": {
+          "type": "string"
+        },
+        "kernel_name": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "surface": {
+          "type": "string"
+        },
+        "value_digest": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 32,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kernel_name",
+        "subject",
+        "surface",
+        "event_id",
+        "value_digest"
+      ],
+      "type": "object"
+    },
     "ComparedLabel": {
       "description": "One label a decision compared.",
       "properties": {
@@ -3412,6 +3448,18 @@
             "prompt_slot_influence"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "prompt_slot_bound": {
+              "$ref": "#/$defs/CommandCapture"
+            }
+          },
+          "required": [
+            "prompt_slot_bound"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4519,6 +4567,15 @@
           },
           "type": "array"
         },
+        "child_runs_at_once": {
+          "description": "How many child runs that only read may go on at the same time. Where the field is absent, four may (AGENT-13).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "context_replacement": {
           "$ref": "#/$defs/ContextReplacement",
           "description": "When the loop replaces the context."
@@ -5459,6 +5516,166 @@
       ],
       "type": "object"
     },
+    "ReportedSource": {
+      "description": "A source that the model of a run was shown, with the calls that read it.",
+      "oneOf": [
+        {
+          "description": "Rows of a query.",
+          "properties": {
+            "address": {
+              "description": "The query's address.",
+              "type": "string"
+            },
+            "before": {
+              "description": "How many rows earlier results of the same read showed.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "input": {
+              "description": "The input it was given."
+            },
+            "kind": {
+              "const": "query",
+              "type": "string"
+            },
+            "more": {
+              "description": "Whether rows follow that neither this result nor an earlier one shows.",
+              "type": "boolean"
+            },
+            "position": {
+              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it, or read rows at several.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "rows": {
+              "description": "How many rows this result holds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "user_position": {
+              "description": "The position of the reader's own log in that space, where the query read rows of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "address",
+            "before",
+            "rows",
+            "more"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A page of the web.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of what was read."
+            },
+            "kind": {
+              "const": "page",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL that answered.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of the file."
+            },
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file's path, as the tool's input names it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "digest"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "calls": {
+          "description": "The calls, in the order of their outcomes.",
+          "items": {
+            "$ref": "#/$defs/CallId"
+          },
+          "type": "array"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label of the outcome that showed it. Absent where the outcome had none."
+        },
+        "whole": {
+          "description": "Whether the view shows all of it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "whole",
+        "calls"
+      ],
+      "type": "object"
+    },
+    "ReportedSources": {
+      "description": "What a run read, apart from its children, each of which has a report of its own.",
+      "properties": {
+        "left_out": {
+          "description": "How many more reads of a source there were. The events hold them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "listed": {
+          "description": "The sources, in the order in which they were first read. A source that was read again at the same revision is listed once.",
+          "items": {
+            "$ref": "#/$defs/ReportedSource"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "listed"
+      ],
+      "type": "object"
+    },
     "Request": {
       "description": "A request: an identifier, a method, and parameters (RUN-6). The parameters of a method the protocol lists are that method's. A request of any other method is refused with the class `unsupported`.",
       "oneOf": [
@@ -6354,7 +6571,7 @@
       "type": "object"
     },
     "SentReport": {
-      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed, and a failure without the operator's detail.",
+      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed, and a failure without the operator's detail. It does not say what the run read, which can be more private than its result.",
       "properties": {
         "children": {
           "description": "The run's children.",
@@ -7628,6 +7845,15 @@
           },
           "type": "array"
         },
+        "child_runs_at_once": {
+          "description": "How many child runs that only read may go on at the same time. Where the field is absent, four may (AGENT-13).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "context_replacement": {
           "$ref": "#/$defs/ContextReplacement",
           "description": "When the loop replaces the context."
@@ -7889,6 +8115,125 @@
       "required": [
         "connect",
         "secret"
+      ],
+      "type": "object"
+    },
+    "SourceRead": {
+      "description": "A source that the view of an outcome shows (TOOL-6). The view itself does not hold it.",
+      "oneOf": [
+        {
+          "description": "Rows of a query.",
+          "properties": {
+            "address": {
+              "description": "The query's address.",
+              "type": "string"
+            },
+            "before": {
+              "description": "How many rows earlier results of the same read showed.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "input": {
+              "description": "The input it was given."
+            },
+            "kind": {
+              "const": "query",
+              "type": "string"
+            },
+            "more": {
+              "description": "Whether rows follow that neither this result nor an earlier one shows.",
+              "type": "boolean"
+            },
+            "position": {
+              "description": "The position of the space's log that the rows were read at. Absent where the tool does not know it, or read rows at several.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "rows": {
+              "description": "How many rows this result holds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "user_position": {
+              "description": "The position of the reader's own log in that space, where the query read rows of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "address",
+            "before",
+            "rows",
+            "more"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A page of the web.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of what was read."
+            },
+            "kind": {
+              "const": "page",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL that answered.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file.",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest",
+              "description": "The digest of the file."
+            },
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file's path, as the tool's input names it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "digest"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "whole": {
+          "description": "Whether the view shows all of it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "whole"
       ],
       "type": "object"
     },
@@ -8217,6 +8562,10 @@
         "session": {
           "$ref": "#/$defs/SessionId",
           "description": "The session."
+        },
+        "sources": {
+          "$ref": "#/$defs/ReportedSources",
+          "description": "What the run read (TOOL-6)."
         },
         "started": {
           "$ref": "#/$defs/Timestamp",
@@ -8764,6 +9113,13 @@
           "description": "Anything durable the call created outside the session.",
           "items": {
             "$ref": "#/$defs/Resource"
+          },
+          "type": "array"
+        },
+        "sources": {
+          "description": "The sources that the view shows. A tool that cannot tell what it read, as a shell command cannot, names none.",
+          "items": {
+            "$ref": "#/$defs/SourceRead"
           },
           "type": "array"
         },

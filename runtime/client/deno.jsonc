@@ -1,6 +1,7 @@
 {
   "name": "@commonfabric/client",
   "imports": {
+    "esbuild": "npm:esbuild@^0.25.12",
     "playwright-core": "npm:playwright-core@1.66.1"
   },
   "exports": {

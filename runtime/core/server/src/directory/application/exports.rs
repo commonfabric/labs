@@ -14,7 +14,7 @@ use crate::{
     interconnect::GateRefusal,
 };
 use commonfabric_core_exec::client::views::Field;
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{Label, join_confidentiality};
 use std::{collections::BTreeSet, sync::Weak};
 
 type SpaceId = [u8; 32];
@@ -32,13 +32,15 @@ pub(crate) struct SourceRead<'a> {
 pub(crate) struct Exports {
     /// The plan that declares the exports in `fields`.
     pub plan: PlanHash,
-    /// Who may read the space the exports come from.
+    /// Who may read the space the exports come from, and the inputs through
+    /// which the instance passes them on.
     pub audience: Label,
     pub fields: BTreeMap<String, Field>,
     pub missing: BTreeMap<String, Missing>,
     /// The generation and position read of each deeper source.
     pub sources: BTreeMap<SpaceId, (u64, u64)>,
-    pub height: usize,
+    /// The most levels that the read had open below the instance.
+    pub levels: usize,
     pub basis: Basis,
 }
 
@@ -46,7 +48,8 @@ pub(crate) struct Exports {
 pub(crate) enum Missing {
     /// A source it reads was busy or elsewhere.
     Waiting,
-    /// Another plan of the instance's delegation chain declares it.
+    /// Another plan of the instance's delegation chain declares it, or it goes
+    /// with the label of another input.
     Separate,
     /// It does not exist, the peer may not read it, or it cannot leave.
     Unavailable,
@@ -132,7 +135,6 @@ struct ReadingState {
     cuts: BTreeSet<SpaceId>,
     sources: BTreeMap<SpaceId, Turn>,
     remote: Pass,
-    height: usize,
 }
 
 impl ReadingState {
@@ -143,7 +145,6 @@ impl ReadingState {
         std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
         std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
         std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
-        self.height = worker.height.replace(self.height);
     }
 }
 
@@ -204,7 +205,7 @@ impl Shared {
         let Some(live) = turn.slot.live.as_deref() else {
             return Ok(None);
         };
-        if !peer.access(live).is_some_and(|role| role.can_read()) {
+        if !peer.read_access(live).is_some_and(|role| role.can_read()) {
             return Ok(None);
         }
         let head = self.heads.get(id).ok_or("Unpublished space")?;
@@ -232,26 +233,35 @@ impl SourceRead<'_> {
         self.live.core.executable_bytes(hash).ok().flatten()
     }
 
-    /// Reads the exports called `names`, or returns `None` alike for an
-    /// instance that is absent or withheld.
-    pub(crate) fn exports(&self, instance: [u8; 32], names: &BTreeSet<String>) -> Option<Exports> {
+    /// Reads the exports called `names` for a reader with `open_levels` levels
+    /// open. Returns `None` alike for an instance that is absent or withheld.
+    pub(crate) fn exports(
+        &self,
+        instance: [u8; 32],
+        names: &BTreeSet<String>,
+        open_levels: usize,
+    ) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
         let isolated = Isolated::new(&self.live.application, self.path);
-        let audience = views::members_label(self.live);
+        let mut audience = views::members_label(self.live);
         // An empty clause admits no one.
         if audience.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
         let mut missing = BTreeMap::new();
-        let (owner, installed) = self.declaring(instance, names, &mut missing)?;
-        let projected = self.project(owner, &installed, &audience, names, &mut missing);
+        let (owner, installed, path) = self.declaring(instance, names, &mut missing)?;
+        audience.confidentiality =
+            join_confidentiality(&audience.confidentiality, &path.confidentiality);
+        // The reader has at least one level open in each space of the path.
+        let above = open_levels.max(self.path.len());
+        let projected = self.project(owner, above, &installed, &audience, names, &mut missing);
         self.live
             .application
             .foreign
             .borrow_mut()
             .retain(|(peer, ..), _| *peer != self.peer.id);
         let read = isolated.finish();
-        let (mut fields, expiry) = match projected {
+        let (mut fields, expiry, levels) = match projected {
             Some(projected) => projected,
             None if read.attempt.busy.is_empty() => return None,
             None => Default::default(),
@@ -285,7 +295,14 @@ impl SourceRead<'_> {
             .iter()
             .map(|(&id, observed)| (id, observed.cut.clone()))
             .collect();
-        heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
+        heads.insert(space, SourceCut::local(&head));
+        let homes = self.homes(&installed);
+        let mut dependencies: BTreeSet<_> = read.attempt.all().collect();
+        dependencies.extend(
+            homes
+                .keys()
+                .filter(|&&id| self.live.application.homes.waits(id)),
+        );
         Some(Exports {
             plan: installed.hash,
             audience,
@@ -297,10 +314,10 @@ impl SourceRead<'_> {
                 .filter(|(id, _)| *id != space)
                 .map(|(id, observed)| (id, (observed.basis.generation, observed.basis.position)))
                 .collect(),
-            height: read.height,
+            levels,
             basis: Basis {
                 heads,
-                homes: self.homes(&installed),
+                homes,
                 // The expiry names the last whole second that is current.
                 expires: expiry.0.map(|second| {
                     u64::try_from(second.saturating_add(1))
@@ -308,38 +325,49 @@ impl SourceRead<'_> {
                         .saturating_mul(1000)
                 }),
                 read_at,
-                dependencies: read.attempt.all().collect(),
+                dependencies,
                 busy: read.attempt.busy,
             },
         })
     }
 
     /// Finds the instance and plan that declare the first of `names` that any
-    /// plan does. A delegating instance inherits exports from others, and one
-    /// read covers one plan.
+    /// plan does, and the label of the inputs that lead to the first name whose
+    /// lookup succeeds. A delegating instance inherits exports from others, and
+    /// one read covers one plan and one such label. A name with another label is
+    /// separate, whether or not a plan declares it.
     fn declaring(
         &self,
         instance: [u8; 32],
         names: &BTreeSet<String>,
         missing: &mut BTreeMap<String, Missing>,
-    ) -> Option<([u8; 32], InstancePlan)> {
+    ) -> Option<([u8; 32], InstancePlan, Label)> {
         let visible = |plan: &InstancePlan| plan.existence == Default::default();
         let installed = self
             .live
             .instance_plan(self.peer, instance, None)
             .filter(visible)?;
         if installed.plan.interface.delegate.is_none() {
-            return Some((instance, installed));
+            return Some((instance, installed, Label::default()));
         }
         let mut declaring: Option<([u8; 32], InstancePlan)> = None;
+        let mut label = None;
+        let person = self.live.path_reader(self.peer, None);
         for name in names {
-            let owner = self
+            let name_of = export_name(name);
+            let passed = self
                 .live
-                .member_owner(self.peer, instance, &export_name(name))
-                .ok()
-                .flatten()
-                .filter(|(_, plan)| visible(plan));
-            match (&declaring, owner) {
+                .member_owner(self.peer, &person, instance, &name_of);
+            let Ok(passed) = passed else {
+                missing.insert(name.clone(), Missing::Unavailable);
+                continue;
+            };
+            let (owner, path) = (passed.owner, passed.label);
+            if *label.get_or_insert_with(|| path.clone()) != path {
+                missing.insert(name.clone(), Missing::Separate);
+                continue;
+            }
+            match (&declaring, owner.filter(|(_, plan)| visible(plan))) {
                 (_, None) => {
                     missing.insert(name.clone(), Missing::Unavailable);
                 }
@@ -350,7 +378,8 @@ impl SourceRead<'_> {
                 }
             }
         }
-        Some(declaring.unwrap_or((instance, installed)))
+        let (owner, plan) = declaring.unwrap_or((instance, installed));
+        Some((owner, plan, label.unwrap_or_default()))
     }
 
     /// Evaluates the exports with the peer's session, as a consumer in this
@@ -358,11 +387,12 @@ impl SourceRead<'_> {
     fn project(
         &self,
         instance: [u8; 32],
+        above: usize,
         installed: &InstancePlan,
         audience: &Label,
         names: &BTreeSet<String>,
         missing: &mut BTreeMap<String, Missing>,
-    ) -> Option<(BTreeMap<String, Field>, ProviderExpiry)> {
+    ) -> Option<(BTreeMap<String, Field>, ProviderExpiry, usize)> {
         let live = self.live;
         let program = Program::load(live, installed)?;
         let declaration = program.declaration();
@@ -377,8 +407,12 @@ impl SourceRead<'_> {
             &mut LabelDictionary::new(),
             None,
         )?;
-        let trail = Trail::new(instance);
-        let mut nested = live.compose_projection(self.peer, installed, true, current, &trail)?;
+        let trail = Trail::under(above, instance);
+        let (nested, levels) = trail
+            .levels_of(|| live.compose_projection(self.peer, installed, true, current, &trail));
+        let mut nested = nested?;
+        // What did not fit was not opened.
+        let levels = levels.min(trail.room());
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -434,7 +468,7 @@ impl SourceRead<'_> {
                 }
             }
         }
-        Some((fields, nested.provider_expiry))
+        Some((fields, nested.provider_expiry, levels))
     }
 
     /// The homes a wish in the instance or its children can read.

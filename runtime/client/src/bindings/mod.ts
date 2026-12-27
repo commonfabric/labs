@@ -349,6 +349,12 @@ export const componentBindings: ComponentBindingRegistry = {
         if (property === "disabled") return bindButton(element);
     }
   },
+  readText(element) {
+    const tag = element.localName;
+    if (tag === "cf-input" || tag === "cf-textarea") {
+      return editor(element)?.value;
+    }
+  },
   readPayload(element, event, name) {
     if (
       event.type === "cf-submit" && name === "value" &&

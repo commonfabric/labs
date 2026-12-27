@@ -1,6 +1,6 @@
 //! Some declarations depend on the current principal or invoking handler.
 //! The verified machine checks these at invocation. The store's generic
-//! history policy evaluator accepts only self-contained declarations, so
+//! history policy evaluator knows no invocation and cannot check them, so
 //! carry those row changes with the directory's branch event. Merge always
 //! replays the input and never imports these projections into main.
 
@@ -205,8 +205,10 @@ pub(super) fn resolve(
                         return None;
                     }
                     if rule.integrity != IntegrityExpr::None && row.fields.contains_key(&field.0) {
-                        let mut floor = vec![];
-                        bindings::integrity(&rule.integrity, &did(&actor.0), &mut floor)?;
+                        let name = did(&actor.0);
+                        let floor =
+                            commonfabric_core_exec::cfc::integrity_floor(&rule.integrity, &name)
+                                .ok()?;
                         let evidence = store
                             .class_shape(*row.field_labels.get(&field.0).unwrap_or(&l.derived))?
                             .integrity();

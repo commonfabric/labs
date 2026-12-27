@@ -210,26 +210,54 @@ decided by the person's access.
   | What is created | Cause |
   | --- | --- |
   | A row a handler creates | The event's ingress identifier, the allocation site, and the ordinal of this allocation at that site within the event |
-  | An instance | The same, for the site that applies the pattern |
+  | An instance or a handle for a captured verb | The same, for the site that applies the pattern |
   | A row of state owned by a row or an instance | The owner's identifier, the site, and for user and session scope the partition's key |
   | An occurrence in a collection | The collection, the event's ingress identifier, and the ordinal |
   | An element of a derived collection | The site, and what DATA-41 gives for the operator: the input row's identifier, the pair's identifiers, the grouping value, the distinct value, or a row's identifier with a sub-key |
 
-- **DATA-18.** The same event, delivered again, mints the same identifiers.
+  A row, instance, captured verb handle, or occurrence that a handler creates
+  has an identifier that begins with the time of its event
+  ([SERVER-16](11-server-host.md#sessions)). The first 5 bytes
+  are that time in whole seconds, with the most significant byte first. A
+  time before 1970 counts as zero, and a time that needs more than 5 bytes as
+  the largest that fits. The other 27 are the first 27 bytes of the keyed
+  hash of the time and the cause. The store keeps the rows of a relation
+  in the order of their identifiers, so the rows of new events go to one
+  place in it, however many rows the relation holds. Every other identifier
+  is the whole hash.
+
+- **DATA-18.** The same event, run again with the same version of the
+  identity recipe (DATA-20), mints the same identifiers.
   Two different events never mint the same identifier, whether or not the
   process restarted between them. This rests on the ingress identifier that
-  [Store and commit](06-store-and-commit.md#events) assigns durably.
+  [Store and commit](06-store-and-commit.md#events) assigns durably. An event
+  that the store holds keeps its time, too. An event that is admitted again
+  because nothing of it was committed can have a later time, and then the
+  identifiers that begin with it differ from those of the lost run, which
+  nobody was given.
 - **DATA-19.** An identifier cannot be guessed by someone who cannot read
-  the row, because the secret is not readable by patterns or clients.
+  the row, because the secret is not readable by patterns or clients and at
+  least 27 bytes depend on it. Whoever holds the identifier of a row that a
+  handler created can tell the second in which its event was admitted, even
+  if the row itself is refused to them. The identifier tells nothing about
+  the ingress identifier, from which the holder could count the events of
+  other principals ([CALL-13](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  When identifiers break a tie in a list (CORE-91) and both carry different
+  event seconds, the order reveals which event was admitted earlier, even
+  if the fields do not say when. An explicit comparator preserves input
+  order on ties.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
-  encoding of each cause, one digest length, and one text encoding. Test
-  vectors for it are shared by the native build and the WebAssembly build,
-  and both produce the same bytes.
-- **DATA-21.** The text form of an identifier names its version. No
-  identifier of the Cell runtime is accepted or kept
-  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing
-  produces an identifier under an existing version tag by a different
-  recipe.
+  encoding of each cause, one length, and one text encoding. The hashed
+  message begins with its version. Version 1 is a cause alone, and version 2
+  is a time and a cause. Test vectors for both are shared by the native build
+  and the WebAssembly build, and both produce the same bytes.
+- **DATA-21.** The text form of an identifier names the version of the text
+  form, which holds the 32 bytes in hexadecimal. It does not name the version
+  of the hashed message, so an address that was given out stays valid when
+  new rows get identifiers by another version. No identifier of the Cell
+  runtime is accepted or kept
+  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing hashes
+  a message of another form under an existing message version.
 - **DATA-22.** Choosing a hash function and choosing what counts as the same
   entity are separate decisions. The cause table decides the second.
 
@@ -417,11 +445,18 @@ core reads the wish from a _root instance_.
   fields the root's plan exports (DATA-34) is a function of the two
   plans, computed once for each pair of plan hashes. A wish takes the whole
   value of a field, so a record inside it has exactly the wisher's type.
-  Where the source
-  space does not exist, has no root instance, or exports no such name,
-  and where the export fails the match, the input is unavailable with a
-  reason (VIEW-79). It becomes available when a commit changes that, with
-  nothing done by the wisher.
+  Where the source space does not exist, has no root instance, or exports
+  no such name, the space offers nothing: the input reads as `undefined`
+  if its type includes that, and is unavailable otherwise. Where the
+  export fails the match, the input is unavailable with the reason error,
+  and where the reader may not read the offer, with the reason refused
+  (VIEW-79, VIEW-83). In a view neither reads as `undefined`, whatever the
+  input's type. A handler, an effect, and a rule go on without an offer that the
+  reader may not read: there the input is `undefined` if its type includes
+  that. An offer without the integrity that the wish requires reads as
+  `undefined` in a view if the input's type includes that, and refuses an
+  event whose handler uses it. All of this ends when a commit changes the
+  source, with nothing done by the wisher.
 - **DATA-95.** What a root offers may be a reference to a row or an
   instance in another space, as a home offers a profile that is kept in
   a space of its own. A reference that a handler takes from a wished
@@ -567,17 +602,21 @@ name.
   state rows name that instance, the site, and the pattern, and removing
   the instance removes them (DATA-80).
 - **DATA-78.** All instances of a pattern in a space run one version of its
-  plan (D20), the version that space holds. A pattern reference whose hash
-  names a later version than the space holds makes no instance there until
-  the space is upgraded
+  plan (D20), the version that space holds. Instances of a pattern that the
+  space's source no longer has keep the version that they ran (LIFE-56). A
+  pattern reference whose hash names a later version than the space holds
+  makes no instance there until the space is upgraded
   ([Lifecycle and migration](13-lifecycle-and-migration.md)). Where the
   lineage has a follow, the attempt is an occasion to look for that
   release
   ([FOLLOW-16](25-releases-and-following.md#learning-of-a-release)). A
   reference that names an earlier version makes an instance of the
-  version the space holds. An upgrade that removes or changes the type of
-  an input some stored pattern reference binds is refused, as LIFE-12
-  refuses any upgrade that would break stored state.
+  version the space holds. An upgrade can remove a pattern that a stored
+  pattern reference names, or remove or change an input that it binds. The
+  upgrade is not refused for that. The reference stays stored and equal to
+  itself, but it makes no instance, and a site that applies it shows
+  nothing. The other fields of the row that holds it, and the other rows,
+  are not affected.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It holds the instance, the handler, and a
@@ -918,23 +957,24 @@ they typed.
   offers. Each view shows that person's own value, and neither session
   receives a byte of the other's. One person changes what their home
   offers, and their open view changes with no reload while the other's
-  does not. A third person's home has no root instance, a fourth's root
-  exports no such name, and a fifth's exports it with another type: each
-  reads the input as unavailable, with a reason a guard tells apart from
-  an empty offer, and the third's becomes available when their home gets
-  a root. The same plan applied with the input bound reads the binding
-  and reads no home. A view that applies the plan with the input unbound,
-  as an element, for each row, or inside another applied pattern, shows in
-  that part what the plan shows on its own, and the part changes with the
-  home. A wish from `space` reads the root of the instance's own space,
-  and is unavailable until an owner makes that root. One home offers a
-  reference to an instance in a third space, and a handler stores that
-  reference in a shared row. A second person whom the third space lets
-  read one field sees that field and a refusal for the others, and a
-  person it lets read nothing sees a refusal, which a guard tells apart
-  from an empty value. After the run, neither space holds a binding row
-  for a wish. The suite runs with every space on one server and with the
-  homes on a second server.
+  does not. A third person's home has no root instance, and a fourth's
+  root exports no such name: each reads an optional input as `undefined`
+  and another one as unavailable. A fifth's exports it with another type:
+  they read either input as unavailable, with a reason a guard tells apart
+  from an empty offer, and still see the rest of the page. The third's
+  becomes available when their home gets a root. The same plan applied
+  with the input bound reads the binding and reads no home. A view that
+  applies the plan with the input unbound, as an element, for each row, or
+  inside another applied pattern, shows in that part what the plan shows on
+  its own, and the part changes with the home. A wish from `space` reads the
+  root of the instance's own space, and is unavailable until an owner makes
+  that root. One home offers a reference to an instance in a third space,
+  and a handler stores that reference in a shared row. A second person whom
+  the third space lets read one field sees that field and a refusal for the
+  others, and a person it lets read nothing sees a refusal, which a guard
+  tells apart from an empty value. After the run, neither space holds a
+  binding row for a wish. The suite runs with every space on one server and
+  with the homes on a second server.
 
 ## Interfaces to other modules
 

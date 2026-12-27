@@ -46,16 +46,17 @@ rules and the commit.
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
 | Evidence, effects, new instances | no | yes; one new instance for each event | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| A call to another instance as the only change | yes | yes, not for agents, branches or receivers with effects | "unsupported" |
-| Several calls, a call and a write, a call from a called handler | yes | `policy` | "unsupported" |
-| A called handler that uses a `PerSession` value | "Unbound provider session" | `policy` | "unsupported" |
+| A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
+| Several calls, a call and a write | yes | `unsupported` | "unsupported" |
+| A call from a called handler | yes | `unsupported`, except for one call from a verb that is called from another space | "unsupported" |
+| A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
 | A row made by an unsettled event (`dependencies`) | yes | `invalid` | not needed |
 | Edits of collaborative text (`EDIT`) | yes | no | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
 | A refresh of a control (`is_refresh`) | its pages | its pages | no |
-| An event formed under an earlier plan (`upgraded_plan`) | yes | yes | no |
+| An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
 
 **Roles.** `page_role` asks for `writer` before it runs a handler that is not an
 exported verb, unless the handler only calls verbs and writes `PerSession` rows
@@ -109,11 +110,11 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs the change
-of plan 1 that adds the reasons, 2 to 4b are in order, 5 needs 2, 6 needs 4a and
-5, 7 needs all of 2 to 6, 7 to 9 are in order, and 10 and 11 come later: 10 at
-the end, because no person notices it, and 11 after a trial. Open pull requests
-that come first: labs#10959 before 2, labs#10985 before 4a, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1 needs nothing, 2
+to 4b are in order, 5 needs 2, 6 needs 4a and 5, 7 needs all of 2 to 6, 7 to 9
+are in order, and 10 and 11 come later: 10 at the end, because no person notices
+it, and 11 after a trial. Open pull requests that come first: labs#10959 before
+2, labs#10985 before 4a, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -164,8 +165,8 @@ created waits, and is sent after its creator becomes a writer; a session with
 the limit `sender` calls a verb that admits senders, and no other. *A person
 notices:* unfolding and filtering work in a list that they may only read.
 
-These pattern tests change. The other steps with `refused("policy")` write
-shared values, declare a role or ask for evidence, and stay.
+These pattern tests change. The other steps with `refused("role")` write shared
+values or declare a role, and stay.
 
 | Test in `patterns/` | Reader's step | After | Right for people |
 | --- | --- | --- | --- |
@@ -190,11 +191,19 @@ quickly would fail after 7.
 **4a. Calls, on the server.** (+650/-450) Replace the branch for a single
 `SendMember` in `prepare` by a loop over `Participant`s that share one amount of
 fuel, as `Transaction::deliver` does. It accepts several calls, calls with
-writes, calls from a called handler, agents, restricted sessions, branches, and
-receivers with effects or new instances. Each write of each receiver gets the
-check of 1. *Tests,* `event_paths.rs`, `member_delivery.rs`: two calls and a
-write commit together, also for an agent; if the caller may not read one
-receiver, nothing is committed.
+writes, calls from a called handler, branches, and receivers with effects or new
+instances. An argument keeps its label, which the branch cannot pass on: it
+refuses every argument that is not public. What a session states has the limit
+of what it may read, if it has one (IDENT-26), and so is refused too. The label
+of what chose the receiver goes with the call, whether that is the sender's own
+reference or the private input of an instance that passes the verb on. Each
+write of each receiver gets the check of 1, against the receiver's own readers.
+This replaces the two checks in `prepare` that refuse a call with such a
+receiver before it runs. *Tests,* `event_paths.rs`, `member_delivery.rs`: two
+calls and a write commit together, also for an agent; a number that an agent
+states arrives with its label; if the caller may not read one receiver, nothing
+is committed; a call through a private reference commits if only its readers may
+read what the receiver writes.
 
 **4b. Calls and values of the tab.** (+300/-50) The browser adds the
 `PerSession` values of the mounted instances that have a verb with the called
@@ -226,7 +235,15 @@ position gets one owner: delete `take_newer_epoch` (in
 (`directory/engine.rs`, `queue/worker.rs`), `return_ingress`
 (`directory/application/mod.rs`) and `refresh_admission` (`queue/worker.rs`).
 Remove the compiler's error for `htmlToMarkdown` with a `PerSession` value
-(`lower/function.rs`). *A person notices:* a page behaves the same after its
+(`lower/function.rs`). Stop sending the rows of `reader_rows`
+(`exec_core/seed.rs`) and `Demand::support` (`exec_core/demand.rs`) for the
+browser's handlers. Both also give a page its first rows, the rows after a
+reconnect and the rows that a changed row refers to. Delete each of them when no
+page needs its rows for that any more. Such a row tells its reader whether a
+private field has a value: the page opens while the row lacks the field, and is
+refused once it has one. If a page still needs one of these rows, the field
+counts as withheld in both cases.
+*A person notices:* a page behaves the same after its
 author adds a rule or an effect.
 
 **8. One function for the inputs of events and pages.** (+800/-1,200) `resolve`

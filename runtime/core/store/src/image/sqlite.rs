@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::{
-    binding::{self, Snapshot},
+    binding::{self, Snapshot, Store},
     schema::{
         RelationKey, Schema,
         packed::{Layout, Slot as Packed},
@@ -15,15 +15,19 @@ use super::{
     RelationColumnSpec, RelationImage, Row, RowId, RowLabels, Slot,
 };
 
+const PRINCIPAL: &str = "SELECT principal FROM partitions WHERE part = ?";
+
+impl Store {
+    /// Returns the durable owner of a user partition.
+    pub(crate) fn partition_principal(&self, part: u32) -> binding::Result<Option<[u8; 32]>> {
+        Ok(self.db().query(PRINCIPAL, [part], |row| row.get(0))?.pop())
+    }
+}
+
 impl Snapshot<'_> {
     /// Returns the durable owner of a user partition visible in this snapshot.
     pub fn partition_principal(&self, part: u32) -> binding::Result<Option<[u8; 32]>> {
-        let principals = self.db().query(
-            "SELECT principal FROM partitions WHERE part = ?",
-            [part],
-            |row| row.get(0),
-        )?;
-        Ok(principals.into_iter().next())
+        Ok(self.db().query(PRINCIPAL, [part], |row| row.get(0))?.pop())
     }
 
     /// Reads the full durable position visible to this read transaction.

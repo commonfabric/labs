@@ -305,3 +305,34 @@ fn absent_optional_member_labels_the_record_and_preserves_following_fields() {
     assert!(!fields.contains_key(&0));
     assert_eq!(*fields[&1].value, Value::Int(42));
 }
+
+/// A missing result has the form of the result of a handler that returns nothing.
+/// A present one is encoded the same with and without `Some`, also in a list.
+#[test]
+fn a_result_that_can_be_missing_is_encoded_as_its_value_or_as_none() {
+    use commonfabric_core_exec::{Datum, Refusal};
+    use commonfabric_core_ir::plan::{TypeDef, TypeId};
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_store::schema::Value as Stored;
+    use fixture::INT;
+
+    let mut plan = fixture::fixture();
+    let optional = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    let list = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array { element: optional });
+    let public = LabelDictionary::new().public();
+    let of = |value| Datum::new(value, public.clone());
+    let one = || of(Value::Int(1));
+    let some = || of(Value::Some(one()));
+    let encoded = |ty, value| encode_result(&plan, ty, &value);
+    assert_eq!(encoded(optional, of(Value::Undefined)), Ok(Stored::Unit));
+    assert_eq!(encoded(optional, one()), Ok(Stored::Int(1)));
+    assert_eq!(encoded(optional, some()), Ok(Stored::Int(1)));
+    assert_eq!(
+        encoded(INT, of(Value::Undefined)),
+        Err(Refusal::InvalidInput)
+    );
+    let bare = encoded(list, of(Value::Array(vec![one()]))).unwrap();
+    assert_eq!(bare, encoded(list, of(Value::Array(vec![some()]))).unwrap());
+}

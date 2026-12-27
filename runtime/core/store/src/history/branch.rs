@@ -17,7 +17,10 @@ use crate::{
     labels::{self, ConsumedClaim, LabelStore, PolicyKey, PolicySet},
     log::{self, EventOutcome, LoggedEvent, PriorRowChange, RebuiltState, RefusalReason},
     members::Role,
-    schema::{RelationKey, outcome::ReasonClass},
+    schema::{
+        RelationKey,
+        outcome::{ReasonClass, Unsupported},
+    },
     sequencer::{EventOverlay, QueuedEvent, RowId},
     space::Provenance,
 };
@@ -452,7 +455,33 @@ impl Branch {
         }
     }
 
-    /// Reads the executor's row, subject to live membership and raised floors.
+    /// Loads the live declarations and those that the branch proposes.
+    /// `actor` can have the first own rows on this branch.
+    fn policy(&self, store: &Store, actor: PrincipalId) -> Result<Policy> {
+        let people = self.events.iter().map(|event| event.principal);
+        Ok(Policy::load(store, &self.overrides)?.with_people(people.chain([actor.0])))
+    }
+
+    /// Prepares to read rows for `actor`, subject to live membership. The
+    /// store does not change before the last read.
+    pub fn reader<'b, 's>(
+        &'b self,
+        store: &'s Store,
+        actor: PrincipalId,
+        clearance: &'s Clearance,
+    ) -> Result<BranchReader<'b, 's>> {
+        self.current(store)?;
+        authorize(store, actor, Role::Reader)?;
+        Ok(BranchReader {
+            branch: self,
+            store,
+            actor,
+            clearance,
+            policy: self.policy(store, actor)?,
+        })
+    }
+
+    /// Reads one row as `BranchReader::get` does.
     pub fn get(
         &self,
         store: &Store,
@@ -461,19 +490,7 @@ impl Branch {
         relation: RelationKey,
         id: &RowId,
     ) -> Result<Option<&Row>> {
-        self.current(store)?;
-        authorize(store, actor, Role::Reader)?;
-        let row = self.lookup(relation, id);
-        if let Some(row) = row {
-            let mut policy = Policy::load(store, &self.overrides)?;
-            let mut effective = row.clone();
-            policy.prepare(relation, &mut effective, None, None, Action::Inspect)?;
-            policy.check_read(&effective, clearance, actor)?;
-            if !policy.failures.is_empty() {
-                return Err(Error::Floors(policy.failures));
-            }
-        }
-        Ok(row)
+        self.reader(store, actor, clearance)?.get(relation, id)
     }
 
     /// Resolves a member under live floors. A private column withholds its
@@ -489,14 +506,14 @@ impl Branch {
         use labels::LabelPosition::*;
         self.current(store)?;
         authorize(store, actor, Role::Reader)?;
-        let mut policy = Policy::load(store, &self.overrides)?;
+        let mut policy = self.policy(store, actor)?;
         let Some(mut row) = self.lookup(relation, id).cloned() else {
-            if !policy.public_absence(relation, *id)? {
+            if !policy.public_absence(store, relation, *id)? {
                 return Err(Error::Unauthorized(actor));
             }
             return Ok(None);
         };
-        policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+        policy.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
         if !policy.failures.is_empty() {
             return Err(Error::Floors(policy.failures));
         }
@@ -565,14 +582,15 @@ impl Branch {
         self.append(store, |_| Ok(Entry::Policy(bytes)))
     }
 
-    /// Records one trusted executor decision. Authority changes require a
-    /// separate live turn. Only accepted rows and unsent effects survive.
+    /// Records one trusted executor decision and returns the outcome for the
+    /// sender. Authority changes require a separate live turn. Only accepted
+    /// rows and unsent effects survive.
     pub fn record(
         &mut self,
         store: &mut Store,
         event: QueuedEvent,
         overlay: EventOverlay,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         self.record_with_signer(store, event, overlay, None, None)
     }
 
@@ -584,10 +602,10 @@ impl Branch {
         mut overlay: EventOverlay,
         signed: Option<crate::signers::SignedBy>,
         provenance: Option<Provenance>,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let actor = PrincipalId(event.principal);
         authorize(store, actor, Role::Writer)?;
-        let mut policy = Policy::load(store, &self.overrides)?;
+        let mut policy = self.policy(store, actor)?;
         let mut writes = BTreeMap::new();
         let mut effects = vec![];
         if overlay.commit_decision.applied() {
@@ -599,6 +617,7 @@ impl Branch {
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(
+                    store,
                     relation,
                     &mut row.clone(),
                     None,
@@ -612,17 +631,22 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(relation, row, &[])?;
+                    policy.delete(store, relation, row, &[])?;
                 }
                 writes.insert((relation, id), None);
             }
             let rows = writes
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
-            if !policy.failures.is_empty() || store.read(|s| s.holds_foreign_file(rows, []))? {
-                overlay
-                    .commit_decision
-                    .refuse(RefusalReason::class(ReasonClass::Policy));
+            let refusal = if !policy.failures.is_empty() {
+                Some(ReasonClass::Policy)
+            } else if store.read(|s| s.holds_foreign_file(rows, []))? {
+                Some(ReasonClass::Unsupported(Unsupported::File))
+            } else {
+                None
+            };
+            if let Some(class) = refusal {
+                overlay.commit_decision.refuse(RefusalReason::class(class));
                 writes.clear();
                 overlay.outbox.clear();
             }
@@ -641,6 +665,8 @@ impl Branch {
                     }),
             );
         }
+        let decision = overlay.commit_decision;
+        let recorded = decision.recorded().unwrap_or_else(|| decision.clone());
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -648,7 +674,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(overlay.commit_decision);
+            let mut event = event.into_logged(recorded);
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -663,7 +689,31 @@ impl Branch {
                 changes,
                 effects,
             })
-        })
+        })?;
+        Ok(decision)
+    }
+}
+
+/// Reads rows of a branch for one person.
+pub struct BranchReader<'b, 's> {
+    branch: &'b Branch,
+    store: &'s Store,
+    actor: PrincipalId,
+    clearance: &'s Clearance,
+    policy: Policy,
+}
+
+impl<'b> BranchReader<'b, '_> {
+    /// Returns the executor's row. Its own label and the declarations of its
+    /// plan can still withhold it or one of its values, which a projection
+    /// decides. Only policies that no projection knows are checked here.
+    pub fn get(&mut self, relation: RelationKey, id: &RowId) -> Result<Option<&'b Row>> {
+        let row = self.branch.lookup(relation, id);
+        if let Some(row) = row {
+            self.policy
+                .check_raised(self.store, relation, row, self.clearance, self.actor)?;
+        }
+        Ok(row)
     }
 }
 
@@ -706,7 +756,7 @@ pub fn merge_branch(
         for (relation, rows) in rows {
             for mut row in rows {
                 let before = row.clone();
-                policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+                policy.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
                 if before != row {
                     overlay.upserts.push((relation, row));
                 }
@@ -729,7 +779,7 @@ pub fn merge_branch(
         let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
             execute(store, event)?
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Writer)))
         };
         report.outcomes.push((event.ingress, outcome));
     }
@@ -792,7 +842,8 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
+            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
+            crate::space::replay::Mutation::Merge(id, step, recorded)
         });
         self.write_op(|db| {
             if db.execute(

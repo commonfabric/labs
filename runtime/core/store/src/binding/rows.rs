@@ -76,8 +76,36 @@ impl Row {
         resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
     ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         use commonfabric_core_ir::plan::{IndexDef, OrderColumn, RelationSource, SearchIndexId};
+        let keys = match index {
+            Index::Owner => vec![],
+            Index::Inverse(id) => vec![id],
+            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
+                IndexDef::Owner => vec![],
+                IndexDef::Inverse { reference } => vec![reference.0],
+                IndexDef::Ordered { keys } => keys
+                    .iter()
+                    .filter_map(|key| match (&key.column, &relation.source) {
+                        (OrderColumn::Field { field }, _) => Some(field.0),
+                        (OrderColumn::InputOrder, RelationSource::Occurrences { order, .. }) => {
+                            Some(order.0)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => return None,
+            },
+        };
+        self.key_label(keys, resolve)
+    }
+
+    /// Joins the labels of the columns `keys`, by which an index orders this row.
+    pub(crate) fn key_label<'a>(
+        &self,
+        keys: impl IntoIterator<Item = u32>,
+        resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
+    ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         let mut label = resolve(self.labels.existence)?.clone();
-        let mut include = |id: u32| {
+        for id in keys {
             let field = self
                 .field_labels
                 .get(&id)
@@ -93,29 +121,6 @@ impl Row {
                     .map_or(self.labels.link, |r| r.link);
                 label = label.join(resolve(link)?);
             }
-            Some(())
-        };
-        match index {
-            Index::Owner => (),
-            Index::Inverse(id) => include(id)?,
-            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
-                IndexDef::Owner => (),
-                IndexDef::Inverse { reference } => include(reference.0)?,
-                IndexDef::Ordered { keys } => {
-                    for key in keys {
-                        match key.column {
-                            OrderColumn::Field { field } => include(field.0)?,
-                            OrderColumn::InputOrder => {
-                                if let RelationSource::Occurrences { order, .. } = relation.source {
-                                    include(order.0)?;
-                                }
-                            }
-                            OrderColumn::RowIdentity => (),
-                        }
-                    }
-                }
-                _ => return None,
-            },
         }
         Some(label)
     }
@@ -173,6 +178,16 @@ impl super::Reader {
             arena.load_relation_from_snapshot(&snapshot, relation, columns, &cache_blobs)
         })
     }
+}
+
+/// The entry numbers (SEARCH-46) of a relation's rows that a build has yet to
+/// read: those after `after`, up to `last`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextNumbers {
+    pub after: i64,
+    pub last: i64,
+    /// Whether one batch can hold all numbers of the relation.
+    pub few: bool,
 }
 
 impl Snapshot<'_> {
@@ -233,24 +248,84 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
-    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+    /// The entry numbers (SEARCH-46) of a relation's rows.
+    pub fn text_numbering(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
+        let range = self.db.query(
+            "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
+            [relation.relation.0],
+            |raw| {
+                let range = raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?);
+                Ok((range, raw.get::<_, i64>(2)?))
+            },
+        )?;
+        let (range, count) = range.into_iter().next().unwrap_or_default();
+        Ok(range.map(|(first, last)| TextNumbers {
+            after: first - 1,
+            last,
+            few: count <= Self::NUMBERS,
+        }))
+    }
+
+    /// How many entry numbers a batch reads.
+    const NUMBERS: i64 = 1024;
+
+    /// Reads a bounded batch of the rows with these entry numbers, in the order of
+    /// the numbers, with the last number that it looked at. Returns `None` if no
+    /// number is left. An index appends entries in this order, which can
+    /// differ from identifier order.
+    pub fn text_backfill(
+        &self,
+        relation: RelationKey,
+        numbers: TextNumbers,
+    ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        // The numbers of all relations are one sequence. A long list reads those
+        // between its first and its last one and passes over the others. The few
+        // numbers of a short list can lie far apart, so it looks up its own.
+        // Vector indexes share this sequence and can use shorter keys. Count
+        // every number toward the bound, but only look up possible row IDs.
+        let sql = if numbers.few {
+            "SELECT n, CASE WHEN length(id) = 32 THEN id END FROM search_rows
+             WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
+        } else {
+            "SELECT n, CASE WHEN relation = ?1 AND length(id) = 32 THEN id END
+             FROM search_rows WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+        };
+        let numbers = self.db.query(
+            sql,
+            params![
+                relation.relation.0,
+                numbers.after,
+                numbers.last,
+                Self::NUMBERS
+            ],
+            |raw| Ok((raw.get::<_, i64>(0)?, raw.get::<_, Option<[u8; 32]>>(1)?)),
+        )?;
+        let Some(&(mut through, ..)) = numbers.last() else {
+            return Ok(None);
+        };
         let sql = format!(
-            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
+            "SELECT {} FROM {table} WHERE id = ?",
             schema.value_columns().join(", ")
         );
         let mut rows = Vec::new();
         let mut bytes = 0;
-        self.db.scan(&sql, [after], |raw| {
-            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
-            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
-            rows.push(row);
+        for (number, id) in numbers {
+            let Some(id) = id else { continue };
+            self.db.scan(&sql, [id], |raw| {
+                let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+                bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
+                rows.push(row);
+                Ok(true)
+            })?;
             // Finish the crossing row so even one oversized document advances the cursor.
-            Ok(bytes < 8 * 1024 * 1024)
-        })?;
-        Ok(rows)
+            if bytes >= 8 * 1024 * 1024 {
+                through = number;
+                break;
+            }
+        }
+        Ok(Some((through, rows)))
     }
 
     /// Seeks a live prefix of a fixed-width index without reading row payloads.
@@ -639,7 +714,7 @@ impl Seek {
 pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
     let mut indexes = Vec::new();
     let table = schema.table(relation);
-    for (column, condition) in schema.projection_labels() {
+    for (column, condition) in schema.projection_labels(|_| true) {
         indexes.push(format!(
             "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
         ));
@@ -1331,28 +1406,10 @@ fn write_values(
     row: &Row,
     insert: Option<&mut String>,
 ) -> Result<()> {
-    if row
-        .fields
-        .keys()
-        .chain(row.field_labels.keys())
-        .any(|id| !schema.fields.contains_key(id))
-        || row.reference_labels.keys().any(|id| {
-            !schema.fields.get(id).is_some_and(|field| field.reference)
-                || !row.fields.contains_key(id)
-        })
-    {
-        return Err(Error::Format(
-            "Row contains a value or label outside its relation schema",
-        ));
-    }
-    if row.visibility.len() != schema.indexes.len() {
-        return Err(Error::Format(
-            "A row must carry exactly one visibility class per index",
-        ));
-    }
+    schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     let packed = fields
         .iter()
@@ -1754,17 +1811,19 @@ impl Snapshot<'_> {
     }
 
     /// Checks the labels that projection admission would see on every
-    /// owned row, including non-key fields. Reads no field values.
+    /// owned row, including those of each field that the projection's plan
+    /// `reads`. An earlier plan does not have every field of the table.
     pub fn projection_admitted(
         &self,
         relation: RelationKey,
         owner: &[u8; 32],
+        reads: impl Fn(u32) -> bool,
         admits: impl Fn(u32) -> bool,
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let mut checked = BTreeSet::new();
-        for (column, condition) in schema.projection_labels() {
+        for (column, condition) in schema.projection_labels(reads) {
             let sql = format!(
                 "SELECT {column} FROM {table} WHERE owner=? AND {condition}
                  AND {column}>? ORDER BY {column} LIMIT 1"
@@ -2129,7 +2188,18 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         db.batch(&schema.create_table(&table))?;
+        db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
         for id in 1..=12u8 {
+            // Another relation interleaves its numbers. Vector indexes
+            // contribute short keys under both relation numbers.
+            let number = 100 - 2 * i64::from(id);
+            let key = [id; 32];
+            let other = if id <= 5 { &key[..8] } else { &key[..] };
+            let relation = if id == 5 { 1 } else { 2 };
+            db.execute(
+                "INSERT INTO search_rows VALUES (?,1,?), (?,?,?)",
+                params![number, key, number + 1, relation, other],
+            )?;
             db.execute(
                 &format!(
                     "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
@@ -2149,12 +2219,29 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let page = snapshot.text_backfill(relation, &[])?;
-        assert_eq!(page.len(), 8);
-        assert_eq!(db.take_work().rows_read, 8);
-        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
-        assert_eq!(rest.len(), 4);
-        assert_eq!(rest[0].id, [9; 32]);
+        let range = snapshot.text_numbering(relation)?.expect("numbers");
+        assert_eq!((range.after, range.last, range.few), (75, 98, true));
+        // A long list looks at the numbers from 76 to 98, a short one at its own.
+        // Neither reads a row that follows the bound.
+        for (few, looked) in [(false, 23), (true, 13)] {
+            let batch = |after| {
+                let numbers = TextNumbers {
+                    after,
+                    few,
+                    ..range
+                };
+                snapshot.text_backfill(relation, numbers)
+            };
+            db.take_work();
+            let (through, page) = batch(range.after)?.expect("a batch");
+            assert_eq!((through, page.len()), (90, 8));
+            assert_eq!(page[0].id, [12; 32]);
+            assert_eq!(db.take_work().rows_read, looked + 8);
+            let (through, rest) = batch(through)?.expect("a batch");
+            assert_eq!((through, rest.len()), (98, 4));
+            assert_eq!(rest[0].id, [4; 32]);
+            assert!(batch(through)?.is_none());
+        }
         Ok(())
     }
 

@@ -188,6 +188,13 @@ stored relation and its columns, and each literal against the relation’s row
 type. The input retains its empty list of references as the value default. Only
 instance creation assigns identities to the starting rows.
 
+`commands` (tag `0xf0`, LABEL-129) names the text fields in which a press leaves
+its evidence. Each key is a control: its handler, the name of its action, the
+name of its surface, and the ordered names of the evidence that it requires. The
+encoder omits an empty map and the decoder rejects an explicit empty map. The
+verifier checks that the handler is reviewed and that each field is a text. The
+engine checks at each write who may write the field.
+
 Each inside link, outside link, or title hole owns a separate column in its
 view. Link release replaces the destination before delivery, so another hole or
 event capture cannot share that column. A template may have one title hole,
@@ -196,7 +203,9 @@ which the host reads independently of the template root.
 ## Row identities
 
 The [identity codec and test vectors](vectors/identity/README.md) describe the
-`cfrow1:` format and its one HMAC-SHA-256 minting entry point. The plan hash
+`cfrow1:` format and its two HMAC-SHA-256 minting entry points. `mint_in_event`
+is for what a handler creates while it runs, and `mint` is for every identity
+that the runtime computes again later from the same cause. The plan hash
 identifies executable plan content. A minted row identity identifies a cause
 within one space.
 

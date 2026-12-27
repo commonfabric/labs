@@ -6,7 +6,7 @@
 #[path = "support/compiler.rs"]
 mod compiler;
 
-use commonfabric_core_exec::{Datum, Value, upgrade::*};
+use commonfabric_core_exec::{Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, Label, LabelDictionary, make_principal,
@@ -19,10 +19,7 @@ use commonfabric_core_store::{
     labels::{ConsumedClaim, Grant, LabelStore},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
-    schema::{
-        Index, RelationKey, Value as Stored,
-        outcome::{Disposition, ReasonClass},
-    },
+    schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
     sequencer::{EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer},
 };
 use commonfabric_core_verify::{
@@ -738,9 +735,8 @@ fn three_versions_project_defaults_and_retire_fields_without_touching_old_rows()
     assert_eq!(physical(space.home()), first);
     let old = space.row(R, id(1)).unwrap().unwrap();
     assert_eq!(old.fields[&FLAG.0], Stored::Bool(true));
-    let label = space.label(old.field_labels[&FLAG.0]).unwrap();
-    assert_eq!(label.confidentiality(), &[vec![Atom::User("Ada".into())]]);
-    assert!(label.integrity().is_empty());
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&FLAG.0], 0);
     let mut second = row(2, 22);
     second.fields.insert(FLAG.0, Stored::Bool(false));
     commit(&mut space, 3, second);
@@ -1001,15 +997,6 @@ fn every_static_refusal_preserves_the_durable_generation() {
     let mut input = change(&old, &new, &l, &l);
     input.consumers = &bound;
     reject(input, ConsumerContractBroken(OTHER));
-    let label = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), label.clone()))].into()),
-        label,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&old, &new, HANDLER, &args).refusal(),
-        Some(Disposition::PlanChanged)
-    );
 }
 
 #[test]

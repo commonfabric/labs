@@ -2,19 +2,34 @@
 //! same snapshot as their parent query.
 
 use super::*;
+use crate::{
+    directory::application::{inputs, passed_on},
+    resolve::Passed,
+};
 use commonfabric_core_exec::{
-    Datum, Reference, Refusal, VerifiedPlan,
+    Datum, Reference, Refusal, RowKey, VerifiedPlan, World,
     across::transfer,
     eval::{OutputRow, QueryBindings, QueryOutput},
     members::Member,
     runtime::QueryOrder,
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_store::instances::{InterfaceCell, InterfaceRow};
 use std::rc::Rc;
 
 type MemberText<'a> =
     dyn FnMut(Member, InterfaceId, ExportFieldId, &mut LabelDictionary) -> Option<Datum> + 'a;
+
+/// What one person can reach through the references of an image.
+struct Reach<'a> {
+    visible: &'a dyn Fn(Id) -> bool,
+    /// Whether the existence of an instance has a label of its own. Every
+    /// member of a wrapper asks this for the same instances.
+    protected: Box<dyn Fn(Id) -> HostResult<bool> + 'a>,
+    reader: crate::resolve::PathReader<'a>,
+    labels: &'a LabelStore,
+    time: u64,
+}
 
 pub(crate) struct Provider<'a> {
     plan: &'a ExecutablePlan,
@@ -25,7 +40,9 @@ pub(crate) struct Provider<'a> {
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
     handles: BTreeSet<(InterfaceId, Id)>,
     mounted: BTreeMap<Id, (Id, PlanHash)>,
-    pub(crate) deferred: Vec<(TypeId, Datum)>,
+    deferred: Vec<(TypeId, Datum)>,
+    /// Whether the viewer lacks an export of a member, for a view that asks.
+    unavailable: BTreeMap<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
 }
 
 impl projection::Read<'_> {
@@ -53,12 +70,9 @@ impl projection::Read<'_> {
             self.policy.time.saturating_mul(1000).try_into()?,
         )?;
         if policy.instance != *member.instance.as_bytes()
-            || !crate::describe::visible(
-                self.store,
-                self.actor.principal,
-                self.labels,
-                member.instance,
-            )
+            || !self
+                .roots
+                .sees(self.actor, self.store, self.labels, member.instance)
         {
             return Err("Member unavailable".into());
         }
@@ -88,8 +102,62 @@ impl projection::Read<'_> {
 }
 
 impl<'a> Provider<'a> {
-    /// Builds array inputs from the authenticated singleton for these views.
-    /// Empty arrays carry the same membership label as populated ones.
+    fn new(evaluator: &Evaluator<'a>, assets: &'a PlanAssets, labels: &LabelDictionary) -> Self {
+        Self {
+            plan: evaluator.plan(),
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: Default::default(),
+            members: Default::default(),
+            handles: Default::default(),
+            mounted: Default::default(),
+            deferred: Default::default(),
+            unavailable: Default::default(),
+        }
+    }
+
+    /// Returns a world that also has what the members withhold from the viewer,
+    /// or `None` if `world` needs no addition.
+    pub(crate) fn scope(&self, world: &World) -> Option<World> {
+        if self.deferred.is_empty() && self.unavailable.is_empty() {
+            return None;
+        }
+        let mut scoped = world.clone();
+        scoped.deferred.extend_from_slice(&self.deferred);
+        for (slot, status) in &self.unavailable {
+            scoped.member_unavailable.insert(*slot, status.clone());
+        }
+        Some(scoped)
+    }
+
+    /// Provides the collections of an instance that has no members. Nothing
+    /// can add a member to an instance that was made in the space.
+    pub(crate) fn without_members(
+        evaluator: &Evaluator<'a>,
+        assets: &'a PlanAssets,
+        labels: &LabelDictionary,
+    ) -> Self {
+        let mut provider = Self::new(evaluator, assets, labels);
+        for (&input, def) in &provider.plan.inputs {
+            if let TypeDef::Reference {
+                kind: RefKind::Members { .. },
+            } = provider.plan.types[def.ty.0 as usize]
+            {
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows: vec![],
+                        existence: labels.public(),
+                        cursors: Default::default(),
+                    },
+                );
+            }
+        }
+        provider
+    }
+
+    /// Provides the lists that these views read from array fields.
     pub(crate) fn arrays<'v>(
         evaluator: &Evaluator<'a>,
         assets: &'a PlanAssets,
@@ -97,30 +165,33 @@ impl<'a> Provider<'a> {
         labels: &mut LabelDictionary,
         views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
-        let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: BTreeMap::new(),
-            members: BTreeMap::new(),
-            handles: BTreeSet::new(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::new(evaluator, assets, labels);
+        provider.add_arrays(evaluator, collection, labels, views)?;
+        Ok(provider)
+    }
+
+    /// Builds array inputs from the authenticated singleton for these views.
+    /// Empty arrays carry the same membership label as populated ones.
+    pub(crate) fn add_arrays<'v>(
+        &mut self,
+        evaluator: &Evaluator,
+        collection: Id,
+        labels: &mut LabelDictionary,
+        views: impl Iterator<Item = &'v ViewDef>,
+    ) -> HostResult<()> {
+        let plan = self.plan;
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.is_list(plan.inputs[input].ty)
-                    && !provider.inputs.contains_key(input)
+                    && !self.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
                 {
-                    provider.array(evaluator, labels, *input, collection)?;
+                    self.array(evaluator, labels, *input, collection)?;
                 }
             }
         }
-        Ok(provider)
+        Ok(())
     }
 
     fn array(
@@ -165,17 +236,7 @@ impl<'a> Provider<'a> {
         text: &mut MemberText<'_>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: Default::default(),
-            members: Default::default(),
-            handles: Default::default(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::new(evaluator, assets, labels);
         for dep in demand::dependencies(plan, views.iter().map(|&view| ViewInput::View { view })) {
             match dep {
                 ViewInput::Binding { input }
@@ -293,6 +354,7 @@ impl<'a> Provider<'a> {
                 live_keys[a].0.cmp(&live_keys[b].0).then(a.cmp(b))
             });
         }
+        let tested = plan.reads_member_exports();
         for (id, row) in entries {
             let hash = PlanHash(row.plan);
             if let Some(asset) = self.assets.entries.get(&hash) {
@@ -379,6 +441,20 @@ impl<'a> Provider<'a> {
                 };
                 fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
             }
+            if tested {
+                for (&field, value) in &fields {
+                    let mut status = composition::unavailable(Some(value), &label, labels)?;
+                    let slot = (instance, interface, Some(ExportFieldId(field)));
+                    // The collection can hold one instance more than once.
+                    if let Some(other) = self.unavailable.get(&slot) {
+                        status.label = labels.join_ids(&status.label, &other.label)?;
+                        if *other.value == Value::Bool(true) {
+                            status.value = other.value.clone();
+                        }
+                    }
+                    self.unavailable.insert(slot, status);
+                }
+            }
             self.handles.insert((interface, instance));
             self.members.insert(
                 (interface, id, instance),
@@ -420,6 +496,7 @@ impl<'a> Provider<'a> {
             handles: BTreeSet::new(),
             mounted: Default::default(),
             deferred: Default::default(),
+            unavailable: Default::default(),
         };
         let mut worlds = Worlds::default();
         let inputs = demand
@@ -712,6 +789,7 @@ impl BrowserBindings {
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
+        access: Option<composition::SpaceAccess>,
         policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
@@ -722,13 +800,14 @@ impl BrowserBindings {
         let Some(live) = &self.directory_instances else {
             return Ok(());
         };
-        let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
+        let Some(access) = access else {
             return Ok(());
         };
         if !plan.reads_membership() || plan.interface.requires.is_empty() {
             return Ok(());
         }
         let mut handles = BTreeSet::new();
+        let (session, _) = checked(policy.session(reader, 0, &projection.dictionary))?;
         let labels = &mut projection.dictionary;
         let world = &mut projection.world;
         for (key, row) in &world.rows {
@@ -736,23 +815,30 @@ impl BrowserBindings {
                 continue;
             };
             for (field, value) in &row.fields {
+                let mut held = Vec::new();
                 checked(commonfabric_core_exec::instances::visit_handles(
                     plan,
                     relation.fields[field].ty.ty,
                     value,
                     &mut |id, _| {
                         if live.contains(&id) && !world.instance_roles.contains_key(&id) {
-                            handles.insert(id);
+                            held.push(id);
                         }
                     },
                 ))?;
+                if !held.is_empty()
+                    && readable_field(world, key, *field, session.clearance(), labels)?
+                {
+                    handles.extend(held);
+                }
             }
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
             let existence = instance_existence(source, classes, id, labels)?;
-            world
-                .instance_roles
-                .insert(id, (reader.principal.as_str().into(), role, existence));
+            world.instance_roles.insert(
+                id,
+                (reader.principal.as_str().into(), access.role(), existence),
+            );
         }
         Ok(())
     }
@@ -788,53 +874,129 @@ impl BrowserBindings {
 
     /// Resolve a declared field against the authenticated input edges of
     /// this image. A lookup never changes the principal or the reader handle.
+    /// An input that the reader may not read ends it. The label of the inputs
+    /// that led to the provider belongs to everything that is read from it.
     fn field_provider<'a>(
         &'a self,
         mut edge: &'a commonfabric_core_store::instances::InstanceSource,
         token: &str,
-        visible: &dyn Fn(Id) -> bool,
-    ) -> HostResult<Option<&'a commonfabric_core_store::instances::InstanceSource>> {
-        let mut path = crate::resolve::ExportPath::default();
-        loop {
+        reach: &Reach,
+    ) -> HostResult<Passed<&'a commonfabric_core_store::instances::InstanceSource>> {
+        let mut path = crate::resolve::ExportPath::new(&reach.reader);
+        let owner = loop {
             let id = Id::from_bytes(edge.instance);
             if !self
                 .directory_instances
                 .as_ref()
                 .is_some_and(|live| live.contains(&id))
-                || !self.installations.contains_key(&edge.instance)
-                || !visible(id)
+                || !(reach.visible)(id)
             {
-                return Ok(None);
+                break None;
             }
-            let Some(program) = self.programs.get(&PlanHash(edge.provider)) else {
-                return Ok(None);
+            let (Some(state), Some(program)) = (
+                self.installations.get(&edge.instance),
+                self.programs.get(&PlanHash(edge.provider)),
+            ) else {
+                break None;
             };
             let owner = program.declaration();
             let Some(input) = owner.plan.interface.delegate else {
-                return Ok(Some(edge));
+                break Some(edge);
             };
             if crate::resolve::lock::owns_member(
                 &owner.plan,
                 std::slice::from_ref(owner.lock),
                 token,
             )? {
-                return Ok(Some(edge));
+                break Some(edge);
             }
             if !path.visit(edge.instance) {
-                return Ok(None);
+                break None;
             }
-            let Some(next) = self
-                .instance_inputs(edge.instance)
-                .find(|e| e.input == input.0 && e.consumer == edge.provider && e.label == 0)
-            else {
-                return Ok(None);
+            // An instance without an audience has no bound columns. Its public
+            // input still passes on its fields.
+            let column = state.inputs.get(&input).cloned().or_else(|| {
+                let columns = crate::directory::application::input_columns(
+                    &owner.plan,
+                    owner.lock,
+                    &Default::default(),
+                );
+                columns?.remove(&input)
+            });
+            let Some(policies) = inputs::policies(&owner.plan, column.as_ref()) else {
+                break None;
             };
-            edge = next;
+            let unassigned = Default::default();
+            let roles = match &state.selection.directory {
+                Some(directory) => directory.members(&policies, reach.time),
+                None => Some(&unassigned),
+            };
+            let Some(roles) = roles else {
+                break None;
+            };
+            let next = self
+                .instance_inputs(edge.instance)
+                .find(|e| e.input == input.0 && e.consumer == edge.provider);
+            let class = next.map_or(0, |next| next.label);
+            let label = reach
+                .reader
+                .input_label(&policies, roles, class, reach.labels);
+            let Some((label, follows)) = label else {
+                break None;
+            };
+            path.enter(label);
+            match next {
+                Some(next) if follows && !(reach.protected)(Id::from_bytes(next.instance))? => {
+                    edge = next
+                }
+                _ => break None,
+            }
+        };
+        Ok(path.ends(owner))
+    }
+
+    fn reach<'a, 'store: 'a>(
+        &'a self,
+        actor: ActingSession,
+        time: u64,
+        labels: &'a LabelStore,
+        source: columns::Source<'a, 'store>,
+        visible: &'a dyn Fn(Id) -> bool,
+    ) -> Reach<'a> {
+        let known = std::cell::RefCell::new(BTreeMap::new());
+        let protected = move |id: Id| {
+            if let Some(&known) = known.borrow().get(&id) {
+                return Ok(known);
+            }
+            let class = existence_class(source, id)?;
+            known.borrow_mut().insert(id, class != 0);
+            Ok(class != 0)
+        };
+        // A session with a read grant also reads what its other person may.
+        let granted = self.roots.has_read_grant(actor);
+        let admits = move |label: &Label, labels: &LabelStore| {
+            FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+                (granted
+                    || crate::describe::clearance_at(actor.principal, labels, time).allows(&shape))
+                    && self
+                        .roots
+                        .check_shapes(actor, labels, std::iter::once(Some(&shape)))
+                        .is_ok()
+            })
+        };
+        let person = subject(self.roots.current_person(actor));
+        Reach {
+            visible,
+            protected: Box::new(protected),
+            reader: crate::resolve::PathReader::new(person, Box::new(admits)),
+            labels,
+            time,
         }
     }
 
-    /// Follows authenticated input edges in the reader's image. The provider
-    /// gets its own policies and dictionary, including the accepted event prefix.
+    /// Follows the authenticated input edges of the last instance of `trail` in
+    /// the reader's image. The provider gets its own policies and dictionary,
+    /// including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compose_inputs(
         &self,
@@ -846,19 +1008,17 @@ impl BrowserBindings {
         source: columns::Source,
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
-        depth: usize,
+        trail: &Trail,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
         }
-        if depth >= 12 {
-            return Err("Instance reference depth exceeded".into());
-        }
         let (parent, worlds) = projection.split();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        let reach = self.reach(actor, policy.time, labels, source, visible);
         for edge in self.instance_inputs(policy.instance) {
             let reader = self
                 .programs
@@ -894,6 +1054,11 @@ impl BrowserBindings {
                     .stored_label(key, *field, &mut parent.dictionary),
             )?
             .ok_or("Unlabeled input")?;
+            // Nothing on the page may tell where a reference leads that its reader
+            // may not read. The page is as if the reference were empty.
+            if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
+                continue;
+            }
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();
@@ -919,6 +1084,7 @@ impl BrowserBindings {
                         interface,
                         &mut audience,
                         demand.is_some(),
+                        trail,
                     )?
                 } else {
                     Err(UnavailableReason::Refused)
@@ -995,28 +1161,38 @@ impl BrowserBindings {
                 .get(&PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
-            let unavailable_field = |parent: &mut world::Projection, field| {
+            let unavailable_field = |parent: &mut world::Projection, field, path, reason| {
                 let slot = (id, interface, Some(field));
-                parent.world.member_values.remove(&slot);
-                parent.world.member_unavailable.insert(
+                let audience = passed_on(&mut parent.dictionary, &audience, path)?;
+                crate::directory::application::unavailable_member(
+                    &mut parent.world,
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience.clone()),
+                    audience,
+                    reason,
                 );
+                HostResult::Ok(())
             };
             if delegated {
                 parent.world.member_queries.remove(&(id, interface));
-                let view = self
-                    .field_provider(edge, "[UI]", visible)?
+                let passed = self.field_provider(edge, "[UI]", &reach)?;
+                let view = passed
+                    .owner
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
                     .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
-                composition::Frame::project_view(&mut parent.world, id, interface, &audience, view);
+                let known = passed_on(&mut parent.dictionary, &audience, passed.label)?;
+                composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    let Some(owner) = self.field_provider(edge, &name, visible)? else {
-                        unavailable_field(parent, field);
+                    let passed = self.field_provider(edge, &name, &reach)?;
+                    let Some(owner) = passed.owner else {
+                        let reason = UnavailableReason::Refused;
+                        unavailable_field(parent, field, passed.label, reason)?;
                         continue;
                     };
-                    let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
+                    let (_, _, fields) =
+                        sources
+                            .entry(owner.instance)
+                            .or_insert((owner, passed.label, None));
                     fields
                         .get_or_insert_with(composition::MemberSelection::default)
                         .fields
@@ -1030,8 +1206,12 @@ impl BrowserBindings {
                         continue;
                     }
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    if let Some(owner) = self.field_provider(edge, &name, visible)? {
-                        let (_, members) = sources.entry(owner.instance).or_insert((owner, None));
+                    let passed = self.field_provider(edge, &name, &reach)?;
+                    if let Some(owner) = passed.owner {
+                        let (_, _, members) =
+                            sources
+                                .entry(owner.instance)
+                                .or_insert((owner, passed.label, None));
                         members
                             .get_or_insert_with(composition::MemberSelection::default)
                             .queries
@@ -1039,14 +1219,20 @@ impl BrowserBindings {
                     }
                 }
             } else {
-                sources.insert(edge.instance, (edge, None));
+                sources.insert(edge.instance, (edge, Label::default(), None));
             }
-            for (edge, selected) in sources.into_values() {
-                let unavailable = |parent: &mut world::Projection| {
+            let mut supplied = BTreeMap::new();
+            for (edge, path, selected) in sources.into_values() {
+                let unavailable = |parent: &mut world::Projection, reason| {
                     if let Some(members) = &selected {
-                        for &field in &members.fields {
-                            unavailable_field(parent, field);
-                        }
+                        let known = passed_on(&mut parent.dictionary, &audience, path.clone())?;
+                        crate::directory::application::unavailable_members(
+                            &mut parent.world,
+                            (id, interface),
+                            members,
+                            &known,
+                            reason,
+                        );
                     } else {
                         crate::directory::application::unavailable_instance(
                             &mut parent.world,
@@ -1054,9 +1240,10 @@ impl BrowserBindings {
                             id,
                             interface,
                             audience.clone(),
-                            UnavailableReason::Refused,
+                            reason,
                         );
                     }
+                    HostResult::Ok(())
                 };
                 let provider_id = Id::from_bytes(edge.instance);
                 let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
@@ -1066,7 +1253,11 @@ impl BrowserBindings {
                         && self.installations.contains_key(&edge.instance)
                         && visible(provider_id)
                 }) else {
-                    unavailable(parent);
+                    unavailable(parent, UnavailableReason::Refused)?;
+                    continue;
+                };
+                let Some(trail) = trail.enter(edge.instance) else {
+                    unavailable(parent, UnavailableReason::Error)?;
                     continue;
                 };
                 let plan = provider.declaration().plan;
@@ -1078,7 +1269,7 @@ impl BrowserBindings {
                     policy.time.saturating_mul(1000).try_into()?,
                 )?
                 else {
-                    unavailable(parent);
+                    unavailable(parent, UnavailableReason::Refused)?;
                     continue;
                 };
                 let mut guard = worlds.project(
@@ -1098,7 +1289,7 @@ impl BrowserBindings {
                     source,
                     visible,
                     demand.as_deref_mut(),
-                    depth + 1,
+                    &trail,
                 )?;
                 let source = &mut *guard;
                 self.roots
@@ -1123,7 +1314,7 @@ impl BrowserBindings {
                     // A refused wish withdraws this provider. Continue tracking
                     // siblings so the consumer can recover in any order.
                     if demand.is_some() && error.is::<roots::WishRefused>() {
-                        unavailable(parent);
+                        unavailable(parent, UnavailableReason::Refused)?;
                         continue;
                     }
                     return Err(error);
@@ -1141,7 +1332,8 @@ impl BrowserBindings {
                     interface,
                     selected,
                     audience: audience.clone(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    path: path.clone(),
+                    access: self.roots.access(actor).ok_or("Missing read access")?,
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
@@ -1154,7 +1346,7 @@ impl BrowserBindings {
                 } else {
                     &mut guard.dictionary
                 };
-                arguments.extend(reader.project_input(
+                let projected = reader.project_input(
                     name,
                     &mark,
                     site,
@@ -1165,8 +1357,30 @@ impl BrowserBindings {
                     Some(dictionary),
                     &mut parent.world,
                     &caller,
-                )?);
+                );
+                match projected {
+                    Ok(projected) => supplied.extend(projected),
+                    Err(error) => {
+                        let Some(unfit) = error.downcast_ref() else {
+                            return Err(error);
+                        };
+                        // The other providers of a spread do not count then.
+                        supplied.clear();
+                        diagnostics::unfit(unfit);
+                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            known,
+                            UnavailableReason::Error,
+                        );
+                        break;
+                    }
+                }
             }
+            arguments.extend(supplied);
             // Members withheld above still need their reasons.
             reader.declaration().input_arguments(
                 name,
@@ -1181,6 +1395,15 @@ impl BrowserBindings {
     }
 }
 
+/// The class of an instance's existence, 0 if everyone may know of the instance.
+fn existence_class(source: columns::Source, id: Id) -> HostResult<u32> {
+    let class = match source {
+        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
+        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
+    };
+    Ok(class.unwrap_or(0))
+}
+
 /// The label of an instance's existence. The values of the instance carry it,
 /// because a handle whose label does not tell of the instance can name it too.
 fn instance_existence(
@@ -1189,11 +1412,52 @@ fn instance_existence(
     id: Id,
     labels: &mut LabelDictionary,
 ) -> HostResult<TimedLabel> {
-    let class = match source {
-        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
-        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
-    };
-    Ok(labels.intern(portable_class(classes, class.unwrap_or(0))?)?)
+    let class = existence_class(source, id)?;
+    Ok(labels.intern(portable_class(classes, class)?)?)
+}
+
+/// Whether a reader may read a stored field. A page does not follow a reference
+/// in any other field.
+pub(crate) fn readable_field(
+    world: &World,
+    key: &RowKey,
+    field: FieldId,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> HostResult<bool> {
+    let label = checked(world.stored_label(key, field, labels))?;
+    Ok(match label {
+        Some(label) => labels.can_access_id(clearance, &label)?,
+        None => false,
+    })
+}
+
+/// Whether a plan declares an input that names an instance. The answer does not
+/// tell whether such an input is set.
+pub(super) fn declares_instances(plan: &ExecutablePlan) -> bool {
+    let instance = commonfabric_core_exec::space_instance::instance_interface;
+    let mut slots = plan.inputs.values();
+    slots.any(|slot| instance(plan, slot).is_some())
+}
+
+/// Whether a plan declares an instance input that this reader may not read. The
+/// answer is the same while the input is empty.
+pub(super) fn hides_instance_input(
+    plan: &ExecutablePlan,
+    world: &World,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> HostResult<bool> {
+    for (id, slot) in &plan.inputs {
+        if commonfabric_core_exec::space_instance::instance_interface(plan, slot).is_some()
+            && let Some((key, field)) = world.inputs.get(id)
+            && let Some(declared) = world.field_labels.get(&(key.relation, *field))
+            && !labels.can_access_id(clearance, declared)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The contracts that a reader has for each instance.
@@ -1257,6 +1521,7 @@ pub(super) fn resolve_external_handles(
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     is_read: &dyn Fn(InputId) -> bool,
     read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1268,14 +1533,21 @@ pub(super) fn resolve_external_handles(
             continue;
         };
         for (field, value) in &row.fields {
+            let mut held = Vec::new();
             checked(commonfabric_core_exec::instances::visit_handles(
                 plan,
                 relation.fields[field].ty.ty,
                 value,
-                &mut |id, interface| {
-                    handles.entry(id).or_default().insert(interface);
-                },
+                &mut |id, interface| held.push((id, interface)),
             ))?;
+            if held.is_empty() {
+                continue;
+            }
+            if readable_field(world, key, *field, session.clearance(), labels)? {
+                for (id, interface) in held {
+                    handles.entry(id).or_default().insert(interface);
+                }
+            }
         }
     }
     let bindings = BTreeMap::new();
@@ -1290,11 +1562,12 @@ pub(super) fn resolve_external_handles(
         &mut handles,
     ))?;
     project_handles(
-        verified, world, session, labels, handles, homes, resolver, external, read,
+        verified, world, session, labels, handles, homes, resolver, external, read, trail,
     )
 }
 
-/// Projects each instance that has no projection yet into the world of its reader.
+/// Projects each instance that has no projection yet into the world of its reader,
+/// which is on the last level of `trail`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_handles(
     verified: &VerifiedPlan,
@@ -1309,6 +1582,7 @@ pub(super) fn project_handles(
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     let mut resolved = Vec::new();
@@ -1341,6 +1615,7 @@ pub(super) fn project_handles(
                     interface,
                     &mut audience,
                     read.is_some(),
+                    trail,
                 )?,
                 None => Err(UnavailableReason::Refused),
             };
@@ -1413,6 +1688,7 @@ mod tests {
             handles: Default::default(),
             mounted: Default::default(),
             deferred: Default::default(),
+            unavailable: Default::default(),
         };
         let reference = Datum::new(
             Value::Reference(Reference::Pattern {
