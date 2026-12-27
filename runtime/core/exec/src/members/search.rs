@@ -77,6 +77,7 @@ impl SearchSite {
                                 contribution: contribution(r)?,
                                 equality: &[],
                                 fields: &values[i],
+                                tested: &[],
                             })
                         })
                         .transpose()

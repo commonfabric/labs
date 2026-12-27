@@ -56,6 +56,7 @@ pub(super) struct Sink {
 enum Protocol {
     Http {
         methods: Vec<String>,
+        response_headers: Option<Vec<String>>,
     },
     Post {
         path: String,
@@ -153,7 +154,10 @@ fn authorization(path: &Path, public: &Path, url: &Uri) -> HostResult<HeaderMap>
             .is_ok_and(|ip| ip.is_loopback())
         || credential.origin != format!("http://{authority}")
         || credential.bearer.is_empty()
-        || !credential.bearer.bytes().all(|b| b.is_ascii_graphic())
+        || !credential
+            .bearer
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
     {
         return Err("Unauthorized connector origin or invalid bearer token".into());
     }
@@ -209,13 +213,19 @@ pub(super) fn registries(
             .map(Binding::resolve)
             .collect::<HostResult<_>>()?;
         match sink.connector {
-            Protocol::Http { methods } => {
+            Protocol::Http {
+                methods,
+                response_headers,
+            } => {
                 let methods = methods
                     .iter()
                     .map(|s| s.parse())
                     .collect::<Result<_, _>>()?;
-                let http =
+                let mut http =
                     HttpConnector::new(config, methods).map_err(|_| "Invalid HTTP connector")?;
+                if let Some(names) = response_headers {
+                    http = http.with_response_headers(names)?;
+                }
                 registry.register(spec, http, bindings)?;
             }
             Protocol::Post { path } => {
@@ -227,6 +237,7 @@ pub(super) fn registries(
                         headers: Default::default(),
                         method: "POST".into(),
                         path,
+                        response_headers: Default::default(),
                     },
                 );
                 if !post.accepts(&[]) {

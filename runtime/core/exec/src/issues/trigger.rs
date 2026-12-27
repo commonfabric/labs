@@ -1,10 +1,10 @@
-//! Runs the trigger query of a rule that fires as its writer.
+//! Runs the trigger query of a `once` or `agent` call.
 use super::{Candidates, RowSteps};
 use crate::{
     Datum, Refusal, World,
     availability::Reason,
     cfc::Session,
-    eval::{EvalCounters, Evaluator},
+    eval::{EvalCounters, Evaluator, types},
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
@@ -44,7 +44,7 @@ pub struct Sent {
 pub enum Failure {
     /// The query passed this bound.
     Bound(Limit, u64),
-    /// The query read something that the writer may not read.
+    /// The query read something that the principal it runs as may not read.
     Clearance,
     /// An input is pending or syncing, or it is a wish without a match. The
     /// rule waits for it.
@@ -62,7 +62,7 @@ impl std::fmt::Display for Failure {
             Self::Bound(limit, value) => {
                 write!(f, "it passed the {} bound of {value}", limit.name())
             }
-            Self::Clearance => f.write_str("it read something that the writer may not read"),
+            Self::Clearance => f.write_str("it read something that its principal may not read"),
             Self::Waiting => f.write_str("it waits for an input"),
             Self::Offer => f.write_str("the offer that a wish matched has no value of its type"),
             // The message of a failed computation can be private.
@@ -71,7 +71,13 @@ impl std::fmt::Display for Failure {
                 UnavailableReason::Obsolete => "it read an input whose source was retired",
                 _ => "it read an input that was refused",
             }),
-            Self::Refused(refusal) => write!(f, "it was refused with {refusal:?}"),
+            Self::Refused(refusal) => f.write_str(match refusal {
+                // `Clearance` covers a value that the principal may not read.
+                Refusal::Refused => "it could not compute a value that it needs",
+                Refusal::InvalidInput => "its input does not have the declared type",
+                Refusal::Limit => "it reached a limit",
+                Refusal::Missing => "it read something that does not exist",
+            }),
         }
     }
 }
@@ -127,6 +133,7 @@ pub fn trigger(
         }
     };
     let (query, fuel) = (definition.query, definition.budget.fuel);
+    let argument = plan.handlers[&definition.handler].argument_row_type;
     let mut sent = Sent {
         events: Vec::new(),
         failed: Vec::new(),
@@ -136,6 +143,7 @@ pub fn trigger(
     let take = |sent: &mut Sent, read: &TimedLabel, labels: &mut LabelDictionary| {
         let events = candidates.events.take().into_iter();
         let events = events.map(|(marker, (owner, mut value))| {
+            types::event(plan, argument, &mut value, labels).map_err(Failure::Refused)?;
             value.label = crate::outbox::native::disclosure(&value, labels)
                 .and_then(|label| labels.join_ids(read, &label).ok())
                 .ok_or(Failure::Refused(Refusal::Refused))?;

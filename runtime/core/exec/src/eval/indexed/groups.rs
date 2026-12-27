@@ -7,12 +7,15 @@ use commonfabric_core_store::{
         Error, Result, Row as Stored, Snapshot,
         groups::{Entry, Groups, Occurrence, Range},
     },
-    sequencer::{ChangeWindow, change_floor, read_change_range},
+    sequencer::change_floor,
 };
 use std::sync::{Arc, Mutex};
 
 type RowId = [u8; 32];
-type Order = (Vec<u8>, Occurrence);
+/// The rank of a group's first row, where the group first occurs, and the
+/// group. Finding the second part reads the whole group. It is absent until a
+/// read finds another group of the same rank among its rows.
+type Order = (Vec<u8>, Option<Occurrence>, Vec<u8>);
 const WALK_MULTIPLE: usize = 8;
 
 #[derive(Clone, Default)]
@@ -26,7 +29,7 @@ pub struct FirstRows {
 
 #[derive(Default)]
 struct Derived {
-    source: Option<(RelationKey, [u8; 32], Index, Index)>,
+    source: Option<(RelationKey, [u8; 32], Index, Index, u32)>,
     epoch: Option<u64>,
     time: i64,
     position: u64,
@@ -34,7 +37,7 @@ struct Derived {
     classes: Vec<u32>,
     expiry: Option<i64>,
     order: BTreeMap<Order, RowId>,
-    by_group: BTreeMap<Vec<u8>, Order>,
+    by_group: BTreeMap<Vec<u8>, (Vec<u8>, Option<Occurrence>)>,
     witnesses: BTreeMap<RowId, Vec<u8>>,
 }
 
@@ -47,16 +50,71 @@ impl Derived {
         if self.by_group.len() > count.saturating_mul(4).min(MAX_GROUPS) {
             return false;
         }
-        let order_bytes = |(rank, (_, position, _)): &Order| rank.capacity() + position.capacity();
+        let order_bytes = |rank: &Vec<u8>, place: &Option<Occurrence>| {
+            rank.capacity() + place.as_ref().map_or(0, |(_, bytes, _)| bytes.capacity())
+        };
         let bytes = self.classes.capacity() * size_of::<u32>()
-            + self.order.keys().map(order_bytes).sum::<usize>()
+            + self
+                .order
+                .keys()
+                .map(|(rank, place, group)| order_bytes(rank, place) + group.capacity())
+                .sum::<usize>()
             + self
                 .by_group
                 .iter()
-                .map(|(key, order)| key.capacity() + order_bytes(order))
+                .map(|(group, (rank, place))| order_bytes(rank, place) + group.capacity())
                 .sum::<usize>()
             + self.witnesses.values().map(Vec::capacity).sum::<usize>();
         bytes <= MAX_KEY_BYTES
+    }
+
+    fn insert(&mut self, order: Order, id: RowId) {
+        self.witnesses.insert(id, order.2.clone());
+        if let Some(place) = &order.1 {
+            self.witnesses.insert(place.2, order.2.clone());
+        }
+        self.by_group
+            .insert(order.2.clone(), (order.0.clone(), order.1.clone()));
+        self.order.insert(order, id);
+    }
+
+    fn remove(&mut self, group: &[u8]) -> Option<(Order, RowId)> {
+        let (rank, place) = self.by_group.remove(group)?;
+        let order = (rank, place, group.to_vec());
+        let id = self.order.remove(&order)?;
+        for witness in [Some(id), order.1.as_ref().map(|place| place.2)]
+            .into_iter()
+            .flatten()
+        {
+            // A row that moved to another group can already stand for that one.
+            if self.witnesses.get(&witness).is_some_and(|g| g == group) {
+                self.witnesses.remove(&witness);
+            }
+        }
+        Some((order, id))
+    }
+
+    /// The groups that stand among the first `count` or share the last rank
+    /// of these, and whose place among groups of the same rank is unknown.
+    fn unplaced(&self, count: usize) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        let mut orders = self.order.keys().peekable();
+        let mut seen = 0;
+        while seen < count
+            && let Some((rank, place, group)) = orders.next()
+        {
+            seen += 1;
+            let start = found.len();
+            // Groups without a known place come first in their rank.
+            if place.is_none() && orders.peek().is_some_and(|next| next.0 == *rank) {
+                found.push(group.clone());
+                while let Some(next) = orders.next_if(|next| next.0 == *rank && next.1.is_none()) {
+                    found.push(next.2.clone());
+                }
+                seen += found.len() - start - 1;
+            }
+        }
+        found
     }
 }
 
@@ -167,26 +225,32 @@ impl Read<'_> {
     }
 
     fn refresh(&self, state: &mut Derived, group: Vec<u8>) -> Result<()> {
-        if let Some(order) = state.by_group.remove(&group) {
-            state.witnesses.remove(&order.1.2);
-            if let Some(id) = state.order.remove(&order) {
-                state.witnesses.remove(&id);
-            }
-        }
+        state.remove(&group);
         if let Some(first) = self.first(&group)? {
-            let mut unlimited = usize::MAX;
-            let position = self.occurrence(&first, &mut unlimited)?;
             let id = first.position.2;
-            state.witnesses.insert(position.2, group.clone());
-            state.witnesses.insert(id, group.clone());
+            // Without a rank, a group first occurs at its first row.
+            let place = first.rank.is_empty().then_some(first.position);
             let rank = if self.indexes.grouped == self.indexes.ordered {
                 vec![]
             } else {
                 first.rank
             };
-            let order = (rank, position);
-            state.by_group.insert(group, order.clone());
-            state.order.insert(order, id);
+            state.insert((rank, place, group), id);
+        }
+        Ok(())
+    }
+
+    /// Finds where a group first occurs, for each group among the first
+    /// `count` that shares its rank with another one.
+    fn place(&self, state: &mut Derived, count: usize) -> Result<()> {
+        for group in state.unplaced(count) {
+            if let Some(first) = self.first(&group)?
+                && let Some(((rank, _, group), id)) = state.remove(&group)
+            {
+                let mut unlimited = usize::MAX;
+                let place = self.occurrence(&first, &mut unlimited)?;
+                state.insert((rank, Some(place), group), id);
+            }
         }
         Ok(())
     }
@@ -218,30 +282,20 @@ impl Read<'_> {
     /// Only a departure of a witness, or an arrival, can change a group.
     fn update(&self, state: &mut Derived) -> Result<()> {
         let mut dirty = BTreeSet::new();
-        for &class in self.classes {
-            let changes = read_change_range(
-                self.snapshot,
-                self.indexes.relation,
-                ChangeWindow {
-                    index: self.indexes.grouped,
-                    partition: 0,
-                    visibility: class,
-                    lower: &[],
-                    upper: &[],
-                    after: state.position,
-                },
-            )?;
-            for change in changes {
-                if let Some(group) = state.witnesses.get(&change.id) {
-                    dirty.insert(group.clone());
-                }
-                if change.present {
-                    self.indexes
-                        .entries(self.snapshot, class, Range::Row(&change.id), |e| {
-                            dirty.insert(e.group);
-                            Ok(false)
-                        })?;
-                }
+        let (relation, owner) = (self.indexes.relation, self.indexes.owner);
+        for id in self
+            .snapshot
+            .changed_rows(relation, owner, state.position)?
+        {
+            if let Some(group) = state.witnesses.get(&id) {
+                dirty.insert(group.clone());
+            }
+            for &class in self.classes {
+                self.indexes
+                    .entries(self.snapshot, class, Range::Row(&id), |e| {
+                        dirty.insert(e.group);
+                        Ok(false)
+                    })?;
             }
         }
         for group in dirty {
@@ -263,9 +317,10 @@ impl Read<'_> {
             *self.indexes.owner,
             self.indexes.grouped,
             self.indexes.ordered,
+            snapshot.layout_version()?,
         ));
         let epoch = snapshot.stable_epoch();
-        let state = if let Some(mut state) = held.take()
+        let mut state = if let Some(mut state) = held.take()
             && state.source == source
             && now >= state.time
             && (state.position < head.space_position || (epoch.is_some() && state.epoch == epoch))
@@ -304,6 +359,7 @@ impl Read<'_> {
             self.build(&mut state)?;
             state
         };
+        self.place(&mut state, count)?;
         let ids = state.order.values().take(count).copied().collect();
         if state.fits(count) {
             *held = Some(state);

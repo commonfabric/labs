@@ -8,7 +8,7 @@ holds such a store at 215,000 messages with 1.6 GB of body text, and at
 Run from `runtime/core`.
 
 ```sh
-cargo test --locked -p commonfabric-core-workloads --test mail
+cargo test --locked --workspace --test mail
 cargo build --release --locked -p commonfabric-core-cf
 cargo build --release --locked -p commonfabric-core-workloads --example mail-store
 target/release/examples/mail-store --work /tmp/mail --sizes 1000,10000,215000 --floor > /tmp/mail-figures.jsonl
@@ -372,5 +372,6 @@ freshness figure has no result, because its subscriber receives no first
 delivery.
 
 One text value of 1 MiB is accepted at every size. Its read back is refused with
-`value-bytes` at 40,000 messages. The first append after a wake, or after
-another change to the relation, passes over the table once.
+`value-bytes` at 40,000 messages. A wake or a batch written by another sequencer
+leaves the next append to read the table once. Removing the last row or moving
+it up can require that read too.

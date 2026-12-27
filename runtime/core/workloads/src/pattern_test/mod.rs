@@ -27,6 +27,7 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod parts;
 mod presence;
 mod rules;
 mod setup;
@@ -155,6 +156,7 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                 batch_log: vec![],
             };
             let mut current = None;
+            let mut ended = false;
             let mut execute = || -> Result<()> {
                 let temp = dump_dir
                     .map(|dir| {
@@ -183,6 +185,10 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                             .join("\n")
                     })
                 });
+                let run = run.and_then(|()| {
+                    ended = true;
+                    runner.check_styles()
+                });
                 result.batch_log = runner
                     .store
                     .reader()
@@ -210,7 +216,11 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                         file: plan.file.clone(),
                         line: current.map_or(1, |s| s.line),
                         column: current.map_or(1, |s| s.column),
-                        step: current.map_or_else(|| "setup".into(), |s| s.source.clone()),
+                        step: match current {
+                            _ if ended => "the end of the test".into(),
+                            Some(step) => step.source.clone(),
+                            None => "setup".into(),
+                        },
                         detail,
                     })
                 }
@@ -378,7 +388,12 @@ impl Runner<'_> {
                         target.instance,
                         handler,
                         arg,
-                        review.as_ref().map(gesture::Surface::Named),
+                        match &review {
+                            Some(review) => {
+                                execution::Cause::Reviewed(gesture::Surface::Named(review))
+                            }
+                            None => execution::Cause::Verb,
+                        },
                     )?
                 };
                 match (outcome, &result) {

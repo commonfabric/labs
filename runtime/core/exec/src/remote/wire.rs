@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use commonfabric_core_kernel::{
-    Atom, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label, PinnedSource,
-    RuntimeEnvironment,
+    Atom, CommandCapture, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label,
+    PinnedSource, RuntimeEnvironment,
 };
 use commonfabric_core_store::schema::{key::Kind, packed::Layout};
 
@@ -146,6 +146,14 @@ record!(
 );
 record!(Delta<Lease>, lease, from, labels, edits);
 record!(Dependency, source_space, generation, mirror_position);
+record!(
+    CommandCapture,
+    kernel_name,
+    subject,
+    surface,
+    event_id,
+    value_digest
+);
 record!(RepairRequest, previous, lease, projection, after, through);
 
 impl Wire for Edit {
@@ -542,6 +550,18 @@ impl Wire for IntegrityAtom {
                 w.put(&[4])?;
                 subject.write(w)
             }
+            Self::AuthoredFor {
+                principal,
+                delegate,
+            } => {
+                w.put(&[5])?;
+                principal.write(w)?;
+                delegate.write(w)
+            }
+            Self::PromptSlotBound(capture) => {
+                w.put(&[6])?;
+                capture.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -565,6 +585,11 @@ impl Wire for IntegrityAtom {
             4 => Self::RepresentsPrincipal {
                 subject: Wire::read(r)?,
             },
+            5 => Self::AuthoredFor {
+                principal: Wire::read(r)?,
+                delegate: Wire::read(r)?,
+            },
+            6 => Self::PromptSlotBound(Box::new(Wire::read(r)?)),
             _ => return Err(Refusal),
         })
     }
@@ -606,4 +631,112 @@ fn local_control_markers_cannot_travel_as_ingest_evidence() {
             accepted
         );
     }
+}
+
+#[test]
+fn every_claim_that_may_travel_arrives_unchanged() {
+    let text = || String::from("text");
+    let ingest = [
+        ExternalIngest::Fetch {
+            kind: IngestKind::Fetch,
+            pinned_source: PinnedSource {
+                url: text(),
+                commit_sha: text(),
+            },
+            received_at: text(),
+            value_digest: text(),
+        },
+        ExternalIngest::UrlFetch {
+            url: text(),
+            final_url: text(),
+            received_at: text(),
+            value_digest: text(),
+        },
+    ];
+    let mut integrity: Vec<_> = ingest.map(IntegrityAtom::ExternalIngest).into();
+    integrity.extend([
+        IntegrityAtom::PolicyCertified {
+            policy_id: text(),
+            enforcer: Some(Atom::Service(text())),
+        },
+        IntegrityAtom::AuthoredBy {
+            sender: "did:alice".into(),
+            message_id: Some(text()),
+        },
+        IntegrityAtom::AuthoredFor {
+            principal: "did:alice".into(),
+            delegate: "did:agent".into(),
+        },
+        IntegrityAtom::RepresentsPrincipal {
+            subject: "did:alice".into(),
+        },
+        IntegrityAtom::RuntimeImage { image_hash: text() },
+        IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+            kernel_name: "did:server".into(),
+            subject: "did:alice".into(),
+            surface: text(),
+            event_id: text(),
+            value_digest: [1; 32],
+        })),
+    ]);
+    let readers = [
+        Atom::User("did:alice".into()),
+        Atom::Service(text()),
+        Atom::DisplayableToUser("did:bob".into()),
+        Atom::Expires(7),
+        Atom::Ttl(9),
+        Atom::Runtime {
+            environment: RuntimeEnvironment::Server {
+                operator: text(),
+                image_hash: None,
+                attestation: Some(text()),
+            },
+        },
+    ];
+    let label = Label {
+        confidentiality: readers.map(|atom| vec![atom]).into(),
+        integrity,
+    };
+    let clause = |name: &str| vec![vec![Atom::User(name.into())]];
+    let unit = ExchangeUnit::new(clause("did:alice"), clause("did:bob"), vec![]).unwrap();
+    let sent = Arc::new(FactoredLabel::new(label.clone(), vec![unit]).unwrap());
+    assert_eq!(sent.integrity().len(), label.integrity.len());
+
+    let mut writer = Writer::default();
+    sent.write(&mut writer).unwrap();
+    let mut reader = Reader {
+        bytes: &writer.bytes,
+        labels: vec![],
+    };
+    assert_eq!(Evidence::read(&mut reader), Ok(sent));
+    assert!(reader.bytes.is_empty());
+}
+
+#[test]
+fn a_claim_that_only_its_own_server_can_check_does_not_travel() {
+    for atom in [
+        Atom::CustodySeal,
+        Atom::Redacted { digest: [1; 32] },
+        Atom::SpaceReader {
+            space: [1; 32],
+            principal: "did:alice".into(),
+        },
+    ] {
+        assert_eq!(atom.write(&mut Writer::default()), Err(Refusal));
+    }
+}
+
+#[test]
+fn an_unknown_claim_is_refused() {
+    fn refused<T: Wire>() -> bool {
+        let mut reader = Reader {
+            bytes: &[255],
+            labels: vec![],
+        };
+        T::read(&mut reader).is_err()
+    }
+    assert!(refused::<Atom>());
+    assert!(refused::<IntegrityAtom>());
+    assert!(refused::<IngestKind>());
+    assert!(refused::<ExternalIngest>());
 }

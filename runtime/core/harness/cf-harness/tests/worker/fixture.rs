@@ -45,7 +45,13 @@ pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
 pub const PROMPT: &str = "Order two loaves.";
+/// The reason that ends a request whose profile may not see its space.
+pub const PRIVATE_SPACE: &str = "Your agent did not run. Not everyone can read this space, and \
+    your agent's settings admit only what everyone can read. To let it work here, name yourself \
+    in the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+    config person` does both.";
 const INSTANCE: [u8; 32] = [9; 32];
+const SPACE: [u8; 32] = [8; 32];
 const PLAN: PlanHash = PlanHash([7; 32]);
 
 fn key(n: u8) -> SigningKey {
@@ -62,9 +68,16 @@ pub struct Pattern {
     pub expired_person: bool,
     pub profile: &'static str,
     pub window: u32,
-    pub authored: bool,
+    /// The person the prompt's label names as its author, if any.
+    pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    /// The deployment signs the queue's plan as its own request pattern.
+    pub connector: bool,
+    /// The queue gets another plan after its description was read.
+    pub replaced: bool,
+    /// The label the server states for the space of the queue.
+    pub space: Label,
     pub progress: bool,
     pub history: Vec<(u8, u64)>,
     pub until: u64,
@@ -82,9 +95,12 @@ impl Pattern {
             expired_person: false,
             profile: "main",
             window: 100,
-            authored: true,
+            author: Some(1),
             response: None,
             trigger: None,
+            connector: true,
+            replaced: false,
+            space: Label::default(),
             progress: false,
             history: vec![],
             until: 0,
@@ -93,7 +109,7 @@ impl Pattern {
         }
     }
 
-    // A claimed stock request with a confidential key and public command.
+    // A claimed stock request with a confidential key and a public prompt.
     // Supply the trigger only on the certified fields to exercise the
     // worker independently of the connector's prompt serialization.
     pub fn private_key() -> Self {
@@ -145,7 +161,7 @@ impl Pattern {
         )
         .unwrap();
         let queue = json!({
-            "profile":self.profile,"surface":"worker","lease_ms":lease,"progress_ms":1500,
+            "profile":self.profile,"lease_ms":lease,"progress_ms":1500,
             "fabric":{"target":target.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],
                     "deployment":did(99),"journal":path.join("journal")}});
         let mut queues = vec![queue.clone()];
@@ -165,7 +181,7 @@ impl Pattern {
             other["fabric"]["delegation"] = json!([path.join("expired")]);
             queues.push(other);
         }
-        world.configure(&json!({"surfaces":{"worker":[did(1)]},"requests":queues}));
+        world.configure(&json!({"requests":queues}));
         let child = world
             .command("serve")
             .args(["--requests", "--stdio"])
@@ -185,9 +201,12 @@ impl Pattern {
             anchor,
             seq: 0,
             sub: 0,
+            space: self.space.clone(),
+            replaced: self.replaced,
+            resolved: 0,
         };
         worker.subscribe(self);
-        if self.trigger.is_some() {
+        if self.trigger.is_some() || !self.space.confidentiality.is_empty() {
             // Keep the subscription alive while the worker uses its
             // response-bound session for the result.
             let (ws, elevated, anchor) = self.open(signer);
@@ -235,7 +254,7 @@ impl Pattern {
             fields.insert(9, Data::Bool(true));
         }
         if self.trigger.is_some() {
-            let command = Label {
+            let authored = Label {
                 integrity: vec![IntegrityAtom::AuthoredBy {
                     sender: did(self.requester),
                     message_id: None,
@@ -251,7 +270,7 @@ impl Pattern {
                 (6, text("")),
                 (7, Data::Bool(false)),
                 (8, text(PROMPT)),
-                (9, text(&json!([[PROMPT, command]]).to_string())),
+                (9, text(&json!([[PROMPT, authored]]).to_string())),
                 (10, text("")),
                 (11, text(&self.id())),
                 (12, principal(self.requester)),
@@ -295,15 +314,17 @@ impl Pattern {
             } else if let Some(response) = &self.response
                 && i == labels - 2 - usize::from(self.progress)
             {
-                w.u32(if self.authored { 2 } else { 1 }).unwrap();
+                w.u32(if self.author.is_some() { 2 } else { 1 }).unwrap();
                 evidence::encode(&mut w, response).unwrap();
-            } else if self.authored && i == labels - 5 - usize::from(self.progress) {
+            } else if let Some(author) = self.author
+                && i == labels - 5 - usize::from(self.progress)
+            {
                 w.u32(1).unwrap();
                 evidence::encode(
                     &mut w,
                     &Label {
                         integrity: vec![IntegrityAtom::AuthoredBy {
-                            sender: did(self.requester),
+                            sender: did(author),
                             message_id: None,
                         }],
                         ..Default::default()
@@ -386,6 +407,8 @@ impl Pattern {
     }
     fn discover(&self, offers: &[&str]) {
         let mut body = json!({"identity":key(99).did().as_str(),"socket":"/ws","offers":offers,"requires":["base"]});
+        let plan = if self.connector { PLAN.0 } else { [6; 32] };
+        body["system_patterns"] = json!({"harness_requests_plan": hex::encode(plan)});
         let host = self.listener.local_addr().unwrap().to_string();
         sign_description(&key(99), &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();
@@ -543,6 +566,10 @@ pub struct Worker {
     anchor: [u8; 32],
     seq: u64,
     sub: u32,
+    space: Label,
+    replaced: bool,
+    /// How often the worker resolved the address of the queue.
+    resolved: u32,
 }
 
 impl Drop for Worker {
@@ -613,21 +640,37 @@ impl Worker {
         panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
+    /// The plan of the queue's instance. The worker resolves the queue when it
+    /// connects, when it describes it and when it subscribes. A `replaced` one
+    /// changes before the last of these.
+    fn plan(&self) -> PlanHash {
+        if self.replaced && self.resolved > 2 {
+            PlanHash([5; 32])
+        } else {
+            PLAN
+        }
+    }
+
     fn next(&mut self) -> ClientMessage {
         loop {
             let bytes = self.ws.read().unwrap().into_data();
             let seq = self.seq + 1;
             let reply = if let Some(r) = Resolve::decode(&bytes) {
+                self.resolved += u32::from(!r.address.ends_with("/~space"));
                 ResolvedMessage {
                     seq,
                     request_id: r.request_id,
                     result: Resolved::Found {
                         kind: resolve::Kind::Instance {
                             lineage: LineageId(INSTANCE),
-                            plan: PLAN,
+                            plan: self.plan(),
                         },
                         space: key(1).did().digest(),
-                        entity: INSTANCE,
+                        entity: if r.address.ends_with("/~space") {
+                            SPACE
+                        } else {
+                            INSTANCE
+                        },
                         canonical: r.address,
                     },
                 }
@@ -639,11 +682,16 @@ impl Worker {
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
-                    plan_hash: PLAN,
+                    plan_hash: self.plan(),
+                    system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
                         id: 1,
-                        label: Default::default(),
+                        label: if d.instance == SPACE {
+                            self.space.clone()
+                        } else {
+                            Default::default()
+                        },
                     }),
                     indexes: vec![],
                 }

@@ -5,6 +5,7 @@ import {
   encodeText,
   MAX_TEXT_UNITS,
 } from "../../../core/abi/host-text.mjs";
+import { limits } from "./limits.ts";
 
 /** Maximum size of a CRAB frame. */
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024 + 64;
@@ -332,6 +333,19 @@ export function deliveryFragment(
   return fragment;
 }
 
+/** Explains a limit of the browser core, given as its name and value. */
+function pageLimit(detail: string): string | undefined {
+  const [, name, value] = /^([a-z-]+) (\d{1,20})$/.exec(detail) ?? [];
+  if (name === "plans") {
+    return `This page loaded more than ${value} compiled patterns, the most ` +
+      "that one page can hold.";
+  }
+  return limits.some((limit) => limit === name)
+    ? "The browser could not show this page, because it reached the limit " +
+      `“${name}” (${value}).`
+    : undefined;
+}
+
 /** Returns a CRAB success payload, or throws on an ABI error. */
 export function readCoreReply(bytes: Bytes): Bytes {
   const reader = new FrameReader(bytes);
@@ -340,9 +354,11 @@ export function readCoreReply(bytes: Bytes): Bytes {
       return reader.rest();
     case 1: {
       const code = utf8.decode(reader.blob());
-      reader.blob(); // Detail belongs to the core and may contain input data.
+      // Any other detail belongs to the core and may contain input data.
+      const detail = utf8.decode(reader.blob());
       reader.end();
-      throw new Error("Core ABI call failed", {
+      const limit = code === "limit_exceeded" ? pageLimit(detail) : undefined;
+      throw new Error(limit ?? "Core ABI call failed", {
         cause: /^[a-z0-9_-]{1,64}$/i.test(code) ? code : undefined,
       });
     }

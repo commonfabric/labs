@@ -51,6 +51,7 @@ pub(super) fn scalar(value: &Value) -> ScalarValue {
 fn encode(data: Data) -> Value {
     match data {
         Data::Null => Value::Null,
+        Data::Bytes(_) => panic!("no fixture holds bytes"),
         UNDEFINED => undefined(),
         Data::Scalar(ScalarValue::Bool(value)) => json!(value),
         Data::Scalar(ScalarValue::Number(bits)) => number_out(f64::from_bits(bits)),
@@ -219,6 +220,41 @@ fn local_operations_match_reference_vectors() {
     assert_eq!(count, 150);
 }
 
+#[test]
+fn time_zones_match_reference_vectors() {
+    use crate::profile::{BootstrapLibraryOp as Op, operation};
+    let mut count = 0;
+    for case in cases(include_str!("../../vectors/time-zone.json")) {
+        let id = match case["operation"].as_str().unwrap() {
+            "name" => Op::TimeZoneName,
+            "offset" => Op::TimeZoneOffset,
+            "instant" => Op::TimeZoneInstant,
+            other => panic!("unknown operation {other}"),
+        };
+        let args: Vec<_> = case["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect();
+        let run = |fuel| {
+            operation(id as u32)
+                .unwrap()
+                .run(args.clone(), None, &mut Fuel::new(fuel))
+        };
+        assert_eq!(run(500), Err(Error::Fault(Fault::Fuel)));
+        assert_eq!(
+            outcome(run(20_000)),
+            case["output"],
+            "{} {}",
+            case["operation"],
+            case["inputs"]
+        );
+        count += 1;
+    }
+    assert_eq!(count, 68);
+}
+
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn nearest_rejects_null_keys_and_targets() {
@@ -287,38 +323,101 @@ fn regular_expressions_match_reference_vectors() {
 #[cfg(feature = "text")]
 #[test]
 fn regexp_match_all_faults_before_copying_an_oversized_result() {
-    const FUEL: u64 = 64 * 1024 * 1024;
-    let input = "a".repeat(4_096);
-    let array_header = Data::Array(Vec::new()).weight().unwrap();
-    for pattern in ["a", "(?<letter>a)(?<missing>c)?(d)?"] {
-        let args = |source: &str| vec![Data::text(pattern), Data::text("g"), Data::text(source)];
-        let record_bytes = collections::run_text("exec", args(&input), &mut Fuel::new(FUEL))
-            .unwrap()
-            .weight()
-            .unwrap();
-        let max_matches = (collections::MAX_VALUE_BYTES - array_header) / record_bytes;
-        let fitting_input = format!(
-            "{}{}",
-            &input[..max_matches],
-            "b".repeat(input.len() - max_matches)
-        );
+    const FUEL: u64 = 1 << 26;
+    let run = |pattern: &str, input: &str| {
+        let args = vec![Data::text(pattern), Data::text("g"), Data::text(input)];
+        let mut fuel = Fuel::new(FUEL);
+        let found = collections::run_text("matchAll", args, &mut fuel);
+        (found, FUEL - fuel.remaining())
+    };
+    // A result has at most as many matches as an array has elements.
+    let (found, _) = run("a", &"a".repeat(collections::MAX_ELEMENTS));
+    assert!(matches!(found, Ok(Data::Array(found)) if found.len() == collections::MAX_ELEMENTS));
+    let (found, _) = run("a", &"a".repeat(collections::MAX_ELEMENTS + 1));
+    assert_eq!(found, Err(Error::Fault(Fault::Range)));
+    // Each group captures the whole word, and has a name, so it counts twice.
+    let nested = |groups: usize| {
+        (0..groups).fold("a+".to_owned(), |inner, group| {
+            format!("(?<g{group}>{inner})")
+        })
+    };
+    let word = format!("{} ", "a".repeat(1_000));
+    let words = |count: usize| run(&nested(8), &word.repeat(count));
+    let array = |found| match found {
+        Ok(Data::Array(found)) => found,
+        found => panic!("{found:?}"),
+    };
+    let bytes = array(words(1).0)[0].weight().unwrap();
+    let most = (collections::MAX_VALUE_BYTES - 32) / bytes;
+    let (fitting, copied) = words(most);
+    assert_eq!(array(fitting).len(), most);
+    let (oversized, refused) = words(most + 1);
+    assert_eq!(oversized, Err(Error::Fault(Fault::Range)));
+    // It searched one word more, and copied nothing of it.
+    assert!(refused < copied + bytes as u64 / 2, "{refused} {copied}");
+}
 
-        let mut fitting_fuel = Fuel::new(FUEL);
-        let fitting = collections::run_text("matchAll", args(&fitting_input), &mut fitting_fuel);
-        assert!(matches!(fitting, Ok(Data::Array(matches)) if matches.len() == max_matches));
-
-        let mut oversized_fuel = Fuel::new(FUEL);
-        assert_eq!(
-            collections::run_text("matchAll", args(&input), &mut oversized_fuel),
-            Err(Error::Fault(Fault::Range)),
-            "{pattern}"
-        );
-        // Scanning the nonmatching suffix costs less than copying one more input.
-        assert!(
-            oversized_fuel.remaining() >= fitting_fuel.remaining(),
-            "oversized result spent fuel copying an additional record for {pattern}"
-        );
+/// A mail reader looks for these in a long text. The cost for each code unit
+/// does not grow with the text, and it is the same if nothing matches.
+#[cfg(feature = "text")]
+#[test]
+fn regexp_costs_the_same_for_each_unit_of_a_long_text() {
+    let mail = "Date: Tue, 12 May 2026 10:41:00 +0200\r\n\
+                On 12 May 2026 at 10:41, Ada <ada@example.org> wrote:\r\n\
+                > see https://example.org/a?b=1 for more\r\n";
+    for (pattern, flags, matches) in [
+        (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "g", 1),
+        (r"^([\w-]+):[ \t]*(.*)$", "gm", 1),
+        (r"\b(\d{1,2}) (\w{3}) (\d{4})\b", "g", 2),
+        (r"^On (.*) wrote:$", "gm", 1),
+        (r#"https?://[^\s<>"]+"#, "g", 1),
+        ("x{3,9}y", "g", 0),
+        ("(?:a|ab|abc)*!", "g", 0),
+    ] {
+        let cost = |mails: usize| {
+            let text = mail.repeat(mails);
+            let args = vec![Data::text(pattern), Data::text(flags), Data::text(&text)];
+            let mut fuel = Fuel::new(1 << 25);
+            let found = collections::run_text("matchAll", args, &mut fuel).unwrap();
+            let Data::Array(found) = found else {
+                panic!("{found:?}")
+            };
+            assert_eq!(found.len(), matches * mails, "{pattern}");
+            ((1 << 25) - fuel.remaining()) as f64 / text.len() as f64
+        };
+        let (short, long) = (cost(40), cost(2_000));
+        assert!(long < short * 1.05, "{pattern}: {short} {long}");
+        assert!(long < 13., "{pattern}: {long}");
     }
+}
+
+/// The worst text has a row of its own at each position, and each row costs
+/// four for each of its 121 states.
+#[cfg(feature = "text")]
+#[test]
+fn regexp_pays_for_each_different_row() {
+    let mut state = 1_u32;
+    let letters: String = (0..6_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if state & (1 << 16) == 0 { 'a' } else { 'b' }
+        })
+        .collect();
+    let args = || {
+        vec![
+            Data::text("(?:a|b){40}a"),
+            Data::text(""),
+            Data::text(&letters),
+        ]
+    };
+    let mut fuel = Fuel::new(1 << 22);
+    collections::run_text("test", args(), &mut fuel).unwrap();
+    let used = (1 << 22) - fuel.remaining();
+    assert!(used > 4 * 121 * 6_000, "{used}");
+    assert_eq!(
+        collections::run_text("test", args(), &mut Fuel::new(1 << 20)),
+        Err(Error::Fault(Fault::Fuel))
+    );
 }
 
 #[cfg(feature = "text")]
@@ -333,6 +432,45 @@ fn regexp_split_stops_when_a_capture_fills_the_limit() {
     assert_eq!(
         collections::run_text("split", args, &mut Fuel::new(1_000_000)),
         Ok(Data::Array(vec![Data::text("a"), Data::text("")]))
+    );
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regexp_groups_are_certain_when_every_match_has_them() {
+    for (source, expected) in [
+        ("a", ""),
+        ("(a)", "1+"),
+        ("(a)?", "1-"),
+        ("(a)*(b)+", "1- 2+"),
+        ("(a){0,3}(b){2}(c){0}", "1- 2+ 3-"),
+        ("(a)|(b)", "1- 2-"),
+        // Every alternative has a group of its own number.
+        ("(?:(a)|(b))(c)", "1- 2- 3+"),
+        ("((a)|b)", "1+ 2-"),
+        ("((a)(b)?)?", "1- 2- 3-"),
+        (r"(?<year>\d+)(?:-(?<month>\d+))?", "year+ month-"),
+        ("^(?:(a))$", "1+"),
+        ("(?:|(a))", "1-"),
+        ("()", "1+"),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        let groups: Vec<_> = collections::regexp_groups(&units, &[])
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(index, group)| {
+                let name = group.name.map(|name| String::from_utf16(&name).unwrap());
+                let mark = if group.certain { "+" } else { "-" };
+                name.unwrap_or_else(|| (index + 1).to_string()) + mark
+            })
+            .collect();
+        assert_eq!(groups.join(" "), expected, "{source}");
+    }
+    let broken: Vec<_> = "(a".encode_utf16().collect();
+    assert_eq!(
+        collections::regexp_groups(&broken, &[]).err(),
+        Some(Fault::Syntax)
     );
 }
 
@@ -397,6 +535,188 @@ fn operations_refuse_to_examine_or_expand_values_with_insufficient_fuel() {
         collections::parse_json(&input, &mut Fuel::new(1), |_, _| panic!("ran validator")),
         Err(Error::Fault(Fault::Fuel))
     );
+}
+
+/// Gives numbers that look random and are the same in each run.
+struct Pseudorandom(u64);
+
+impl Pseudorandom {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, choices: &[&'a str]) -> &'a str {
+        choices[self.below(choices.len())]
+    }
+}
+
+fn append_json(random: &mut Pseudorandom, depth: usize, out: &mut String) {
+    const STRINGS: &[&str] = &[
+        r#""""#,
+        r#""a""#,
+        r#""b\u0061c""#,
+        r#""10""#,
+        r#""9""#,
+        r#""01""#,
+        r#""4294967295""#,
+        r#""é✓🎈""#,
+        r#""\n\t\b\f\r\"\\\/""#,
+        r#""\u0001\u001f\u007f""#,
+        r#""\ud83c\udf88""#,
+        r#""\ud83c""#,
+        r#""\udf88 \ud83c""#,
+        r#""a rather long name for a field""#,
+    ];
+    const SCALARS: &[&str] = &[
+        "null",
+        "true",
+        "false",
+        "0",
+        "-0",
+        "1.0",
+        "-12.50",
+        "1e3",
+        "1E+400",
+        "-1e400",
+        "1e-400",
+        "0.1e1",
+        "123456789012345678901",
+        "5e-324",
+    ];
+    out.push_str(random.pick(&["", "", " ", "\n\t"]));
+    match random.below(if depth < 5 { 6 } else { 2 }) {
+        0 => out.push_str(random.pick(SCALARS)),
+        1 => out.push_str(random.pick(STRINGS)),
+        kind => {
+            let (open, close) = if kind < 4 { ('[', ']') } else { ('{', '}') };
+            out.push(open);
+            for index in 0..random.below(6) {
+                if index > 0 {
+                    out.push(',');
+                }
+                if open == '{' {
+                    out.push_str(random.pick(STRINGS));
+                    out.push_str(random.pick(&[":", " : "]));
+                }
+                append_json(random, depth + 1, out);
+            }
+            out.push(close);
+        }
+    }
+    out.push_str(random.pick(&["", "", "\r\n"]));
+}
+
+/// Names a whole document as text.
+struct WholeText;
+
+impl collections::Forms for WholeText {
+    fn is_text(&self, _: u32) -> bool {
+        true
+    }
+    fn element(&self, _: u32, _: usize) -> Option<u32> {
+        None
+    }
+    fn field(&self, _: u32, _: &[u16], _: &mut Fuel) -> Result<Option<u32>, Error> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn json_read_as_text_has_one_form_for_each_value() {
+    for (source, expected) in [
+        (
+            r#" { "b" : 2, "a" : 1, "10" : 3, "9" : 4, "01": 5 } "#,
+            r#"{"9":4,"10":3,"01":5,"a":1,"b":2}"#,
+        ),
+        (
+            r#"{"a":1,"b":[],"a":{"d":null,"c":{}}}"#,
+            r#"{"a":{"c":{},"d":null},"b":[]}"#,
+        ),
+        // The order of the characters, and not of their UTF-16 code units.
+        (
+            "{\"\u{1f600}\":1,\"\u{e000}\":2,\"\\ud800\":3}",
+            "{\"\\ud800\":3,\"\u{e000}\":2,\"\u{1f600}\":1}",
+        ),
+        ("[-0, 1.0, 1E3, 0.10, 1e400]", "[0,1,1000,0.1,null]"),
+        (
+            r#"["\u0061\/\n", "\ud83d\ude00"]"#,
+            "[\"a/\\n\",\"\u{1f600}\"]",
+        ),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        let mut fuel = Fuel::new(10_000);
+        let document = collections::read_json_as(&units, Some((&WholeText, 0)), &mut fuel);
+        let text = String::from_utf16(&document.ok().unwrap().texts[0]).unwrap();
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+fn json_read_as_text_is_what_the_writer_gives_for_the_value() {
+    // Both readers accept the same texts, and refuse the others at the same place.
+    fn compare(source: &[u16]) -> bool {
+        let (mut read, mut rewritten) = (Fuel::new(1 << 30), Fuel::new(1 << 30));
+        let expected = collections::read_json(source, &mut read)
+            .map(|data| collections::canonical_json(data, &mut read).unwrap());
+        let actual = collections::read_json_as(source, Some((&WholeText, 0)), &mut rewritten)
+            .map(|document| document.texts);
+        let accepted = expected.is_ok();
+        assert_eq!(
+            actual,
+            expected.map(|text| vec![text]),
+            "{}",
+            String::from_utf16_lossy(source)
+        );
+        accepted
+    }
+    let mut random = Pseudorandom(0x9e37_79b9_7f4a_7c15);
+    let mut accepted = [0; 2];
+    for _ in 0..20_000 {
+        let mut source = String::new();
+        append_json(&mut random, 0, &mut source);
+        let mut units: Vec<_> = source.encode_utf16().collect();
+        accepted[0] += usize::from(compare(&units));
+        // Damage one place. Unpaired surrogates and control characters are among
+        // the replacements.
+        let at = random.below(units.len());
+        match random.below(3) {
+            0 => drop(units.remove(at)),
+            1 => units.truncate(at),
+            _ => {
+                let unit = [34, 44, 45, 46, 48, 58, 91, 92, 93, 101, 123, 125, 1, 0xd83c];
+                units[at] = unit[random.below(unit.len())];
+            }
+        }
+        accepted[1] += usize::from(compare(&units));
+    }
+    assert_eq!(accepted[0], 20_000);
+    assert!((2_000..15_000).contains(&accepted[1]), "{accepted:?}");
+
+    let nested = |depth| format!("{}1{}", r#"[{"a":"#.repeat(depth), "}]".repeat(depth));
+    let array = |length| format!("[{}1]", "1,".repeat(length - 1));
+    let object = |length| {
+        let fields: Vec<_> = (0..length).map(|n| format!(r#""{n}":{n}"#)).collect();
+        format!("{{{}}}", fields.join(","))
+    };
+    let repeated = format!(
+        "{{{}\"a\":1}}",
+        r#""a":[],"#.repeat(collections::MAX_ELEMENTS)
+    );
+    for (source, expected) in [
+        (nested(collections::MAX_DEPTH / 2), true),
+        (nested(collections::MAX_DEPTH / 2 + 1), false),
+        (array(collections::MAX_ELEMENTS), true),
+        (array(collections::MAX_ELEMENTS + 1), false),
+        (object(collections::MAX_ELEMENTS), true),
+        (object(collections::MAX_ELEMENTS + 1), false),
+        (repeated, true),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        assert_eq!(compare(&units), expected, "{source:.60}");
+    }
 }
 
 #[cfg(all(feature = "browser", not(feature = "server")))]

@@ -182,8 +182,9 @@ export async function build(
       "cargo",
       "build",
       "--locked",
-      "-p",
-      "commonfabric-core-server",
+      "--workspace",
+      "--bin",
+      "commonfabric-row-server",
     );
   }
   const { js: bundle, worker, map } = await buildShell(browserEntry);

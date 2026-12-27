@@ -1,6 +1,8 @@
 //! Keeps a list's scan identity through filtering, sorting, windows, search
 //! and the final projection of item holes and event arguments.
 use super::*;
+use crate::lower::search::Ranker;
+mod indexed;
 
 pub(super) struct CollectionRows {
     owned: bool,
@@ -8,7 +10,7 @@ pub(super) struct CollectionRows {
     equality: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pipeline {
     unsafe_replay: Option<(Span, &'static str)>,
     skip: Option<NodeId>,
@@ -22,12 +24,16 @@ struct Pipeline {
     ready: Set<InputId>,
     wishes: Set<String>,
     guards: Vec<GuardedInput>,
+    /// The inputs whose availability a stage tests. Rows reach the other stages
+    /// although such an input has no value, so these get the reason as well.
+    tested: Set<InputId>,
 }
 
 pub(super) struct PipelineOutput {
     pub nodes: Vec<QueryNode>,
     pub inputs: Set<ViewInput>,
     pub parameters: Vec<Parameter>,
+    pub guards: Vec<GuardedInput>,
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
@@ -64,6 +70,50 @@ impl Pipeline {
         }
         QueryArgument::Parameter { id: p.id }
     }
+
+    /// Adds inputs whose availability a new stage tests, and gives the reason of
+    /// a missing one to the stages before it.
+    fn test_inputs(&mut self, inputs: Vec<InputId>) {
+        let known = self.tested.len();
+        self.tested.extend(inputs);
+        if self.tested.len() == known {
+            return;
+        }
+        let missing = |id| {
+            self.parameters.iter().any(|p| {
+                p.id == id
+                    && matches!(p.source, ParameterSource::Input { input }
+                        if self.tested.contains(&input))
+            })
+        };
+        for node in &mut self.nodes {
+            if let Operator::Project {
+                function,
+                arguments,
+                ..
+            } = &mut node.operator
+            {
+                let shared = QueryArgument::shared_function(arguments);
+                for argument in arguments {
+                    if let QueryArgument::Parameter { id } = *argument
+                        && missing(id)
+                    {
+                        let consumers = shared.into_iter().chain([*function]);
+                        self.guards.extend(consumers.map(|consumer| GuardedInput {
+                            parameter: id,
+                            path: vec![],
+                            consumer,
+                        }));
+                        *argument = QueryArgument::GuardedParameter {
+                            id,
+                            path: vec![],
+                            available: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Frame {
@@ -93,6 +143,20 @@ impl Frame {
             allocations: Default::default(),
         })
     }
+}
+
+/// The object and the field that `e` reads, as in `s.mine.items` or
+/// `s.mine?.items`.
+fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
+    let member = match e.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => member,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => member,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((&member.object, &member.property.name))
 }
 
 impl<'a> Lower<'a, '_> {
@@ -287,6 +351,7 @@ impl<'a> Lower<'a, '_> {
                 Operator::ApplyWithArguments { function, .. }
                 | Operator::Project { function, .. }
                 | Operator::Map { function, .. }
+                | Operator::IndexedSearch { function, .. }
                 | Operator::RecomputedSearch { function, .. } => function,
                 Operator::FirstRows { key, .. } => key,
                 Operator::Sort { compare, .. } => compare,
@@ -649,11 +714,34 @@ impl<'a> Lower<'a, '_> {
         let prefix = sources.len() as u32;
         prune(&mut sources, live);
         let mut arguments = vec![];
-        for param in params {
-            if !live.contains_key(&ValueId(prefix + param.id.0)) {
-                continue;
+        let types = &self.projection.as_ref().unwrap().base.types;
+        let is_wrapper = |param: &Parameter| {
+            let ty = types[param.id.0 as usize];
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Available { .. })
+        };
+        let is_live = |param: &&Parameter| live.contains_key(&ValueId(prefix + param.id.0));
+        // The inputs whose availability the callback itself tests. It then handles
+        // that the value is missing.
+        let mut tested = vec![];
+        for param in params.iter().filter(is_live) {
+            if let ParameterSource::Input { input } = param.source
+                && is_wrapper(param)
+                && !guards.contains(&ValueId(param.id.0))
+            {
+                tested.push(input);
             }
-            if guards.contains(&ValueId(param.id.0)) {
+        }
+        pipe.test_inputs(tested);
+        for param in params.iter().filter(is_live) {
+            let wrapper = is_wrapper(param);
+            let mut guarded = guards.contains(&ValueId(param.id.0));
+            if let ParameterSource::Input { input } = param.source
+                && pipe.tested.contains(&input)
+            {
+                pipe.inputs.insert(ViewInput::Binding { input });
+                guarded = true;
+            }
+            if guarded {
                 pipe.parameter(param);
                 pipe.guards.push(GuardedInput {
                     parameter: param.id,
@@ -663,14 +751,16 @@ impl<'a> Lower<'a, '_> {
                 arguments.push(QueryArgument::GuardedParameter {
                     id: param.id,
                     path: vec![],
-                    available: true,
+                    available: wrapper,
                 });
                 continue;
             }
             match param.source {
                 ParameterSource::Input { input } => {
+                    // The rows of a wished list are not stored in this instance.
                     if let Some(slot) = self.state.values().find(|s| s.input == input)
                         && slot.field.is_none()
+                        && self.plan.inputs[&input].wish.is_none()
                     {
                         let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
                         else {
@@ -686,6 +776,9 @@ impl<'a> Lower<'a, '_> {
                 }
                 ParameterSource::CurrentDate => {
                     pipe.inputs.insert(ViewInput::CurrentDate);
+                }
+                ParameterSource::TimeBucket { seconds } => {
+                    pipe.inputs.insert(ViewInput::TimeBucket { seconds });
                 }
                 ParameterSource::Caller => {}
                 _ => return Err(f.fail("unsupported list parameter")),
@@ -704,7 +797,11 @@ impl<'a> Lower<'a, '_> {
         Some((key, init))
     }
 
-    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    pub(super) fn list_initializer(
+        &self,
+        file: &str,
+        mut e: &'a Expression<'a>,
+    ) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Some((_, init)) = self.list_alias(file, e) else {
                 break;
@@ -984,9 +1081,12 @@ impl<'a> Lower<'a, '_> {
                 {
                     return Ok(None);
                 }
-                e = call.arguments[0]
-                    .as_expression()
-                    .ok_or_else(|| f.fail("expected collection"))?;
+                e = self.searched_collection(
+                    &f.file,
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| f.fail("expected collection"))?,
+                );
                 staged = true;
                 search = true;
                 break;
@@ -1096,6 +1196,16 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
+            // An older verifier refuses a declared read of a window whose
+            // rows are mapped before the view draws them. The server finds
+            // the index without it.
+            let nodes = &self.plan.queries[&id].nodes;
+            if let [.., before, last] = nodes.as_slice()
+                && matches!(before.operator, Operator::Map { .. })
+                && matches!(last.operator, Operator::Project { .. })
+            {
+                continue;
+            }
             self.plan
                 .interface
                 .index_reads
@@ -1393,7 +1503,9 @@ impl<'a> Lower<'a, '_> {
         // A supplied collection can require the provider's record layout.
         // A query reads the bindings its callbacks capture as parameters. A
         // count has no row to export.
-        let captures = !count && f.block.instructions.is_empty() && self.output_captures(f, e)?;
+        let captures = !count
+            && f.block.instructions.is_empty()
+            && (self.contains_request(f, e) || self.output_captures(f, e)?);
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {
@@ -1491,6 +1603,7 @@ impl<'a> Lower<'a, '_> {
             nodes: pipe.nodes,
             inputs: pipe.inputs,
             parameters: pipe.parameters,
+            guards: pipe.guards,
             edge,
             value,
             mapped,
@@ -1846,6 +1959,7 @@ impl<'a> Lower<'a, '_> {
             }
             | ViewInput::BindingRelation { relation, .. } = input
                 && !self.plan.relations[relation].allow_skip
+                && self.plan.reply(RuleId(relation.0)).is_none()
             {
                 let name = self
                     .lock
@@ -1866,6 +1980,80 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    /// What to write instead of listing `e` in this place, if `e` is a list of an
+    /// instance, or gives an empty list where that is absent. `None` for an
+    /// instance that a call gives, such as a part, because a page cannot pass
+    /// that to a pattern.
+    fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
+        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+        let mut test = None;
+        let list = match e.get_inner_expression() {
+            Expression::LogicalExpression(either)
+                if either.operator.as_str() != "&&" && empty(&either.right) =>
+            {
+                either.left.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+                test = Some(&c.test);
+                c.consequent.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+                test = Some(&c.test);
+                c.alternate.get_inner_expression()
+            }
+            e => e,
+        };
+        let (object, list) = member_of(list)?;
+        let instance = object.get_inner_expression().span();
+        let checked = self.graph.checked(file, instance).ok()?.present();
+        let Ty::Instance(_) = &checked else {
+            return None;
+        };
+        let named = std::iter::successors(Some(object), |e| Some(member_of(e)?.0)).last()?;
+        if !matches!(named.get_inner_expression(), Expression::Identifier(_))
+            || matches!(
+                self.list_initializer(file, object),
+                Expression::CallExpression(_)
+            )
+        {
+            return None;
+        }
+        let text = |span: Span| {
+            let source = self.graph.sources[file].program.source_text;
+            source.get(span.start as usize..span.end as usize)
+        };
+        let instance = text(instance)?;
+        // The advice repeats a test for an absent instance and no other one.
+        if let Some(test) = test {
+            let named = |e: &Expression| text(e.get_inner_expression().span()) == Some(instance);
+            let absent = |e: &Expression| match e.get_inner_expression() {
+                Expression::NullLiteral(_) => true,
+                Expression::Identifier(id) => id.name == "undefined",
+                _ => false,
+            };
+            let presence = match test.get_inner_expression() {
+                Expression::BinaryExpression(b) => {
+                    named(&b.left) && absent(&b.right) || absent(&b.left) && named(&b.right)
+                }
+                _ => named(test),
+            };
+            if !presence {
+                return None;
+            }
+        }
+        let guard = match checked.fields()?.get(list)?.ty {
+            Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
+            _ => String::new(),
+        };
+        Some(format!(
+            "A page cannot list `{list}` of the instance `{instance}` in this place. Put the list \
+             into a pattern that takes the instance as its argument, as in \
+             `<Items topic={{{instance}}} />` with `const Items = pattern(({{ topic }}: \
+             PatternState<{{ topic: Topic }}>) => ({{ [UI]: <ul>{{{guard}topic.{list}.map(…)}}</ul> \
+             }}))`. If the instance can be absent, write `{instance} && ` before `<Items`"
+        ))
     }
 
     // Keep the query site through aliases. A constant can be declared far
@@ -1988,8 +2176,13 @@ impl<'a> Lower<'a, '_> {
                     .insert(self.influence(base, &name, e.span(), def.floor, true));
                 return self.members(pipe, &file, slot.input, interface, true);
             }
-            let TypeDef::Array { element } = self.plan.types[base.slots[&name].ty.0 as usize]
-            else {
+            // The view shows the list only where a guard found it.
+            let ty = base.slots[&name].ty;
+            let ty = match self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
                 return Err(self.plan_error(&file, site, "expected collection"));
             };
             let rel = &self.plan.relations[&slot.relation];
@@ -2031,6 +2224,9 @@ impl<'a> Lower<'a, '_> {
             return self.union(pipe, &file, sources, e.span());
         }
         let Expression::CallExpression(c) = e.get_inner_expression() else {
+            if let Some(message) = self.list_of_instance(&file, e) {
+                return Err(self.plan_error(&file, e.span(), message));
+            }
             return Err(self.plan_error(&file, site, "expected a list pipeline"));
         };
         let args = c
@@ -2169,6 +2365,28 @@ impl<'a> Lower<'a, '_> {
                 Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {
+                let path = self.sites.get(&(file.clone(), c.span.start)).cloned();
+                let call = path
+                    .map(|path| {
+                        let id = self.lock.site_id(&path).map_err(|_| {
+                            self.graph
+                                .error(&file, site, "PLAN-12", "missing text search site")
+                        })?;
+                        Ok((id, SearchIndexId(self.lock.derived_sites.active[&path])))
+                    })
+                    .transpose()?;
+                let mut reason = None;
+                if let Some((id, index)) = call
+                    && !self.searches_columns(&file, c, args[0])
+                {
+                    match self.indexed_search(pipe, c, index, id)? {
+                        Ok((edge, relation)) => {
+                            self.search_cost(&file, c.span, id, [relation].into(), Ok(()));
+                            return Ok(edge);
+                        }
+                        Err(why) => reason = Some(why),
+                    }
+                }
                 let from = self.list_source(pipe, args[0], site, depth + 1)?;
                 let target = self.list_argument(pipe, args[1])?;
                 let mut f = self.frame(&file, true);
@@ -2176,79 +2394,22 @@ impl<'a> Lower<'a, '_> {
                     element: from.row_type,
                 }));
                 let text = f.param(self.ty(TypeDef::String));
-                let (ranks, element) = self.rank(&mut f, c, rows, text, true)?;
+                let (ranks, element) = self.rank(&mut f, c, rows, text, Ranker::Query)?;
                 pipe.trace.extend(ranks.trace);
                 f.block.exit = Exit::Return {
                     value: Some(ranks.id),
                 };
                 let function = self.finish(f, ranks.ty, false)?;
-                if let Some(path) = self.sites.get(&(file.clone(), c.span.start)) {
-                    let site = self.lock.site_id(path).map_err(|_| {
-                        self.graph
-                            .error(&file, site, "PLAN-12", "missing text search site")
-                    })?;
+                if let Some((id, index)) = call {
                     let relations = match pipe.nodes[from.node.0 as usize].operator {
                         Operator::Scan { relation } => [relation].into(),
                         _ => pipe.scans.keys().map(|(r, _)| *r).collect::<PlanKeys<_>>(),
                     };
-                    let mut indexed = false;
-                    let rank = &self.plan.functions[function.0 as usize];
-                    if pipe.skip.is_none()
-                        && let Operator::Scan { relation } =
-                            pipe.nodes[from.node.0 as usize].operator
-                        && let Some(&key) = rank.calls.first()
-                        && let Some(columns) = self.plan.text_columns(key, relation)
-                        && let Some(SearchSpec::Text { weights, .. }) = rank
-                            .body
-                            .instructions
-                            .iter()
-                            .find_map(|op| match &op.operation {
-                                Operation::SearchRanks { spec, .. } => Some(spec),
-                                _ => None,
-                            })
-                        && self.plan.can_index_text(relation, &columns)
-                        && weights.as_ref().is_none_or(|w| w.len() == columns.len())
-                    {
-                        let fields = columns
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, column)| TextSearchField {
-                                column,
-                                weight: weights.as_ref().map_or(Number::new(1.0), |w| w[i]),
-                            })
-                            .collect();
-                        let index = SearchIndexId(self.lock.derived_sites.active[path]);
-                        self.plan
-                            .relations
-                            .get_mut(&relation)
-                            .unwrap()
-                            .indexes
-                            .insert(
-                                index,
-                                IndexDef::Text {
-                                    site,
-                                    fields,
-                                    filter: None,
-                                },
-                            );
-                        indexed = true;
-                    }
-                    let mut cost = work(if indexed {
-                        Default::default()
-                    } else {
-                        relations.clone()
-                    });
-                    cost.rows_returned = true;
-                    self.plan.interface.relation_work_sites.insert(site, cost);
-                    self.plan
-                        .interface
-                        .collection_read_sites
-                        .insert(site, CollectionRead::TextSearch { relations, indexed });
-                    self.notice(&file,c.span,"VIEW-11",if indexed {
-                        "Text search reads matching postings and window rows. It scores up to 10,000 recent matches plus rare-word matches in any mode and returns up to 1,000 rows."
-                    } else {
-                        "Text search recomputes its input collection."
-                    });
+                    let read = match reason {
+                        Some(reason) => Err(reason),
+                        None => self.index_columns(pipe, &from, function, id, index),
+                    };
+                    self.search_cost(&file, c.span, id, relations, read);
                 }
                 Ok(pipe.add(
                     element,
@@ -2400,11 +2561,19 @@ impl<'a> Lower<'a, '_> {
         }
         let callback = f.block.instructions.len();
         let start = f.callback_start();
+        let mut public = Set::new();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
                 return Err(self.plan_error(&f.file, body.params.span, "use one item parameter"));
             };
+            self.graph.budget.charge(&f.file, pipe.trace.len())?;
+            let outer = self.item.replace(ListItem {
+                function: f.id,
+                row: row.id,
+                reads: Trace::new(),
+                membership: pipe.trace.clone(),
+            });
             self.bind_value(&mut f, &param.pattern, row.clone())?;
             for st in &body.body.statements[..body.body.statements.len() - 1] {
                 self.statement(&mut f, st)?
@@ -2414,6 +2583,9 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            public = self.public_columns(&mut projection);
+            self.record_public(&f.file, &mut projection)?;
+            self.item = outer;
             let fields = projection
                 .values
                 .iter()
@@ -2450,7 +2622,8 @@ impl<'a> Lower<'a, '_> {
         let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
-            && let Some(function) = self.share_row_work(&mut f, callback, &mut arguments)?
+            && let Some(function) =
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments, &public)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2463,7 +2636,11 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let function = self.finish(f, value.ty, false)?;
+        self.compute_first(&mut f, &public)?;
+        let file = f.file.clone();
+        let function = self
+            .finish(f, value.ty, false)
+            .map_err(|error| self.locate(&file, arg.span(), error))?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
             return Ok(pipe.add(
@@ -2525,63 +2702,36 @@ impl<'a> Lower<'a, '_> {
         if let Expression::ConditionalExpression(branch) = source.get_inner_expression() {
             let ids = [0, 1]
                 .map(|i| TemplateId(self.lock.templates.active[&format!("{path}/{i}/region")]));
-            return self.branch_template(f, p, &branch.test, ids, |this, inner, arm, i| {
-                this.list_arm(
-                    inner,
-                    arm,
-                    c,
-                    [&branch.alternate, &branch.consequent][i],
-                    &format!("{path}/{i}"),
-                )
-            });
+            return self.branch_template(
+                f,
+                p,
+                (&branch.test, false),
+                ids,
+                |this, inner, arm, i, _| {
+                    this.list_arm(
+                        inner,
+                        arm,
+                        c,
+                        [&branch.alternate, &branch.consequent][i],
+                        &format!("{path}/{i}"),
+                    )
+                },
+            );
         }
         let view = ViewId(self.lock.views.active[path]);
         let template = TemplateId(self.lock.templates.active[path]);
         p.nodes += 1;
         // A literal tuple has a fixed child count and captures the enclosing
         // item. Each child still computes its own event and attribute values.
-        let mut literal = source.get_inner_expression();
-        for _ in 0..64 {
-            literal = match literal {
-                Expression::Identifier(id) => {
-                    let Some(init) = self
-                        .graph
-                        .symbol(&f.file, id)
-                        .and_then(|key| self.graph.initializer(&key))
-                    else {
-                        break;
-                    };
-                    init.get_inner_expression()
-                }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
-                    call.arguments[0]
-                        .as_expression()
-                        .ok_or_else(|| f.fail("expected an array"))?
-                        .get_inner_expression()
-                }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
-                    call.callee
-                        .as_member_expression()
-                        .ok_or_else(|| f.fail("expected array method"))?
-                        .object()
-                        .get_inner_expression()
-                }
-                _ => break,
-            };
-        }
-        if let Expression::ArrayExpression(a) = literal
-            && !a
-                .elements
-                .iter()
-                .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
-        {
+        if let Some(count) = self.graph.static_length(&f.file, source)? {
             let body = self.graph.callback(&f.file, c)?;
             let values = self.expr(f, source)?;
             let TypeDef::Array { element } = self.plan.types[values.ty.0 as usize] else {
                 return Err(f.fail("expected an array"));
             };
             let mut children = vec![];
-            for i in 0..a.elements.len() {
+            for i in 0..count {
+                self.positions.push(i);
                 let index = self.literal(f, TypeDef::Int, Literal::Int { value: i as i64 });
                 let v = f.push(
                     element,
@@ -2598,6 +2748,7 @@ impl<'a> Lower<'a, '_> {
                     self.statement(f, st)?
                 }
                 children.push(self.template_root(f, p, body.returned())?);
+                self.positions.pop();
             }
             return Ok(TemplateNode::Fragment { children });
         }
@@ -2629,6 +2780,7 @@ impl<'a> Lower<'a, '_> {
             name: format!("list {}", view.0),
             value: pipe.trace,
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling: vec![],
             dynamic: true,
         });

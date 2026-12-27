@@ -1,10 +1,11 @@
 //! `cf` reports a deployment whose connection ends before it answers with
 //! the status `unreachable`, which a caller can tell from its other errors.
 
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(unix)]
 
 use std::{
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     process::{Command, Output},
     thread,
 };
@@ -15,6 +16,7 @@ use tempfile::TempDir;
 fn cf(dir: &TempDir, args: &[&str]) -> (Output, Value) {
     let key = dir.path().join("raw.key");
     std::fs::write(&key, [7u8; 32]).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cf"))
         .args(args)
         .env("CF_KEY_FILE", &key)

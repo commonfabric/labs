@@ -268,7 +268,9 @@ pub fn commit(
     {
         return Err(Refusal::Session);
     }
-    if e.gesture_time < r.issued_at || e.gesture_time > request.now || request.now > r.expires_at {
+    // Both times of the record are the server's, and so is `now`. The signed
+    // `gesture_time` is the device's and decides nothing here (CLIENT-68).
+    if !(r.issued_at..=r.expires_at).contains(&request.now) {
         return Err(Refusal::Time);
     }
     if e.instance != r.instance

@@ -89,6 +89,7 @@ pub fn release() -> Evidence {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Data {
     Undefined,
+    Null,
     Some(Box<Cell>),
     Bool(bool),
     Int(i64),
@@ -543,6 +544,7 @@ impl Filler<'_> {
         const TEXTS: [&str; 6] = ["", "a", "ab", "a b", " 7 ", "z"];
         let t = self.schema.types;
         match self.schema.plan.types[ty.0 as usize].clone() {
+            TypeDef::Null => Data::Null,
             TypeDef::Bool => Data::Bool(self.choices.below(2) == 1),
             TypeDef::Int => Data::Int(*self.choices.pick(&INTS)),
             TypeDef::Number => Data::Number(Number::new(*self.choices.pick(&NUMBERS))),

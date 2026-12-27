@@ -387,6 +387,7 @@ async fn send_subscribe(socket: &mut Socket, sub_id: u32) {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }),
     )
     .await;

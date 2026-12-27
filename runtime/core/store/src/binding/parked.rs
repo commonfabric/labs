@@ -3,6 +3,24 @@
 use super::*;
 use crate::sequencer::{BatchLimits, SequencerState};
 
+/// Whether no batch has moved the positions of the store at `path`. This also
+/// holds for a database without tables. Fails for a file that is no database,
+/// and for a WAL that lacks a synced commit, since that commit can have moved
+/// them. Unlike [`Store::open`], this changes neither the database nor its WAL.
+pub fn is_unused(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    wal::inspect(path)?;
+    let db = Database::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.keep_wal_on_close()?;
+    let any = |sql| Ok::<_, Error>(!db.query(sql, [], |_| Ok(()))?.is_empty());
+    Ok(!any("SELECT 1 FROM sqlite_schema LIMIT 1")?
+        || !any("SELECT 1 FROM partitions
+             UNION ALL
+             SELECT 1 FROM meta
+             WHERE k IN ('generation', 'batch', 'space_position') AND v <> zeroblob(8)
+             LIMIT 1")?)
+}
+
 pub struct ParkedRead {
     db: Database,
     catalog: Catalog,

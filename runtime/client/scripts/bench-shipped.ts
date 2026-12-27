@@ -180,9 +180,9 @@ try {
     await chrome(async (page) => {
       await measure(
         page,
-        origin + rowPath(home, false),
-        origin + rowPath(board, false),
-        origin + rowPath(room, false),
+        origin + rowPath(home, false, local),
+        origin + rowPath(board, false, local),
+        origin + rowPath(room, false, local),
       );
     });
   });

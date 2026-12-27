@@ -1,6 +1,9 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
+use std::collections::BTreeMap;
+
 use super::{reasons::*, schema::scan_work, *};
+use crate::upgrade::{Arguments, accepts_arguments};
 
 impl<'a> Schema<'a> {
     pub fn imported(&self, hash: PlanHash) -> Check<&'a ExecutablePlan> {
@@ -22,7 +25,74 @@ impl<'a> Schema<'a> {
         imported: &ExecutablePlan,
         remote: TypeId,
     ) -> Check<bool> {
-        compatible(self.budget, self.plan, local, imported, remote)
+        // A stored plan can come from a compiler that gave a tuple and a record
+        // one type. It is only compared, so its names need not match.
+        let named = !self.predecessor;
+        let mut seen = TypePairs::new();
+        compatible_unless(
+            &mut seen,
+            None,
+            self.budget,
+            (self.plan, local),
+            (imported, remote),
+            named,
+        )
+    }
+
+    /// Checks the first rows that a creation writes into a list of the new
+    /// instance (DATA-32). The argument is a record whose only key is the
+    /// list's relation, and each row names its columns by permanent ID.
+    /// The writer check of a restricted list belongs to its own handlers.
+    pub fn first_rows(
+        &self,
+        argument: &PlanTable<u32, FieldType>,
+        imported: &ExecutablePlan,
+        row_type: TypeId,
+    ) -> Check<RelationId> {
+        let mut lists = argument.iter();
+        let (Some((&id, list)), None) = (lists.next(), lists.next()) else {
+            return Err(InvalidBinding);
+        };
+        let id = RelationId(id);
+        let relation = imported.relations.get(&id).ok_or(UnknownRelation(id))?;
+        let TypeDef::Array { element } = self.ty(list.ty)? else {
+            return Err(InvalidBinding);
+        };
+        let TypeDef::Record { fields } = self.ty(*element)? else {
+            return Err(InvalidBinding);
+        };
+        self.charge(relation.fields.len())?;
+        require(
+            !list.optional
+                && relation.row_type == row_type
+                && relation.kind == RowKind::Record
+                && relation.scope == Scope::PerSpace
+                && relation.source == RelationSource::Stored
+                && relation.owner_column.is_none()
+                && relation.policies == RelationPolicies::default()
+                && fields.len() == relation.fields.len(),
+            InvalidBinding,
+        )?;
+        for ((&slot, field), (&column, def)) in fields.iter().zip(&relation.fields) {
+            require(
+                slot == column.0
+                    && field.optional == def.ty.optional
+                    && field.requires_integrity.is_none()
+                    && def.ty.requires_integrity.is_none()
+                    && def.storage == StorageClass::Column
+                    && def.nested_path.is_none()
+                    && def.floor.is_none()
+                    && def.write_ceiling.is_none()
+                    && imported.is_data(def.ty.ty)
+                    && !imported.interface.field_scopes.contains_key(&FieldUse {
+                        relation: id,
+                        field: column,
+                    }),
+                InvalidBinding,
+            )?;
+            self.import_type(field.ty, imported, def.ty.ty)?;
+        }
+        Ok(id)
     }
 
     pub fn instance_interface(&self, target: &SubPlanTarget, id: InterfaceId) -> Check {
@@ -92,20 +162,49 @@ fn compatible(
     imported: &ExecutablePlan,
     remote: TypeId,
 ) -> Check<bool> {
-    let mut pairs = vec![(local, remote)];
-    // Share the ordered type-pair cache representation with array reachability.
     let mut seen = TypePairs::new();
+    let (local, remote) = ((plan, local), (imported, remote));
+    compatible_unless(&mut seen, None, budget, local, remote, true)
+}
+
+/// Compares two types, apart from the pairs in `accepted`. The pairs it
+/// compares are added there, also when it does not accept them all. With
+/// `owners`, a reference to a stored row fits by the relation of that row. The
+/// names of record fields count only if `named` is set.
+pub(super) fn compatible_unless(
+    accepted: &mut TypePairs,
+    owners: Option<&RowOwners>,
+    budget: &schema::Budget,
+    (plan, local): (&ExecutablePlan, TypeId),
+    (imported, remote): (&ExecutablePlan, TypeId),
+    named: bool,
+) -> Check<bool> {
+    let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
         budget.charge(1)?;
-        if seen.insert((local, remote), true).is_some() {
+        if accepted.insert((local, remote), true).is_some() {
             continue;
+        }
+        // The key of a record field is its position in one plan, so two plans
+        // can give one key to different fields (XSPACE-38). A tuple has no
+        // names, and a plan can state none at all.
+        let (ours, theirs) = (
+            &plan.interface.record_names,
+            &imported.interface.record_names,
+        );
+        if named && !ours.is_empty() && !theirs.is_empty() {
+            let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
+            budget.charge(ours.map_or(0, |names| names.len()))?;
+            if ours != theirs {
+                return Ok(false);
+            }
         }
         let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
         let remote = imported
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(budget, plan, local, imported, remote, &mut pairs)? {
+        if !shape(owners, budget, plan, local, imported, remote, &mut pairs)? {
             return Ok(false);
         }
     }
@@ -113,6 +212,7 @@ fn compatible(
 }
 
 fn shape(
+    owners: Option<&RowOwners>,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
@@ -159,7 +259,10 @@ fn shape(
             return Ok(fields(l, r, pairs));
         }
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(budget, plan, l, imported, r, pairs);
+            return match owners {
+                Some(owners) => stored_reference(owners, budget, plan, l, imported, r, pairs),
+                None => reference(budget, plan, l, imported, r, pairs),
+            };
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -188,6 +291,43 @@ fn fields<K: Ord>(
         pairs.push((l.ty, r.ty));
     }
     true
+}
+
+/// Compares two references that a stored field can hold.
+///
+/// A reference designates a row (DATA-10) and holds nothing of it, so it stays
+/// good while it names rows of the same relations. What may change in those
+/// rows is decided where their relation is compared.
+fn stored_reference(
+    owners: &RowOwners,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> Check<bool> {
+    if let (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r }) = (local, remote)
+        && let Some(same) = owners.same(*l, *r)
+    {
+        return Ok(same);
+    }
+    // It names its owner by a reference to that row.
+    if let RefKind::PerRowRef { .. } = local {
+        return reference(budget, plan, local, imported, remote, pairs);
+    }
+    // Another pattern can supply what any other reference names, and its types
+    // are not compared in this upgrade. So they have to be as before.
+    let (mut named, mut seen) = (Vec::new(), TypePairs::new());
+    if !reference(budget, plan, local, imported, remote, &mut named)? {
+        return Ok(false);
+    }
+    for (l, r) in named {
+        if !compatible_unless(&mut seen, None, budget, (plan, l), (imported, r), true)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn reference(
@@ -398,14 +538,14 @@ fn named<T>(mut matches: impl Iterator<Item = T>) -> Check<Option<T>> {
     Ok(first)
 }
 
-impl VerifiedPlan<'_> {
+impl PlanSchema<'_> {
     /// Resolves DATA-88 to a verified provider input. The reader's minimum
     /// controls whether a writable provider can be used for editing.
     pub fn member_text(
         &self,
         interface: InterfaceId,
         field: ExportFieldId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
         write: bool,
     ) -> Admission<InputId> {
         let budget = schema::Budget::default();
@@ -454,7 +594,7 @@ impl VerifiedPlan<'_> {
     pub fn slot_output(
         &self,
         site: SubPlanUseId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<(ViewId, FieldId)> {
         let field = self.interface.ref_outputs.get(&site)?;
         let SubPlanTarget::Reference { interface } = self.sub_plans.get(&site)?.target else {
@@ -483,7 +623,7 @@ impl VerifiedPlan<'_> {
 
     /// A late-bound slot requires its named scalar exports even when the
     /// two plans assigned different local IDs to those fields.
-    pub fn accepts_slot(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+    pub fn accepts_slot(&self, interface: InterfaceId, provider: &PlanSchema<'_>) -> bool {
         let Some(contract) = self.interface.requires.get(&interface) else {
             return false;
         };
@@ -492,9 +632,20 @@ impl VerifiedPlan<'_> {
 
     /// A member mount may rely on the verified minimum of the wrapper's
     /// instance input. A local declaration still has to satisfy the slot.
-    pub fn accepts_mount(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+    pub fn accepts_mount(&self, interface: InterfaceId, provider: &PlanSchema<'_>) -> bool {
+        let contract = self.interface.requires.get(&interface);
+        contract.is_some_and(|contract| self.accepts_inherited(contract, provider))
+    }
+
+    /// Checks a part of a slot against what a wrapper declares and the minimum of
+    /// the instance input whose members it passes on.
+    pub fn accepts_inherited(
+        &self,
+        contract: &MinimumInterface,
+        provider: &PlanSchema<'_>,
+    ) -> bool {
         let Some(input) = provider.interface.delegate else {
-            return self.accepts_slot(interface, provider);
+            return self.accepts_minimum(contract, provider);
         };
         let TypeDef::Reference {
             kind: RefKind::Instance {
@@ -504,26 +655,19 @@ impl VerifiedPlan<'_> {
         else {
             return false;
         };
-        let Some(required) = self.interface.requires.get(&interface) else {
-            return false;
-        };
         let minimum = &provider.interface.requires[&inherited];
-        self.slot_members(required, provider, Some(minimum))
+        self.slot_members(contract, provider, Some(minimum))
     }
 
     /// Check the portion of a slot supplied by a single declaring plan.
-    pub fn accepts_minimum(
-        &self,
-        contract: &MinimumInterface,
-        provider: &VerifiedPlan<'_>,
-    ) -> bool {
+    pub fn accepts_minimum(&self, contract: &MinimumInterface, provider: &PlanSchema<'_>) -> bool {
         self.slot_members(contract, provider, None)
     }
 
     fn slot_members(
         &self,
         contract: &MinimumInterface,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
         inherited: Option<&MinimumInterface>,
     ) -> bool {
         let forwarded =
@@ -538,18 +682,8 @@ impl VerifiedPlan<'_> {
                             && self.forwarded_field(f, provider, p)
                     })
                 })
-                || if self.array_type(f).is_some() {
-                    self.array_result(f, provider).is_some()
-                } else {
-                    provider.interface.outputs.iter().any(|(view, out)| {
-                        !provider.interface.sequences.contains(view)
-                            && out.name.accepts(&f.name)
-                            && out.fields.values().any(|field| {
-                                field.name.accepts(&f.name)
-                                    && self.accepts_export(f.ty.ty, provider, field.ty.ty)
-                            })
-                    })
-                }
+                || self.field_result(f, provider).is_some()
+                || self.copies_field(f, provider)
         }) && contract.queries.values().all(|query| {
             // Row contracts belong to template mounts and durable queries.
             // Only a value-returning method calls an output on the provider.
@@ -576,7 +710,7 @@ impl VerifiedPlan<'_> {
         &self,
         interface: InterfaceId,
         view: ViewId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Admission<Option<ViewId>> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
@@ -653,7 +787,7 @@ impl VerifiedPlan<'_> {
         &self,
         interface: InterfaceId,
         verb: VerbId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Admission<HandlerId> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
@@ -673,12 +807,12 @@ impl VerifiedPlan<'_> {
                     .filter(|v| v.name.accepts(&expected.name)),
             )?
             .ok_or(UnknownVerb(verb))?;
-            let export = named(
+            let (&exported, export) = named(
                 provider
                     .interface
                     .verbs
-                    .values()
-                    .filter(|v| v.name.accepts(&declared.name)),
+                    .iter()
+                    .filter(|(_, v)| v.name.accepts(&declared.name)),
             )?
             .ok_or(UnknownVerb(verb))?;
             require(
@@ -697,22 +831,18 @@ impl VerifiedPlan<'_> {
                     InvalidPolicy,
                 )?;
             }
+            let sent = Arguments::required(self, interface, verb).ok_or(UnknownVerb(verb))?;
+            let received = Arguments::exported(provider, exported).ok_or(UnknownVerb(exported))?;
             require(
-                crate::upgrade::accepts_arguments(
-                    self,
-                    expected.argument_row_type,
-                    provider,
-                    export.argument_row_type,
-                ) && compatible(&budget, self.plan, expected.result, provider, export.result)?,
+                accepts_arguments(self, sent, provider, received)
+                    && compatible(&budget, self.plan, expected.result, provider, export.result)?,
                 InvalidBinding,
             )?;
             Ok(export.handler)
         };
         check().map_err(|failure| budget.rejection(failure))
     }
-}
 
-impl PlanSchema<'_> {
     /// Checks the shape of a named root export across independently interned plans.
     pub fn accepts_export(&self, local: TypeId, provider: &PlanSchema<'_>, remote: TypeId) -> bool {
         compatible(
@@ -721,6 +851,64 @@ impl PlanSchema<'_> {
             local,
             provider.plan,
             remote,
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// The relations that each row type of two versions of one pattern belongs to.
+///
+/// A relation keeps its number through a change of its name or its fields
+/// (LIFE-2). Only relations without fields can share a row type.
+pub(super) struct RowOwners {
+    old: BTreeMap<TypeId, Vec<RelationId>>,
+    new: BTreeMap<TypeId, Vec<RelationId>>,
+}
+
+impl RowOwners {
+    /// Reports whether both row types belong to the same relations. There is
+    /// no answer if neither belongs to one. The store compares a column of
+    /// references in the same way.
+    fn same(&self, before: TypeId, after: TypeId) -> Option<bool> {
+        match (self.old.get(&before), self.new.get(&after)) {
+            (None, None) => None,
+            (before, after) => Some(before == after),
+        }
+    }
+}
+
+/// Compares the types of stored fields between two versions of one pattern.
+pub(crate) struct StoredTypes<'a> {
+    old: &'a PlanSchema<'a>,
+    new: &'a PlanSchema<'a>,
+    owners: RowOwners,
+}
+
+impl<'a> StoredTypes<'a> {
+    pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
+        let owners = |schema: &PlanSchema<'_>| {
+            let mut owners = BTreeMap::<TypeId, Vec<RelationId>>::new();
+            for (id, relation) in &schema.plan.relations {
+                owners.entry(relation.row_type).or_default().push(*id);
+            }
+            owners
+        };
+        let owners = RowOwners {
+            old: owners(old),
+            new: owners(new),
+        };
+        Self { old, new, owners }
+    }
+
+    /// Checks that a value stored in a field of type `before` can be read as `after`.
+    pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
+        compatible_unless(
+            &mut TypePairs::new(),
+            Some(&self.owners),
+            &schema::Budget::default(),
+            (self.old.plan, before),
+            (self.new.plan, after),
+            true,
         )
         .unwrap_or(false)
     }

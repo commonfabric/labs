@@ -28,6 +28,62 @@ fn null_and_absence_stay_apart_in_every_operator() {
 }
 
 #[test]
+fn a_constant_has_the_declared_type_that_includes_null() {
+    for (body, expected) in [
+        (
+            "const x: Color | null = 'green'; s.out = color(x);",
+            "green",
+        ),
+        ("const x: Color | null = null; s.out = color(x);", "null"),
+        (
+            "const x: Color | null = text === 'a' ? 'green' : null; const y: Color | null = x; s.out = color(y);",
+            "green",
+        ),
+        (
+            "const x: Color | null | undefined = undefined; s.out = color(x) + color(x ?? 'green');",
+            "absentgreen",
+        ),
+        (
+            "const x: Shape | null = { kind: 'a', n: 2 }; s.out = shape(x);",
+            "2",
+        ),
+        (
+            "const x: Shape | null = text === 'a' ? { kind: 'b', t: 'c' } : null; s.out = shape(x);",
+            "c",
+        ),
+        (
+            "const x: Card | null = { color: 'green', shape: null }; s.out = x === null ? 'none' : color(x.color) + shape(x.shape);",
+            "greennone",
+        ),
+    ] {
+        let mut app = App::new(&format!(
+            r#"
+            import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+            type State = {{ out: Default<string, ""> }};
+            type Color = "green" | "yellow";
+            type Shape = {{ kind: "a"; n: number }} | {{ kind: "b"; t: string }};
+            type Card = {{ color: Color | null; shape: Shape | null }};
+            function color(x: Color | null | undefined): string {{
+                return x === undefined ? "absent" : x === null ? "null" : x;
+            }}
+            function shape(x: Shape | null): string {{
+                return x === null ? "none" : x.kind === "a" ? String(x.n) : x.t;
+            }}
+            const load = handler<{{text: string}}, State>(({{text}}, s) => {{ {body} }});
+            export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+            "#
+        ));
+        let run = app.load("a");
+        assert!(run.result.is_ok(), "{body}: {:?}", run.result);
+        assert_eq!(
+            app.written(&run, "out"),
+            Value::Text(expected.into()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
     for body in CHOICES {
         let mut app = App::new(&choice(body));
@@ -73,7 +129,7 @@ fn both_executors_agree_on_null() {
             r#"{"a":"b"}"#,
             r#"{"a":1}"#,
         ] {
-            assert!(app.compare_executors(text) > 0, "{body}");
+            assert!(!app.compare_executors(text).is_empty(), "{body}");
         }
     }
 }

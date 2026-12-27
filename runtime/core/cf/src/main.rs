@@ -44,6 +44,8 @@ mod space;
 mod surface;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_command;
+#[cfg(not(target_arch = "wasm32"))]
+mod verify;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -69,7 +71,7 @@ fn code(reply: &Value) -> u8 {
     match reply["status"].as_str() {
         Some(
             "committed" | "checked" | "found" | "described" | "first" | "journal" | "identity"
-            | "retired",
+            | "retired" | "verified",
         ) => 0,
         Some("usage") => 2,
         Some("refused") => match reply["class"].as_str() {
@@ -83,6 +85,9 @@ fn code(reply: &Value) -> u8 {
             Some("evidence") => 27,
             Some("budget") => 28,
             Some("unavailable") => 29,
+            Some("role") => 30,
+            Some("session") => 31,
+            Some("unsupported") => 32,
             _ => 3,
         },
         Some("rejected") => 4,
@@ -96,6 +101,7 @@ fn code(reply: &Value) -> u8 {
         Some("no-source") => 12,
         Some("unknowable") => 13,
         Some("fresh-gesture-required") => 14,
+        Some("incomplete") => 15,
         _ => 1,
     }
 }
@@ -188,6 +194,7 @@ async fn run(cli: Cli) -> Result<Value> {
             return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
         }
         RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
+        Verify(command) => return verify::run(command, io::stdin().lock()),
         Index(args) => return index::run(&cli, args).await,
         Identity { action: None } => {
             return Ok(
@@ -245,6 +252,13 @@ async fn run(cli: Cli) -> Result<Value> {
     {
         return Err(usage("This command does not accept --branch").into());
     }
+    // The host of a session asks with `pending`. One entry that cannot be read
+    // must not keep the session from starting.
+    if let Session(options) = cli.command {
+        return tokio::task::LocalSet::new()
+            .run_until(session::run(cli, options, journal))
+            .await;
+    }
     for pending in journal.list(true)? {
         eprintln!("Pending event {}", pending["client_event_id"])
     }
@@ -262,6 +276,8 @@ async fn run(cli: Cli) -> Result<Value> {
         | RecoveryPhrase
         | Journal { .. }
         | Index(_)
+        | Session(_)
+        | Verify(_)
         | WakeFollowers { .. } => {
             unreachable!()
         }
@@ -286,11 +302,6 @@ async fn run(cli: Cli) -> Result<Value> {
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
         Read(v) => read_view(&mut client, v).await,
-        Session => {
-            tokio::task::LocalSet::new()
-                .run_until(session::run(client))
-                .await
-        }
         Follow(f) if f.lineage.is_none() && !f.standing => {
             if f.mode.is_some() || f.hold_ms.is_some() || f.keep_source {
                 return Err(usage("Provide a lineage or --standing for release settings").into());
@@ -382,7 +393,7 @@ fn main() -> ExitCode {
             commonfabric_core_store::allocator::configure();
             commonfabric_core_store::binding::configure_sqlite().expect("Configure SQLite");
         }
-        return tokio::runtime::Runtime::new()
+        return commonfabric_core_server::launch::runtime()
             .expect("server runtime")
             .block_on(finish(cli));
     }
@@ -467,6 +478,7 @@ mod tests {
             "plan-changed",
             "not-found",
             "no-source",
+            "incomplete",
         ] {
             assert!(codes.insert(code(&json!({"status":status}))));
         }
@@ -481,6 +493,9 @@ mod tests {
             "evidence",
             "budget",
             "unavailable",
+            "role",
+            "session",
+            "unsupported",
         ] {
             assert!(codes.insert(code(&json!({"status":"refused","class":class}))));
         }

@@ -10,6 +10,7 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
+import { forgetPiece, savePiece, selectPiece } from "./saved-pieces.ts";
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
   acceptOffer,
@@ -37,7 +38,7 @@ import {
   matches,
   openSpace,
   pin,
-  type ProfileEntry,
+  profileLabel,
   recordPersona,
   recordSpace,
   registerSharedSpace,
@@ -64,16 +65,6 @@ import {
   unblockSender,
 } from "./inbox.ts";
 
-/** Reads the profile space's live display name, falling back while unnamed or unavailable. */
-function profileLabel(entry: ProfileEntry): string {
-  if (isUnavailable(entry.target.profile)) return "Unnamed profile";
-  const record = entry.target.profile;
-  if (record === undefined || record.displayName.trim() === "") {
-    return "Unnamed profile";
-  }
-  return record.displayName;
-}
-
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const choose = selectTab(state);
@@ -88,6 +79,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const archive = changeMembership(state);
   const status = filterMembership(state);
   const kind = filterKind(state);
+  const selectForSharing = selectPiece(state);
+  const selected = viewer === state.owner
+    ? state.selectedPiece ?? state.savedPieces.at(0)
+    : undefined;
+  const forget = forgetPiece(state);
   const registerProfile = addProfile(state);
   const selectProfile = chooseProfile(state);
   const retire = setRetired(state);
@@ -126,6 +122,10 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       retired: row.retired,
       isDefault: row === chosen,
     })),
+    shareablePiece: selected?.item,
+    selectPiece: selectForSharing,
+    savePiece: savePiece(state),
+    forgetPiece: forget,
     addProfile: registerProfile,
     chooseProfile: selectProfile,
     setRetired: retire,
@@ -447,6 +447,37 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                         </button>
                       </div>
                     )}
+                    <section>
+                      <h3>Pieces for sharing</h3>
+                      {state.savedPieces.length === 0 && (
+                        <p>No pieces saved for sharing.</p>
+                      )}
+                      {state.savedPieces.map((piece) => {
+                        const title = isUnavailable(piece.item.title)
+                          ? "Unavailable piece"
+                          : piece.item.title;
+                        return (
+                          <div>
+                            {piece === selected
+                              ? <strong>Ready to share · {title}</strong>
+                              : (
+                                <button
+                                  type="button"
+                                  onClick={() => selectForSharing({ piece })}
+                                >
+                                  Choose · {title}
+                                </button>
+                              )}{" "}
+                            <button
+                              type="button"
+                              onClick={() => forget({ piece })}
+                            >
+                              Forget · {title}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </section>
                     <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #dae6e4;padding-top:16px">
                       <h3 style="margin:0;font-size:14px">Create Space</h3>
                       <cf-input

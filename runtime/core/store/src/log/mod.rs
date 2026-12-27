@@ -24,8 +24,8 @@ use crate::{
 pub use codec::CodecError;
 pub(crate) use history::rebuild_with_senders;
 pub use history::{
-    RebuiltState, RenderState, batch_time, history_floor, read_batch, rebuild_at_batch,
-    rebuild_at_positions, rebuild_render, trim_batch_log,
+    RebuiltState, RenderState, batch_header, batch_time, history_floor, last_time, read_batch,
+    rebuild_at_batch, rebuild_at_positions, rebuild_render, trim_batch_log,
 };
 
 /// The identity and positions assigned to a committed batch.
@@ -115,6 +115,35 @@ impl EventOutcome {
                 _ => false,
             },
         }
+    }
+
+    /// This outcome with the class of [`ReasonClass::recorded`], if that is
+    /// another class than the one that the sender is told.
+    pub(crate) fn recorded(&self) -> Option<Self> {
+        let class = match self {
+            Self::Refused(RefusalReason::Denied(reason)) => reason.class(),
+            Self::Invocation { receipt, .. } => match &receipt.disposition {
+                Disposition::Refused { reason } => reason.class(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let recorded = class.recorded();
+        if recorded == class {
+            return None;
+        }
+        let reason = RefusalReason::class(recorded);
+        Some(match self {
+            Self::Invocation { receipt, applied } => {
+                let mut receipt = receipt.clone();
+                receipt.disposition = reason.disposition();
+                Self::Invocation {
+                    receipt,
+                    applied: *applied,
+                }
+            }
+            _ => Self::Refused(reason),
+        })
     }
 
     /// Replaces a provisional decision after a failed commit check.

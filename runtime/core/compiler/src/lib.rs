@@ -9,21 +9,23 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod bundle;
+mod bytes;
 mod checked;
 pub mod emit;
 pub mod explanation;
 pub mod flow;
 mod frontend;
 mod lower;
+pub mod needs;
 pub mod observations;
 pub mod pattern_test;
 mod places;
 pub use pattern_test::{TestPlan, compile_test_bundle, compile_test_file};
 mod resolve;
 #[cfg(not(feature = "oxc-0-158"))]
-use {compat_oxc_ast as ast_lib, compat_oxc_span as spans};
+use {compat_oxc_ast as ast_lib, compat_oxc_span as spans, compat_oxc_syntax as syntax_lib};
 #[cfg(feature = "oxc-0-158")]
-use {oxc_ast as ast_lib, oxc_span as spans};
+use {oxc_ast as ast_lib, oxc_span as spans, oxc_syntax as syntax_lib};
 pub mod isolated;
 mod limits;
 pub mod lock;
@@ -59,6 +61,7 @@ pub mod table {
     }
 }
 mod types;
+mod version;
 
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{
@@ -68,6 +71,7 @@ pub use frontend::{
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};
+pub use version::{VERSION, is_older, lacks_installed_fix, last_installed_fix, recorded_version};
 
 /// Compiler extension for a host-resolved integrity requirement. The text
 /// parameter names the policy whose certification the reader requires.

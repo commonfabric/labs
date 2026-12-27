@@ -3,14 +3,17 @@
 use super::create::replace;
 use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{self, Error},
     events::{EventTarget, PrincipalId},
     members::AuthorityRecord,
-    outbox::{Attempt, Outbox},
+    outbox::{self, Attempt, Outbox},
+    two_commit::{decode_label, encode_label},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -23,12 +26,50 @@ pub(super) struct Restore {
     pub follows: Option<commonfabric_core_store::space::follow::FollowHistory>,
     pub authority: Vec<AuthorityRecord>,
     pub revocations: Vec<Vec<u8>>,
-    attempts: Vec<Attempt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streaming: bool,
-    plane_counts: std::collections::BTreeMap<String, u64>,
-    consumed_nonces: std::collections::BTreeSet<Vec<u8>>,
-    retry_ingresses: std::collections::BTreeSet<i64>,
+    plane_counts: BTreeMap<String, u64>,
+    /// How many of each of [`ROWS`] the entries must hold.
+    rows: BTreeMap<String, u64>,
+    /// The entries may lack the attempts of requests that had ended and expired
+    /// by this time. A sweep removes them (SERVER-48).
+    swept: i64,
+    /// The lists that an earlier version kept in place of `rows`. Reading a
+    /// checkpoint turns them into counts.
+    #[serde(skip_serializing)]
+    attempts: Vec<ListedAttempt>,
+    #[serde(skip_serializing)]
+    consumed_nonces: Vec<IgnoredAny>,
+    #[serde(skip_serializing)]
+    retry_ingresses: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ListedAttempt {
+    egress: Option<IgnoredAny>,
+}
+
+impl Restore {
+    /// Requires the entries to hold as many rows as the lists named.
+    fn count_lists(&mut self) {
+        let attempts = std::mem::take(&mut self.attempts);
+        let retries = std::mem::take(&mut self.retry_ingresses).len();
+        for (kind, listed) in [
+            (CONSUMED, std::mem::take(&mut self.consumed_nonces).len()),
+            (RETRY, retries),
+            (LOOKUP, retries),
+            (ATTEMPT, attempts.len()),
+            (
+                ENDED,
+                attempts.iter().filter(|a| a.egress.is_some()).count(),
+            ),
+        ] {
+            if listed > 0 {
+                let expected = self.rows.entry(kind.to_owned()).or_default();
+                *expected = (*expected).max(listed as u64);
+            }
+        }
+    }
 }
 
 /// On open, the space transaction can be one sync ahead of the directory.
@@ -75,10 +116,19 @@ pub(super) fn read_restore(path: &Path) -> HostResult<Restore> {
             tx.execute("INSERT OR IGNORE INTO bounds VALUES(?)", [bound])?;
         }
         state.ingress = bound;
+        let counted = state.rows.clone();
         merge(&tx, &mut state)?;
         tx.commit()?;
+        // A stop can leave a row that the checkpoint does not count.
+        if counted != state.rows {
+            save(path, &state)?;
+        }
     }
     Ok(state)
+}
+
+pub(super) fn save(path: &Path, state: &Restore) -> HostResult<()> {
+    replace(path, &serde_json::to_vec(state)?)
 }
 
 pub(super) fn checkpoint_state(path: &Path) -> HostResult<Restore> {
@@ -89,7 +139,9 @@ pub(super) fn checkpoint_state(path: &Path) -> HostResult<Restore> {
             ..Default::default()
         });
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut state: Restore = serde_json::from_slice(&bytes)?;
+    state.count_lists();
+    Ok(state)
 }
 
 pub(crate) use super::layout::journal as location;
@@ -103,9 +155,7 @@ pub(crate) fn record_bound(database: &Path, bound: u64) -> binding::Result<()> {
     if bound > state.ingress {
         append_bound(&path, bound).map_err(|_| Error::CommitOutcomeIndeterminate)?;
         state.ingress = bound;
-        let bytes =
-            serde_json::to_vec(&state).map_err(|_| Error::Format("Invalid restore journal"))?;
-        replace(&path, &bytes).map_err(|_| Error::CommitOutcomeIndeterminate)?;
+        save(&path, &state).map_err(|_| Error::CommitOutcomeIndeterminate)?;
     }
     Ok(())
 }
@@ -129,8 +179,10 @@ pub(crate) fn first_dispatch(store: &binding::Store) -> HostResult<bool> {
     Ok(!PathBuf::from(cursor).try_exists()?)
 }
 
-/// Repair either half of an interrupted mirror before sending or settling.
-pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
+/// Repairs either half of an interrupted mirror before sending or settling.
+/// `opening` is true when the space opens or wakes, which also checks that the
+/// journal still holds every attempt that it counted.
+pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool, opening: bool) -> HostResult<()> {
     let path = journal(outbox)?;
     if location(outbox.store().path())?.is_some() {
         outbox.store_mut().install_origins()?;
@@ -148,73 +200,226 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
         if !cursor.try_exists()? {
             replace(&cursor, &0u64.to_le_bytes())?;
         }
-        replace(&path, &serde_json::to_vec(&Restore::default())?)?;
+        save(&path, &Restore::default())?;
     }
-    let mut state = checkpoint_state(&path)?;
-    if path.with_extension("entries").try_exists()? && location(outbox.store().path())?.is_some() {
-        merge(&reader(&path.with_extension("entries"))?, &mut state)?;
-    }
-    let mut ids = ready.into_iter().collect::<std::collections::BTreeSet<_>>();
-    // A terminal response may have committed before the last mirror sync.
-    for saved in &state.attempts {
-        if saved.egress.is_none() && outbox.request(saved.reservation.idempotency_key)?.is_some() {
-            ids.insert(saved.reservation.idempotency_key);
+    let mut ids = ready.into_iter().collect::<BTreeSet<_>>();
+    if path.with_extension("entries").try_exists()? {
+        let log = entries(&path)?;
+        // A stop can leave the end of an attempt in the space alone. A request
+        // that was fenced or canceled has no end, and needs nothing here.
+        let open = if opening { unanswered(&log)? } else { vec![] };
+        for (id, number) in open {
+            if outbox.egress(id, number)?.is_some() {
+                ids.insert(id);
+            }
+        }
+        for id in &ids {
+            for prior in attempts(&log, *id)? {
+                outbox.restore_attempt(&prior)?;
+            }
         }
     }
+    let mut repaired = false;
     for id in ids {
-        for prior in state
-            .attempts
-            .iter()
-            .filter(|r| r.reservation.idempotency_key == id)
-        {
-            outbox.restore_attempt(prior)?;
-        }
         let request = outbox.recover(id)?;
         for number in 1..=request.attempt {
-            mirror(outbox, id, number)?;
+            repaired |= !record(&path, outbox.store(), id, number)?.is_empty();
         }
+    }
+    if opening || repaired {
+        recount(&path, outbox.store())?;
     }
     Ok(())
 }
 
-pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<()> {
-    let path = journal(outbox)?;
-    let mut state = checkpoint_state(&path)?;
-    let retry_count = state.retry_ingresses.len();
-    let current = outbox
-        .attempt(id, number)?
-        .ok_or("Missing outbox attempt")?;
-    if location(outbox.store().path())?.is_some() {
-        let db = reader(outbox.store().path())?;
-        let origins = originating_retries(&db, id)?;
-        capture_attempt(&path, &current, &origins)?;
-        retain_retries(&reader(&path.with_extension("entries"))?, &mut state)?;
+/// Compares the attempts in the journal with their count and with the space,
+/// and writes back those that only the space still holds. An attempt that both
+/// have lost was perhaps sent, so its request must not go out again (SERVER-49).
+fn recount(path: &Path, store: &binding::Store) -> HostResult<()> {
+    let mut state = checkpoint_state(path)?;
+    let held = outbox::count_attempts(store, state.swept)?;
+    if !path.with_extension("entries").try_exists()? && state.rows.is_empty() && held == [0, 0] {
+        return Ok(());
     }
-    if let Some(saved) = state
-        .attempts
-        .iter_mut()
-        .find(|r| r.reservation.idempotency_key == id && r.number == number)
-    {
-        if *saved == current {
-            if state.retry_ingresses.len() != retry_count {
-                replace(&path, &serde_json::to_vec(&state)?)?;
-            }
-            return Ok(());
+    let counted = |kind| state.rows.get(kind).copied().unwrap_or_default();
+    let expected = [
+        (ATTEMPT, counted(ATTEMPT).max(held[0])),
+        (ENDED, counted(ENDED).max(held[1])),
+    ];
+    if lacks_attempts(path, expected)? {
+        record_all(path, store, state.swept)?;
+        if lacks_attempts(path, expected)? {
+            return Err(
+                "The restore journal lost records of effect attempts. The space opens after a \
+                 `Directory::restore_backup` that accepts the gap"
+                    .into(),
+            );
         }
-        if saved.reservation != current.reservation || saved.egress.is_some() {
-            return Err("Conflicting outbox history".into());
-        }
-        *saved = current;
-    } else {
-        state.attempts.push(current);
     }
-    replace(&path, &serde_json::to_vec(&state)?)
+    let counted = state.rows.clone();
+    raise_counts(&entries(path)?, &mut state)?;
+    if counted != state.rows {
+        save(path, &state)?;
+    }
+    Ok(())
 }
 
-// SERVER-48. Keep append-only entries separate from the replaceable directory
-// checkpoint. Each row names its original space ingress, even after a restore.
+fn lacks_attempts(path: &Path, expected: [(&str, u64); 2]) -> HostResult<bool> {
+    let log = entries(path)?;
+    for (kind, expected) in expected {
+        let rows = ROWS.iter().find(|(name, _)| *name == kind);
+        if count(&log, rows.ok_or("Unknown kind of entry")?.1)? < expected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn record_all(path: &Path, store: &binding::Store, over: i64) -> HostResult<()> {
+    for (id, number) in outbox::attempts(store, over)? {
+        record(path, store, id, number)?;
+    }
+    Ok(())
+}
+
+/// What a sweep removes at once, so that the space does not wait long for it.
+const SWEPT_REQUESTS: usize = 100;
+const SWEPT_BYTES: u64 = 4 << 20;
+
+/// Removes the attempts of the requests that had ended and expired by `before`,
+/// to give the space on disk back (SERVER-48). If a restore puts such a request
+/// back as one that was not sent, its time is over, so it ends as expired and
+/// does not go out again. Returns whether more are left.
+pub(crate) fn sweep(outbox: &Outbox, before: i64) -> HostResult<bool> {
+    let path = journal(outbox)?;
+    if !path.with_extension("entries").try_exists()? {
+        return Ok(false);
+    }
+    let mut log = entries(&path)?;
+    let (old, more) = old_requests(&log, outbox.store(), before)?;
+    if old.is_empty() {
+        return Ok(false);
+    }
+    let mut state = checkpoint_state(&path)?;
+    let tx = log.transaction()?;
+    for id in &old {
+        let removed: [u64; 2] = tx.query_row(
+            "SELECT count(DISTINCT attempt),sum(terminal) FROM dispatch WHERE id=?",
+            [id],
+            |r| Ok([r.get(0)?, r.get(1)?]),
+        )?;
+        for (kind, removed) in [ATTEMPT, ENDED].into_iter().zip(removed) {
+            let counted = state.rows.entry(kind.to_owned()).or_default();
+            *counted = counted.saturating_sub(removed);
+        }
+        tx.execute("DELETE FROM dispatch WHERE id=?", [id])?;
+    }
+    state.swept = state.swept.max(before);
+    // The checkpoint goes first. After a stop between the two, the entries
+    // hold more than it counts, which is no loss.
+    save(&path, &state)?;
+    tx.commit()?;
+    Ok(more)
+}
+
+/// Finds the first requests that a sweep removes, and whether it may leave some.
+fn old_requests(
+    log: &Connection,
+    store: &binding::Store,
+    before: i64,
+) -> HostResult<(BTreeSet<Vec<u8>>, bool)> {
+    let mut old = BTreeSet::new();
+    let mut bytes = 0;
+    // The length of a record is known without reading the record.
+    let mut size = log.prepare("SELECT sum(length(record)) FROM dispatch WHERE id=?")?;
+    let mut query = log.prepare("SELECT id FROM dispatch ORDER BY rowid")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: Vec<u8> = row.get(0)?;
+        if old.contains(&id) {
+            continue;
+        }
+        let Some([made, expires]) = outbox::ended(store, rmp_serde::from_slice(&id)?)? else {
+            continue;
+        };
+        // The rows follow the order of the attempts, since an end takes the
+        // place of its reservation. Those after this one expire later still.
+        // Where a repair has changed the order, a later sweep finds the rest.
+        if made >= before {
+            break;
+        }
+        if expires <= before {
+            if old.len() == SWEPT_REQUESTS || bytes >= SWEPT_BYTES {
+                return Ok((old, true));
+            }
+            // Later attempts of the request can lie past the end of this batch.
+            bytes += size.query_row([&id], |r| r.get::<_, u64>(0))?;
+            old.insert(id);
+        }
+    }
+    Ok((old, false))
+}
+
+/// Writes one attempt to the entries and returns the kind of each new row.
+fn record(
+    path: &Path,
+    store: &binding::Store,
+    id: RequestId,
+    number: u32,
+) -> HostResult<Vec<&'static str>> {
+    let attempt = outbox::attempt(store, id, number)?.ok_or("Missing outbox attempt")?;
+    let origins = if location(store.path())?.is_some() {
+        originating_retries(&reader(store.path())?, id)?
+    } else {
+        vec![]
+    };
+    capture_attempt(path, &attempt, &origins)
+}
+
+/// Records one attempt. Its cost does not depend on the attempts before it.
+pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<()> {
+    let path = journal(outbox)?;
+    let added = record(&path, outbox.store(), id, number)?;
+    if !added.is_empty() {
+        // Replacing the checkpoint also syncs the directory, and with it the
+        // end of SQLite's own journal beside the entries.
+        let mut state = checkpoint_state(&path)?;
+        for kind in added {
+            *state.rows.entry(kind.to_owned()).or_default() += 1;
+        }
+        save(&path, &state)?;
+    }
+    Ok(())
+}
+
+/// The attempts whose end is not recorded. A file that an earlier version
+/// wrote can hold the reservation of an attempt beside its end.
+fn unanswered(log: &Connection) -> HostResult<Vec<(RequestId, u32)>> {
+    let mut query = log.prepare(
+        "SELECT id,attempt FROM dispatch AS d WHERE terminal=0 AND NOT EXISTS(
+            SELECT 1 FROM dispatch AS t WHERE t.id=d.id AND t.attempt=d.attempt AND t.terminal=1)",
+    )?;
+    let rows = query.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?)))?;
+    rows.map(|row| {
+        let (id, number) = row?;
+        Ok((rmp_serde::from_slice(&id)?, number))
+    })
+    .collect()
+}
+
+fn attempts(log: &Connection, id: RequestId) -> HostResult<Vec<Attempt>> {
+    let mut query =
+        log.prepare("SELECT record FROM dispatch WHERE id=? ORDER BY attempt,terminal")?;
+    let rows = query.query_map([rmp_serde::to_vec_named(&id)?], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|row| Ok(rmp_serde::from_slice(&row?)?)).collect()
+}
+
+// SERVER-48. Keep the entries, which grow by a row at a time, separate from the
+// directory checkpoint, which is replaced as a whole. The end of an effect
+// attempt replaces a row, and a sweep removes the rows of old requests. Each
+// row names its original space ingress, even after a restore.
 use commonfabric_core_store::log::EventOutcome;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
 #[cfg(test)]
 thread_local! {
@@ -225,6 +430,11 @@ fn entries(path: &Path) -> HostResult<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     let db = Connection::open(path.with_extension("entries"))?;
+    // What a sweep removes goes back to the disk. SQLite takes this for an
+    // empty file only, and in another it would write a page at each open.
+    if db.query_row("PRAGMA page_count", [], |r| r.get::<_, u64>(0))? == 0 {
+        db.execute_batch("PRAGMA auto_vacuum=FULL")?;
+    }
     db.execute_batch(include_str!("entries.sql"))?;
     Ok(db)
 }
@@ -251,6 +461,26 @@ const PLANE: [(&str, &str); 4] = [
     ("policies", "policy"),
     ("grants", "record"),
 ];
+
+// The entries that the checkpoint counts and does not repeat. An attempt is
+// one row, which its end replaces, so the ends have a count of their own. A
+// file that an earlier version wrote can have a second row for an attempt.
+const CONSUMED: &str = "consumed";
+const ATTEMPT: &str = "attempts";
+const ENDED: &str = "ended";
+const RETRY: &str = "retries";
+const LOOKUP: &str = "lookup_keys";
+const ROWS: [(&str, &str); 5] = [
+    (CONSUMED, "consumed WHERE consumed IS NOT NULL"),
+    (RETRY, "retries"),
+    (LOOKUP, "lookup_keys"),
+    (ATTEMPT, "(SELECT DISTINCT id,attempt FROM dispatch)"),
+    (ENDED, "dispatch WHERE terminal=1"),
+];
+
+fn count(log: &Connection, rows: &str) -> rusqlite::Result<u64> {
+    log.query_row(&format!("SELECT count(*) FROM {rows}"), [], |r| r.get(0))
+}
 
 fn capture_plane(db: &Connection, log: &Connection) -> HostResult<()> {
     for (table, column) in PLANE {
@@ -319,12 +549,13 @@ impl Origin {
         })
     }
 
-    fn capture(&self, log: &Connection) -> HostResult<()> {
+    /// Returns whether the journal lacked this retry.
+    fn capture(&self, log: &Connection) -> HostResult<bool> {
         if !matches!(
             EventOutcome::decode(&self.outcome)?,
             EventOutcome::Invocation { applied: true, .. }
         ) {
-            return Ok(());
+            return Ok(false);
         }
         let key = crate::exec_core::Retry::new(
             self.principal,
@@ -335,7 +566,7 @@ impl Origin {
             "INSERT OR IGNORE INTO lookup_keys VALUES(?,?,?,?)",
             params![self.principal, key.target, key.event, self.ingress],
         )?;
-        log.execute(
+        let added = log.execute(
             "INSERT INTO retries VALUES(?,?,?,?,?,?) ON CONFLICT(ingress) DO NOTHING",
             params![
                 self.ingress,
@@ -346,7 +577,7 @@ impl Origin {
                 self.outcome
             ],
         )?;
-        Ok(())
+        Ok(added > 0)
     }
 }
 
@@ -451,8 +682,10 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     if bound < state.ingress || gap < state.journal_gap_gen {
         return Ok(false);
     }
-    if !state.consumed_nonces.is_subset(&consumed_nonces(log)?) {
-        return Ok(false);
+    for (kind, rows) in ROWS {
+        if count(log, rows)? < state.rows.get(kind).copied().unwrap_or_default() {
+            return Ok(false);
+        }
     }
     for (table, _) in PLANE {
         let first = u64::from(matches!(table, "grants" | "policies"));
@@ -465,19 +698,6 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
             || count > 0 && (min != Some(first) || max != Some(first + count - 1))
         {
             return Ok(false);
-        }
-    }
-    let mut rows = log.prepare(
-        "SELECT r.ingress FROM retries r JOIN lookup_keys k USING(ingress,principal) ORDER BY r.ingress",
-    )?;
-    let mut present = rows.query_map([], |r| r.get::<_, i64>(0))?;
-    for expected in &state.retry_ingresses {
-        loop {
-            match present.next().transpose()? {
-                Some(id) if id < *expected => continue,
-                Some(id) if id == *expected => break,
-                _ => return Ok(false),
-            }
         }
     }
     for record in &state.authority {
@@ -502,46 +722,11 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
             return Ok(false);
         }
     }
-    for attempt in &state.attempts {
-        if !log.query_row(
-            "SELECT EXISTS(SELECT 1 FROM dispatch
-                WHERE id IN (?,?) AND attempt=? AND terminal=? AND record IN (?,?))",
-            params![
-                rmp_serde::to_vec_named(&attempt.reservation.idempotency_key)?,
-                rmp_serde::to_vec(&attempt.reservation.idempotency_key)?,
-                attempt.number,
-                attempt.egress.is_some(),
-                rmp_serde::to_vec_named(attempt)?,
-                rmp_serde::to_vec(attempt)?
-            ],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Ok(false);
-        }
-    }
     Ok(true)
 }
 
-// The sidecar can be one commit ahead. Never shrink the expected set when
-// opening a store that may have trimmed some of the original invocations.
-fn retain_retries(log: &Connection, state: &mut Restore) -> HostResult<()> {
-    let mut rows = log.prepare("SELECT ingress FROM retries")?;
-    for row in rows.query_map([], |r| r.get::<_, i64>(0))? {
-        state.retry_ingresses.insert(row?);
-    }
-    Ok(())
-}
-
-fn consumed_nonces(log: &Connection) -> HostResult<std::collections::BTreeSet<Vec<u8>>> {
-    let mut stmt = log.prepare("SELECT nonce FROM consumed WHERE consumed IS NOT NULL")?;
-    Ok(stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
 fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
-    state.consumed_nonces.extend(consumed_nonces(log)?);
-    retain_retries(log, state)?;
+    raise_counts(log, state)?;
     for (table, _) in PLANE {
         let count: u64 =
             log.query_row("SELECT count(*) FROM plane WHERE kind=?", [table], |row| {
@@ -564,35 +749,41 @@ fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
         }
         n += 1;
     }
-    let mut statements =
-        log.prepare("SELECT statement FROM statements WHERE kind='revocations'")?;
-    for bytes in statements.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        let bytes = bytes?;
-        if !state.revocations.contains(&bytes) {
-            state.revocations.push(bytes)
-        }
-    }
-    let mut attempts = log.prepare("SELECT record FROM dispatch ORDER BY id,attempt,terminal")?;
-    let mut rows = attempts.query([])?;
-    while let Some(row) = rows.next()? {
-        let current: Attempt = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
-        if let Some(saved) = state.attempts.iter_mut().find(|a| {
-            a.reservation.idempotency_key == current.reservation.idempotency_key
-                && a.number == current.number
-        }) {
-            if saved.reservation != current.reservation
-                || (saved.egress.is_some() && current.egress.is_some() && *saved != current)
-            {
-                return Err("Conflicting outbox history".into());
-            }
-            if current.egress.is_some() {
-                *saved = current
-            }
-        } else {
-            state.attempts.push(current)
-        }
+    merge_revocations(log, &mut state.revocations)
+}
+
+/// The entries can be one commit ahead of the checkpoint. A smaller number of
+/// rows shows a loss, so a count falls only by what a sweep removes.
+fn raise_counts(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    for (kind, rows) in ROWS {
+        let expected = state.rows.entry(kind.to_owned()).or_default();
+        *expected = (*expected).max(count(log, rows)?);
     }
     Ok(())
+}
+
+fn merge_revocations(log: &Connection, revocations: &mut Vec<Vec<u8>>) -> HostResult<()> {
+    let statements = "SELECT statement FROM statements WHERE kind='revocations'";
+    read_revocations(log, statements, revocations)
+}
+
+fn read_revocations(
+    db: &Connection,
+    query: &str,
+    revocations: &mut Vec<Vec<u8>>,
+) -> HostResult<()> {
+    let mut statements = db.prepare(query)?;
+    let rows = statements.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    add_new(revocations, rows.collect::<rusqlite::Result<Vec<_>>>()?);
+    Ok(())
+}
+
+fn add_new(known: &mut Vec<Vec<u8>>, more: Vec<Vec<u8>>) {
+    for bytes in more {
+        if !known.contains(&bytes) {
+            known.push(bytes);
+        }
+    }
 }
 
 /// Holds the journal WAL open across a writer's turns. The independent
@@ -672,7 +863,7 @@ impl Journal {
                 let mut state = checkpoint_state(&path)?;
                 let incomplete = state.streaming;
                 state.streaming = true;
-                replace(&path, &serde_json::to_vec(&state)?)?;
+                save(&path, &state)?;
                 let log = entries(&path)?;
                 log.execute_batch(
                     "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;",
@@ -834,7 +1025,7 @@ impl Journal {
             return Err("Incomplete restore journal".into());
         }
         state.streaming = false;
-        replace(&self.path, &serde_json::to_vec(&state)?)
+        save(&self.path, &state)
     }
 }
 
@@ -862,8 +1053,7 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
     let mut state = checkpoint_state(&path)?;
     merge(&tx, &mut state)?;
     tx.commit()?;
-    replace(&path, &serde_json::to_vec(&state)?)?;
-    Ok(())
+    save(&path, &state)
 }
 
 // The open store registers this VFS. It removes old WAL frames when a write
@@ -891,7 +1081,7 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
 pub(super) fn stage_engine_intent(
     store: &binding::Store,
     writer: &super::routing::RuleWriter,
-    targets: &std::collections::BTreeSet<super::SpaceId>,
+    targets: &BTreeSet<super::SpaceId>,
 ) -> HostResult<()> {
     let head = store.read(|s| s.image_positions())?;
     space_writer(store.path())?.execute(
@@ -943,10 +1133,25 @@ pub(super) fn transfer_engine_intent(
 pub(super) struct DeferredScan {
     pub writer: super::routing::RuleWriter,
     pub deadline: u64,
-    pub targets: std::collections::BTreeSet<Vec<u8>>,
+    pub targets: BTreeSet<Vec<u8>>,
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
-    pub failed: std::collections::BTreeSet<u32>,
+    pub failed: BTreeSet<u32>,
+    /// Whether a rule could not tell which of its events are due, because its
+    /// trigger query reads a Home that could not be read, or because the calls
+    /// of a creator have not seen the refusals yet. The scan then runs again as a
+    /// whole. `failed` decides nothing, and `targets` only says what is held.
+    #[serde(default)]
+    pub again: bool,
+    /// The Homes that rules of this scan need and that could not be read.
+    #[serde(default)]
+    pub homes: BTreeSet<super::SpaceId>,
+    /// When the scan runs again even if none of `homes` can be read.
+    #[serde(default)]
+    pub due: Option<u64>,
+    /// The rule firings that a scan follows which runs as a whole (VIEW-70).
+    #[serde(default)]
+    pub depth: u32,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -954,7 +1159,7 @@ pub(super) struct DeferredScan {
 pub(super) fn settle_withdrawn(
     database: &Path,
     batch: u64,
-    withdrawn: &std::collections::BTreeSet<Vec<u8>>,
+    withdrawn: &BTreeSet<Vec<u8>>,
 ) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
@@ -1000,15 +1205,85 @@ pub(super) struct IssueWriter {
     proof: Option<commonfabric_core_store::space::Provenance>,
     #[serde(default)]
     pub depth: u32,
+    /// Whether the event runs as the creator of its instance, whoever caused it.
+    #[serde(default)]
+    creator: bool,
+    /// The call, if no later act can send its event.
+    #[serde(default)]
+    pub call: Option<HeldCall>,
+    /// Whether a later change of the same space has replaced the one that caused
+    /// the event, which then can only be refused (VIEW-95).
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+/// A call whose event can be refused after everybody who could evaluate the call
+/// has left. The refusal records these facts, so that the call reads as an
+/// error.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HeldCall {
+    pub rule: u32,
+    /// The row that the call belongs to, or the instance or person if none.
+    pub owner: [u8; 32],
+    pub partition: u32,
+    label: Vec<u8>,
+}
+
+impl HeldCall {
+    pub fn new(
+        rule: u32,
+        owner: [u8; 32],
+        partition: u32,
+        label: &FactoredLabel,
+    ) -> HostResult<Self> {
+        Ok(Self {
+            rule,
+            owner,
+            partition,
+            label: encode_label(label)?,
+        })
+    }
+
+    /// The label of the call's event.
+    pub fn label(&self) -> HostResult<FactoredLabel> {
+        Ok(decode_label(&self.label)?)
+    }
+
+    /// What decides which allowance the event uses (VIEW-69).
+    pub fn charge(&self) -> (u32, &[u8]) {
+        (self.rule, &self.label)
+    }
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32) -> Self {
+    fn new(
+        writer: &super::routing::RuleWriter,
+        depth: u32,
+        creator: bool,
+        call: Option<HeldCall>,
+    ) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,
             proof: writer.proof.clone(),
             depth,
+            creator,
+            call,
+            replaced: false,
+        }
+    }
+
+    /// The bytes that are stored. They name the fields, because a release that
+    /// does not know one of them skips it then, and refuses a longer list.
+    fn encode(&self) -> HostResult<Vec<u8>> {
+        Ok(rmp_serde::to_vec_named(self)?)
+    }
+
+    pub fn writer(&self) -> super::routing::RuleWriter {
+        super::routing::RuleWriter {
+            actor: self.actor,
+            session: self.session,
+            proof: self.proof.clone(),
         }
     }
 
@@ -1030,53 +1305,321 @@ pub(super) fn pinned_issues(database: &Path, batch: u64) -> HostResult<Vec<Vec<u
         .collect::<Result<_, _>>()?)
 }
 
+/// What holds an event until it is sent.
+pub(super) enum Holder {
+    /// The scan of a batch in one instance.
+    Batch(u64, [u8; 32]),
+    /// A change in another space.
+    Cause(i64),
+}
+
+impl Holder {
+    /// The events that this holds, each with the act that it waits for.
+    fn issues(&self, tx: &rusqlite::Transaction<'_>) -> HostResult<Vec<(Vec<u8>, IssueWriter)>> {
+        let (table, column, id) = match *self {
+            Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
+            Holder::Cause(cause) => ("queued_issues", "cause", cause),
+        };
+        let mut issues = Vec::new();
+        let mut query = tx.prepare(&format!(
+            "SELECT target,writer FROM {table} JOIN issue_writers USING(target)
+             WHERE {column}=? ORDER BY target"
+        ))?;
+        let mut rows = query.query([id])?;
+        while let Some(row) = rows.next()? {
+            let (target, writer): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            let held = match self {
+                Holder::Batch(_, instance) => target.starts_with(instance),
+                Holder::Cause(_) => true,
+            };
+            if held {
+                issues.push((target, rmp_serde::from_slice(&writer)?));
+            }
+        }
+        Ok(issues)
+    }
+}
+
+/// Gives up the events that `holder` has not sent and that run as the creator of
+/// the instance, so that the next evaluation can send them.
+pub(super) fn release_issues(database: &Path, holder: Holder) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, pin) in holder.issues(&tx)? {
+        if pin.creator {
+            for table in ["issue_sources", "queued_issues", "issue_writers"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Leaves the events that `batch` caused in `instance` and that run as a person,
+/// if they have no call to refuse. A read or the next act of that person can send
+/// one of the user scope. A run of an agent that an older server stored without
+/// its call stays pending.
+pub(super) fn leave_issues(database: &Path, batch: u64, instance: [u8; 32]) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, pin) in Holder::Batch(batch, instance).issues(&tx)? {
+        if !pin.creator && pin.call.is_none() {
+            tx.execute("DELETE FROM issue_sources WHERE target=?", [&target])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Leaves what `earlier` still holds to `later`, a change of the same space that
+/// has replaced it.
+pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (target, mut pin) in Holder::Cause(earlier).issues(&tx)? {
+        if std::mem::replace(&mut pin.replaced, true) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE issue_writers SET writer=? WHERE target=?",
+            params![pin.encode()?, target],
+        )?;
+    }
+    tx.execute(
+        "UPDATE queued_issues SET cause=? WHERE cause=?",
+        [later, earlier],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The events that `cause` holds for the changes that it has replaced. None of
+/// them runs as the creator of its instance: those are given up before a change
+/// is replaced.
+pub(super) fn replaced_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
+    let mut db = reader(database)?;
+    let mut issues = Holder::Cause(cause).issues(&db.transaction()?)?;
+    issues.retain(|(_, pin)| pin.replaced);
+    let targets = issues.iter().map(|(target, _)| target);
+    let targets = targets.map(|target| EventTarget::decode(ValueRef::Blob(target)));
+    Ok(targets.collect::<Result<_, _>>()?)
+}
+
+/// Whose act each of the events `targets` waits for.
+pub(super) fn issue_pins(
+    database: &Path,
+    targets: &[EventTarget],
+) -> HostResult<Vec<Option<IssueWriter>>> {
+    let db = reader(database)?;
+    targets.iter().map(|t| pin(&db, &t.encode())).collect()
+}
+
+fn pin(db: &Connection, key: &[u8]) -> HostResult<Option<IssueWriter>> {
+    let mut query = db.prepare_cached("SELECT writer FROM issue_writers WHERE target=?")?;
+    let pin: Option<Vec<u8>> = query.query_row([key], |r| r.get(0)).optional()?;
+    Ok(pin.map(|pin| rmp_serde::from_slice(&pin)).transpose()?)
+}
+
+/// Those of the events `held` that no later act can send.
+pub(super) fn held_calls(
+    database: &Path,
+    held: &BTreeSet<Vec<u8>>,
+) -> HostResult<Vec<EventTarget>> {
+    let db = reader(database)?;
+    let mut calls = Vec::new();
+    for key in held {
+        if pin(&db, key)?.is_some_and(|pin| pin.call.is_some()) {
+            calls.push(EventTarget::decode(ValueRef::Blob(key))?);
+        }
+    }
+    Ok(calls)
+}
+
+/// Gives up the pin of an event that its writer does not send any more. A server
+/// that ran the events of a creator as the person who caused them stored such
+/// pins: only the scan of that person's act could send the event, and that scan
+/// can have ended. A scan also leaves an event that a read of the person can send,
+/// and so does a read whose session ends before the event is sent. The next act
+/// or read of the same person then sends the event with the authority of its own
+/// session. `reads` tells whether an open session waits to send what its read
+/// left. Returns the depth of the event, whose pin the caller then replaces.
+fn release_pin(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    (writer, creator): (&super::routing::RuleWriter, bool),
+    reads: &impl Fn(&super::routing::RuleWriter) -> bool,
+) -> HostResult<Option<u32>> {
+    let Some(pin) = pin(tx, key)?.filter(|pin| !pin.creator) else {
+        return Ok(None);
+    };
+    if !creator {
+        if pin.actor != writer.actor {
+            return Ok(None);
+        }
+        if pin.call.is_none() {
+            // An older server did not take the event from a scan that had ended.
+            let scans = super::application::ISSUE_SCANS.map(|scan| scan.to_le_bytes());
+            tx.prepare_cached(
+                "DELETE FROM issue_sources WHERE target=?1 AND NOT EXISTS(
+                   SELECT 1 FROM events e WHERE e.batch=source AND e.outcome IS NULL
+                   AND substr(e.target,1,32)=substr(?1,1,32)
+                   AND substr(e.target,33,4) IN (?2,?3))",
+            )?
+            .execute(params![key, scans[0], scans[1]])?;
+        }
+        let mut waits = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
+             OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)",
+        )?;
+        // An event that this writer left is then stored as one of the new act.
+        let stays = match pin.is(writer) {
+            true => pin.call.is_some(),
+            false => reads(&pin.writer()),
+        };
+        if stays || waits.query_row([key], |r| r.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+    } else {
+        for table in ["issue_sources", "queued_issues"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+        }
+    }
+    Ok(Some(pin.depth))
+}
+
 /// Pin a marker before checking the interval budget. Later scans may
-/// observe the same key but cannot substitute their own authority.
+/// observe the same key but cannot substitute their own authority, except where
+/// `release_pin` says that nobody sends the event.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
     cause: Option<i64>,
-    (writer, depth): (&super::routing::RuleWriter, u32),
-    targets: impl Iterator<Item = EventTarget>,
+    (writer, depth, creator): (&super::routing::RuleWriter, u32, bool),
+    targets: impl IntoIterator<Item = (EventTarget, Option<HeldCall>)>,
+    reads: impl Fn(&super::routing::RuleWriter) -> bool,
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
+    // A read can leave many events, and each later read of the same session finds
+    // them again. The pin of such an event is already the one of this writer.
+    let mut set_pin = tx.prepare_cached(
+        "INSERT INTO issue_writers VALUES(?1,?2) ON CONFLICT(target)
+         DO UPDATE SET writer=excluded.writer WHERE ?3 AND writer<>excluded.writer",
+    )?;
+    let mut hold_batch = tx.prepare_cached("INSERT OR IGNORE INTO issue_sources VALUES(?,?)")?;
+    let mut hold_cause = tx.prepare_cached("INSERT INTO queued_issues VALUES(?,?,?,?,?)")?;
+    // Even the same principal can have several cuts in flight. A
+    // response scan cannot take ownership of an earlier rule cause.
+    let mut get_pin = tx.prepare_cached(
+        "SELECT writer,
+            NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
+            AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
+         FROM issue_writers WHERE target=?1",
+    )?;
     let mut writers = Vec::new();
-    let bytes = rmp_serde::to_vec(&IssueWriter::new(writer, depth))?;
-    for target in targets {
+    for (target, call) in targets {
         let key = target.encode();
-        if tx.execute(
-            "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
-            params![key, bytes],
-        )? == 1
-        {
+        let released = release_pin(&tx, &key, (writer, creator), &reads)?;
+        let free = released.is_some();
+        let pin = IssueWriter::new(writer, released.unwrap_or(depth), creator, call);
+        if set_pin.execute(params![key, pin.encode()?, free])? == 1 || free {
             if let Some(batch) = batch {
-                tx.execute(
-                    "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
-                    params![key, batch],
-                )?;
+                hold_batch.execute(params![key, batch])?;
             }
             if let Some(id) = cause {
-                tx.execute(
-                    "INSERT INTO queued_issues VALUES(?,?,?,?,?)",
-                    params![key, id, target.instance, target.handler, target.owning_row],
-                )?;
+                let row = params![key, id, target.instance, target.handler, target.owning_row];
+                hold_cause.execute(row)?;
             }
         }
-        // Even the same principal can have several cuts in flight. A
-        // response scan cannot take ownership of an earlier rule cause.
-        let (stored, owns): (Vec<u8>, bool) = tx.query_row(
-            "SELECT writer,
-                NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
-                AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
-             FROM issue_writers WHERE target=?1",
-            params![key, batch, cause],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (stored, owns): (Vec<u8>, bool) =
+            get_pin.query_row(params![key, batch, cause], |r| Ok((r.get(0)?, r.get(1)?)))?;
         writers.push((rmp_serde::from_slice(&stored)?, owns));
     }
+    drop((set_pin, hold_batch, hold_cause, get_pin));
     tx.commit()?;
     Ok(writers)
+}
+
+/// Gives up the pin of an event that waits for a space. If a later change takes
+/// the place of this cause meanwhile, the evaluation for that change can send
+/// the event.
+pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    let key = target.encode();
+    if tx.execute(
+        "DELETE FROM queued_issues WHERE target=? AND cause=?",
+        params![key, cause],
+    )? == 1
+    {
+        tx.execute("DELETE FROM issue_writers WHERE target=?", [key])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Records that a chain that `person` began waits for the answers to `requests`.
+/// A request is named by its stored response, or by the random seed of the event
+/// that made it. The record is written before the commit that makes a request, so
+/// the answer always finds it. If that commit fails, the record has no request.
+pub(super) fn record_causes(
+    store: &binding::Store,
+    requests: &BTreeSet<[u8; 32]>,
+    person: PrincipalId,
+) -> HostResult<()> {
+    let mut new = Vec::new();
+    for request in requests {
+        if !store.request_causes(request)?.contains(&person) {
+            new.push(request);
+        }
+    }
+    write_causes(store, &new, Some(person), false)
+}
+
+/// As `record_causes`, for `requests` that have no stored response and so have
+/// not been made. What earlier attempts recorded under the same names is removed,
+/// because their commits failed. A person whose chain still wants the answer
+/// evaluates it again and is then recorded. `person` is None where only a view
+/// reads the request.
+pub(super) fn replace_causes(
+    store: &binding::Store,
+    requests: &BTreeSet<[u8; 32]>,
+    person: Option<PrincipalId>,
+) -> HostResult<()> {
+    let mut stale = Vec::new();
+    for request in requests {
+        if store.request_causes(request)? != person.as_slice() {
+            stale.push(request);
+        }
+    }
+    write_causes(store, &stale, person, true)
+}
+
+fn write_causes(
+    store: &binding::Store,
+    requests: &[&[u8; 32]],
+    person: Option<PrincipalId>,
+    replace: bool,
+) -> HostResult<()> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut connection = space_writer(store.path())?;
+    let tx = connection.transaction()?;
+    for request in requests {
+        if replace {
+            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
+        }
+        if let Some(person) = person {
+            tx.execute(
+                "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
+                params![request, person.0],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 // A refused commit has no materialized marker. Keep the writer pin so
@@ -1111,23 +1654,147 @@ fn originating_retries(db: &Connection, id: RequestId) -> HostResult<Vec<Origin>
     Ok(origins)
 }
 
-fn capture_attempt(path: &Path, attempt: &Attempt, origins: &[Origin]) -> HostResult<()> {
-    let id = attempt.reservation.idempotency_key;
+/// Writes the attempt, or its end in place of its reservation, which the
+/// record of the end repeats. Returns the kind of each row that is new.
+fn capture_attempt(
+    path: &Path,
+    attempt: &Attempt,
+    origins: &[Origin],
+) -> HostResult<Vec<&'static str>> {
+    let id = rmp_serde::to_vec_named(&attempt.reservation.idempotency_key)?;
+    let record = rmp_serde::to_vec_named(attempt)?;
+    let ended = attempt.egress.is_some();
+    let mut added = vec![];
     let mut log = entries(path)?;
     let tx = log.transaction()?;
     for origin in origins {
-        origin.capture(&tx)?;
+        if origin.capture(&tx)? {
+            added.extend([RETRY, LOOKUP]);
+        }
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?)",
-        params![
-            rmp_serde::to_vec_named(&id)?,
-            attempt.number,
-            attempt.egress.is_some(),
-            rmp_serde::to_vec_named(attempt)?
-        ],
-    )?;
+    let saved = tx
+        .query_row(
+            "SELECT record FROM dispatch WHERE id=? AND attempt=? ORDER BY terminal DESC LIMIT 1",
+            params![id, attempt.number],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .map(|bytes| rmp_serde::from_slice::<Attempt>(&bytes))
+        .transpose()?;
+    match saved {
+        None => {
+            tx.execute(
+                "INSERT INTO dispatch VALUES(?,?,?,?)",
+                params![id, attempt.number, ended, record],
+            )?;
+            added.push(ATTEMPT);
+        }
+        // After a restore the journal can know the end that the space lacks.
+        Some(saved)
+            if saved.agrees(attempt) || !ended && saved.reservation == attempt.reservation =>
+        {
+            tx.commit()?;
+            return Ok(added);
+        }
+        Some(saved) if saved.reservation == attempt.reservation && saved.egress.is_none() => {
+            tx.execute(
+                "UPDATE dispatch SET terminal=?,record=? WHERE id=? AND attempt=?",
+                params![ended, record, id, attempt.number],
+            )?;
+        }
+        Some(_) => return Err("Conflicting outbox history".into()),
+    }
+    if ended {
+        added.push(ENDED);
+    }
     tx.commit()?;
+    Ok(added)
+}
+
+/// Removes what the journal holds of a deleted space, except the statements
+/// that revoke its delegations: other spaces and hosts still ask for them.
+/// Adds those statements to `revocations`, also when it fails later. The space
+/// and its journal both hold them, so one of the two has to be readable.
+pub(super) fn clear(
+    root: &Path,
+    id: super::SpaceId,
+    revocations: &mut Vec<Vec<u8>>,
+) -> HostResult<()> {
+    use super::{
+        create::{Registration, read_registration},
+        layout,
+    };
+    if !matches!(read_registration(root, id)?, Registration::Deleted) {
+        return Err("Only the restore journal of a deleted space can be removed".into());
+    }
+    let database = layout::locate(&root.join("data"), id)?.join("space.sqlite");
+    let read_space = |revocations: &mut Vec<Vec<u8>>| {
+        read_revocations(
+            &reader(&database)?,
+            "SELECT statement FROM revocations",
+            revocations,
+        )
+    };
+    let from_space = database.try_exists()?.then(|| read_space(revocations));
+    let path = layout::locate(&root.join("restore"), id)?;
+    let from_journal = journaled_revocations(&path, revocations);
+    let readable = matches!(from_space, Some(Ok(()))) || from_journal.is_ok();
+    let results = [from_space, Some(from_journal)].into_iter().flatten();
+    for error in results.filter_map(Result::err) {
+        if !readable {
+            return Err(error);
+        }
+        crate::auth::log_error("Cannot read a file of a deleted space", error);
+    }
+    if path.try_exists()? || !revocations.is_empty() {
+        let state = Restore {
+            revocations: revocations.clone(),
+            ..Default::default()
+        };
+        save(&path, &state)?;
+    }
+    remove_entries(&path)
+}
+
+/// The statements that revoke delegations in `id`'s files under `root`. The
+/// space can be one sync ahead of its journal, so this reads both, and it
+/// repairs neither: the caller need not hold the space's turn.
+pub(super) fn recorded_revocations(root: &Path, id: super::SpaceId) -> HostResult<Vec<Vec<u8>>> {
+    use super::layout::locate;
+    let mut revocations = vec![];
+    let database = locate(&root.join("data"), id)?.join("space.sqlite");
+    if database.try_exists()? {
+        let statements = "SELECT statement FROM revocations";
+        read_revocations(&reader(&database)?, statements, &mut revocations)?;
+    }
+    journaled_revocations(&locate(&root.join("restore"), id)?, &mut revocations)?;
+    Ok(revocations)
+}
+
+fn journaled_revocations(path: &Path, revocations: &mut Vec<Vec<u8>>) -> HostResult<()> {
+    if path.try_exists()? {
+        add_new(revocations, checkpoint_state(path)?.revocations);
+    }
+    if path.with_extension("entries").try_exists()? {
+        merge_revocations(&entries(path)?, revocations)?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_entries(path: &Path) -> HostResult<()> {
+    let mut removed = false;
+    // SQLite applies a journal that it finds beside a database, so the
+    // database goes first.
+    for name in ["entries", "entries-journal", "entries-wal", "entries-shm"] {
+        match fs::remove_file(path.with_extension(name)) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if removed {
+        fs::File::open(path.parent().unwrap())?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -1408,9 +2075,7 @@ impl super::Directory {
         } else {
             state.ingress == 0
                 && state.plane_counts.values().all(|&n| n == 0)
-                && state.consumed_nonces.is_empty()
-                && state.retry_ingresses.is_empty()
-                && state.attempts.is_empty()
+                && state.rows.values().all(|&n| n == 0)
                 && state.revocations.is_empty()
                 && state.journal_gap_gen == 0
         };
@@ -1433,6 +2098,9 @@ impl super::Directory {
                 return Err("Conflicting authority history".into());
             }
             capture(current, instance)?;
+            // The active space can hold the only record of what was sent, also
+            // when the journal agrees with its count: both files can be old.
+            record_all(&path, current, state.swept)?;
         }
         let log = entries(&path)?;
         if let Some(origin) = log
@@ -1445,8 +2113,7 @@ impl super::Directory {
             return Err("Wrong backup lineage".into());
         }
         if !covered {
-            state.retry_ingresses.clear();
-            state.consumed_nonces.clear();
+            state.rows.clear();
             state.plane_counts.clear();
         }
         merge(&log, &mut state)?;
@@ -1524,17 +2191,6 @@ impl super::Directory {
                     params![record.position, rmp_serde::to_vec_named(record)?],
                 )?;
             }
-            for a in &state.attempts {
-                log.execute(
-                    "INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?)",
-                    params![
-                        rmp_serde::to_vec_named(&a.reservation.idempotency_key)?,
-                        a.number,
-                        a.egress.is_some(),
-                        rmp_serde::to_vec_named(a)?
-                    ],
-                )?;
-            }
         }
         if state.journal_gap_gen > 0 {
             log.execute(
@@ -1542,7 +2198,7 @@ impl super::Directory {
                 [state.journal_gap_gen],
             )?;
         }
-        replace(&path, &serde_json::to_vec(&state)?)?;
+        save(&path, &state)?;
         fs::File::open(&staged)?.sync_all()?;
         fs::rename(staged, &file)?;
         fs::File::open(&directory)?.sync_all()?;
@@ -1564,14 +2220,252 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_journal_gives_space_back_and_opening_it_again_writes_nothing() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space");
+        drop(entries(&path)?);
+        let file = path.with_extension("entries");
+        let made = std::fs::read(&file)?;
+        let log = entries(&path)?;
+        let full: u32 = log.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        assert_eq!(full, 1);
+        assert_eq!(std::fs::read(&file)?, made);
+        Ok(())
+    }
+
+    /// Each start asks the catalog, which the first start fills from the
+    /// journal of the deleted space and the last one builds again.
+    #[test]
+    fn a_deleted_space_still_revokes_its_delegations_after_a_restart() -> HostResult<()> {
+        use crate::{
+            directory::{CreationPolicy, Directory, layout::sharded_path},
+            lifecycle::{
+                Deployment,
+                chain::{Policy, Revocations},
+            },
+        };
+        use commonfabric_core_identity::{
+            DelegationId, MlDsa65Did, Revocation, SigningKey, Target,
+        };
+        struct Nothing;
+        impl Revocations for Nothing {
+            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
+                Some(false)
+            }
+            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
+                Ok(())
+            }
+        }
+        let [space, delegate, server] = [1, 2, 3].map(|n| SigningKey::from_seed(&[n; 32]));
+        let sessions = Deployment::new(server, Default::default())?.sessions;
+        let id = space.did().digest();
+        let link = [4; 16];
+        let proof = Revocation::sign(&space, space.did().clone(), Target::Id(link))?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let [record, data, journal] =
+            ["records", "data", "restore"].map(|tree| sharded_path(&root.join(tree), id));
+        for path in [&record, &data, &journal] {
+            fs::create_dir_all(path.parent().unwrap())?;
+        }
+        fs::create_dir(&data)?;
+        fs::write(&record, br#""Deleted""#)?;
+        save(&journal, &Restore::default())?;
+        entries(&journal)?.execute(
+            "INSERT INTO statements VALUES('revocations',?,?,?)",
+            params![id, link, proof.encode()?],
+        )?;
+        for start in 0..3 {
+            if start == 2 {
+                fs::remove_file(root.join("catalog.sqlite"))?;
+            }
+            let directory = Directory::open(root, CreationPolicy::default())?;
+            assert!(!data.exists() && !journal.with_extension("entries").exists());
+            let mut policy = Policy {
+                represents_ms: 0,
+                acts_for_ms: 0,
+                reads_for_ms: 0,
+                revocations: std::sync::Arc::new(Nothing),
+            };
+            directory.install_revocations(&mut policy, &sessions)?;
+            let revoked = |link| {
+                policy
+                    .revocations
+                    .revoked(space.did(), link, delegate.did())
+            };
+            assert_eq!(revoked(link), Some(true), "start {start}");
+            assert_eq!(revoked([5; 16]), Some(false), "start {start}");
+        }
+        Ok(())
+    }
+
+    /// A request that was not made leaves its record behind. The next attempt to
+    /// make one with the same content starts it anew.
+    #[test]
+    fn a_new_request_replaces_who_waited_for_one_that_was_not_made() -> HostResult<()> {
+        let temp = tempfile::tempdir()?;
+        let mut store = binding::Store::open(temp.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
+        let request = [7; 32];
+        let requests = BTreeSet::from([request]);
+        replace_causes(&store, &requests, Some(first))?;
+        replace_causes(&store, &requests, Some(second))?;
+        record_causes(&store, &requests, third)?;
+        record_causes(&store, &requests, second)?;
+        assert_eq!(store.request_causes(&request)?, [second, third]);
+        replace_causes(&store, &requests, None)?;
+        assert!(store.request_causes(&request)?.is_empty());
+        Ok(())
+    }
+
+    /// A host checks no delegation of a home before it has read the home's
+    /// files, and it reads them once: at its start, if the catalog marks the
+    /// home open, and otherwise at the first check that can read them.
+    #[test]
+    fn a_host_reads_the_revocations_of_a_home_once_after_its_start() -> HostResult<()> {
+        use crate::{
+            directory::{CreationPolicy, Directory, layout::sharded_path},
+            lifecycle::Deployment,
+        };
+        use commonfabric_core_abi::space::{CreateResult, Genesis};
+        use commonfabric_core_identity::{Revocation, SigningKey, Target};
+        let [home, delegate] = [1, 2].map(|n| SigningKey::from_seed(&[n; 32]));
+        let id = home.did().digest();
+        let owner = commonfabric_core_store::events::PrincipalId(id);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let open = || {
+            let policy = CreationPolicy {
+                creators: [(home.did().to_string(), 1)].into(),
+                ..Default::default()
+            };
+            Directory::open(root, policy)
+        };
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 7,
+            space_key: vec![],
+            signature: vec![],
+        };
+        genesis.sign(&home)?;
+        let directory = open()?;
+        let created = directory.create(owner, &genesis)?;
+        assert!(matches!(created, CreateResult::Created { .. }));
+        drop(directory);
+
+        let journal = sharded_path(&root.join("restore"), id);
+        for (link, marked) in [([4; 16], false), ([5; 16], true)] {
+            let catalog = Connection::open(root.join("catalog.sqlite"))?;
+            catalog.execute("DELETE FROM active", [])?;
+            if marked {
+                catalog.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
+            }
+            drop(catalog);
+            let proof = Revocation::sign(&home, home.did().clone(), Target::Id(link))?;
+            entries(&journal)?.execute(
+                "INSERT INTO statements VALUES('revocations',?,?,?)",
+                params![id, link, proof.encode()?],
+            )?;
+            let directory = open()?;
+            let server = SigningKey::from_seed(&[3; 32]);
+            let mut deployment = Deployment::new(server, Default::default())?;
+            let mut policy = deployment.config.delegations.take().unwrap();
+            directory.install_revocations(&mut policy, &deployment.sessions)?;
+            let revoked = |link| policy.revocations.revoked(home.did(), link, delegate.did());
+            let before = AUXILIARY_IO.get();
+            if !marked {
+                let saved = fs::read(&journal)?;
+                fs::write(&journal, b"{")?;
+                assert_eq!(revoked(link), None);
+                assert_eq!(revoked([6; 16]), None);
+                fs::write(&journal, saved)?;
+                assert_eq!(revoked([6; 16]), Some(false));
+                assert!(AUXILIARY_IO.get() > before);
+            }
+            let read = AUXILIARY_IO.get();
+            assert_eq!(revoked(link), Some(true), "marked: {marked}");
+            assert_eq!(revoked([6; 16]), Some(false), "marked: {marked}");
+            assert_eq!(AUXILIARY_IO.get(), read, "marked: {marked}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_deferred_scan_without_a_record_of_failures_can_be_read() -> HostResult<()> {
         let actor = commonfabric_core_store::events::PrincipalId([1; 32]);
         let writer = super::super::routing::RuleWriter::new(actor, None);
-        let targets = std::collections::BTreeSet::from([vec![2u8]]);
+        let targets = BTreeSet::from([vec![2u8]]);
         let bytes = rmp_serde::to_vec(&(&writer, 3u64, &targets))?;
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        Ok(())
+    }
+
+    /// A server of an earlier release can start again with the files of this one,
+    /// and reads the writer of an event when it sends the event.
+    #[test]
+    fn an_older_server_reads_the_writer_of_a_held_call() -> HostResult<()> {
+        use commonfabric_core_store::{events::PrincipalId, space::Provenance};
+        #[derive(Serialize, Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<super::super::SpaceId>,
+            proof: Option<Provenance>,
+            #[serde(default)]
+            depth: u32,
+            #[serde(default)]
+            creator: bool,
+        }
+        let mut writer = super::super::routing::RuleWriter::new(PrincipalId([1; 32]), None);
+        writer.session = Some([2; 32]);
+        writer.proof = Some(Provenance {
+            delegate: PrincipalId([3; 32]),
+            delegation_ids: vec![[4; 16]],
+        });
+        let call = HeldCall {
+            rule: 5,
+            owner: [6; 32],
+            partition: 7,
+            label: vec![8],
+        };
+        let mut pin = IssueWriter::new(&writer, 9, true, Some(call));
+        pin.replaced = true;
+
+        let older: Older = rmp_serde::from_slice(&pin.encode()?)?;
+        assert!(older.actor == writer.actor && older.session == writer.session);
+        assert!(older.proof == writer.proof);
+        assert_eq!((older.depth, older.creator), (9, true));
+
+        let newer: IssueWriter = rmp_serde::from_slice(&rmp_serde::to_vec(&older)?)?;
+        assert!(newer.is(&writer) && newer.call.is_none() && !newer.replaced);
+        Ok(())
+    }
+
+    /// The scan can have ended to which a server pinned an event of the creator,
+    /// also where the creator caused it.
+    #[test]
+    fn an_event_of_the_creator_leaves_the_scan_of_an_older_server() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space.sqlite");
+        let mut store = binding::Store::open(&path)?;
+        store.install_origins()?;
+        let creator = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::new(creator, None);
+        let target = EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some([5; 32]),
+        };
+        for (batch, depth, creator) in [(10, 3, false), (20, 6, true)] {
+            let pin = (&writer, depth, creator);
+            let pins = issue_writers(&path, Some(batch), None, pin, [(target, None)], |_| false)?;
+            assert!(pins[0].1, "{batch}");
+            assert_eq!(pins[0].0.depth, 3);
+        }
         Ok(())
     }
 
@@ -1594,7 +2488,12 @@ mod tests {
         };
         // The first scan of this instance sees only marker 5. A later
         // scan sees two new markers and revisits the deferred one.
-        for (batch, markers) in [(10, vec![5]), (20, vec![5, 6, 7])] {
+        // Its writer then takes one of them from the scan that has ended.
+        for (batch, by, markers, first) in [
+            (10, 10, vec![5], (10, 10, true)),
+            (20, 20, vec![5, 6, 7], (10, 10, false)),
+            (30, 20, vec![6], (20, 20, true)),
+        ] {
             db.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?)",
                 params![
@@ -1611,18 +2510,19 @@ mod tests {
                 params![batch + 1, actor, scan.encode(), batch],
             )?;
             let writer = super::super::routing::RuleWriter::new(
-                commonfabric_core_store::events::PrincipalId([batch as u8; 32]),
+                commonfabric_core_store::events::PrincipalId([by; 32]),
                 None,
             );
             let writers = issue_writers(
                 &path,
                 Some(batch),
                 None,
-                (&writer, batch as u32),
-                markers.into_iter().map(target),
+                (&writer, batch as u32, false),
+                markers.into_iter().map(|marker| (target(marker), None)),
+                |_| false,
             )?;
-            assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));
-            assert_eq!(writers[0].1, batch == 10);
+            let (pin, owns) = &writers[0];
+            assert_eq!((pin.actor.0[0], pin.depth, *owns), first);
             assert!(
                 writers
                     .iter()
@@ -1638,7 +2538,7 @@ mod tests {
         drop(db);
         store.install_origins()?;
         let db = space_writer(&path)?;
-        for (marker, writer, expected) in [(6, actor, 20), (7, [2; 32], 20), (5, actor, 10)] {
+        for (marker, writer, expected) in [(6, actor, 30), (7, [2; 32], 20), (5, actor, 10)] {
             let batch = 30 + marker;
             db.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?)",
@@ -1759,6 +2659,69 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+/// A checkpoint of an earlier version lists what the entries must hold.
+#[test]
+fn an_older_checkpoint_requires_each_row_that_it_lists() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("checkpoint");
+    let lists = serde_json::json!({
+        "attempts": [
+            {"number": 1, "reservation": {}, "egress": null},
+            {"number": 2, "reservation": {}, "egress": {"response": "Ok"}},
+        ],
+        "consumed_nonces": [[1, 2]],
+        "retry_ingresses": [7],
+    });
+    fs::write(&path, serde_json::to_vec(&lists)?)?;
+    let log = entries(&path)?;
+    let rows = [
+        "INSERT INTO dispatch VALUES(x'01',1,0,x'')",
+        "INSERT INTO dispatch VALUES(x'01',2,1,x'')",
+        "INSERT INTO consumed(nonce,consumed) VALUES(x'0102',1)",
+        "INSERT INTO retries VALUES(7,x'01',x'02',x'03',1,x'')",
+        "INSERT INTO lookup_keys VALUES(x'01',x'02',x'03',7)",
+    ];
+    for row in rows {
+        assert!(!covers(&log, &checkpoint_state(&path)?)?, "before {row}");
+        log.execute(row, [])?;
+    }
+    let state = checkpoint_state(&path)?;
+    assert!(covers(&log, &state)?);
+    // The next write of the checkpoint keeps the counts and drops the lists.
+    save(&path, &state)?;
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(
+        lists
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| saved.get(k).is_none())
+    );
+    assert_eq!(checkpoint_state(&path)?.rows, state.rows);
+    Ok(())
+}
+
+/// A stop between the entries and the checkpoint leaves a count too low. An
+/// older `entries` file leaves it too high.
+#[test]
+fn a_row_without_a_count_is_counted_and_a_count_without_its_row_is_a_loss() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    let mut state = Restore::default();
+    log.execute("INSERT INTO dispatch VALUES(x'01',1,1,x'')", [])?;
+    assert!(covers(&log, &state)?);
+    merge(&log, &mut state)?;
+    assert_eq!((state.rows[ATTEMPT], state.rows[ENDED]), (1, 1));
+    assert!(covers(&log, &state)?);
+    log.execute("UPDATE dispatch SET terminal=0", [])?;
+    assert!(!covers(&log, &state)?);
+    log.execute("DELETE FROM dispatch", [])?;
+    assert!(!covers(&log, &state)?);
+    merge(&log, &mut state)?;
+    assert_eq!((state.rows[ATTEMPT], state.rows[ENDED]), (1, 1));
     Ok(())
 }
 

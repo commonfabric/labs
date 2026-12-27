@@ -47,6 +47,7 @@ fn operations(plan: &ExecutablePlan) -> Result<VerifiedPlan<'_>, Box<dyn std::er
 
 struct Environment<'a> {
     origin: EventOrigin,
+    delegate: Option<&'a str>,
     world: &'a World,
     clearance: &'a Clearance,
     identity: &'a SpaceIdentity,
@@ -95,6 +96,9 @@ fn bound_world(
                     sender: Some(subject.clone()),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                    principal: subject.clone(),
+                },
                 _ => return Err("Unsupported integrity requirement".into()),
             };
             world.integrity.insert(
@@ -128,6 +132,7 @@ fn interpret_handler(
         &authority,
     );
     evaluator.origin = env.origin;
+    evaluator.delegate = env.delegate;
     let run = evaluator
         .trace_handler(handler, arguments, env.ingress, labels, budget)
         .map_err(|e| format!("handler {handler:?}: {e:?}"))?;

@@ -1,6 +1,9 @@
 //! Decoded projections preserve edit order, missing fields and all nested labels.
 
-use crate::{Edit, Id, Label, Result, read::Packet};
+use crate::{
+    Edit, Id, Label, Result,
+    read::{FAILED_LIST, Packet},
+};
 use commonfabric_core_protocol::{
     describe::{Export, ExportKind, Type},
     outcome::Value,
@@ -84,6 +87,8 @@ pub struct TypedField {
     pub value: Option<TypedValue>,
     pub labels: Vec<Label>,
     pub wrapped: bool,
+    /// Why the column has no value.
+    pub reason: Option<commonfabric_core_ir::plan::UnavailableReason>,
     pub references: std::collections::BTreeMap<Id, u32>,
 }
 
@@ -136,6 +141,8 @@ impl TypedDelivery {
             for edit in edits {
                 group.push(match edit {
                     Edit::Existence(label) => TypedEdit::Existence(label),
+                    // Without rows the list would look empty.
+                    Edit::Reason(_) => return Err(FAILED_LIST.into()),
                     Edit::Place { id, at } => TypedEdit::Place {
                         id: *id.as_bytes(),
                         at,
@@ -172,6 +179,7 @@ impl TypedDelivery {
                                 value: field.value.map(TypedValue::try_from).transpose()?,
                                 labels: field.labels,
                                 wrapped: field.wrapped,
+                                reason: field.reason,
                                 references: field
                                     .references
                                     .into_iter()

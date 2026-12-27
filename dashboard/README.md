@@ -1018,18 +1018,19 @@ where every VM was or when it ended, the VM may have been in that state for
 longer, and the tooltip says so, as in `job status unknown for at least 2h`. The
 place of a VM requested says nothing of how long.
 
-Every slot and place is drawn the same way, whatever its box, as a ring. The
-ring is dotted for an empty place, a place held for a VM requested, and a runner
-out of service, and solid for everything else. A dot in the middle is a VM that
-is not yet a runner: dotted round it, a VM requested; solid, a VM booting. A
-runner, idle or running a job, is outlined most strongly, in the color of the
-board's headings, and a running job's ball covers its ring. A VM booting,
-finishing, or unknown is outlined less strongly, the last two around a cross or
-a question mark. An empty place, a VM requested, and a runner out of service are
-outlined most faintly. While the slots are big enough to hold a label, a
-machine's runner that is idle, or out of service and running no job, shows the
-runner's name, or its first letter, inside the ring. An offline runner in
-service has a red ring, crossed out.
+Every slot and place is drawn the same way, whatever its box, as a ring, until a
+running job's ball settles in it; then it is not drawn at all. The ring is
+dotted for an empty place, a place held for a VM requested, and a runner out of
+service, and solid for everything else. A dot in the middle is a VM that is not
+yet a runner: dotted round it, a VM requested; solid, a VM booting. A runner,
+idle or running a job whose ball is on its way, is outlined most strongly, in
+the color of the board's headings. A VM booting, finishing, or unknown is
+outlined less strongly, the last two around a cross or a question mark. An empty
+place, a VM requested, and a runner out of service are outlined most faintly.
+While the slots are big enough to hold a label, a machine's runner that is idle,
+or out of service and running no job, shows the runner's name, or its first
+letter, inside the ring. An offline runner in service has a red ring, crossed
+out.
 
 A slot that changes how it looks changes over a quarter of a second: its ring's
 dots grow into a solid line or shrink back to dots, its dot and marks grow or
@@ -1107,8 +1108,12 @@ The board's balls are as big as lets every pool fit, from 16 pixels down to 6;
 when not every pool fits even at 6, the pools with no jobs are left off first,
 if any pool has jobs, and those left off are counted at the bottom. A slot is a
 quarter bigger across than the board's balls, and a job running in a box of
-slots or places has a ball as big as a slot, so that its ball covers its slot's
-ring.
+slots or places has a ball as big as a slot. The slot's ring marks where the
+ball is going until the ball has come to rest there at its full size, and then
+the slot is not drawn at all. Its ring fades back in whenever the ball leaves,
+moves, or changes size. Nothing drawn for a slot therefore shows at the edge of
+a ball settled in it, even where the canvas of balls and the canvas of slots do
+not line up to the device pixel, nor through the holes in that ball's pattern.
 
 A queued job waits in the pool of the first runner online and in service that
 has every label it asks for, or, when none of those runners is, of the first of

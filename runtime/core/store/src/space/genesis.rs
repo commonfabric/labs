@@ -24,8 +24,12 @@ fn read(db: ReadOnlyDb<'_>) -> Result<Option<Genesis>> {
 }
 
 // Low-level stores can be provisioned without a public directory identity.
-pub(crate) fn check_space(db: &Database, space: SpaceId) -> Result<()> {
-    if read(db.read_only())?.is_some_and(|genesis| genesis.space_id != space) {
+pub(crate) fn space(db: &Database) -> Result<Option<SpaceId>> {
+    Ok(read(db.read_only())?.map(|genesis| genesis.space_id))
+}
+
+pub(crate) fn check_space(db: &Database, id: SpaceId) -> Result<()> {
+    if space(db)?.is_some_and(|space| space != id) {
         return Err(Error::Format("Wrong space identifier"));
     }
     Ok(())

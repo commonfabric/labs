@@ -565,7 +565,10 @@ paths are relative to `value`. Label metadata uses `root: "document"`.
 Lookup selects the root before matching the path (§§4.6.5, 8.10.1.1).
 
 **SC-56 [normative] A render that loads a remote resource is network egress,
-decided under the remote-load policy — §8.10.6, §8.10.5.2.** `open`.
+decided under the remote-load policy — §8.10.6, §8.10.5.2.** `proposed` in
+[specs#53](https://github.com/commonfabric/specs/pull/53), which applies the
+display allowance without the material-risk kinds. The compiled row runtime
+is stricter for media elements: `src` takes a stored file and no address.
 A render can send data to a host without a click. The proposed network
 sink decision covers both the property that triggers a load and the data
 that selected the enclosing view. Apply the restriction through nested

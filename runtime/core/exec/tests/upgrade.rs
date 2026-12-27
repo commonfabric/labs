@@ -7,14 +7,14 @@ use commonfabric_core_exec::{Datum, Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label, LabelDictionary};
 use commonfabric_core_store::{
-    binding::{Row, Store, Window},
+    binding::{self, Row, Store, Window},
     events::PrincipalId,
     instances::{Instance, Labeled, StateKey},
     labels::LabelStore,
-    log::{EventOutcome, read_batch},
+    log::{EventOutcome, RefusalReason, read_batch},
     members::{Role, Subject},
-    schema::{Index, RelationKey, Value as Stored, outcome::Disposition},
-    sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent},
+    schema::{Index, RelationKey, Value as Stored},
+    sequencer::{BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent},
 };
 use commonfabric_core_verify::{
     BOOTSTRAP_EXECUTION_PROFILE, VerifiedPlan, upgrade::*, verify_plan,
@@ -406,7 +406,15 @@ fn finish(
     input: UpgradeCheckInput<'_>,
     event: UpgradeEvent<'_>,
 ) -> Result<UpgradeReport> {
-    let mut engine = UpgradeEngine::begin(space, input, event, Default::default())?;
+    drive(UpgradeEngine::begin(
+        space,
+        input,
+        event,
+        Default::default(),
+    )?)
+}
+
+fn drive(mut engine: UpgradeEngine<'_, '_>) -> Result<UpgradeReport> {
     while !engine.ready() {
         engine.wait_for_batch()?;
         engine.turn()?;
@@ -746,9 +754,8 @@ fn defaults_renames_and_retirement_preserve_physical_rows_and_never_attest_a_def
     assert_eq!((report.rows_rewritten, report.turns_run), (0, 0));
     let old = space.row(R, id(0)).unwrap().unwrap();
     assert_eq!(old.fields[&G.0], Stored::Bool(true));
-    let default = space.label(old.field_labels[&G.0]).unwrap();
-    assert!(default.integrity().is_empty());
-    assert_eq!(default.confidentiality(), &[vec![Atom::User("Ada".into())]]);
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&G.0], 0);
     assert_eq!(
         space
             .label(old.field_labels[&F.0])
@@ -816,6 +823,74 @@ fn defaults_renames_and_retirement_preserve_physical_rows_and_never_attest_a_def
             .unwrap(),
         physical
     );
+}
+
+/// The first event of a batch fits into the log and the second does not. The
+/// batch commits without the second, whose deletion must leave nothing behind.
+#[test]
+fn a_deletion_in_an_event_that_does_not_fit_leaves_its_inherited_row() {
+    let fixture = Fixture::new();
+    let a = plan();
+    let mut b = plan();
+    stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
+    b.constants.push(Constant::Value {
+        ty: BOOL,
+        value: Literal::Bool { value: true },
+    });
+    b.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap()
+        .default = Some(ConstantId(0));
+    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let mut store = fixture.populate(&a, 3);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let locks = (lock(&[]), lock(&[G_LOCK]));
+    finish(&mut space, check(&a, &b, &locks.0, &locks.1), event(1)).unwrap();
+
+    let mut events = live(2, b.hash());
+    events.extend(live(3, b.hash()));
+    let report = space
+        .submit(
+            R,
+            events,
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                if event.ingress == 2 {
+                    overlay.deletes.push((KEY, id(0)));
+                    return Ok(overlay);
+                }
+                overlay.deletes.push((KEY, id(1)));
+                for n in 0..=binding::COMMIT_PAGES as u64 / 256 {
+                    overlay.outbox.push(OutboxEntry {
+                        idempotency_key: id(n),
+                        sink: vec![0; 32],
+                        payload: vec![0; 1024 * 1024],
+                        label: 0,
+                        principal: WRITER.0,
+                        expires_at_ms: i64::MAX,
+                    });
+                }
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!((report.accepted, report.refused), (1, 1));
+    assert_eq!(
+        report.outcomes[1].1,
+        EventOutcome::Refused(RefusalReason::CommitPages)
+    );
+    assert_eq!(report.changed, [(KEY, id(0))]);
+    let rows = |space: &UpgradeSpace<'_>| [0, 1, 2].map(|n| space.row(R, id(n)).unwrap().is_some());
+    assert_eq!(rows(&space), [false, true, true]);
+    drop(space);
+    drop(store);
+    let mut store = fixture.open();
+    let space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    assert_eq!(rows(&space), [false, true, true]);
 }
 
 #[test]
@@ -972,30 +1047,37 @@ fn raised_integrity_checks_the_last_row_and_cannot_borrow_the_row_issuer() {
     }
 }
 
+/// A rule about who may read is added by each read, so a stricter one rewrites
+/// no row, also where a rule that needs evidence rewrites it.
 #[test]
-fn tightening_rewrites_each_affected_header_once_without_changing_values() {
-    let fixture = Fixture::new();
-    let a = plan();
-    let mut b = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
-    b.relations.get_mut(&R).unwrap().policies.declared_floor = Some(P);
-    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
-    let mut store = fixture.populate(&a, 12);
-    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
-    let report = finish(
-        &mut space,
-        check(&a, &b, &lock(&[]), &lock(&[POLICY])),
-        event(1),
-    )
-    .unwrap();
-    assert_eq!(report.rows_rewritten, 12);
-    for n in 0..12 {
-        let row = space.row(R, id(n)).unwrap().unwrap();
-        assert_eq!(row.fields[&F.0], Stored::Int(n as i64));
-        assert_eq!(
-            space.label(row.labels.declared).unwrap().confidentiality(),
-            &[vec![Atom::User("Ada".into())]]
-        );
-        assert_eq!(row.visibility[&Index::Owner], row.labels.declared);
+fn a_stricter_label_is_not_written_into_stored_rows() {
+    let public = policy(&[], authored());
+    let stricter = policy(&["Ada"], IntegrityExpr::None);
+    let both = policy(&["Ada"], authored());
+    for (policy, rewritten) in [(stricter, 0), (both, 12), (public, 12)] {
+        let fixture = Fixture::new();
+        let a = plan();
+        let mut b = labeled(FIELD, policy);
+        b.relations.get_mut(&R).unwrap().policies.declared_floor = Some(P);
+        let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+        let mut store = fixture.populate(&a, 12);
+        for n in 0..12 {
+            attest(&mut store, n);
+        }
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let rows = |space: &UpgradeSpace<'_>| {
+            let row = |n| space.row(R, id(n)).unwrap().unwrap();
+            (0..12)
+                .map(row)
+                .map(|row| (row.fields, row.field_labels, row.labels, row.visibility))
+                .collect::<Vec<_>>()
+        };
+        let before = rows(&space);
+        let (old, new) = (lock(&[]), lock(&[POLICY]));
+        let input = check(&a, &b, &old, &new);
+        let report = finish(&mut space, input, event(1)).unwrap();
+        assert_eq!(report.rows_rewritten, rewritten);
+        assert_eq!(rows(&space), before);
     }
 }
 
@@ -1314,20 +1396,16 @@ fn sites_instances_history_and_old_receipts_survive_reopen() {
 }
 
 #[test]
-fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
+fn a_bound_export_keeps_its_consumer_under_a_new_name() {
     let fixture = Fixture::new();
     let a = provider(&[(F, field(INT))], INT);
     let mut b = a.clone();
     b.interface.verbs.get_mut(&VERB).unwrap().name = name("renamed");
     let incompatible = provider(&[(F, field(BOOL))], INT);
-    let mut removed = a.clone();
-    removed.interface.verbs.clear();
-    removed.handlers.get_mut(&HANDLER).unwrap().exported_verb = None;
-    let (a, b, changed, removed) = (
+    let (a, b, changed) = (
         verify_plan(&a).unwrap(),
         verify_plan(&b).unwrap(),
         verify_plan(&incompatible).unwrap(),
-        verify_plan(&removed).unwrap(),
     );
     let l = lock(&[
         G_LOCK,
@@ -1339,6 +1417,7 @@ fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
         bound: &a,
         verbs: [VERB].into(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     }];
     let mut store = fixture.populate(&a, 1);
@@ -1353,21 +1432,6 @@ fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
     good.consumers = &consumers;
     finish(&mut space, good, event(1)).unwrap();
     assert!(consumers[0].accepts(&verify_plan(space.plan()).unwrap()));
-    let public = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), public.clone()))].into()),
-        public,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&a, &b, HANDLER, &args),
-        PendingEventRoute::RunUnderNewPlan
-    );
-    for next in [&changed, &removed] {
-        assert_eq!(
-            route_pending_event_after_cutover(&a, next, HANDLER, &args).refusal(),
-            Some(Disposition::PlanChanged)
-        );
-    }
 }
 
 #[test]
@@ -1462,15 +1526,491 @@ fn split_and_merge_by_row_identity_then_retire_the_source_relation() {
     }
 }
 
+fn indexed(plan: &ExecutablePlan) -> ExecutablePlan {
+    let mut plan = plan.clone();
+    let keys = [
+        (OrderColumn::Field { field: F }, Direction::Descending),
+        (OrderColumn::RowIdentity, Direction::Ascending),
+    ]
+    .map(|(column, direction)| OrderKey { column, direction });
+    let index = IndexDef::Ordered { keys: keys.into() };
+    let relation = plan.relations.get_mut(&R).unwrap();
+    relation.indexes.insert(SearchIndexId(10), index);
+    plan
+}
+
+/// A new default needs the evidence of its field even when `undefined`
+/// has no bytes in the row. An installed default keeps its empty evidence.
+#[test]
+fn an_undefined_default_is_checked_when_the_release_introduces_it() {
+    let mut plan = plan();
+    plan.types[1] = TypeDef::Optional { value: INT };
+    stored(&mut plan, &[(F, field(INT)), (G, field(TypeId(1)))]);
+    let mut claim = policy(&[], IntegrityExpr::None);
+    claim.represented_principal = Some(PolicyAtom {
+        kind: atom_kind::REPRESENTS_PRINCIPAL,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("")
+    });
+    plan.policies.insert(P, claim);
+    let slot = plan
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap();
+    slot.floor = Some(P);
+    let mut next = indexed(&plan);
+    next.constants.push(Constant::Value {
+        ty: TypeId(1),
+        value: Literal::None,
+    });
+    let slot = next
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap();
+    slot.default = Some(ConstantId(0));
+    let next = verify_plan(&next).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    for installed in [false, true] {
+        if installed {
+            plan.constants = next.constants.clone();
+            let slot = plan
+                .relations
+                .get_mut(&R)
+                .unwrap()
+                .fields
+                .get_mut(&G)
+                .unwrap();
+            slot.default = Some(ConstantId(0));
+        }
+        let current = verify_plan(&plan).unwrap();
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&current, 0);
+        store
+            .write(|w| {
+                let mut r = row(0, 7);
+                r.field_labels.insert(G.0, 0);
+                w.upsert(KEY, &r)
+            })
+            .unwrap();
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let input = check(&current, &next, &lock, &lock);
+        if installed {
+            finish(&mut space, input, event(1)).unwrap();
+            let row = space.row(R, id(0)).unwrap().unwrap();
+            assert!(!row.fields.contains_key(&G.0));
+            assert!(
+                space
+                    .label(row.field_labels[&G.0])
+                    .unwrap()
+                    .integrity()
+                    .is_empty()
+            );
+        } else {
+            let error = refused(&mut space, input, SECOND);
+            assert!(
+                matches!(
+                    error,
+                    Error::Integrity {
+                        target: Target::Field(R, G),
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// A row without a value has nothing that anybody wrote, so a copy of it for a
+/// new index needs no evidence. A value that is there still needs it.
+#[test]
+fn a_copied_row_needs_no_evidence_for_a_value_that_it_does_not_have() {
+    let mut old = plan();
+    old.types[1] = TypeDef::Optional { value: INT };
+    let maybe = FieldType {
+        optional: true,
+        ..field(TypeId(1))
+    };
+    let mut next = old.clone();
+    let mut both = old.clone();
+    stored(&mut both, &[(F, field(INT)), (G, maybe.clone())]);
+    stored(&mut next, &[(F, field(INT)), (G, maybe)]);
+    next.policies.insert(P, policy(&[], authored()));
+    let fields = &mut next.relations.get_mut(&R).unwrap().fields;
+    fields.get_mut(&G).unwrap().floor = Some(P);
+    let next = indexed(&next);
+    let next = verify_plan(&next).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    for (installed, value) in [(&old, None), (&both, None), (&both, Some(9))] {
+        let current = verify_plan(installed).unwrap();
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&current, 0);
+        store
+            .write(|w| {
+                let mut r = row(0, 7);
+                r.fields
+                    .extend(value.map(|value| (G.0, Stored::Int(value))));
+                w.upsert(KEY, &r)
+            })
+            .unwrap();
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let input = check(&current, &next, &lock, &lock);
+        if value.is_some() {
+            let error = refused(&mut space, input, SECOND);
+            let target = Target::Field(R, G);
+            assert!(
+                matches!(error, Error::Integrity { target: t, .. } if t == target),
+                "{error:?}"
+            );
+            continue;
+        }
+        finish(&mut space, input, event(1)).unwrap();
+        let row = space.row(R, id(0)).unwrap().unwrap();
+        assert!(!row.fields.contains_key(&G.0));
+        let class = row.field_labels.get(&G.0).copied().unwrap_or_default();
+        assert!(space.label(class).unwrap().integrity().is_empty());
+    }
+}
+
+/// A nested field names a value inside another field. An old row can have that
+/// value already, and nobody attested it.
+#[test]
+fn a_rule_for_a_nested_field_is_checked_against_the_value_in_its_parent() {
+    let mut plan = plan();
+    let maybe = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    plan.types[1] = TypeDef::Record {
+        fields: [(0, maybe.clone())].into(),
+    };
+    stored(&mut plan, &[(F, field(TypeId(1)))]);
+    let mut next = plan.clone();
+    next.policies.insert(P, policy(&[], authored()));
+    let fields = &mut next.relations.get_mut(&R).unwrap().fields;
+    let nested = FieldDef {
+        ty: maybe,
+        nested_path: Some(NestedPath {
+            root: F,
+            members: vec![NestedMember::RecordField { slot: 0 }],
+        }),
+        floor: Some(P),
+        ..fields[&F].clone()
+    };
+    fields.insert(G, nested);
+    let (current, next) = (verify_plan(&plan).unwrap(), verify_plan(&next).unwrap());
+    let fixture = Fixture::new();
+    let mut store = fixture.populate(&current, 0);
+    store
+        .write(|w| {
+            let mut r = row(0, 7);
+            let value = Stored::Record([(0, Stored::Int(9))].into());
+            r.fields.insert(F.0, value);
+            w.upsert(KEY, &r)
+        })
+        .unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    let error = refused(&mut space, check(&current, &next, &lock, &lock), SECOND);
+    let target = Target::Field(R, G);
+    assert!(
+        matches!(error, Error::Integrity { target: t, .. } if t == target),
+        "{error:?}"
+    );
+}
+
+/// LIFE-7: a rule that both plans have adds nothing to a row that is copied for
+/// a new index, and asks for no new evidence. The rule can name the current
+/// principal, although nobody is that in a migration.
+#[test]
+fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
+    const Q: PolicyId = PolicyId(5);
+    let l = lock(&[POLICY, (5, LockScope::Policy, Some("own"))]);
+    let current = |kind| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("")
+    };
+    let mut claim = policy(&[], IntegrityExpr::None);
+    claim.represented_principal = Some(current(atom_kind::REPRESENTS_PRINCIPAL));
+    let mut claimed = labeled(FIELD, claim);
+    claimed.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 7 },
+    });
+    let slot = claimed.relations.get_mut(&R).unwrap().fields.get_mut(&F);
+    slot.unwrap().default = Some(ConstantId(0));
+    let mut own = policy(&[], IntegrityExpr::None);
+    own.confidentiality.clauses.insert(PolicyClause {
+        alternatives: [current(atom_kind::USER)].into(),
+    });
+    let mut private = claimed.clone();
+    private.policies.insert(Q, own);
+    private
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .policies
+        .declared_floor = Some(Q);
+    let mut stricter = private.clone();
+    let rule = &mut stricter.policies.get_mut(&Q).unwrap().confidentiality;
+    rule.clauses.insert(PolicyClause {
+        alternatives: [atom("Ada")].into(),
+    });
+    let next = [indexed(&claimed), indexed(&stricter)];
+    let [claimed, private, stricter, next_claimed, next_private] =
+        [&claimed, &private, &stricter, &next[0], &next[1]].map(|plan| verify_plan(plan).unwrap());
+
+    let populate = |fixture: &Fixture, plan: &VerifiedPlan<'_>| {
+        let mut store = fixture.populate(plan, 3);
+        let mut labels = LabelStore::open(&store).unwrap();
+        for (n, name) in [(0, "Ada"), (1, "Bo"), (2, "Cy")] {
+            let mut integrity = vec![IntegrityAtom::RepresentsPrincipal {
+                subject: name.into(),
+            }];
+            // The last row lacks the evidence, and must not gain it.
+            if n == 2 {
+                integrity.clear();
+            }
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                integrity,
+            };
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| {
+                    let mut row = w.get(KEY, &id(n))?.unwrap();
+                    row.labels.existence = class;
+                    row.labels.derived = class;
+                    row.field_labels.insert(F.0, class);
+                    w.upsert(KEY, &row)
+                })
+                .unwrap();
+        }
+        store
+    };
+    let rows = |space: &UpgradeSpace<'_>| {
+        [0, 1, 2].map(|n| {
+            let row = space.row(R, id(n)).unwrap().unwrap();
+            (row.fields, row.labels, row.field_labels)
+        })
+    };
+
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &private);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let before = rows(&space);
+    // A tighter confidentiality rule applies at each read, even when
+    // one of its clauses names the current principal (LABEL-72).
+    finish(&mut space, check(&private, &stricter, &l, &l), event(1)).unwrap();
+    assert_eq!(rows(&space), before);
+    finish(
+        &mut space,
+        check(&stricter, &next_private, &l, &l),
+        event(2),
+    )
+    .unwrap();
+    assert_eq!(rows(&space), before);
+    drop(space);
+    drop(store);
+    // The next fixture has the same directory.
+    drop(fixture);
+
+    // The first row has a label and no value, as where a wish supplied it, so
+    // the plan gives it the default.
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &claimed);
+    store
+        .write(|w| {
+            let mut row = w.get(KEY, &id(0))?.unwrap();
+            row.fields.remove(&F.0);
+            w.upsert(KEY, &row)
+        })
+        .unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let before = rows(&space);
+
+    // The evidence is for the value that was stored, not for a computed one.
+    let mut negate = plan();
+    constant(&mut negate, vec![INT], INT, FunctionKind::Pure, param(0));
+    negate.functions[0].body.instructions[0].operation = Operation::IntNegate { value: ValueId(0) };
+    let mut input = check(&claimed, &next_claimed, &l, &l);
+    let field = FieldUse {
+        relation: R,
+        field: F,
+    };
+    input.migrations.insert(field, mapping(&negate, &[(R, F)]));
+    let refusal = refused(&mut space, input, SECOND);
+    assert!(
+        matches!(refusal, Error::Integrity { target: FIELD, .. }),
+        "{refusal:?}"
+    );
+
+    // The copy stores the default, which does not take over any evidence.
+    let next = check(&claimed, &next_claimed, &l, &l);
+    finish(&mut space, next, event(1)).unwrap();
+    assert_eq!(rows(&space), before);
+    let row = space.row(R, id(0)).unwrap().unwrap();
+    assert_eq!(row.fields[&F.0], Stored::Int(7));
+    let [row, field] = [row.labels.derived, row.field_labels[&F.0]]
+        .map(|class| space.label(class).unwrap().integrity().len());
+    assert_eq!((row, field), (1, 0));
+}
+
+/// LIFE-7: whoever may know of a row that a migration made may also know of
+/// each row that it came from. Stored rows do not hold the rules of their
+/// relation, so the migration adds them.
+#[test]
+fn a_migrated_row_keeps_each_sources_rule_about_existence() {
+    const OTHER: RelationId = RelationId(9);
+    const Q: PolicyId = PolicyId(10);
+    let rules: [fn(&mut RelationPolicies, PolicyId); 3] = [
+        |policies, id| policies.declared_floor = Some(id),
+        |policies, id| policies.existence = Some(id),
+        |policies, id| policies.write_ceiling = Some(id),
+    ];
+    for (case, rule) in rules.into_iter().enumerate() {
+        // The rows of `R` move to a second relation, which states no rule. A
+        // later plan states one there, and the last one joins both in `R`, whose own
+        // rule each read adds.
+        let mut a = plan();
+        a.policies.insert(P, policy(&["Ada"], IntegrityExpr::None));
+        rule(&mut a.relations.get_mut(&R).unwrap().policies, P);
+        let mut b = a.clone();
+        let mut second = plan();
+        stored(&mut second, &[(G, field(INT))]);
+        let mut other = second.relations.remove(&R).unwrap();
+        other.row_type = TypeId(3);
+        b.types.push(second.types[2].clone());
+        b.relations.insert(OTHER, other);
+        let mut c = b.clone();
+        c.policies.insert(Q, policy(&["Bo"], IntegrityExpr::None));
+        rule(&mut c.relations.get_mut(&OTHER).unwrap().policies, Q);
+        let mut d = a.clone();
+        d.constants.push(Constant::Value {
+            ty: INT,
+            value: Literal::Int { value: 1 },
+        });
+
+        let relation = (9, LockScope::Relation, Some("second"));
+        let column = (3, LockScope::Fields(OTHER), Some("other"));
+        let bo = (10, LockScope::Policy, Some("bo"));
+        let locks = [
+            lock(&[POLICY]),
+            lock(&[POLICY, relation, column]),
+            lock(&[POLICY, relation, column, bo]),
+            lock(&[
+                POLICY,
+                (9, LockScope::Relation, None),
+                (3, LockScope::Fields(OTHER), None),
+                (10, LockScope::Policy, None),
+            ]),
+        ];
+        let plans = [&a, &b, &c, &d].map(|plan| verify_plan(plan).unwrap());
+        let mut negate = plan();
+        constant(&mut negate, vec![INT], INT, FunctionKind::Pure, param(0));
+        negate.functions[0].body.instructions[0].operation =
+            Operation::IntNegate { value: ValueId(0) };
+        let mut add = plan();
+        let terms = vec![param(0), param(1)];
+        let label = LabelExpr::Join { terms };
+        constant(&mut add, vec![INT, INT], INT, FunctionKind::Pure, label);
+        add.functions[0].body.instructions[0].operation = Operation::IntArithmetic {
+            op: Arithmetic::Add,
+            left: ValueId(0),
+            right: ValueId(1),
+        };
+
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&plans[0], 1);
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let readers = |space: &UpgradeSpace<'_>, relation| {
+            let row = space.row(relation, id(0)).unwrap().unwrap();
+            // The owner index decides which rows a session is told about.
+            [row.labels.existence, row.visibility[&Index::Owner]].map(|class| {
+                let label = space.label(class).unwrap();
+                let clauses = label.confidentiality().iter().flatten();
+                clauses.cloned().collect::<Vec<_>>()
+            })
+        };
+        let [ada, bo] = ["Ada", "Bo"].map(|name| Atom::User(name.into()));
+
+        let mut input = check(&plans[0], &plans[1], &locks[0], &locks[1]);
+        let moved = FieldUse {
+            relation: OTHER,
+            field: G,
+        };
+        input.migrations.insert(moved, mapping(&negate, &[(R, F)]));
+        finish(&mut space, input, event(1)).unwrap();
+        assert_eq!(
+            readers(&space, OTHER),
+            [[ada.clone()], [ada.clone()]],
+            "{case}"
+        );
+
+        let input = check(&plans[1], &plans[2], &locks[1], &locks[2]);
+        finish(&mut space, input, event(2)).unwrap();
+        // A row that is written again stores no rule.
+        let mut replace = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut changes = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            let mut row = row(0, 5);
+            row.fields = [(G.0, Stored::Int(5))].into();
+            changes.upserts.push((
+                RelationKey {
+                    lineage: LINEAGE,
+                    relation: OTHER,
+                },
+                row,
+            ));
+            Ok(changes)
+        };
+        space
+            .submit(
+                OTHER,
+                live(9, plans[2].hash()),
+                &mut replace,
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(readers(&space, OTHER), [[], []], "{case}");
+
+        let mut input = check(&plans[2], &plans[3], &locks[2], &locks[3]);
+        let joined = FieldUse {
+            relation: R,
+            field: F,
+        };
+        input
+            .migrations
+            .insert(joined, mapping(&add, &[(R, F), (OTHER, G)]));
+        finish(&mut space, input, event(3)).unwrap();
+        assert_eq!(readers(&space, R), [[bo.clone()], [bo]], "{case}");
+    }
+}
+
 #[test]
 fn interruption_before_publication_keeps_the_old_plan_and_live_writes() {
     let fixture = Fixture::new();
     let a = plan();
-    let b = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let b = labeled(FIELD, policy(&[], authored()));
     let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
     let (old, new) = (lock(&[]), lock(&[POLICY]));
     {
         let mut store = fixture.populate(&a, 32);
+        for n in 0..32 {
+            attest(&mut store, n);
+        }
         let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
         let mut engine = UpgradeEngine::begin(
             &mut space,
@@ -1497,6 +2037,55 @@ fn interruption_before_publication_keeps_the_old_plan_and_live_writes() {
     );
     assert_instances(&space, a.hash());
     assert!(space.history().is_empty());
+}
+
+/// STORE-83 bounds the commits of a migration and the one that publishes it.
+#[test]
+fn an_upgrade_with_a_commit_that_is_too_large_keeps_the_old_plan() {
+    let a = plan();
+    let b = labeled(FIELD, policy(&[], authored()));
+    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let (old, new) = (lock(&[]), lock(&[POLICY]));
+    for (file, table) in [
+        ("live", "plans"),
+        ("live.upgrade-0000000000000002/rows", "change_index"),
+    ] {
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&a, 3);
+        for n in 0..3 {
+            attest(&mut store, n);
+        }
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let engine = UpgradeEngine::begin(
+            &mut space,
+            check(&a, &b, &old, &new),
+            event(2),
+            Default::default(),
+        )
+        .unwrap();
+        let size = i64::from(binding::COMMIT_PAGES) * 4096;
+        rusqlite::Connection::open(fixture.0.join(file))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE padding(data BLOB);
+                 CREATE TRIGGER large AFTER INSERT ON {table} BEGIN
+                     INSERT INTO padding VALUES(zeroblob({size}));
+                 END;"
+            ))
+            .unwrap();
+        let refused = drive(engine);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Store(binding::Error::WalBudgetExceeded))
+            ),
+            "{table}"
+        );
+        assert_eq!(space.hash(), a.hash());
+        assert_instances(&space, a.hash());
+        assert!(space.history().is_empty());
+        assert!(!fixture.0.join("live.upgrade-0000000000000002").exists());
+    }
 }
 
 #[test]
@@ -1997,7 +2586,7 @@ fn retained_collection_checks_the_pinned_child_relation_across_parent_upgrades()
 fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
     let fixture = Fixture::new();
     let parent = plan();
-    let next = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let next = labeled(FIELD, policy(&[], authored()));
     let mut consumer = retained_input();
     consumer.header.lineage = CONSUMER;
     let interface = InterfaceId(8);
@@ -2031,6 +2620,7 @@ fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
     );
     {
         let mut store = fixture.populate(&a, 1);
+        attest(&mut store, 0);
         consumer_root(
             &mut store,
             &c,
@@ -2305,7 +2895,7 @@ fn cross_generation_binding(generated_provider: bool) {
 fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
     let fixture = Fixture::new();
     let initial = plan();
-    let first = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let first = labeled(FIELD, policy(&[], authored()));
     let mut second = first.clone();
     stored(&mut second, &[(F, field(INT)), (G, field(INT))]);
     let fields = &mut second.relations.get_mut(&R).unwrap().fields;
@@ -2328,6 +2918,7 @@ fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
     };
     {
         let mut store = fixture.populate(&a, 1);
+        attest(&mut store, 0);
         let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
         finish(
             &mut space,

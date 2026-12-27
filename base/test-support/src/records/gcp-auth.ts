@@ -126,19 +126,58 @@ export async function saAssertion(
 }
 
 /**
+ * Thrown where the token endpoint refuses a key, as it refuses one that has
+ * been revoked or whose account has been disabled.
+ */
+export class KeyRefusedError extends Error {
+  override name = "KeyRefusedError";
+}
+
+/**
+ * Whether a token endpoint's answer refuses the key itself: Google answers
+ * `invalid_grant` for a key revoked or unknown and for an account disabled.
+ * It answers the same for a request signed at the wrong time, which
+ * `clockSkew` tells apart. Any other answer says nothing about the key.
+ */
+export function refusesKey(status: number, body: string): boolean {
+  if (status !== 400) return false;
+  try {
+    const { error } = JSON.parse(body);
+    return error === "invalid_grant";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * How many minutes this machine's clock is fast (positive) or slow
+ * (negative) by the time on an answer to a request made at `asked`, or 0
+ * within five minutes either way. Reading an answer can come long after it
+ * was sent, where the machine slept in between, so only a clock that was
+ * ahead when it asked counts as fast.
+ */
+export function clockSkew(response: Response, asked: number): number {
+  const date = response.headers.get("date");
+  if (date === null) return 0;
+  const sent = Date.parse(date);
+  const fast = Math.round((asked - sent) / 60_000);
+  const slow = Math.round((sent - Date.now()) / 60_000);
+  return fast > 5 ? fast : slow > 5 ? -slow : 0;
+}
+
+/**
  * Exchanges a service-account assertion for an access token at the key's
  * token endpoint. One request, no retries.
+ *
+ * @throws KeyRefusedError where the endpoint refuses the key.
  */
 export async function tokenFromKey(
   key: ServiceAccountKey,
   scope: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
-  const assertion = await saAssertion(
-    key,
-    Math.floor(Date.now() / 1000),
-    scope,
-  );
+  const asked = Date.now();
+  const assertion = await saAssertion(key, Math.floor(asked / 1000), scope);
   const res = await fetchImpl(key.token_uri, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -148,8 +187,23 @@ export async function tokenFromKey(
     }),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!res.ok) throw new Error(`token exchange failed: HTTP ${res.status}`);
-  const json = await res.json() as { access_token?: unknown };
+  const text = await res.text();
+  if (!res.ok) {
+    const skew = clockSkew(res, asked);
+    if (skew !== 0) {
+      throw new Error(
+        `token exchange failed: this machine's clock is ${Math.abs(skew)} ` +
+          `minutes ${skew > 0 ? "fast" : "slow"}`,
+      );
+    }
+    if (refusesKey(res.status, text)) {
+      throw new KeyRefusedError(
+        `the token endpoint refused the key: HTTP ${res.status} invalid_grant`,
+      );
+    }
+    throw new Error(`token exchange failed: HTTP ${res.status}`);
+  }
+  const json = JSON.parse(text) as { access_token?: unknown };
   if (
     typeof json.access_token !== "string" || json.access_token.length === 0
   ) {
@@ -168,8 +222,10 @@ export const METADATA_TOKEN_URL =
   `${METADATA}/instance/service-accounts/default/token`;
 
 /** Asks the metadata server for the workload's own access token. */
-export async function tokenFromMetadata(): Promise<string> {
-  const res = await fetch(METADATA_TOKEN_URL, {
+export async function tokenFromMetadata(
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const res = await fetchImpl(METADATA_TOKEN_URL, {
     headers: { "metadata-flavor": "Google" },
     signal: AbortSignal.timeout(5_000),
   });

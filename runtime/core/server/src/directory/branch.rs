@@ -76,12 +76,7 @@ impl Image {
             } else {
                 None
             };
-            let mut succession = vec![];
-            for s in v.succession {
-                succession.extend(s.predecessor.0);
-                succession.extend(s.successor.0);
-                succession.push(s.same_bundle.into());
-            }
+            let succession = v.succession.iter().flat_map(|s| s.encode()).collect();
             versions.push(Version {
                 lineage: v.lineage.0,
                 hash: v.plan_hash.0,
@@ -100,6 +95,11 @@ impl Image {
             versions,
             removed: vec![],
         })
+    }
+
+    /// Whether the branch has this top-level instance.
+    pub fn holds(&self, live: &Live, branch: &BranchView, id: Id) -> bool {
+        !self.removed.contains(id.as_bytes()) && live.core.instance_at(id, branch.base_batch)
     }
 
     pub fn version(&self, lineage: LineageId) -> Option<&Version> {

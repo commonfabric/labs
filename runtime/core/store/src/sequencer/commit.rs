@@ -147,6 +147,7 @@ impl PreparedBatch {
             writer.text_appends.replace(Some(BTreeMap::new()));
         }
         let mut inserts = BTreeMap::new();
+        let read = change_index::NamedIndexes::load(writer.db())?;
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
@@ -157,8 +158,8 @@ impl PreparedBatch {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
             };
-            let old_keys = change_index::keys(relation, schema, before.as_ref())?;
-            let new_keys = change_index::keys(relation, schema, after.as_ref())?;
+            let old_keys = change_index::keys(relation, schema, before.as_ref(), &read)?;
+            let new_keys = change_index::keys(relation, schema, after.as_ref(), &read)?;
             let new = before.is_none();
             let mut prior = capture(writer, relation, id, before, after.as_ref())?;
             prior.sender = crate::binding::sender::transition(
@@ -215,31 +216,18 @@ impl PreparedBatch {
         if let Some(derive) = derive {
             derive.write_indexes(writer)?;
         } else {
-            // SEARCH-17. No hook wrote the postings of the changed rows.
-            let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
-            for (key, _) in &report.changed {
-                lineages
-                    .entry(key.lineage)
-                    .or_default()
-                    .insert(key.relation);
-            }
-            let mut plans = BTreeMap::new();
-            for (lineage, relations) in lineages {
-                writer.reset_text(lineage, |site| {
-                    Ok(searched(writer.db(), &mut plans, site)?
-                        .is_none_or(|relation| relations.contains(&relation)))
-                })?;
-            }
+            // No hook wrote the postings of the changed rows.
+            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
         }
         writer.space_changes.replace(settlement);
-        match plane {
-            PlaneApplication::None => {}
+        write_without_postings(writer, || match plane {
+            PlaneApplication::None => Ok(()),
             PlaneApplication::All(slot) => {
                 let write = slot.take().expect("plane writer checked at preparation");
-                write(writer, &self.plane_records)?;
+                write(writer, &self.plane_records)
             }
-            PlaneApplication::Replay(write, records) => write(writer, &records)?,
-        }
+            PlaneApplication::Replay(write, records) => write(writer, &records),
+        })?;
 
         if !self.classes.is_empty() {
             crate::labels::LabelStore::commit_classes(writer, &self.classes)
@@ -259,7 +247,16 @@ impl PreparedBatch {
         }
         self.plane_records.extend(external_records);
         self.plane_records.extend(text_records);
-        let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
+        let (mut events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
+        // The report keeps the class that the sender is told.
+        let told: Vec<_> = events
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                let recorded = event.outcome.recorded()?;
+                Some((index, std::mem::replace(&mut event.outcome, recorded)))
+            })
+            .collect();
         let mut record = BatchRecord {
             header: Header {
                 batch: self.positions.batch,
@@ -291,6 +288,9 @@ impl PreparedBatch {
         })?;
 
         report.log_record_bytes = bytes.len();
+        for (index, outcome) in told {
+            record.events[index].outcome = outcome;
+        }
         // SQLite checks the frame count at COMMIT. Keep the admitted inputs
         // available until that check has succeeded.
         self.events
@@ -402,22 +402,64 @@ pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions)
     Ok(())
 }
 
+/// The generation of a store and the number of its last batch.
+pub(super) fn last_batch(db: &crate::binding::ReadOnlyDb<'_>) -> Result<(u64, u64)> {
+    Ok((counter(db, "generation")?, counter(db, "batch")?))
+}
+
+fn counter(db: &crate::binding::ReadOnlyDb<'_>, key: &str) -> Result<u64> {
+    let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
+        row.get::<_, [u8; 8]>(0)
+    })?;
+    Ok(values.pop().map_or(0, u64::from_le_bytes))
+}
+
 /// The comparisons of [`verify_head`], as an answer instead of a refusal.
 pub(super) fn holds_head(
-    db: crate::binding::ReadOnlyDb<'_>,
+    db: &crate::binding::ReadOnlyDb<'_>,
     epoch: u64,
     positions: &SpacePositions,
 ) -> Result<bool> {
-    let read = |key: &str| -> Result<u64> {
-        let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
-            row.get::<_, [u8; 8]>(0)
+    Ok(counter(db, "writer_epoch")? == epoch
+        && last_batch(db)? == (positions.generation, positions.batch)
+        && counter(db, "space_position")? == positions.space_position)
+}
+
+/// Runs an administrative write and unpublishes the text indexes over the
+/// relations whose rows it changes, because it writes no posting. The
+/// creation of an instance writes its starting rows this way.
+pub(super) fn write_without_postings<T>(
+    writer: &Writer<'_>,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    writer.changed_relations.replace(Some(BTreeSet::new()));
+    let result = write()?;
+    let changed = writer.changed_relations.take().unwrap_or_default();
+    unpublish_searches(writer, changed)?;
+    Ok(result)
+}
+
+/// Unpublishes the text indexes over relations whose rows changed without
+/// their postings (SEARCH-17).
+fn unpublish_searches(
+    writer: &Writer<'_>,
+    changed: impl IntoIterator<Item = RelationKey>,
+) -> Result<()> {
+    let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
+    for key in changed {
+        lineages
+            .entry(key.lineage)
+            .or_default()
+            .insert(key.relation);
+    }
+    let mut plans = BTreeMap::new();
+    for (lineage, relations) in lineages {
+        writer.reset_text(lineage, |site| {
+            Ok(searched(writer.db(), &mut plans, site)?
+                .is_none_or(|relation| relations.contains(&relation)))
         })?;
-        Ok(values.pop().map_or(0, u64::from_le_bytes))
-    };
-    Ok(read("writer_epoch")? == epoch
-        && read("batch")? == positions.batch
-        && read("generation")? == positions.generation
-        && read("space_position")? == positions.space_position)
+    }
+    Ok(())
 }
 
 /// Finds the relation that a text index covers, which its query scans first.

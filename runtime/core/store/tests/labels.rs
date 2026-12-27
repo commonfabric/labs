@@ -14,10 +14,10 @@ use commonfabric_core_ir::plan::{
     RelationId, RelationSource, RowKind, Scope, StorageClass, Text, TypeDef, TypeId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, DeclaredPolicy, DerivedIntegrity, ExchangeUnit, ExternalIngest, FactoredLabel,
-    FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation, IntegrityPattern, Label,
-    LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment, can_write, check_flows,
-    make_principal,
+    Atom, Clearance, CommandCapture, DeclaredPolicy, DerivedIntegrity, ExchangeUnit,
+    ExternalIngest, FactoredLabel, FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation,
+    IntegrityPattern, Label, LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment,
+    can_write, check_flows, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
@@ -658,6 +658,66 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
 }
 
+/// The author of a value does not matter. A class that the table does not have
+/// is not public.
+#[test]
+fn a_class_is_public_if_it_restricts_no_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("public")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut private_by = private("alice");
+    private_by.integrity.push(authored("alice"));
+    let expiring = Label {
+        confidentiality: vec![vec![Atom::Expires(20)]],
+        ..Default::default()
+    };
+    let by = Label {
+        integrity: vec![authored("alice")],
+        ..Default::default()
+    };
+    let shapes = [Label::default(), by, private("alice"), private_by, expiring];
+    let classes = labels
+        .write(&mut store, |tx| {
+            shapes
+                .map(|label| tx.intern_class(label))
+                .into_iter()
+                .collect()
+        })
+        .unwrap();
+    let public = |id: &LabelClassId| labels.is_public(*id);
+    let classes: Vec<LabelClassId> = classes;
+    let unknown = classes.iter().max().unwrap() + 1;
+    assert_eq!(
+        classes.iter().map(public).collect::<Vec<_>>(),
+        [true, true, false, false, false]
+    );
+    assert!(!public(&unknown));
+}
+
+/// A projection looks classes up in the table while the store adds others.
+#[test]
+fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("shapes")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut add = |labels: &mut LabelStore, name| {
+        labels
+            .write(&mut store, |tx| tx.intern_class(private(name)))
+            .unwrap()
+    };
+    let ada = add(&mut labels, "ada");
+    let before = labels.shapes();
+    let bob = add(&mut labels, "bob");
+    let after = labels.shapes();
+    let shape = |id| labels.class_shape(id).unwrap();
+    assert_eq!(before.get(shape(ada)), Some(&ada));
+    assert_eq!(before.get(shape(bob)), None);
+    for id in [ada, bob] {
+        assert_eq!(after.get(shape(id)), Some(&id));
+        assert_eq!(labels.find_class(shape(id)), Some(id));
+    }
+}
+
 #[test]
 fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both() {
     let directory = tempfile::tempdir().unwrap();
@@ -1011,6 +1071,47 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
         assert!(error.detail.as_deref().unwrap().contains(detail), "{error}");
         assert_eq!(error.offset, offset, "{error}");
     }
+}
+
+/// LABEL-129. A server that cannot read these bytes cannot open the space, so
+/// their form may not change.
+#[test]
+fn the_stored_evidence_of_a_press_keeps_its_bytes() {
+    let claim = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+        kernel_name: "kernel".into(),
+        subject: "did:ada".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [2; 32],
+    }));
+    // The version of the record, the kind of atom, and a map in MessagePack.
+    let mut bytes = b"\x01\x01\x81\xb1prompt_slot_bound\x85".to_vec();
+    bytes.extend(b"\xabkernel_name\xa6kernel\xa7subject\xa7did:ada");
+    bytes.extend(b"\xa7surface\xa6bakery\xa8event_id\xa2e1");
+    bytes.extend(b"\xacvalue_digest\xdc\x00\x20");
+    bytes.extend([2; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("press");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let label = Label {
+        confidentiality: vec![],
+        integrity: vec![claim.clone()],
+    };
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap();
+    let stored: Vec<u8> = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT atom FROM label_atoms", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, bytes);
+    drop((labels, store));
+    let store = Store::open(&path).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let label = labels.label(class).unwrap();
+    let shape = labels.dictionary().resolve(label).unwrap();
+    assert_eq!(shape.integrity(), [claim]);
 }
 
 #[test]
@@ -1943,6 +2044,32 @@ fn policy_updates_compare_the_latest_staged_and_committed_declarations() {
         assert_eq!(labels.position(), position);
     }
     assert_eq!(labels.policies()[&key], policy(Some("alice")));
+}
+
+#[test]
+fn a_writer_floor_can_rise_from_writing_for_a_principal_to_direct_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("floor")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let key = (LINEAGE, PolicyId(1));
+    let floor = |kind, who: &str| PolicyDef {
+        integrity: IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Principal { value: who.into() }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        },
+        ..policy(None)
+    };
+    let either = floor(atom_kind::AUTHORED_FOR, "alice");
+    let direct = floor(atom_kind::AUTHORED_BY, "alice");
+    let mut record = |policy| labels.write(&mut store, |tx| tx.record_policy(key, policy));
+    record(either.clone()).unwrap();
+    assert!(record(floor(atom_kind::AUTHORED_BY, "bob")).is_err());
+    record(direct).unwrap();
+    assert!(record(either).is_err());
 }
 
 #[test]

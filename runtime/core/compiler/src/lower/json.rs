@@ -1,5 +1,5 @@
-//! Lowers `JSON.parse` and `JSON.stringify` with the shape of the declared
-//! type. Plan types omit the field names and literal values that JSON needs.
+//! Lowers `JSON.parse`, `decode` and `JSON.stringify` with the shape of the
+//! declared type. Plan types omit the field names and literal values that JSON needs.
 
 use super::*;
 
@@ -31,6 +31,35 @@ impl<'a> Lower<'a, '_> {
             value.trace,
         );
         Ok(self.fresh_array(f, result))
+    }
+
+    /// Lowers a call of `decode`, whose result the checker gives as a union of
+    /// the records `{ status, value }` and `{ reason, status }`.
+    pub(super) fn decode(
+        &mut self,
+        f: &mut Frame,
+        call: &'a CallExpression<'a>,
+        argument: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let declared = self.graph.checked(&f.file, call.span)?.clone();
+        let value = match &declared {
+            Ty::Union(cases) => cases[0].fields().and_then(|fields| fields.get("value")),
+            _ => None,
+        };
+        let value = value.ok_or_else(|| f.fail("expected the result of decode"))?;
+        let (shape, _) = self.json_shape(f, &value.ty)?;
+        let ty = self.scalar(&declared)?;
+        let unknown = self.ty(TypeDef::Opaque);
+        let item = self.expected(f, argument, unknown)?;
+        Ok(f.push(
+            ty,
+            Operation::Library {
+                op: LibraryOpId::JSON_DECODE,
+                arguments: vec![item.id],
+                regex: Some(shape),
+            },
+            item.trace,
+        ))
     }
 
     fn json_shape(&mut self, f: &Frame, t: &Ty) -> Result<(ConstantId, TypeId)> {
@@ -87,7 +116,12 @@ impl<'a> Lower<'a, '_> {
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
                 let ty = self.scalar(t)?;
-                let (cases, types) = self.json_shapes(f, items)?;
+                // The plan type can list the cases in another order.
+                let mut items = items.to_vec();
+                if let Some(order) = self.variants.get(&ty) {
+                    items.sort_by_key(|item| order.iter().position(|case| *case == item.undated()));
+                }
+                let (cases, types) = self.json_shapes(f, &items)?;
                 let TypeDef::Union { cases: expected } = &self.plan.types[ty.0 as usize] else {
                     return Err(f.fail("expected a tagged union"));
                 };
@@ -101,7 +135,7 @@ impl<'a> Lower<'a, '_> {
                         let Ty::Literal(value) = &field.ty else {
                             return None;
                         };
-                        Ty::tagged_case(items, name, value).map(|_| name.as_str().into())
+                        Ty::tagged_case(&items, name, value).map(|_| name.as_str().into())
                     })
                 });
                 let tag = tag.ok_or_else(|| f.fail("expected a tagged union"))?;

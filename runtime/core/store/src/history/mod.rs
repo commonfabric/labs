@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod branch;
+mod declarations;
 pub(crate) use branch::{replay_branch_inputs, step_blobs};
 mod policy;
 mod recovery;
@@ -13,6 +14,7 @@ mod undo;
 
 use std::fmt;
 
+use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_kernel::KernelFault;
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +32,8 @@ use crate::{
 };
 
 pub use branch::{
-    Branch, BranchEvent, BranchPolicyOverrides, MergeReport, RecordedBranchEffect, merge_branch,
+    Branch, BranchEvent, BranchPolicyOverrides, BranchReader, MergeReport, RecordedBranchEffect,
+    merge_branch,
 };
 pub use policy::FloorFailure;
 pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover, recover_event};
@@ -63,11 +66,17 @@ pub enum Error {
     Store(binding::Error),
     Labels(labels::Error),
     Unauthorized(PrincipalId),
-    OutsideHistory { target: u64, floor: u64, head: u64 },
+    OutsideHistory {
+        target: u64,
+        floor: u64,
+        head: u64,
+    },
     NoEventAtGenesis,
     PolicyUnavailable(PolicyKey),
     PolicyLoosening(PolicyKey),
     AmbiguousPlan(RelationKey),
+    /// This build cannot decode a plan that declares the rows of the lineage.
+    Undecoded(LineageId),
     WriteDenied(Location),
     Floors(Vec<FloorFailure>),
     RecoveryRefused(RecoveryRefusalReport),
@@ -178,7 +187,7 @@ fn commit(
     mut overlay: EventOverlay,
     policy: Option<policy::Policy>,
 ) -> Result<u64> {
-    let event = QueuedEvent {
+    let mut event = QueuedEvent {
         ingress: input.ingress,
         principal: input.actor.0,
         target: operation.to_vec(),
@@ -197,8 +206,9 @@ fn commit(
     }
     let mut writes = Some(overlay);
     let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
+    event.admitted_at_ms = event.admitted_at_ms.max(sequencer.coarse_time_ms());
     let options = BatchOptions {
-        coarse_time_ms: input.now_ms.max(sequencer.coarse_time_ms()),
+        coarse_time_ms: event.admitted_at_ms,
         write_plane: policy.map(|policy| -> crate::sequencer::PlaneWriter<'_> {
             Box::new(move |writer, _| policy.persist(writer))
         }),
@@ -213,7 +223,7 @@ fn commit(
         },
         options,
     )?;
-    Ok(report.durable.batch)
+    Ok(report.require_accepted()?.durable.batch)
 }
 
 /// Includes the policy dictionary in the same writer turn as the released report.
@@ -236,6 +246,7 @@ fn commit_event(
             ..Default::default()
         },
         |_| Ok(result),
-    )?;
+    )?
+    .require_accepted()?;
     Ok(())
 }

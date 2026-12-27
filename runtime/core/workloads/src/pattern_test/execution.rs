@@ -3,9 +3,10 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::{Session, resolve_readers},
+    cfc::{self, Session, resolve_readers},
     client::views,
-    eval::{EventOrigin, OutputRow, QueryBindings},
+    demand::Consumer,
+    eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
@@ -14,7 +15,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
-use commonfabric_core_server::exec_core::composition::Frame;
+use commonfabric_core_server::exec_core::composition::{Frame, ReferenceSite, SpaceAccess};
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -23,15 +24,79 @@ use commonfabric_core_store::{
     log::{EventOutcome, LoggedArgument},
     schema::{
         RelationKey, Value as Stored,
-        outcome::{Outcome as Receipt, Reason},
+        outcome::{Outcome as Receipt, Reason, Unsupported},
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
 
+/// Starts the failure of a view with a declaration that no style can hold.
+pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
+
+/// Returns a refused declaration that a computed style on the page of `view`
+/// holds. A style in a branch that is not shown does not count.
+fn refused_style(
+    plan: &ExecutablePlan,
+    delivered: &views::Delivered,
+    view: ViewId,
+) -> Option<String> {
+    let rows = |view: ViewId, slot| {
+        let output = delivered.get(&(plan.views[&view].query, slot));
+        output.into_iter().flatten().flat_map(|output| &output.rows)
+    };
+    let root = plan.views[&view].template?;
+    let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
+    while let Some((row, id)) = shown.pop() {
+        let template = &plan.templates[&id];
+        for hole in template.holes.values() {
+            if hole.sink != SinkClass::Style {
+                continue;
+            }
+            let style = row.field(hole.field).ok();
+            let style = style.and_then(|style| cfc::disclosure_text(plan, hole.ty, style));
+            if let Some(style) = style
+                && let Some(refused) = commonfabric_core_verify::refused_declaration(&style)
+            {
+                return Some(refused.trim().to_owned());
+            }
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    let selector = row.field(template.holes[selector].field).ok()?;
+                    let Some(arm) = controls::selected_arm(selector).ok()? else {
+                        continue;
+                    };
+                    shown.extend(arms.get(&arm).or(default.as_ref()).map(|&arm| (row, arm)));
+                }
+                TemplateNode::List {
+                    view, item, window, ..
+                } => {
+                    let slot = views::window_id(plan, window).ok()?;
+                    shown.extend(rows(*view, slot).map(|row| (row, *item)));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
-    /// A session's own, with the surface it was reviewed on, if any.
-    Session(Option<gesture::Surface<'a>>),
+    /// A press or an edit on a page that a session shows.
+    Page,
+    /// An action that a session reviewed on this surface.
+    Reviewed(gesture::Surface<'a>),
+    /// A session's call of an exported verb, as from the command line.
+    Verb,
     Rule(&'a rules::Firing),
 }
 
@@ -305,49 +370,6 @@ fn principal_bindings(
     Ok(bindings)
 }
 
-fn integrity_floor(
-    expr: &IntegrityExpr,
-    viewer: &str,
-) -> Option<Vec<commonfabric_core_kernel::IntegrityPattern>> {
-    use commonfabric_core_kernel::IntegrityPattern;
-    match expr {
-        IntegrityExpr::All { terms } => {
-            let mut result = vec![];
-            for term in terms {
-                result.extend(integrity_floor(term, viewer)?);
-            }
-            Some(result)
-        }
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [arg] = atom.parameters.as_slice() else {
-                return None;
-            };
-            let subject = || match arg {
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok(),
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => Some(viewer.to_owned()),
-                _ => None,
-            };
-            Some(vec![match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject()?),
-                    message_id: None,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
-                    subject: subject()?,
-                },
-                atom_kind::POLICY_CERTIFIED => IntegrityPattern::PolicyCertified {
-                    policy_id: Some(arg.nonempty_text()?),
-                    enforcer: None,
-                },
-                _ => return None,
-            }])
-        }
-        _ => None,
-    }
-}
-
 fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
     Field {
         relation: RelationKey {
@@ -404,12 +426,20 @@ fn restore_text(
                             FieldId(field.field),
                         ))
                     },
+                    |(row, field)| {
+                        let column = FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        };
+                        !plan.interface.field_scopes.contains_key(&column)
+                    },
                     |_, class, dictionary| {
                         let invalid = || binding::Error::Format("Unresolved text label");
                         let label = classes.label(class).ok_or_else(invalid)?;
                         let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
                         dictionary.intern(shape.clone()).map_err(|_| invalid())
                     },
+                    true,
                 )?;
             }
             Ok(())
@@ -445,7 +475,7 @@ impl Runner<'_> {
         self.project_presence(actor, index, &mut snap)?;
         if self.role(actor).is_some_and(space::Role::can_read) {
             let plan = self.instances[index].plan.verified();
-            let mut edges = std::collections::BTreeMap::new();
+            let mut edges = std::collections::BTreeSet::new();
             for (key, row) in &snap.world.rows {
                 for (&field, v) in &row.fields {
                     let ty = plan.relations[&key.relation].fields[&field].ty.ty;
@@ -453,21 +483,19 @@ impl Runner<'_> {
                         &plan,
                         ty,
                         v,
-                        &row.existence,
-                        &mut self.labels,
-                        &mut |id, interface, label| {
+                        &mut |id, interface| {
                             if let Some(provider) =
                                 self.instances.iter().position(|i| i.id == *id.as_bytes())
                             {
-                                edges.insert((provider, interface), label);
+                                edges.insert((provider, interface));
                             }
                         },
                     )
                     .map_err(debug)?;
                 }
             }
-            for ((provider, interface), label) in edges {
-                self.project_instance(actor, index, &mut snap, provider, interface, label)?;
+            for (provider, interface) in edges {
+                self.project_instance(actor, index, &mut snap, provider, interface)?;
             }
             let instance = &self.instances[index];
             let reader = instance.declaration(instance.source.plans.len() - 1)?;
@@ -491,16 +519,25 @@ impl Runner<'_> {
                 let Some((key, field)) = snap.world.inputs.get(&input) else {
                     continue;
                 };
-                if let Some(value) = snap
-                    .world
-                    .rows
-                    .get(key)
-                    .and_then(|row| row.fields.get(field))
+                if let Some(row) = snap.world.rows.get(key)
+                    && let Some(value) = row.fields.get(field)
                     && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
                         *value.value
                 {
+                    let mark = snap
+                        .world
+                        .stored_label(key, *field, &mut self.labels)
+                        .map_err(debug)?
+                        .ok_or("unlabeled input")?;
                     reader
-                        .input_arguments(name, id, interface, &mut snap.world)
+                        .input_arguments(
+                            name,
+                            id,
+                            interface,
+                            &mark,
+                            &mut self.labels,
+                            &mut snap.world,
+                        )
                         .map_err(debug)?;
                 }
             }
@@ -515,7 +552,6 @@ impl Runner<'_> {
         host: &mut Snapshot,
         provider: usize,
         interface: InterfaceId,
-        label: commonfabric_core_kernel::TimedLabel,
     ) -> Result<()> {
         let mut snap = self.local_snapshot(actor, provider)?;
         self.project_presence(actor, provider, &mut snap)?;
@@ -530,14 +566,14 @@ impl Runner<'_> {
             0,
         );
         let declaration = source.declaration(source.source.plans.len() - 1)?;
-        let role = self.role(actor).ok_or("missing role")?;
-        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+        let access = SpaceAccess::new(self.role(actor), false).ok_or("missing role")?;
+        let site = ReferenceSite {
             selected: None,
             handle: id,
             interface,
-            role,
+            access,
             audience: self.labels.public(),
-            label,
+            path: Default::default(),
         };
         frame
             .project_reference(
@@ -634,8 +670,8 @@ impl Runner<'_> {
             if declaration.integrity != IntegrityExpr::None {
                 policy.floors.insert(
                     id,
-                    integrity_floor(&declaration.integrity, &browser.principal)
-                        .ok_or("unsupported integrity floor")?,
+                    cfc::integrity_floor(&declaration.integrity, &browser.principal)
+                        .map_err(|_| "unsupported integrity floor")?,
                 );
             }
         }
@@ -723,6 +759,8 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
+        commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
+            .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -765,6 +803,7 @@ impl Runner<'_> {
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .and_then(|delivered| delivered.ok())
             .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
@@ -776,12 +815,57 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<(views::Delivered, Snapshot)> {
+        self.check_readable(actor)?;
+        self.fire(actor, index, Some(view))?;
+        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        let Some(host) = self.requests(index, Default::default())? else {
+            let delivered = self.delivered(index, view, params, &snap)?;
+            return Ok((delivered, snap));
+        };
+        snap.world.requests = Some(host.clone());
+        let mut delivered = self.delivered(index, view, params.clone(), &snap)?;
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let refused = self.send_requests(actor, index, (consumer, None), &snap, &host)?;
+        if !refused.is_empty()
+            && let Some(host) = self.requests(index, refused)?
+        {
+            snap.world.requests = Some(host);
+            delivered = self.delivered(index, view, params, &snap)?;
+        }
+        Ok((delivered, snap))
+    }
+
+    fn check_readable(&self, actor: usize) -> Result<()> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
-        self.fire(actor, index, Some(view))?;
+        Ok(())
+    }
+
+    /// Evaluates `view` for `actor` as its state stands, without the rules
+    /// that a read of the view causes. It sends no request.
+    pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
+        self.check_readable(actor)?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        if let Some(host) = self.requests(index, Default::default())? {
+            snap.world.requests = Some(host);
+        }
+        self.delivered(index, view, None, &snap).map(|_| ())
+    }
+
+    /// Evaluates `view` over `snap` as the server delivers it.
+    fn delivered(
+        &mut self,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+        snap: &Snapshot,
+    ) -> Result<views::Delivered> {
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -822,7 +906,7 @@ impl Runner<'_> {
             existence: self.labels.public(),
         };
         let mut image = views::Image::new();
-        let mut counters = Default::default();
+        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
         let mut read = |id: ViewId, window: Option<&Window>| {
             let slot = window
                 .map(|w| views::window_id(&plan, w))
@@ -835,34 +919,44 @@ impl Runner<'_> {
             for binding in &plan.views[&id].inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && (snap.world.inputs.contains_key(input)
                         || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
-                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let array = evaluator.list_input(*input, &mut self.labels)?;
                     let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
                         .ok_or(Refusal::InvalidInput)?;
                     inputs.arrays.insert(*input, rows);
                 }
             }
             evaluator.query_bindings = Some(&inputs);
-            let mut output =
-                evaluator.query(query, &args, &mut self.labels, FUEL, &mut counters)?;
-            if let Some(window) = window {
-                output = evaluator.template_window(
-                    query,
-                    window,
-                    &args,
-                    &output,
-                    &mut self.labels,
-                    FUEL,
-                    &mut counters,
-                )?;
-            }
+            let output =
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+            let mut output = if let Some(window) = window {
+                let output = output.and_then(|rows| {
+                    evaluator.template_window(
+                        query,
+                        window,
+                        &args,
+                        &rows,
+                        &mut self.labels,
+                        FUEL,
+                        &mut counters,
+                    )
+                });
+                let readers = [snap.session.clearance(), &snap.display];
+                match counters.listed(output, readers, &mut self.labels)? {
+                    Ok(output) => output,
+                    Err(failure) => {
+                        let failed = views::Output::failed(&failure, &self.labels)?;
+                        image.insert((id, slot), failed);
+                        return Ok(Err(failure));
+                    }
+                }
+            } else {
+                output?
+            };
             for row in &mut output.rows {
                 value::normalize_fields(
                     &plan,
@@ -873,7 +967,7 @@ impl Runner<'_> {
             }
             let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
             image.insert((id, slot), packed);
-            Ok(output.rows)
+            Ok(Ok(output.rows))
         };
         if plan.views[&view].template.is_some() {
             let request = client::BrowserSubscription {
@@ -889,19 +983,25 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            views::check(
+            if let Err(error) = views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            )
-            .map_err(|e| format!("display refused: {e:?}"))?;
+            ) {
+                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+                return Err(match refused_style(&plan, &delivered, view) {
+                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
+                    None => format!("display refused: {error:?}"),
+                });
+            }
         } else {
-            read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
+            read(view, None)
+                .map(drop)
+                .map_err(|e| format!("query refused: {e:?}"))?;
         }
-        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-        Ok((delivered, snap))
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(
@@ -1051,6 +1151,19 @@ impl Runner<'_> {
                 _,
                 Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
             ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (
+                TypeDef::Union { cases },
+                Shape::Union(shapes),
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => {
+                let (tag, ty) = value::nullable_case(&plan, cases, false)
+                    .ok_or("unsupported union argument")?;
+                let shape = shapes.get(tag as usize).ok_or("missing union case")?;
+                Value::Union {
+                    tag,
+                    payload: self.event_value(actor, index, ty, shape, expr)?,
+                }
+            }
             (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
                 let element = *element;
                 Value::Array(
@@ -1317,9 +1430,9 @@ impl Runner<'_> {
         index: usize,
         handler: HandlerId,
         arg: Datum,
-        review: Option<gesture::Surface>,
+        cause: Cause<'_>,
     ) -> Result<Disposition> {
-        let disposition = self.execute(actor, index, handler, arg, Cause::Session(review))?;
+        let disposition = self.execute(actor, index, handler, arg, cause)?;
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
@@ -1329,6 +1442,14 @@ impl Runner<'_> {
         Ok(disposition)
     }
 
+    /// The label that the server gives to everything that a page sends for a
+    /// person.
+    pub(super) fn supplier(&mut self, actor: usize) -> Result<TimedLabel> {
+        let person = &self.actors[self.session_principals[actor]].key;
+        let label = client::supplied_label(person.did().to_string());
+        self.labels.intern(label).map_err(debug)
+    }
+
     /// Runs one event against the current snapshot and commits it. A rule's
     /// event commits together with its marker, or not at all.
     pub(super) fn execute(
@@ -1336,11 +1457,21 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         handler: HandlerId,
-        arg: Datum,
+        mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
+        // The server gives all arguments of an event one label. It names the
+        // person for an event of a page, and nobody for a call of a verb. What a
+        // reviewed action shows comes from the view again and keeps its labels,
+        // and a rule sends what it read.
+        let supplied = match cause {
+            Cause::Page => Some(self.supplier(actor)?),
+            Cause::Verb => Some(self.labels.public()),
+            Cause::Reviewed(_) | Cause::Rule(_) => None,
+        };
         let (review, firing) = match cause {
-            Cause::Session(review) => (review, None),
+            Cause::Page | Cause::Verb => (None, None),
+            Cause::Reviewed(review) => (Some(review), None),
             Cause::Rule(firing) => (None, Some(firing)),
         };
         let Some(role) = self.role(actor) else {
@@ -1356,24 +1487,36 @@ impl Runner<'_> {
                 .then_some(space::Role::Sender)
         };
         if !space::admit_sender_verb(role, declared, true) {
-            return Ok(refused(ReasonClass::Policy));
+            let required = declared.unwrap_or(space::Role::Writer);
+            return Ok(refused(ReasonClass::missing_role(Some(role), required)));
+        }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if arg.reason().is_some() {
+            return Ok(refused(ReasonClass::Invalid));
+        }
+        if let Some(label) = &supplied {
+            value::relabel(&mut arg, label);
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        let row = plan.handlers[&handler].argument_row_type;
+        eval::event_fields(&plan, row, &mut arg, &mut self.labels).map_err(debug)?;
+        // The creator signs nothing that a rule sends for them (VIEW-90).
+        if firing.is_some_and(|firing| !firing.personal(&plan)) {
+            snap.session.clear_session_key();
+        }
         let mut edges = vec![];
         if commonfabric_core_exec::instances::visit_handles(
             &plan,
             plan.handlers[&handler].argument_row_type,
             &arg,
-            &self.labels.public(),
-            &mut self.labels,
-            &mut |id, interface, label| edges.push((id, interface, label)),
+            &mut |id, interface| edges.push((id, interface)),
         )
         .is_err()
         {
             return Ok(refused(ReasonClass::Invalid));
         }
-        for (id, interface, label) in edges {
+        for (id, interface) in edges {
             let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes()) else {
                 return Ok(refused(ReasonClass::NotFound));
             };
@@ -1386,7 +1529,7 @@ impl Runner<'_> {
                 return Ok(refused(ReasonClass::NotFound));
             }
             if self
-                .project_instance(actor, index, &mut snap, provider, interface, label)
+                .project_instance(actor, index, &mut snap, provider, interface)
                 .is_err()
             {
                 return Ok(refused(ReasonClass::NotFound));
@@ -1667,16 +1810,28 @@ impl Runner<'_> {
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
+        let mut first = vec![];
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
-            if firing.is_none()
-                && creations.next().is_none()
-                && let Ok((pending, state)) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &self.store)
+            if firing.is_some() || creations.next().is_some() {
+                changes.clear();
+                disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
+                None
+            } else if let Ok((pending, state)) =
+                instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
             {
-                pending.prepare(&mut self.store, principal).map_err(debug)?;
-                Some((pending, state))
+                match pending.prepare(&mut self.store, principal).map_err(debug)? {
+                    Ok(rows) => {
+                        first = rows;
+                        Some((pending, state))
+                    }
+                    Err(class) => {
+                        changes.clear();
+                        disposition = refused(class);
+                        None
+                    }
+                }
             } else {
                 changes.clear();
                 disposition = refused(ReasonClass::Policy);
@@ -1889,14 +2044,17 @@ impl Runner<'_> {
                 }
                 None => Outcome::Pending,
             };
-            let request = requests.first().map(|r| {
-                commonfabric_core_exec::outbox::idempotency_key(
+            let mut request = None;
+            for r in &requests {
+                let id = commonfabric_core_exec::outbox::idempotency_key(
                     &snap.identity,
                     ingress,
                     r.site,
                     r.ordinal,
-                )
-            });
+                );
+                self.rules.wait(id, firing.cause);
+                request.get_or_insert(id);
+            }
             let relation = firing.relation(&plan);
             let marker = firing.record(
                 &plan,
@@ -1921,7 +2079,8 @@ impl Runner<'_> {
                     .chain(deletes.iter().map(|(rel, _)| rel))
                     .any(|r| plan.relations[&r.relation].scope == scope)
             };
-            positions.space = durable.space_position + u64::from(changed(Scope::PerSpace));
+            positions.space =
+                durable.space_position + u64::from(!first.is_empty() || changed(Scope::PerSpace));
             positions.user = changed(Scope::PerUser).then(|| {
                 durable
                     .partition_positions
@@ -1963,6 +2122,7 @@ impl Runner<'_> {
                 .collect();
             overlay.upserts.push((rel, stored));
         }
+        overlay.upserts.extend(first);
         let mut options = BatchOptions {
             coarse_time_ms: self.time,
             ..Default::default()
@@ -2014,6 +2174,12 @@ impl Runner<'_> {
         .map_err(|e| format!("commit: {e:?}"))?;
         if report.outcomes[0].1.applied() {
             if let Some(state) = created {
+                if instance.children.sends_events(&state) {
+                    self.rules.note(
+                        "`cf test` runs no event of an instance that a handler created, so its `once` and `agent` calls sent nothing"
+                            .into(),
+                    );
+                }
                 instance.children.insert(state);
             }
             let rows = instance.sessions.entry(actor).or_default();
@@ -2074,15 +2240,19 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
+    compile_modules(&[("main.tsx", pattern), ("main.test.ts", test)])
+}
+
+#[cfg(test)]
+fn compile_modules(modules: &[(&str, &str)]) -> TestPlan {
     use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 
     compile_test_bundle(&CompileRequest {
         entry: "main.test.ts".into(),
-        modules: [
-            ("main.tsx".into(), pattern.into()),
-            ("main.test.ts".into(), test.into()),
-        ]
-        .into(),
+        modules: modules
+            .iter()
+            .map(|&(path, source)| (path.into(), source.into()))
+            .collect(),
         lock: None,
         lock_mode: LockMode::Init,
         edits: Default::default(),
@@ -2138,7 +2308,10 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             (reference::Destination::Membership(items), write.clone()),
             (reference::Destination::Field(items, titles), write),
@@ -2163,6 +2336,7 @@ export const add = test("create a row", t => {
         handler,
         vec![input],
         &reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle,
             clearance: snap.session.clearance(),
@@ -2205,6 +2379,276 @@ export const add = test("create a row", t => {
     assert_eq!(actual.fuel_label, expected.fuel_label);
 }
 
+// The executors stage the first rows as plain data. The host that commits the
+// creation reads the lists from it (DATA-32).
+#[test]
+fn both_engines_stage_the_first_rows_of_a_new_instance() {
+    for (body, created) in [
+        ("CREATE", 1),
+        (
+            r#"for (const text of ["no", "yes", "no"]) { if (text === "yes") { CREATE break; } }"#,
+            1,
+        ),
+        (
+            "for (let i = 0; i < 9; i++) { if (i < 2) continue; CREATE return; }",
+            1,
+        ),
+        (
+            "let i = 0; while (i < 9) { i++; if (i === 4) { CREATE break; } }",
+            1,
+        ),
+        ("do { CREATE } while (!more);", 1),
+        ("for (const text of [\"a\", \"b\"]) { CREATE }", 2),
+        ("let i = 0; do { i++; CREATE } while (i < 3);", 3),
+    ] {
+        stage_first_rows(body, created);
+    }
+}
+
+#[cfg(test)]
+fn stage_first_rows(body: &str, created: usize) {
+    use commonfabric_core_ir::plan::LibraryOpId;
+    use commonfabric_core_oplib::collections::Family;
+    use commonfabric_core_reference::plan_exec as reference;
+    use commonfabric_core_verify::BootstrapLibraryOp;
+
+    macro_rules! shape {
+        ($name:ident, $module:path) => {
+            fn $name(value: &$module, public: &TimedLabel) -> String {
+                use $module as V;
+                let inner = |v: &V| $name(v, public);
+                match value {
+                    V::Record(fields) => fields
+                        .iter()
+                        .map(|(id, v)| {
+                            assert_eq!(v.label, *public);
+                            format!("{id}={}", inner(&v.value))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    V::Array(items) => items
+                        .iter()
+                        .map(|v| {
+                            assert_eq!(v.label, *public);
+                            format!("[{}]", inner(&v.value))
+                        })
+                        .collect(),
+                    V::Text(v) => text(v),
+                    V::Bool(v) => v.to_string(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+    }
+    shape!(actual_shape, Value);
+    shape!(expected_shape, reference::Value);
+
+    let source = r#"import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; done: Default<boolean, false>; by?: string }
+export const Card = pattern((s: PatternState<{ lines: Default<Line[], []> }>) => ({ total: s.lines.length, [UI]: <p>card</p> }));
+type Ref = InstanceRef<{ total: number }>;
+type State = { cards: { card: Ref }[] };
+const add = handler<{ more: boolean }, State>(({ more }, s) => { BODY });
+export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.cards.map(c => c.card.total) }));"#
+        .replace("BODY", body)
+        .replace(
+            "CREATE",
+            r#"const card: Ref = Card({ lines: [{ text: "one" }, { text: "two", done: more, by: "Bo" }] }); s.cards.push({ card });"#,
+        );
+    // The host admits one creation in an event.
+    let (refused, totals) = if created > 1 {
+        (r#".refused("unsupported")"#, "[]")
+    } else {
+        ("", "[2]")
+    };
+    let test = r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("create a card", t => {
+  const ada = t.owner("Ada");
+  const app = List({ cards: [] });
+  return [ada.sends(app.add, { more: true })REFUSED, ada.sees(app.totals, TOTALS)];
+});"#
+        .replace("REFUSED", refused)
+        .replace("TOTALS", totals);
+    let plan = compile_scenario(&source, &test);
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    for step in &plan.tests[0].steps {
+        runner.step(&step.action).unwrap();
+    }
+    let snap = runner.snapshot(0, 0).unwrap();
+    let decl = runner.instances[0].declaration(1).unwrap();
+    let handler = decl.handler("add").unwrap();
+    let cards = decl.relation("cards").unwrap();
+    let card = decl.field(cards, "card").unwrap();
+    let (&site, _) = decl.plan.sub_plans.first_key_value().unwrap();
+    let argument = decl.plan.handlers[&handler].argument_row_type;
+    let TypeDef::Row { fields } = &decl.plan.types[argument.0 as usize] else {
+        panic!("expected an event row");
+    };
+    let more = fields.first_key_value().unwrap().0.0;
+    let state: Vec<_> = decl.plan.handlers[&handler]
+        .state
+        .values()
+        .copied()
+        .collect();
+    let labels = &mut runner.labels;
+    let public = labels.public();
+
+    let world = World {
+        destinations: [
+            Destination::Membership(cards),
+            Destination::Field(cards, card),
+            Destination::Instance(site),
+        ]
+        .map(|sink| {
+            let ceiling = public.clone();
+            let integrity = None;
+            (sink, WritePolicy { ceiling, integrity })
+        })
+        .into(),
+        inputs: snap.world.inputs.clone(),
+        ..Default::default()
+    };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
+    let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
+        destinations: [
+            reference::Destination::Membership(cards),
+            reference::Destination::Field(cards, card),
+            reference::Destination::Instance(site),
+        ]
+        .map(|sink| {
+            let ceiling = public.clone();
+            let integrity = None;
+            (sink, reference::WritePolicy { ceiling, integrity })
+        })
+        .into(),
+        ..Default::default()
+    };
+    // The handler receives its collection as a handle, which neither
+    // executor reads for this body.
+    let mut events = vec![Datum::new(
+        Value::Record([(more, Datum::new(Value::Bool(true), public.clone()))].into()),
+        public.clone(),
+    )];
+    let mut inputs = vec![reference::Datum::new(
+        reference::Value::Record(
+            [(
+                more,
+                reference::Datum::new(reference::Value::Bool(true), public.clone()),
+            )]
+            .into(),
+        ),
+        public.clone(),
+    )];
+    for input in state {
+        let id = world.inputs[&input].0.id;
+        events.push(Datum::new(
+            Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+            public.clone(),
+        ));
+        inputs.push(reference::Datum::new(
+            reference::Value::Reference(reference::Reference::Handle(id)),
+            public.clone(),
+        ));
+    }
+    let actual = Evaluator::new(
+        &decl.plan,
+        &world,
+        &snap.session,
+        &snap.identity,
+        &Map::new(),
+        &Map::new(),
+    )
+    .trace_handler(handler, events, 1, labels, FUEL)
+    .unwrap();
+    // The library operations that the loops call.
+    let library = Map::from(
+        [
+            (
+                BootstrapLibraryOp::StringLess,
+                reference::LibraryOp::String("less"),
+            ),
+            (
+                BootstrapLibraryOp::StringGreater,
+                reference::LibraryOp::String("greater"),
+            ),
+            (
+                BootstrapLibraryOp::ArrayLength,
+                reference::LibraryOp::Collection(Family::Array, "length"),
+            ),
+        ]
+        .map(|(id, operation)| (LibraryOpId(id as u32), operation)),
+    );
+    let expected = reference::interpret_handler(
+        decl.plan.executable(),
+        handler,
+        inputs,
+        &reference::Environment {
+            origin: Default::default(),
+            delegate: None,
+            world: &oracle,
+            clearance: snap.session.clearance(),
+            reader: None,
+            library: &library,
+            identity: &snap.identity,
+            ingress: 1,
+        },
+        labels,
+        FUEL,
+    )
+    .unwrap();
+    assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
+    // Each creation is followed by the row that refers to the instance.
+    assert_eq!(actual.changes.len(), 2 * created, "{body}");
+    assert_eq!(expected.changes.len(), 2 * created, "{body}");
+    let mut ids = std::collections::BTreeSet::new();
+    let others = expected.changes.chunks(2);
+    for (staged, others) in actual.changes.chunks(2).zip(others) {
+        let (
+            Change::CreateInstance { target, instance },
+            reference::Change::CreateInstance {
+                target: other,
+                instance: created,
+            },
+        ) = (&staged[0].change, &others[0].change)
+        else {
+            panic!("expected an instance creation");
+        };
+        let (
+            Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }),
+            reference::Value::Reference(reference::Reference::Pattern {
+                bindings: others, ..
+            }),
+        ) = (&*target.value, &*other.value)
+        else {
+            panic!("expected a pattern reference");
+        };
+        assert_eq!((bindings.len(), others.len()), (1, 1));
+        let (input, value) = bindings.first_key_value().unwrap();
+        let first = actual_shape(&value.value, &public);
+        assert_eq!(first, expected_shape(&others[input].value, &public));
+        for part in ["[", "=one", "=false", "=two", "=true", "=Bo"] {
+            assert!(first.contains(part), "{first}");
+        }
+        assert_eq!(target.label, other.label);
+        assert_eq!(instance.label, created.label);
+        let (
+            Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+            reference::Value::Reference(reference::Reference::Handle(other)),
+        ) = (&*instance.value, &*created.value)
+        else {
+            panic!("expected an instance handle");
+        };
+        assert_eq!(id, other);
+        ids.insert(id);
+    }
+    assert_eq!(ids.len(), created, "{body}");
+    assert_eq!(actual.fuel_used, expected.fuel_used);
+    assert_eq!(actual.fuel_label, expected.fuel_label);
+}
+
 #[test]
 fn projection_faults_only_when_the_void_guard_throws() {
     let plan = compile_scenario(
@@ -2230,6 +2674,152 @@ export const check = test("guard a projection", t => {
         runner.step(&test.steps[1].action).unwrap_err(),
         "query refused: Refused"
     );
+}
+
+#[test]
+fn a_failed_value_carries_the_label_of_what_it_read() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    let plan = compile_scenario(
+        r#"import { type Confidential, isUnavailable, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  open: string;
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const first = (code: string): string => {
+  if (code === "") throw new Error("empty");
+  return code.slice(0, 1);
+};
+export default pattern((s: PatternState<State>) => ({
+  code: first(s.code),
+  state: isUnavailable(first(s.code)) ? "failed" : "fine",
+  open: s.open.slice(0, 1),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("read a code", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const failed = App({ staff: [sam], open: "xy", code: "" });
+  const fine = App({ staff: [sam], open: "xy", code: "ab" });
+  return [
+    sam.sees(failed.open, "x"),
+    sam.sees(failed.state, "failed"),
+    sam.sees(fine.code, "a"),
+    lin.sees(failed.code, "a"),
+    lin.sees(fine.code, "a"),
+    lin.sees(failed.open, "x"),
+    lin.sees(fine.open, "x"),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps[..3] {
+        runner.step(&step.action).unwrap();
+    }
+    // A viewer who may not read the code is told the same in both cases
+    // (VIEW-83).
+    let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
+    assert_eq!(refused, ["query refused: Refused"; 2]);
+    for step in [5, 6] {
+        runner.step(&test.steps[step].action).unwrap();
+    }
+    let mut read = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("code").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("code"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        output.rows[0].field(field).unwrap().clone()
+    };
+    let [failed, fine] = [read(0), read(1)];
+    assert_eq!(*failed.value, Value::Reason(UnavailableReason::Error));
+    assert_eq!(*fine.value, Value::Text("a".into()));
+    let shown = |label| {
+        runner
+            .labels
+            .resolve(label)
+            .unwrap()
+            .confidentiality()
+            .to_vec()
+    };
+    assert_eq!(shown(&failed.label), shown(&fine.label));
+    assert!(!shown(&failed.label).is_empty());
+}
+
+#[test]
+fn a_guard_on_a_child_that_failed_as_a_whole_has_the_label_of_the_child() {
+    let plan = compile_modules(&[
+        (
+            "door.tsx",
+            r#"import { type Confidential, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const check = (code: string): void => {
+  if (code === "") throw new Error("empty");
+};
+export const Door = pattern((s: PatternState<State>) => {
+  check(s.code);
+  return { ok: true };
+});"#,
+        ),
+        (
+            "main.tsx",
+            r#"import { type InstanceRef, isUnavailable, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type Door = { ok: boolean };
+export default pattern((s: PatternState<{ door: InstanceRef<Door> }>) => ({
+  state: isUnavailable(s.door.ok) ? "failed" : "fine",
+}));"#,
+        ),
+        (
+            "main.test.ts",
+            r#"import { test } from "@commonfabric/pattern-language/test";
+import { Door } from "./door.tsx";
+import App from "./main.tsx";
+export const check = test("ask about a door", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const shut = Door({ staff: [sam], code: "" });
+  const open = Door({ staff: [sam], code: "ab" });
+  const failed = App({ door: shut });
+  const fine = App({ door: open });
+  return [sam.sees(failed.state, "failed"), sam.sees(fine.state, "fine")];
+});"#,
+        ),
+    ]);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+    let mut label = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("state").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("state"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        let label = output.rows[0].field(field).unwrap().label.clone();
+        let label = runner.labels.resolve(&label).unwrap();
+        label.confidentiality().to_vec()
+    };
+    let [failed, fine] = [label(2), label(3)];
+    assert_eq!(failed, fine);
+    assert!(!failed.is_empty());
 }
 
 #[test]

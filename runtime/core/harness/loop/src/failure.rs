@@ -106,6 +106,15 @@ pub(crate) fn owed(owed: Vec<Owed>) -> Failure {
     }
 }
 
+/// The model's response held no text and no tool call (AGENT-17).
+pub(crate) fn empty_response() -> Failure {
+    failure(
+        LoopClass::EmptyResponse.into(),
+        Boundary::Run,
+        "The model's response held no text and no tool call.",
+    )
+}
+
 /// A part of the loop found one of its own records unreadable.
 pub(crate) fn corrupt(what: impl Into<String>) -> Failure {
     Failure {

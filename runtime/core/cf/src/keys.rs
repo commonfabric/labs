@@ -44,12 +44,17 @@ pub fn generate(path: &Path) -> Result<String> {
 fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
     let mut seed = Zeroizing::new([0; 32]);
     if let Some(file) = path {
-        let bytes = Zeroizing::new(fs::read(file).map_err(|error| {
+        let unavailable = |error: std::io::Error| {
             usage(&format!(
                 "Cannot read the key file {}: {error}",
                 file.display()
             ))
-        })?);
+        };
+        let mut opened = fs::File::open(file).map_err(unavailable)?;
+        #[cfg(unix)]
+        check_private(file, &opened).map_err(unavailable)??;
+        let mut bytes = Zeroizing::new(Vec::new());
+        opened.read_to_end(&mut bytes).map_err(unavailable)?;
         if bytes.len() == 32 {
             seed.copy_from_slice(&bytes);
         } else {
@@ -65,6 +70,110 @@ fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
         *seed = fixed(&text).map_err(|_| usage("CF_SEED is not a key: expected 64 hex digits"))?;
     }
     Ok(seed)
+}
+
+/// Refuses a key that another user can read, change or replace. The mode is
+/// that of the opened file, so the file checked is the file read. To replace a
+/// file, another user needs only one directory on the way to it, so every
+/// directory and link that the path passes through is checked.
+#[cfg(unix)]
+fn check_private(
+    path: &Path,
+    file: &fs::File,
+) -> std::io::Result<std::result::Result<(), commonfabric_core_client::Failure>> {
+    use std::{ffi::OsString, os::unix::fs::MetadataExt, path::Component, path::PathBuf};
+
+    const MAX_LINKS: usize = 40;
+    let user = rustix::process::geteuid().as_raw();
+    let opened = file.metadata()?;
+    if !trusted(opened.uid(), user) {
+        return Ok(Err(usage(&format!(
+            "The key file {} belongs to another user, who can change it. Use a file of your own.",
+            path.display()
+        ))));
+    }
+    if opened.mode() & 0o077 != 0 {
+        return Ok(Err(usage(&format!(
+            "Other users can access the key file {}. Run `chmod 600 {}`, and replace the key \
+             if someone else could have read it.",
+            path.display(),
+            shell_quoted(path)?
+        ))));
+    }
+    // Components still to follow, the next one last.
+    let reversed = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .rev()
+            .map(|component| component.as_os_str().to_owned())
+            .collect()
+    };
+    let mut rest = reversed(&std::path::absolute(path)?);
+    let mut directory = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = rest.pop() {
+        match Path::new(&name).components().next() {
+            Some(Component::RootDir) => directory = "/".into(),
+            Some(Component::ParentDir) => {
+                directory.pop();
+            }
+            Some(Component::Normal(_)) => {
+                let next = directory.join(&name);
+                let entry = fs::symlink_metadata(&next)?;
+                let holder = fs::metadata(&directory)?;
+                if replaceable((holder.uid(), holder.mode()), entry.uid(), user) {
+                    // Only the directory's owner can change its mode.
+                    let chmod = if holder.uid() == user {
+                        format!("Run `chmod go-w {}`, or move", shell_quoted(&directory)?)
+                    } else {
+                        "Move".into()
+                    };
+                    return Ok(Err(usage(&format!(
+                        "Other users can replace the key file {}, because they can change the \
+                         directory {} or what the path uses in it. {chmod} the key to a directory \
+                         that only you can change.",
+                        path.display(),
+                        directory.display()
+                    ))));
+                }
+                if entry.is_symlink() {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(std::io::Error::other("too many links"));
+                    }
+                    rest.extend(reversed(&fs::read_link(next)?));
+                } else {
+                    directory = next;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// The path as one literal word of a shell command. It is absolute, so that it
+/// cannot be read as an option.
+#[cfg(unix)]
+fn shell_quoted(path: &Path) -> std::io::Result<String> {
+    let path = std::path::absolute(path)?.display().to_string();
+    Ok(format!("'{}'", path.replace('\'', r"'\''")))
+}
+
+/// Whether files of this owner are as safe as the user's own. The
+/// administrator can read and change every file anyway.
+#[cfg(unix)]
+fn trusted(owner: u32, user: u32) -> bool {
+    owner == user || owner == 0
+}
+
+/// Whether a user other than `user` can replace an entry of a directory,
+/// given the directory's owner and mode and the entry's owner. In a sticky
+/// directory only the owners of the entry and of the directory can.
+#[cfg(unix)]
+fn replaceable((owner, mode): (u32, u32), entry_owner: u32, user: u32) -> bool {
+    const STICKY: u32 = 0o1000;
+    let shared = mode & 0o022 != 0;
+    !trusted(owner, user) || shared && (mode & STICKY == 0 || !trusted(entry_owner, user))
 }
 
 /// Says why a key file holds no seed, without repeating any of its content.
@@ -180,4 +289,33 @@ pub fn scope(json: &Value) -> Result<Scope> {
     }
     scope.encode()?;
     Ok(scope)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_is_safe_only_where_no_other_user_can_replace_it() {
+        const ME: u32 = 501;
+        const OTHER: u32 = 502;
+        for (directory, entry_owner, expected) in [
+            ((ME, 0o700), ME, false),
+            ((0, 0o755), ME, false),
+            ((ME, 0o770), ME, true),
+            ((ME, 0o707), ME, true),
+            ((0, 0o1777), ME, false),
+            ((0, 0o1777), 0, false),
+            ((0, 0o1777), OTHER, true),
+            // The owner of a sticky directory can replace any entry in it.
+            ((OTHER, 0o1777), ME, true),
+            ((OTHER, 0o755), ME, true),
+        ] {
+            assert_eq!(
+                replaceable(directory, entry_owner, ME),
+                expected,
+                "{directory:?} with an entry of {entry_owner}"
+            );
+        }
+    }
 }

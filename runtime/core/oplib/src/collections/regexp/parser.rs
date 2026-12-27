@@ -112,6 +112,29 @@ impl Node {
         }
     }
 
+    /// Marks the groups that take part in every match of this node.
+    pub(super) fn mark_certain(&self, certain: &mut [bool]) {
+        match self {
+            Self::Atom(_) | Self::Assert(_) => {}
+            Self::Seq(nodes) => nodes.iter().for_each(|node| node.mark_certain(certain)),
+            // A match takes one of the branches.
+            Self::Alt(nodes) => {
+                if let [node] = nodes.as_slice() {
+                    node.mark_certain(certain);
+                }
+            }
+            Self::Capture(id, node) => {
+                certain[*id] = true;
+                node.mark_certain(certain);
+            }
+            Self::Repeat(repeat, _, node) => {
+                if repeat.min > 0 {
+                    node.mark_certain(certain);
+                }
+            }
+        }
+    }
+
     pub(super) fn instructions(&self) -> usize {
         match self {
             Self::Atom(_) | Self::Assert(_) => 1,

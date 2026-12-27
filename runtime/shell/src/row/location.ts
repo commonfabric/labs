@@ -1,10 +1,10 @@
-/** Product navigation beside one canonical address component. */
+/** Product navigation beside the path that holds an address. */
 
 import {
   isUrlParameter,
   type UrlParameters,
 } from "@commonfabric/client/render";
-import { rowPath } from "@commonfabric/client/address";
+import { readRowPath, rowPath } from "@commonfabric/client/address";
 
 /** State local to the shell displaying a canonical address. */
 export interface RowLocation {
@@ -30,7 +30,7 @@ const fragmentLimit = 2048;
 
 /** Builds a fresh location without inheriting the previous query or fragment. */
 export function rowLocation(base: URL, state: RowLocation) {
-  const url = new URL(rowPath(state.address, state.embed), base);
+  const url = new URL(rowPath(state.address, state.embed, base.host), base);
   if (state.panel) {
     if (!["members", "history", "inspector"].includes(state.panel)) {
       throw new Error("Unknown panel");
@@ -47,18 +47,18 @@ export function rowLocation(base: URL, state: RowLocation) {
 }
 
 /**
- * Reads only a location the canonical writer could produce. The path and query
- * are compared after percent-decoding, since a chat app or a carrier may
- * escape a character such as `~` that the writer leaves bare (SHARE-29).
+ * Reads only a location in a form of SHARE-29: the one `rowLocation()` writes,
+ * or the one that names the page's own deployment. `readRowPath()` checks the
+ * path. The query has to equal the written one after percent-decoding, since a
+ * chat app or another carrier may escape more characters than the writer.
  */
 export function readLocation(url: URL): RowLocation {
-  const embed = url.pathname.startsWith("/.embed/");
-  const address = decodeURIComponent(url.pathname.split("/").at(-1)!);
   const panel = url.searchParams.get("panel");
   if (
     panel !== null && panel !== "members" && panel !== "history" &&
     panel !== "inspector"
   ) throw new Error("Unknown panel");
+  const { address, embed } = readRowPath(url.pathname, url.host);
   const shared = new URLSearchParams(url.hash.slice(1));
   const parameters = new Map(shared);
   const state: RowLocation = {
@@ -68,15 +68,36 @@ export function readLocation(url: URL): RowLocation {
     ...(parameters.size ? { parameters } : {}),
   };
   const canonical = rowLocation(url, state);
-  const page = ({ pathname, search }: URL) =>
-    decodeURIComponent(pathname + search);
   if (
-    page(canonical) !== page(url) || url.hash.length > fragmentLimit ||
+    decodeURIComponent(canonical.search) !== decodeURIComponent(url.search) ||
+    url.hash.length > fragmentLimit ||
     parameters.size !== shared.size
   ) {
     throw new Error("Invalid row location");
   }
   return state;
+}
+
+/**
+ * Records the tab's ID, so that it survives a reload, and gives the page's URL
+ * the path `rowLocation()` writes, so that a link copied from the address bar is
+ * the short one. Except for the URL `/`, the query and the fragment stay as the
+ * person opened them.
+ *
+ * Call this once the page is drawn. In Chrome on macOS, a change of the history
+ * entry delays the next connection by about 20 ms.
+ */
+export function showLocation(tab: string, state?: RowLocation) {
+  let url = new URL(location.href);
+  if (state && isPersonal(url)) url = rowLocation(url, state);
+  else if (state) url.pathname = rowPath(state.address, state.embed, url.host);
+  if (history.state?.cfTab === tab && url.href === location.href) return;
+  history.replaceState({ ...history.state, cfTab: tab }, "", url.href);
+}
+
+/** Tells whether a URL opens the root of the viewer's own space. */
+export function isPersonal({ pathname }: Pick<URL, "pathname">) {
+  return pathname === "/" || pathname === "/index.html";
 }
 
 /** Milliseconds before a change of the URL that the browser refused is retried. */

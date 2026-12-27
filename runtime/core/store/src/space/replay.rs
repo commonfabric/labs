@@ -73,6 +73,7 @@ pub(crate) enum Mutation {
     Interface(Key, Key, Vec<u8>, Vec<u32>),
     RemoveInterface(Key, Key),
     ExternalInstance(Key, Key),
+    Lease(PrincipalId, Key, leases::Step, i64),
 }
 
 impl Snapshot<'_> {
@@ -324,6 +325,7 @@ impl Changes {
                         crate::events::record_limit(writer, batch, through)?;
                     }
                 }
+                Lease(person, id, step, time) => writer.replay_lease(person, id, &step, time)?,
                 ExternalInstance(space, instance) => {
                     writer.bind_external_instance(crate::instances::ExternalInstance {
                         space,

@@ -116,9 +116,10 @@ authority for each restriction that would block the copy (§5.3.3).
 - **Persistence.** Equal canonical factored labels reuse an interned class ID.
   This does not establish a physical no-op for every unchanged value, label and
   schema hash tuple. The §4.6.4 persistence guarantee remains open.
-- **Events.** [Change triggers](../../../runtime/core/exec/src/rules/trigger.rs)
-  join both sides of matched changes before coalescing and check flow. A
-  universal join of trigger reads into the program counter is unverified. Where
+- **Events.** The [server](../../../runtime/core/server/src/directory/application/event/issues.rs)
+  evaluates the [trigger query](../../../runtime/core/exec/src/issues/trigger.rs)
+  for a rule and sends its labeled argument under a key that has no marker.
+  A universal join of trigger reads into the program counter is unverified. Where
   that join is absent, scheduling can disclose about one bit per change.
 - **Observations.** Row existence and index visibility have dedicated slots. No
   general wildcard coverage for arbitrary containers or cross-space metadata
@@ -169,6 +170,7 @@ provisional under §14.2.2 and never applies to external effects or strict mode.
 | Integrity propagation and enforcement settings | Engine maintainers | Verify transformed integrity and all enforcement modes and transitions. |
 | Witness coherence of input requirements | Engine maintainers | Check each requirement that covers several consumed labels with the coherence decision (§8.10.3). |
 | Viewer evidence between servers (XSPACE-17) | Server maintainers | Replace the forwarded session in `cf-peer/1` with a statement by the viewer that names the consumer server, the export and an expiry. |
+| Display of a remote export after a revocation (XSPACE-50) | Server maintainers | Apply the ruling on [a mirror held under a lease](12-across-spaces-and-servers.md#rulings-needed). Until then a consumer server shows an image until the source's message arrives, or for 15 seconds after the last confirmed renewal was sent. |
 | Persistence | Store maintainers | Demonstrate physical no-ops for unchanged value, label and schema tuples. |
 | Trigger reads | Executor maintainers | Verify every trigger read joins the program counter. |
 | Existence and index observations | Store maintainers | Verify wildcard, cross-space and delete and re-create cases against the specification. |

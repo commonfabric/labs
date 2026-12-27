@@ -122,6 +122,11 @@ impl Fixture {
             .keys()
             .map(|&relation| (relation, store.indexes(key(relation)).unwrap()))
             .collect();
+        // The parked readers of the activity and filing windows catch up by key.
+        for id in [ACTIVITY_INDEX, FILING_INDEX] {
+            let index = Index::Declared(id.0);
+            store.name_index(key(TOPICS), index).unwrap();
+        }
         let mut topic_columns = client::storage_columns(&plan, TOPICS).unwrap();
         topic_columns.indexes = store.image_indexes(key(TOPICS)).unwrap();
         let mut label_store = LabelStore::open(&store).unwrap();
@@ -942,5 +947,6 @@ fn document<'a>(key: &'a search::RowKey, row: &Row, fields: &'a [Text]) -> searc
         contribution: row.labels.existence,
         equality: &[],
         fields,
+        tested: &[],
     }
 }

@@ -2,7 +2,10 @@
 //! exposes this template through embed. DerivedRequests::demand supplies the
 //! evaluated ModelRequest bytes directly to the installed rule.
 
-use std::{fs, path::Path, process::Command};
+#[path = "../../exec/tests/support/compiler.rs"]
+mod compiler;
+
+use std::path::Path;
 
 use commonfabric_core_exec::{
     demand::Consumer,
@@ -27,40 +30,16 @@ pub fn input() -> Value {
     .unwrap()
 }
 
-fn plan(root: &Path) -> ExecutablePlan {
-    let source = root.join("title.ts");
-    fs::write(
-        &source,
+fn plan() -> ExecutablePlan {
+    let compiled = compiler::compile(
         r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
         interface Input { payload: PerSpace<string> }
         export const Title = pattern<Input, { waiting: boolean }>(s => {
-            const r = embed({sink:"assistant",text:s.payload,freshness_interval_ms:1000});
+            const r = embed({sink:"assistant",text:s.payload,freshness_interval_ms:60000});
             return {waiting:r.pending};
         });"#,
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "run",
-            "--locked",
-            "--quiet",
-            "-p",
-            "commonfabric-core-compiler",
-            "--",
-            "--compile",
-        ])
-        .arg(source)
-        .arg("--out-dir")
-        .arg(root)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
     );
-    decode_executable(&fs::read(root.join("root.plan")).unwrap()).unwrap()
+    decode_executable(&compiled.plan_bytes).unwrap()
 }
 
 fn reader(session: u64) -> Demand {
@@ -98,7 +77,7 @@ impl Title {
 }
 
 pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec<String>) -> Value {
-    let plan = plan(root);
+    let plan = plan();
     let verified = verify_plan(&plan).unwrap();
     let site = Site::from_plan(
         &verified,
@@ -107,14 +86,14 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
         "assistant",
     )
     .unwrap();
-    assert_eq!(site.freshness_interval_ms.unwrap().get(), 1000);
+    assert_eq!(site.freshness_interval_ms.unwrap().get(), 60_000);
     let binding = Binding {
         sink_id: SINK,
         parameters: b"small".to_vec(),
         allow_demand: true,
         payer: Some(PayerConfig::Viewer),
         grant: GRANT,
-        expires_at_ms: 100_000,
+        expires_at_ms: 1_000_000,
         debounce_ms: 0,
         max_requests: 8,
         charge_per_request: 1,
@@ -150,7 +129,7 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
     title.rule.release(reader(3));
 
     let mut reports = vec![];
-    for (now, class) in [(2, TEAM), (3, 0), (1000, TEAM)] {
+    for (now, class) in [(2, TEAM), (3, 0), (60_000, TEAM)] {
         for session in [1, 2] {
             title
                 .rule
@@ -165,7 +144,7 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
             call_site: title.site.call_site,
             digest,
             label_class: class,
-            freshness_bucket: now / 1000,
+            freshness_bucket: now / 60_000,
         };
         let stored = out.request(id).unwrap().unwrap();
         assert_eq!(
@@ -216,10 +195,10 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
         approved.push(hex(&id));
         reports.push(metrics);
     }
-    let id = title.fire(&mut out, 2000).outbox[0].idempotency_key;
+    let id = title.fire(&mut out, 120_000).outbox[0].idempotency_key;
     let mut d = dispatcher(out);
     d.sinks_mut().get_mut(&SINK).unwrap().ceiling.clear();
-    d.dispatch(connector, 2000).unwrap();
+    d.dispatch(connector, 120_000).unwrap();
     assert_eq!(
         d.outbox().response(id).unwrap().unwrap().response,
         OutboxResponse::Error(Failure::Denied)

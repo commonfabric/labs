@@ -17,8 +17,7 @@ cmp "$entry" "$tmp/$entry"
 )
 (
   cd runtime/core
-  cargo run --quiet --locked -p commonfabric-core-compiler \
-    --example plan_facts -- "$tmp/input.plan" > "$tmp/facts.json"
+  cargo run --quiet --locked --example plan_facts -- "$tmp/input.plan" > "$tmp/facts.json"
 )
 deno run --frozen --allow-read --allow-env runtime/core/tests/compiler/trace.ts \
   "$tmp/input.plan" "$tmp/input.lock" "$tmp/facts.json" > "$tmp/trace.json"
@@ -47,7 +46,9 @@ for module,dependency in [('lib','plan'),('plan','sections')]:
         print(f'pub use {dependency}::safe_property;',file=output)
 PY
 cd "$tmp/runtime/core"
-cargo build --locked --example exec-query-fixture --example compiler-query-fixture
+# Isolate the copy's build from the caller's environment and Cargo configuration.
+CARGO_BUILD_BUILD_DIR=target cargo build --locked --target-dir target \
+  --example exec-query-fixture --example compiler-query-fixture
 for engine in compiler exec; do
   "target/debug/examples/$engine-query-fixture" < "$tmp/trace.json" > "$tmp/$engine.json"
 done

@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    service::{Grant, PAGE, Service, caller, no_session, sent},
+    service::{Grant, PAGE, Service, caller, child_session, no_session, sent},
     unread,
 };
 
@@ -305,7 +305,7 @@ impl Connection {
             if own.contains(&session) {
                 return true;
             }
-            looked_at = self.service.parent(&session);
+            looked_at = self.service.parent(&session).ok().flatten();
         }
         false
     }
@@ -317,12 +317,9 @@ impl Connection {
     fn drives(&self, session: &SessionId) -> Result<(), ProtocolError> {
         self.visible(session)?;
         self.not_worker(session)?;
-        match self.service.parent(session) {
+        match self.service.parent(session)? {
             None => Ok(()),
-            Some(_) => Err(caller(
-                Class::authority(),
-                "The session is a child, and its parent's run alone acts on it.",
-            )),
+            Some(_) => Err(child_session()),
         }
     }
 
@@ -408,26 +405,36 @@ impl Connection {
                 out.respond(id, opened).await;
             }
             Call::SessionList(_) => {
-                let sessions = self.service.list(|session| self.sees(session));
+                let own = (!grant.sees_all).then(|| self.lock().clone());
+                let sessions = self.service.list(own);
                 out.respond(id, sessions.map(|sessions| SessionListResult { sessions }))
                     .await;
             }
             Call::SessionGet(params) => {
-                // `run --session` follows a run in flight on the assumption
-                // that it has been resumed. A request may still be waiting
-                // for the worker to verify the claim.
+                // A request may still be waiting for the worker to verify
+                // the claim, so `run` may not resume it.
                 let found = if grant.sees_all {
                     self.not_worker(&params.session)
                 } else {
                     self.visible(&params.session)
                 }
-                .and_then(|()| {
-                    if let Some(cfc) = params.resume {
-                        self.service
-                            .check_prompt(&params.session, &cfc.prompt_confidentiality)?;
-                    }
-                    state(&params.session)
+                .and_then(|()| match params.resume {
+                    Some(cfc) => self
+                        .service
+                        .check_prompt(&params.session, &cfc.prompt_confidentiality),
+                    None => Ok(()),
                 });
+                let found = match found {
+                    // `run --session` follows the run in flight that the
+                    // state names, so a task has to carry it (RUN-25).
+                    Ok(()) if grant.sees_all => self
+                        .service
+                        .resume_session(&params.session)
+                        .await
+                        .map(|session| SessionResult { session }),
+                    Ok(()) => state(&params.session),
+                    Err(refused) => Err(refused),
+                };
                 out.respond(id, found).await;
             }
             Call::SessionClose(params) => {

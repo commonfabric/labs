@@ -97,9 +97,12 @@ defined once, here or in the module that owns it, and the module is named.
 - **Operation library.** The pinned implementations of string, number, and
   regular-expression operations that both builds of the core share
   ([04](04-core-execution.md)).
-- **Execution profile.** The fuel cost table, the Unicode and time-zone
-  data, the source of mathematical functions, and the regular-expression
-  dialect a plan runs under, each by version ([04](04-core-execution.md)).
+- **Data versions.** The versions of the Unicode tables, time zone data,
+  mathematical functions, and SQLite that a core is built with. They belong
+  to the build and not to a plan ([04](04-core-execution.md)).
+- **Execution profile.** The operations a plan can name and what they mean,
+  the fuel cost table, the limits of a run, and the regular-expression
+  dialect ([04](04-core-execution.md)).
 - **Lock.** The part of a pattern's bundle that records the permanent
   identifier of every relation, field, allocation site, and exported view
   the pattern has had. It is a file beside the source where the source is

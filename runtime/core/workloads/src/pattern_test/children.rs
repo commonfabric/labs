@@ -3,13 +3,13 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Reference,
-    runtime::{Destination, Staged},
+    Reference, VerifiedPlan,
+    runtime::{Change, Destination, Staged},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_server::{
     directory::Child,
-    exec_core::composition::{Declaration, Lock, ReferenceSite, State},
+    exec_core::composition::{Declaration, Lock, ReferenceSite, SpaceAccess, State},
 };
 use commonfabric_core_store::labels::LabelStore;
 use std::rc::Rc;
@@ -39,12 +39,34 @@ impl Children {
         self.committed.is_empty()
     }
 
+    /// Whether the new instance's plan has a rule that sends events.
+    pub(super) fn sends_events(&self, child: &Created) -> bool {
+        let plan = self.imports[child.provider].verified();
+        let mut rules = plan.rules.values();
+        rules.any(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
+    }
+
     pub(super) fn insert(&mut self, child: Created) {
         self.committed.insert(child.state.id, child);
     }
 }
 
 impl Instance<'_> {
+    /// Returns the name and the plan of a pattern that this one applies or
+    /// creates.
+    pub(super) fn linked(&self, hash: PlanHash) -> Option<(String, VerifiedPlan<'_>)> {
+        let mut imports = self.children.imports.iter();
+        let place = imports.position(|plan| plan.verified().hash() == hash)?;
+        let root = &self.source.plans[place].root;
+        // A default export has no name of its own.
+        let name = match root.rsplit_once('#') {
+            Some((module, "default")) => module,
+            Some((_, name)) => name,
+            None => root,
+        };
+        Some((name.into(), self.children.imports[place].verified()))
+    }
+
     pub(super) fn declaration(&self, index: usize) -> Result<Declaration<'_>> {
         Ok(Declaration {
             plan: self
@@ -63,7 +85,7 @@ impl Instance<'_> {
         entry: &Staged,
         world: &World,
         labels: &LabelDictionary,
-        store: &Store,
+        store: &mut Store,
     ) -> Result<(Child, Created)> {
         let parent = self.declaration(self.children.imports.len())?;
         let Destination::Instance(site) = entry.destination else {
@@ -84,14 +106,30 @@ impl Instance<'_> {
             .iter()
             .position(|plan| plan.verified().hash() == hash)
             .ok_or("missing child plan")?;
+        let mut classes = LabelStore::open(store).map_err(debug)?;
+        // The new instance can keep a label that the space has not stored yet,
+        // such as the author of a text that a person just typed.
+        if let Change::CreateInstance { target, .. } = &entry.change
+            && let Value::Reference(Reference::Pattern { bindings, .. }) = &*target.value
+        {
+            for argument in bindings.values() {
+                let label = labels.resolve(&argument.label).map_err(debug)?;
+                if labels.is_public(&argument.label) && classes.find_class(label).is_none() {
+                    classes
+                        .write(store, |tx| tx.intern_class_shape(label))
+                        .map_err(debug)?;
+                }
+            }
+        }
         let (pending, state) = Child::linked(
             &parent,
             &self.declaration(provider)?,
             self.id,
             entry,
             world,
+            &store.space_identity().map_err(debug)?,
             labels,
-            &LabelStore::open(store).map_err(debug)?,
+            |label| classes.find_class(labels.resolve(label).ok()?),
         )
         .map_err(debug)?;
         Ok((pending, Created { provider, state }))
@@ -107,7 +145,7 @@ impl Instance<'_> {
         if self.children.committed.is_empty() {
             return Ok(());
         }
-        let role = policy.viewer_role.ok_or("missing role")?;
+        let access = SpaceAccess::new(policy.viewer_role, false).ok_or("missing role")?;
         let parent = self.declaration(self.children.imports.len())?;
         let mut edges = vec![];
         for (key, row) in &snap.world.rows {
@@ -119,26 +157,25 @@ impl Instance<'_> {
                     && let Value::Reference(Reference::Handle(id)) = *value.value
                     && let Some(child) = self.children.committed.get(&id)
                 {
-                    let mark = labels
-                        .join_ids(&row.existence, &value.label)
-                        .map_err(debug)?;
-                    edges.push((interface, child, mark));
+                    edges.push((interface, child));
                 }
             }
         }
-        for (interface, child, label) in edges {
+        for (interface, child) in edges {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
+                .clone()
+                .with_lent_rows(&snap.world)
                 .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
             let site = ReferenceSite {
                 selected: None,
                 handle: child.state.id,
                 interface,
-                role,
+                access,
                 audience: labels.public(),
-                label,
+                path: Default::default(),
             };
             frame
                 .project_reference(

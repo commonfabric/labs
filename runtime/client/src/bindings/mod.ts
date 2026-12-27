@@ -232,6 +232,37 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
   );
 }
 
+export {
+  type PeopleProvider,
+  type PersonAnswer,
+  type PersonReference,
+  type PersonResult,
+  type PersonState,
+  providePeople,
+} from "./people.ts";
+import { sentReference } from "./people.ts";
+
+/**
+ * Binds a list of references of one kind. A compiled template says which
+ * kind by the property it sends the list to; what is no reference is left
+ * out.
+ */
+function references(
+  element: DomElement,
+  property: string,
+  kind: "principal" | "address",
+) {
+  return bindValue<unknown>(element, (value) => {
+    Reflect.set(
+      element,
+      property,
+      Array.isArray(value)
+        ? value.flatMap((one) => sentReference(kind, one) ?? [])
+        : [],
+    );
+  }, () => {});
+}
+
 /**
  * Property and event reads for compiled templates. The renderer owns the
  * template's event listeners and disposes each returned value handle.
@@ -249,6 +280,47 @@ export const componentBindings: ComponentBindingRegistry = {
       case "cf-profile-badge":
         if (property === "profile" || property === "$profile") {
           return control(element, "profile", undefined);
+        }
+        if (property === "person") return control(element, "person", undefined);
+        // A compiled template says which kind of reference it sends by the
+        // property it sends it to. What is no reference draws a blank.
+        if (property === "personPrincipal" || property === "personAddress") {
+          const kind = property === "personPrincipal" ? "principal" : "address";
+          return bindValue<unknown>(element, (value) => {
+            Reflect.set(
+              element,
+              "person",
+              value === undefined
+                ? undefined
+                : sentReference(kind, value) ?? null,
+            );
+          }, () => {});
+        }
+        break;
+      case "cf-person-input":
+        if (property === "placeholder") {
+          return control(element, "placeholder", "");
+        }
+        if (property === "allowAddress") {
+          return control(element, "allowAddress", false);
+        }
+        if (property === "includeSelf") {
+          return control(element, "includeSelf", false);
+        }
+        if (property === "excludePrincipals") {
+          return references(element, property, "principal");
+        }
+        if (property === "excludeAddresses") {
+          return references(element, property, "address");
+        }
+        break;
+      case "cf-people":
+        if (property === "max") return control(element, "max", 5);
+        if (property === "principals") {
+          return references(element, property, "principal");
+        }
+        if (property === "addresses") {
+          return references(element, property, "address");
         }
         break;
       case "cf-cell-link":
@@ -275,6 +347,12 @@ export const componentBindings: ComponentBindingRegistry = {
         break;
       case "cf-button":
         if (property === "disabled") return bindButton(element);
+    }
+  },
+  readText(element) {
+    const tag = element.localName;
+    if (tag === "cf-input" || tag === "cf-textarea") {
+      return editor(element)?.value;
     }
   },
   readPayload(element, event, name) {

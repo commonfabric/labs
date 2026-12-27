@@ -286,27 +286,6 @@ fn only_the_executor_stores_the_events_bytes_outside_the_budget() {
     fixed.differs(STOP, Known::EventBytes);
 }
 
-#[test]
-fn a_thrown_message_keeps_its_author_only_in_the_executor() {
-    let mut fixed = Fixed::new(Exchange::None);
-    let author = IntegrityAtom::AuthoredBy {
-        sender: "b".into(),
-        message_id: None,
-    };
-    let authored = fixed.label(vec![vec![Atom::User("a".into())]], vec![author]);
-    let field = 4;
-    let Data::Record(event) = &mut fixed.case.pair.left.arguments[0].data else {
-        panic!("an event record");
-    };
-    event.get_mut(&field).expect("the event's text").label = authored;
-    let read = Operation::RowGet {
-        row: ValueId(0),
-        field: FieldId(field),
-    };
-    let reason = fixed.value(fixed.case.schema.types.text, read);
-    fixed.differs(Exit::Fault { reason }, Known::FaultAuthorship);
-}
-
 fn seek(fixed: &mut Fixed) {
     let types = fixed.case.schema.types;
     let key = fixed.constant(types.int, Literal::Int { value: 0 });

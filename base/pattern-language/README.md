@@ -30,14 +30,11 @@ To test dialog handling, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.
 
-The
-[presence and nullability requirements](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence)
-await compiler, codec and store support. The authoring declarations use
-`undefined` as the empty stored value. They reject nullable data types where
-TypeScript can see them, including in rows, inputs, outputs, event payloads, and
-query parameters. `null` remains a distinct JavaScript value inside functions
-and in decoded external data. Map it to `undefined` or another permitted value
-before passing it into stored state. Creation inputs may omit fields whose types
+A field whose type includes `null` can hold `null` in a row, an input, an output
+and an event payload. A field whose type includes `undefined` can be absent. The
+two are
+[different values](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence).
+A presence field cannot hold `null`. Creation inputs may omit fields whose types
 include `undefined` or declare a `Default<T, Value>`.
 
 An entry pattern can give a shared collection starting rows. For example,
@@ -111,10 +108,14 @@ For `act="create"`, supply the address of an installed instance as `root`, an
 array of `{ id, value }` input bindings using the compiler lock's input IDs, and
 an array of `{ subject, role }` entries as `subjects`. The shell installs the
 same plan from a release or readable source. The result verb receives the new
-root address and the granted subjects as `{ root, subjects }`. The creator's
-Home keeps the unfinished run. A second device can resume it from My Spaces and
-review any remaining grants. The same subject choices apply to initial grants.
-When the list can include `everyone`, declare the result's `subjects` as
+root address and the granted subjects as `{ root, subjects }`. If its event
+declares the optional field `texts?: { id: number; value: string }[]`, the verb
+also receives each text that the run gave an input of the new root, by input ID.
+A run can be resumed after the view that proposed it has changed, so use this to
+tell which proposal it finishes. The creator's Home keeps the unfinished run. A
+second device can resume it from My Spaces and review any remaining grants. The
+same subject choices apply to initial grants. When the list can include
+`everyone`, declare the result's `subjects` as
 `{ role: string; subject: string }[]`. Only named principals receive offers.
 Each destination Home must admit the creator to its offer verb.
 
@@ -190,16 +191,16 @@ create an `embed` function for fixture responses. The same sink can have vectors
 from more than one model, so `nearest` compares the target's model and dimension
 before measuring distance.
 
-The tokenizer uses Unicode 17.0.0 data from the
-[versioned character database](https://www.unicode.org/Public/17.0.0/ucd/). The
+The tokenizer uses Unicode 18.0.0 data from the
+[versioned character database](https://www.unicode.org/Public/18.0.0/ucd/). The
 generated JSON contains category bounds, script bounds, canonical
 decompositions, and full case-fold mappings. The Unicode license accompanies the
 tables. Run `python3 scripts/generate-unicode.py` from this package to rebuild
-the JSON. The tokenizer source also holds the nonzero canonical combining
-classes and the script ranges intersected with the letter or number categories.
-Those come from the same version of
-[`UnicodeData.txt`](https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt)
-and [`Scripts.txt`](https://www.unicode.org/Public/17.0.0/ucd/Scripts.txt).
+the JSON. The JSON also holds the nonzero canonical combining classes and the
+script ranges intersected with the letter or number categories. Those come from
+the same version of
+[`UnicodeData.txt`](https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt)
+and [`Scripts.txt`](https://www.unicode.org/Public/18.0.0/ucd/Scripts.txt).
 Token ranges include adjacent combining marks, so highlights cover the original
 text. Prefix mode gives the final token its own match and score contribution,
 even when an earlier term has the same spelling.
@@ -238,7 +239,7 @@ export const addsItem = test("a reader sees an added item", (t) => {
     owner.presses(button("Add", menu)),
     reader.sees(menu.items, including([{ name: "Plum tart" }])),
     wait({ minutes: 5 }),
-    reader.sends(menu.clear, {}).refused("policy"),
+    reader.sends(menu.clear, {}).refused("role"),
   ];
 });
 ```

@@ -152,6 +152,7 @@ impl Lower<'_, '_> {
             name: format!("list {}", empty.0),
             value: condition.trace.clone(),
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling: vec![],
             dynamic: true,
         });

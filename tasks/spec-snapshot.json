@@ -1,5 +1,5 @@
 {
-  "specsCommit": "051dab7adc260668d871572c1a7095d5a83d69b8",
+  "specsCommit": "4ecdc674f757bdbca04ccc36b4083cab58273cf9",
   "sections": [
     "1",
     "1.1",
@@ -110,6 +110,7 @@
     "4.9.3",
     "4.9.4",
     "4.9.5",
+    "4.9.6",
     "4.10",
     "5",
     "5.1",
@@ -320,6 +321,7 @@
     "8.15.10",
     "8.15.11",
     "8.15.12",
+    "8.15.12.1",
     "8.16",
     "8.17",
     "8.17.1",
@@ -346,6 +348,7 @@
     "9.4.1",
     "9.5",
     "9.6",
+    "9.6.1",
     "9.7",
     "10",
     "10.1",
@@ -852,6 +855,24 @@
       "sha256": "dd015057c4865d626a16e9155317afa7e3e988ac0730882925ba43a353361f95"
     },
     {
+      "file": "04-label-representation.md",
+      "section": "4.9.6",
+      "name": "authorshipClaims",
+      "sha256": "69b1840396d2284ba8ede5ddff7fdf68b10d7c7691281e18f7c3a3e95e9d9ad9"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.9.6",
+      "name": "attestsPrincipal",
+      "sha256": "69b1840396d2284ba8ede5ddff7fdf68b10d7c7691281e18f7c3a3e95e9d9ad9"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.9.6",
+      "name": "satisfiesAuthorship",
+      "sha256": "69b1840396d2284ba8ede5ddff7fdf68b10d7c7691281e18f7c3a3e95e9d9ad9"
+    },
+    {
       "file": "05-policy-architecture.md",
       "section": "5.6.4",
       "name": "meetsPinnedFetch",
@@ -1333,15 +1354,27 @@
     },
     {
       "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "recompiledDeclared",
+      "sha256": "5c796b8c5bdb6e6cf5ef7d4ea43f738af835c0567a4943f11d3491de97ec2af3"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
+      "section": "8.12.7",
+      "name": "recompiledComponents",
+      "sha256": "5c796b8c5bdb6e6cf5ef7d4ea43f738af835c0567a4943f11d3491de97ec2af3"
+    },
+    {
+      "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.10",
       "name": "restoredDeclared",
-      "sha256": "a91800f7f413acae2bfd118087def931c8702e0be4157d55cdd314ad61e0c00b"
+      "sha256": "973b7d3ab68f8c6a48f7ef9d5178eceae9cf20bc6b566de6b269d9b9674e7e7c"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.10",
       "name": "restoreAt",
-      "sha256": "a91800f7f413acae2bfd118087def931c8702e0be4157d55cdd314ad61e0c00b"
+      "sha256": "973b7d3ab68f8c6a48f7ef9d5178eceae9cf20bc6b566de6b269d9b9674e7e7c"
     },
     {
       "file": "08-13-opaque-inputs.md",
@@ -1378,6 +1411,36 @@
       "section": "8.15.12",
       "name": "reauthorizeWriters",
       "sha256": "0592ef8c8047656051982741e604636db74dc912540604fc9865392b617bfd9d"
+    },
+    {
+      "file": "08-15-write-authority.md",
+      "section": "8.15.12.1",
+      "name": "admitRecompilation",
+      "sha256": "aa373bdc61f9ceae30f4b58467b0377c4010dc07d35c17c8ff3f51f4dd7bd9d1"
+    },
+    {
+      "file": "08-15-write-authority.md",
+      "section": "8.15.12.1",
+      "name": "standingArtifacts",
+      "sha256": "aa373bdc61f9ceae30f4b58467b0377c4010dc07d35c17c8ff3f51f4dd7bd9d1"
+    },
+    {
+      "file": "08-15-write-authority.md",
+      "section": "8.15.12.1",
+      "name": "authorizeStandingWrite",
+      "sha256": "aa373bdc61f9ceae30f4b58467b0377c4010dc07d35c17c8ff3f51f4dd7bd9d1"
+    },
+    {
+      "file": "08-15-write-authority.md",
+      "section": "8.15.12.1",
+      "name": "meetsOwnRequirement",
+      "sha256": "aa373bdc61f9ceae30f4b58467b0377c4010dc07d35c17c8ff3f51f4dd7bd9d1"
+    },
+    {
+      "file": "08-15-write-authority.md",
+      "section": "8.15.12.1",
+      "name": "admitNewSource",
+      "sha256": "aa373bdc61f9ceae30f4b58467b0377c4010dc07d35c17c8ff3f51f4dd7bd9d1"
     },
     {
       "file": "10-safety-invariants.md",

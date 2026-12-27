@@ -105,13 +105,16 @@ impl Space {
     pub fn start(config: SpaceConfig, core: impl SpaceCore + Send + 'static) -> HostResult<Self> {
         let queue = config.queue(false)?;
         let (ready, startup) = thread_channel::sync_channel(1);
-        let worker = thread::Builder::new().name("row-space".into()).spawn({
-            let queue = queue.clone();
-            move || {
-                let _finish = CloseOnExit(&queue);
-                worker::run(config, core, &queue, ready)
-            }
-        })?;
+        let worker = thread::Builder::new()
+            .name("row-space".into())
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
+            .spawn({
+                let queue = queue.clone();
+                move || {
+                    let _finish = CloseOnExit(&queue);
+                    worker::run(config, core, &queue, ready)
+                }
+            })?;
         match startup.recv()? {
             Ok(_) => Ok(Self {
                 queue,

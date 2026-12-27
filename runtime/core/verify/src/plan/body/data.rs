@@ -35,9 +35,7 @@ impl InstructionCheck<'_, '_, '_> {
                 value.provenance.origins
             }
             Operation::Null => {
-                self.result(&TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                })?;
+                self.result(&TypeDef::Null)?;
                 0
             }
             Operation::BlobType { value } | Operation::BlobSize { value } => {
@@ -166,19 +164,26 @@ impl InstructionCheck<'_, '_, '_> {
                     s.member_record(*element)?;
                     return Ok(0);
                 }
-                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(LibraryArity(*op));
                     };
                     let ty = s.json_constant(*shape)?;
-                    if *op == LibraryOpId::JSON_PARSE {
-                        self.operand(*value, &TypeDef::String)?;
-                        self.exact_result(Some(ty))?;
-                    } else {
-                        // An absent value has no text.
-                        require(!matches!(s.ty(ty)?, TypeDef::Optional { .. }), OperandType)?;
-                        self.typed(*value, ty)?;
-                        self.result(&TypeDef::String)?;
+                    match *op {
+                        LibraryOpId::JSON_PARSE => {
+                            self.operand(*value, &TypeDef::String)?;
+                            self.exact_result(Some(ty))?;
+                        }
+                        LibraryOpId::JSON_DECODE => {
+                            self.operand(*value, &TypeDef::Opaque)?;
+                            self.decoded(ty)?;
+                        }
+                        _ => {
+                            // An absent value has no text.
+                            require(!matches!(s.ty(ty)?, TypeDef::Optional { .. }), OperandType)?;
+                            self.typed(*value, ty)?;
+                            self.result(&TypeDef::String)?;
+                        }
                     }
                     return Ok(0);
                 }
@@ -268,14 +273,16 @@ impl InstructionCheck<'_, '_, '_> {
                     }
                     if matches!(
                         kind,
-                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                            | LibraryOpId::MEMBER_SYNCING
+                            | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
                         require(
                             rest.is_empty()
-                                && if kind == LibraryOpId::MEMBER_UNAVAILABLE {
-                                    contract.outputs.contains_key(&field)
-                                } else {
+                                && if kind == LibraryOpId::VIEW_UNAVAILABLE {
                                     field.0 == 0 && self.presents(contract)?
+                                } else {
+                                    contract.outputs.contains_key(&field)
                                 },
                             InvalidBinding,
                         )?;
@@ -440,10 +447,10 @@ impl InstructionCheck<'_, '_, '_> {
                     Ok(bits | self.array_origins(self.typed(id, ty)?, *element))
                 })?
             }
-            Operation::ArrayPop { array } => {
+            Operation::ArrayPop { array } | Operation::ArrayShift { array } => {
                 let (_, element) = self.array(*array)?;
                 self.optional_result(element)?;
-                // Array writes can change which reference the pop returns.
+                // Array writes can change which reference this returns.
                 0
             }
             Operation::ArraySplice {
@@ -459,9 +466,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.array_write(array, element, self.elements(insert, element)?)?;
                 self.array_origins(array, element)
             }
-            Operation::ArrayShift { array } | Operation::ArrayReverse { array } => {
-                self.same_array(*array)?
-            }
+            Operation::ArrayReverse { array } => self.same_array(*array)?,
             Operation::ArraySort {
                 array,
                 compare,
@@ -688,7 +693,6 @@ impl InstructionCheck<'_, '_, '_> {
             }
             Operation::ArraySet { array, .. }
             | Operation::ArrayFill { array, .. }
-            | Operation::ArrayShift { array }
             | Operation::ArraySplice { array, .. }
             | Operation::ArrayReverse { array }
             | Operation::ArraySort { array, .. } => {
@@ -778,11 +782,50 @@ impl InstructionCheck<'_, '_, '_> {
             let value = self.field_value(entry.value, field)?;
             origins |= value.provenance.origins;
         }
-        require(
-            !complete || supplied == self.schema().required_fields(ty),
-            OperandType,
-        )?;
+        if complete && supplied != self.schema().required_fields(ty) {
+            self.defaults_fill(ty, entries)?;
+        }
         Ok(origins)
+    }
+
+    /// Whether a checked record of a new row leaves out a required field.
+    pub(super) fn partial(&self, ty: TypeId, entries: &[RecordEntry]) -> bool {
+        let Ok(TypeDef::Row { fields }) = self.schema().ty(ty) else {
+            return false;
+        };
+        let supplied = entries.iter().filter(|entry| {
+            fields
+                .get(&FieldId(entry.field))
+                .is_some_and(|field| !field.optional)
+        });
+        supplied.count() != self.schema().required_fields(ty)
+    }
+
+    /// Requires a default for each field that the record of a new row leaves
+    /// out, in every relation that can hold the row (LANG-19).
+    fn defaults_fill(&self, ty: TypeId, entries: &[RecordEntry]) -> Check {
+        let TypeDef::Row { fields } = self.schema().ty(ty)? else {
+            return Err(OperandType);
+        };
+        let relations = self.schema().relations_for(ty)?;
+        require(!relations.is_empty(), OperandType)?;
+        for &id in relations {
+            let relation = self.schema().relation(id)?;
+            self.schema()
+                .charge(scan_work(fields.len() * entries.len()))?;
+            for (id, field) in fields.iter() {
+                require(
+                    field.optional
+                        || entries.iter().any(|entry| entry.field == id.0)
+                        || relation
+                            .fields
+                            .get(id)
+                            .is_some_and(|field| field.default.is_some()),
+                    OperandType,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn array(&self, id: ValueId) -> Check<(&Value, TypeId)> {

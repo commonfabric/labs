@@ -84,6 +84,24 @@ async function install(dir: string) {
   });
 }
 
+/** Serves a page that names its worker and core, as the packaged page does. */
+function nameAssets(
+  page: Page,
+  url: string,
+  { files }: Awaited<ReturnType<typeof install>>,
+) {
+  const asset = (name: string) =>
+    files.find((file) => file.name === name)!.path;
+  return page.route(url + "/", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html>
+      <script type="module" src="${asset("main.js")}"
+        data-worker="${asset("worker.js")}"
+        data-wasm="${asset("commonfabric_core_wasm.wasm")}"></script>`,
+    }));
+}
+
 /**
  * Adds markup to the shell's page as an injection would, and returns the
  * marks of the scripts that ran and the directives that refused the others.
@@ -118,7 +136,8 @@ async function inject(page: Page, url: string, keep: boolean) {
         `<body><script>ran.push("inline")</script>
         <script src="${foreign}/foreign.js"></script>
         <script src="data:text/javascript,ran.push('data')"></script>
-        <img src="data:," onerror="ran.push('handler')">`,
+        <img src="data:," onerror="ran.push('handler')">
+        <img src="${foreign}/face.png"><video src="${foreign}/clip.mp4"></video>`,
       ),
     });
   });
@@ -213,7 +232,13 @@ describe("Shipped row shell", () => {
           const { refused, ...injected } = await inject(page, url, true);
           expect(injected).toEqual({ ran: [], base: url, requests: [] });
           expect(new Set(refused)).toEqual(
-            new Set(["script-src-elem", "script-src-attr", "base-uri"]),
+            new Set([
+              "script-src-elem",
+              "script-src-attr",
+              "base-uri",
+              "img-src",
+              "media-src",
+            ]),
           );
         });
         // The same markup runs on a page with no policy.
@@ -318,6 +343,12 @@ describe("Shipped row shell", () => {
             const start = preview
               ? page.getByRole("button", { name: "Preview invitation" })
               : join;
+            // A server that cannot be reached leaves the invitation open.
+            const description = server.url + "/.well-known/cf-server";
+            await page.route(description, (route) => route.abort());
+            await start.click();
+            await page.getByText(/^Invitation unavailable/).waitFor();
+            await page.unroute(description);
             await start.click();
             expect(page.url()).toBe(server.url + "/join");
             await page.getByLabel("Identity key file").setInputFiles(path);
@@ -457,6 +488,56 @@ describe("Shipped row shell", () => {
           .toBe(true);
         expect(requests.filter((url) => url.endsWith("/.well-known/cf-server")))
           .toHaveLength(1);
+      });
+    }, install);
+  });
+
+  it("requests the worker and the socket before the description arrives", async () => {
+    const owner = new SigningKey();
+    await withDirectory(owner, owner.did, async (server, manifest) => {
+      await chrome(async (page) => {
+        await nameAssets(page, server.url, manifest);
+        const early = Promise.all([
+          page.waitForEvent("websocket"),
+          page.waitForEvent("worker"),
+        ]);
+        let answered = false;
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await early;
+          answered = true;
+          await route.continue();
+        });
+        await page.goto(server.url);
+        const [socket, worker] = await early;
+        expect(new URL(socket.url()).pathname).toBe("/ws");
+        expect(new URL(worker.url()).pathname).toBe(
+          manifest.files.find(({ name }) => name === "worker.js")!.path,
+        );
+        await page.getByLabel("Identity key file").waitFor({
+          state: "attached",
+        });
+        expect(answered).toBe(true);
+      });
+    }, install);
+  });
+
+  it("ends the early worker where the start fails", async () => {
+    const owner = new SigningKey();
+    await withDirectory(owner, owner.did, async (server, manifest) => {
+      await chrome(async (page) => {
+        await nameAssets(page, server.url, manifest);
+        const started = page.waitForEvent("worker");
+        const ended = started.then((worker) =>
+          new Promise<void>((resolve) => worker.on("close", () => resolve()))
+        );
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await started;
+          await route.fulfill({ json: {} });
+        });
+        await page.goto(server.url);
+        await page.getByText("Invalid description requirements").waitFor();
+        await withStuckNet(ended, "End of the early worker");
+        expect(page.workers()).toEqual([]);
       });
     }, install);
   });

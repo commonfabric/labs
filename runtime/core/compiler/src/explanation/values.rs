@@ -66,6 +66,14 @@ impl Value {
         96 + 8 * (self.reads.len() + self.roots.ids.len())
     }
 
+    /// Drops the facts that decide a test or the length of a loop.
+    pub(super) fn forget(&mut self) {
+        self.number = None;
+        self.presence = Presence::Unknown;
+        self.truth = None;
+        self.length = None;
+    }
+
     fn consume(mut self, path: &Path, file: &str, budget: &mut Budget) -> checked::Result<Reads> {
         path.heap.read(&self.roots, &mut self.reads, file, budget)?;
         Ok(self.reads)

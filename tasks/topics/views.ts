@@ -87,7 +87,7 @@ function listing(value: unknown): Listing {
 
 /** Receives the visible activity page in server order. */
 export async function* activity(
-  session: Session,
+  session: Pick<Session, "follow">,
   signal?: AbortSignal,
   after?: string,
 ) {

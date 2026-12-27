@@ -24,7 +24,7 @@ use commonfabric_core_abi::Core;
 use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
-    SourceBundle, emit::emit,
+    SourceBundle, VERSION, emit::emit,
 };
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_server::{
@@ -34,7 +34,7 @@ use commonfabric_core_server::{
     http::PlanAssets,
     protocol::*,
     queue::{Space, SpaceConfig, SpaceCore},
-    source::{NativeEmitter, PatternService, PlanEmitter, SaveError},
+    source::{NativeEmitter, PatternService, PlanEmitter, SaveError, other_compiler},
 };
 use commonfabric_core_store::{
     binding::{SourceBundleRecord, SourceFiles, SourcePlan, Store},
@@ -1108,6 +1108,156 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
 }
 
 #[tokio::test]
+async fn a_save_adds_a_field_to_an_entity_that_other_entities_refer_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    // The fields of `Body`, an extra one of `Post`, and what a new row gives them.
+    let frame = |[body, posted]: [&str; 2], [post, pinned]: [&str; 2], lock: Option<PlanLock>| {
+        let source = format!(
+            r#"import {{handler,pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
+interface Body {{ {body} }}
+interface Post {{ body?: Body; root?: Post; {post} }}
+interface State {{ bodies: Default<Body[], []>; posts: Default<Post[], []> }}
+const add = handler<{{text: string}}, State>(({{text}}, s) => {{
+  s.bodies.push({{text, {posted}}});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.posts.push({{body, {pinned}}});
+}});
+export const Room = pattern((s: PatternState<State>) => ({{count: s.posts.length, add: add(s)}}));"#
+        );
+        let mut request = compiler::request(&source);
+        if lock.is_some() {
+            request.lock_mode = LockMode::Update;
+        }
+        request.lock = lock;
+        request.encode().unwrap()
+    };
+    let first = service
+        .save(owner, &frame(["text: string;", ""], ["", ""], None))
+        .await
+        .unwrap();
+
+    // `Post` refers to `Body` and to itself. A new field without a value is
+    // refused in either, as it is in an entity that nothing refers to.
+    for (body, post) in [
+        (["text: string; posted: number;", "posted: 1"], ["", ""]),
+        (["text: string;", ""], ["pinned: boolean;", "pinned: true"]),
+    ] {
+        let refused = service
+            .save(owner, &frame(body, post, Some(first.lock.clone())))
+            .await;
+        assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
+    }
+    // Both take an optional one, and a required field can become optional.
+    let both = service
+        .save(
+            owner,
+            &frame(
+                ["text?: string; posted?: number;", "posted: 1"],
+                ["pinned?: boolean;", "pinned: true"],
+                Some(first.lock.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(both.source.plan_hash, first.source.plan_hash);
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn recompiling_with_another_compiler_replaces_the_plan_and_keeps_the_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let request = compiler::request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title,greeting:"hello"}));"#,
+    );
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    let lineage = &saved.lock.lineage;
+
+    other_compiler::select(lineage, "other", |plan| {
+        let before = plan.clone();
+        for constant in &mut plan.constants {
+            if let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = constant
+                && *value == "hello".into()
+            {
+                *value = "good day".into();
+            }
+        }
+        assert_ne!(*plan, before);
+    });
+    let recompiled = service
+        .recompile_plan(owner, saved.source.plan_hash)
+        .await
+        .unwrap();
+    assert_eq!(recompiled.recompiled_from, Some(saved.source.plan_hash));
+    assert_ne!(recompiled.source.plan_hash, saved.source.plan_hash);
+    assert_eq!(recompiled.source.bundle_hash, saved.source.bundle_hash);
+    assert_eq!(recompiled.lock, saved.lock);
+
+    // The selection covers one lineage. A second pattern keeps its compiler.
+    let unaffected = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(unaffected.lock.lineage, *lineage);
+    other_compiler::clear(lineage);
+    space.shutdown().await.unwrap();
+
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let version = |hash| store.source_bundle(hash).unwrap().unwrap().compiler_version;
+    assert_eq!(version(recompiled.source.plan_hash), "other");
+    assert_eq!(version(unaffected.source.plan_hash), VERSION.to_string());
+}
+
+#[tokio::test]
+async fn recompiling_to_the_same_plan_replaces_the_version_in_its_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let request = compiler::request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title}));"#,
+    );
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let (hash, lineage) = (saved.source.plan_hash, &saved.lock.lineage);
+
+    // Compilers from before the list of changes all wrote this version.
+    let before = "0.0.0".to_string();
+    other_compiler::select(lineage, &before, |_| {});
+    for version in [before, VERSION.to_string()] {
+        let space = start(dir.path());
+        let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+        let recompiled = service.recompile_plan(owner, hash).await.unwrap();
+        assert_eq!(recompiled.source.plan_hash, hash);
+        space.shutdown().await.unwrap();
+        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let record = store.source_bundle(hash).unwrap().unwrap();
+        assert_eq!(record.compiler_version, version);
+        other_compiler::clear(lineage);
+    }
+}
+
+#[tokio::test]
 async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::Isolated);
@@ -1263,7 +1413,7 @@ async fn survey(survey: Survey) {
             .collect(),
         lock: saved.lock.to_json().unwrap().into_bytes(),
     };
-    let manifest = files.record(env!("CARGO_PKG_VERSION")).unwrap();
+    let manifest = files.record(VERSION.to_string()).unwrap();
     assert_eq!(stored.files.as_ref(), Some(&files));
     assert_eq!(stored.bytes, manifest.bytes);
     assert_eq!(stored.bundle_hash, manifest.bundle_hash);
@@ -1440,7 +1590,7 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     gesture.extend(binding.to_le_bytes());
     gesture.extend(5u32.to_le_bytes());
     gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
-    gesture.extend([0; 8]);
+    gesture.extend([0; 12]);
     let reply = core.submit(&gesture);
     // Both bindings wait for confirmation. The successful reply has no
     // speculative templates or changes and one event on subscription 1.
@@ -1448,7 +1598,8 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     assert_eq!(&payload[..8], &[0; 8]);
     assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
     let len = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    assert_eq!(payload[17 + len..], [0; 4]);
+    // It names no earlier event that it can run before, and no presence.
+    assert_eq!(payload[17 + len..], [0; 8]);
     let message = ClientMessage::decode(&payload[17..17 + len]).unwrap();
     let ClientMessage::Event(event) = &message else {
         panic!()
@@ -1772,7 +1923,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     else {
         panic!("{mismatch:?}")
     };
-    assert_eq!(compiler_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(compiler_version, VERSION.to_string());
     let request = save(24, text, None);
     owner
         .send(Message::Binary(encode_source(&request).into()))
@@ -2090,7 +2241,7 @@ async fn composite(mut request: CompileRequest, name: &str, imports: &[&str]) {
         let bytes = encode_executable(plan).unwrap();
         let source = store.source_bundle(id).unwrap().unwrap();
         assert_eq!(replica.source_bundle(id).unwrap().as_ref(), Some(&source));
-        assert_eq!(source.compiler_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(source.compiler_version, VERSION.to_string());
         assert_eq!(source.bundle_hash, saved.source.bundle_hash);
         let (module, export, debug) = if id == hash {
             ("main.tsx", name, &compiled.debug_frame)
@@ -2584,7 +2735,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             dependencies: vec![],
         };
         let field = FieldId(lock.fields[&relation].active[name]);
-        event.session_values.insert(
+        event.session_values.fields.insert(
             (key.clone(), field),
             Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
         );
@@ -2692,6 +2843,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: true,
+            session_values: vec![],
         });
         visitor
             .send(Message::Binary(request.encode().unwrap().into()))
@@ -3245,8 +3397,17 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 let [event] = batch.events.as_slice() else {
                     panic!("Expected one event in the creating batch")
                 };
+                // The log also keeps the place of the new row, which no answer
+                // states (CLIENT-46).
+                let mut logged = event.outcome.clone();
+                if let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } =
+                    &mut logged
+                    && let Disposition::Committed { minted, .. } = &mut receipt.disposition
+                {
+                    assert!(minted[0].place.take().is_some());
+                }
                 assert_eq!(
-                    event.outcome,
+                    logged,
                     commonfabric_core_store::log::EventOutcome::Invocation {
                         receipt: receipt.clone(),
                         applied: true,
@@ -3389,9 +3550,9 @@ export const Notes = pattern((s: PatternState<State>) => ({
     )
     .unwrap();
     installed::create(root, 7, &key(1), &plan);
-    // Half the WAL bound is available to one commit. On small stores, give
+    // One commit may write `COMMIT_PAGES`. On small stores, give
     // the argument log, row blob and search postings 8 MiB in this test space.
-    if commonfabric_core_store::binding::WAL_PAGE_BOUND / 2 * 4096 < 8 * 1024 * 1024 {
+    if i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096 < 8 * 1024 * 1024 {
         rusqlite::Connection::open(installed::path(root, 7))
             .unwrap()
             .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=16384; VACUUM;")

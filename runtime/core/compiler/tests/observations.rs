@@ -142,7 +142,7 @@ export const Board=pattern((s:PatternState<State>)=>({copy:copy(s)}));
     let mut seen = vec![];
     for (key, site) in &p.instructions {
         let mut block = &p.executable.functions[key.function.0 as usize].body;
-        for step in key.block_path.chunks_exact(2) {
+        for step in key.block_path.as_chunks::<2>().0 {
             let Operation::If { yes, no, .. } = &block.instructions[step[0] as usize].operation
             else {
                 panic!("expected a conditional for the default value")

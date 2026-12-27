@@ -8,6 +8,7 @@ import {
   commitsSince,
   compareRuns,
   confirmed,
+  describeLimits,
   finding,
   hasSlowdown,
   lastRelated,
@@ -28,6 +29,15 @@ describe("bench-guard", () => {
     order: { baselineTurns: [true, false], combine: minOf },
   };
   const together = { ...benchmark, order: { rounds: 3 } };
+
+  /** Frying may move 10% more bytes, and glazing 2%. */
+  const lenient = {
+    ...benchmark,
+    measures: {
+      ...benchmark.measures,
+      bytes: { ...benchmark.measures.bytes, actionLimits: { fry: 10 } },
+    },
+  };
 
   /** A run in which glazing and frying take the given times. */
   function timed(glaze: number, fry = 100, bytes = 1000, data = "a"): Run {
@@ -101,6 +111,14 @@ describe("bench-guard", () => {
       expect(slower(timed(1150))).toEqual([]);
       expect(slower(timed(1151))).toEqual(["glaze"]);
       expect(slower(timed(500, 116))).toEqual(["fry"]);
+    });
+
+    it("holds an action to its own limit when it has one", () => {
+      const over = (bytes: number) =>
+        compareRuns(lenient, [timed(1000)], [timed(1000, 100, bytes)])
+          .map(({ measures }) => measures.bytes.over);
+      expect(over(1100)).toEqual([true, false]);
+      expect(over(1101)).toEqual([true, true]);
     });
 
     it("holds each measure to its own limit", () => {
@@ -247,6 +265,18 @@ describe("bench-guard", () => {
     });
   });
 
+  describe("describeLimits()", () => {
+    it("names each measure's limit", () => {
+      expect(describeLimits(benchmark))
+        .toEqual(["15% for time", "2% for socket bytes"]);
+    });
+
+    it("adds the actions with a limit of their own", () => {
+      expect(describeLimits(lenient)[1])
+        .toBe('2% for socket bytes (10% for "Fry a donut")');
+    });
+  });
+
   describe("finding()", () => {
     const versions = { accepted: "a", tested: "c", run: "url" };
     const commit = { sha: "c", author: "Ada", title: "Change the glaze" };
@@ -278,6 +308,20 @@ describe("bench-guard", () => {
           cause: { after: "a", commits: [commit] },
         }],
       });
+    });
+
+    it("gives the limit that the action was held to", () => {
+      const both = compareRuns(lenient, [timed(1000)], [timed(1400, 200)]);
+      const { slowdowns } = finding(lenient, versions, both, [], new Map());
+      expect(slowdowns.map(({ measures }) => measures[1])).toEqual(
+        [2, 10].map((limitPercent) => ({
+          name: "socket bytes",
+          unit: "B",
+          limitPercent,
+          before: 1000,
+          after: 1000,
+        })),
+      );
     });
 
     it("leaves out a cause that was not searched for", () => {

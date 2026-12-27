@@ -14,6 +14,7 @@ import {
   readEnvelope,
 } from "./binary.ts";
 import { readEditor, writeEditor } from "./collaborative.ts";
+import { limits } from "./limits.ts";
 import type {
   ClientMessage,
   EventMessage,
@@ -28,7 +29,7 @@ import type {
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
-import { limits, readResponse, writeResponse } from "./outcome.ts";
+import { readResponse, writeResponse } from "./outcome.ts";
 import {
   branchField,
   lockModes,
@@ -240,6 +241,10 @@ export function encodeMessage(message: RowMessage): Bytes {
         writer.u8(message.subId === 0 ? 2 : 3);
         break;
       }
+      if (message.reason === "refused" && message.code === "unavailable") {
+        writer.u8(5);
+        break;
+      }
       if (message.reason === "refused" && message.code === "budget") {
         writer.u8(4);
         writer.u8(limits.indexOf(message.bound.limit));
@@ -314,8 +319,11 @@ export function encodeMessage(message: RowMessage): Bytes {
     (message.kind === "event" || message.kind === "subscribe") &&
     message.branch !== undefined
   ) extensions.push(branchField(message.branch));
-  if (message.kind === "subscribe" && message.rows) {
-    extensions.push([9, Uint8Array.of(1)]);
+  if (message.kind === "subscribe") {
+    if (message.rows) extensions.push([9, Uint8Array.of(1)]);
+    if (message.sessionValues?.length) {
+      extensions.push([10, message.sessionValues]);
+    }
   }
   if (
     message.kind === "save" || message.kind === "saved" ||
@@ -389,6 +397,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let once: boolean | undefined;
     let rows: boolean | undefined;
     let projection: number[] | undefined;
+    let sessionValues: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
@@ -398,6 +407,13 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           throw new TypeError("Invalid row projection flag");
         }
         rows = true;
+        return;
+      }
+      if (message.kind === "subscribe" && tag === 10) {
+        if (sessionValues || !value.length) {
+          throw new TypeError("Invalid session values");
+        }
+        sessionValues = value;
         return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
@@ -449,6 +465,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         ...(once ? { once } : {}),
         ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
+        ...(sessionValues ? { sessionValues } : {}),
       };
     }
     if (
@@ -689,6 +706,16 @@ function readMessage(
             code: "budget",
             bound: { limit, value },
           };
+      }
+      if (reason === 5) {
+        return {
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "refused",
+          code: "unavailable",
+        };
       }
       if (reason > 1) throw new TypeError("Invalid refusal reason");
       return reason === 1

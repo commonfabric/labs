@@ -44,8 +44,6 @@ declare module "@commonfabric/pattern-language/test" {
       };
     /** Text of an empty state. */
     readonly message: string;
-    /** Destination of a link preview. */
-    readonly url: string;
     /** Projected input value. */
     readonly value: string | number;
     /** Whether the control is disabled. */

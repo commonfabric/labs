@@ -280,7 +280,9 @@ impl Schema<'_> {
             ViewInput::View { view } => {
                 self.view(*view)?;
             }
-            ViewInput::TimeBucket { seconds } => require(*seconds > 0, InvalidParameter)?,
+            ViewInput::TimeBucket { seconds } => {
+                require(*seconds >= MIN_PERIOD_SECONDS, InvalidParameter)?
+            }
             ViewInput::PolicyPosition
             | ViewInput::GrantPosition
             | ViewInput::Viewer
@@ -295,9 +297,10 @@ impl Schema<'_> {
     }
 
     /// Checks the key of a declared index. A lookup compares its fields for
-    /// equality, so it also accepts values that have no order.
+    /// equality, so it also accepts values that have no order, and `null`.
     pub fn index_key(&self, row: TypeId, keys: &[OrderKey]) -> Check {
         self.key_columns(row, keys, &|ty| {
+            let ty = self.beside_null(ty)?;
             let row = matches!(
                 self.ty(ty)?,
                 TypeDef::Reference {
@@ -305,6 +308,22 @@ impl Schema<'_> {
                 }
             );
             Ok(row || self.equality_key(ty)?)
+        })
+    }
+
+    /// Returns the type `T` of a value of type `T | null`, which is a union of
+    /// `null` and `T`. Returns any other type unchanged.
+    fn beside_null(&self, ty: TypeId) -> Check<TypeId> {
+        let TypeDef::Union { cases } = self.ty(ty)? else {
+            return Ok(ty);
+        };
+        let (Some(&null), Some(&value), 2) = (cases.get(&0), cases.get(&1), cases.len()) else {
+            return Ok(ty);
+        };
+        Ok(if *self.ty(null)? == TypeDef::Null {
+            value
+        } else {
+            ty
         })
     }
 
@@ -349,6 +368,24 @@ impl Schema<'_> {
     fn ordered(&self, ty: TypeId) -> Check<bool> {
         Ok(kind::accepts(self.ty(ty)?, kind::ORDERED))
     }
+
+    /// Whether rows can be grouped by this type. A field that is absent is a
+    /// key of its own. `null` and other unions are not keys.
+    pub(super) fn groups(&self, ty: TypeId) -> Check<bool> {
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            self.charge(1)?;
+            match self.ty(ty)? {
+                TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } => {}
+                _ if self.ordered(ty)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub(super) struct QueryCheck<'s, 'p> {
@@ -370,13 +407,33 @@ impl QueryCheck<'_, '_> {
         require(self.query.inputs.contains(&required), UndeclaredQueryInput)
     }
 
-    // A guard list alone cannot account for refusal. The output must
-    // actually pass the availability argument to the named consumer.
+    // A guard list alone cannot account for refusal. The output, or a stage of a
+    // list that the output reads, must actually pass the availability argument to
+    // the named consumer.
     fn guarded_wish(&self, input: InputId) -> Check<bool> {
-        let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
-            return Ok(false);
-        };
-        let (function, arguments) = match &output.operator {
+        let output = self.query.output.node.0 as usize;
+        let mut read = vec![false; self.query.nodes.len()];
+        for (index, node) in self.query.nodes.iter().enumerate().rev() {
+            if index != output && !read[index] {
+                continue;
+            }
+            if (index == output || matches!(node.operator, Operator::Project { .. }))
+                && self.guards_wish(node, input)?
+            {
+                return Ok(true);
+            }
+            self.schema.charge_scan(node.operator.entries() + 1)?;
+            node.operator.visit_inputs(|edge| {
+                if let Some(read) = read.get_mut(edge.node.0 as usize) {
+                    *read = true;
+                }
+            });
+        }
+        Ok(false)
+    }
+
+    fn guards_wish(&self, node: &QueryNode, input: InputId) -> Check<bool> {
+        let (function, arguments) = match &node.operator {
             Operator::ApplyWithArguments {
                 function,
                 arguments,
@@ -467,7 +524,8 @@ impl QueryCheck<'_, '_> {
                         target: relation, ..
                     }
                     | ViewInput::BindingRelation { relation, .. } => {
-                        require(self.schema.relation(*relation)?.allow_skip, QueryRowSetMode)?
+                        let allowed = self.schema.relation(*relation)?.allow_skip;
+                        require(allowed || self.only_asks(*relation)?, QueryRowSetMode)?
                     }
                     ViewInput::Members { interface, .. } => require(
                         self.schema.interface(*interface)?.allow_skip,
@@ -478,6 +536,29 @@ impl QueryCheck<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `relation` holds replies and no step of this query reads it as
+    /// a source of its own. A reply that a listed row asked for has the label
+    /// of that row, so the policy of the row's relation decides whether it can
+    /// be left out. Only a scan leaves rows out. Every other read refuses the
+    /// query.
+    fn only_asks(&self, relation: RelationId) -> Check<bool> {
+        if self.schema.plan.reply(RuleId(relation.0)).is_none() {
+            return Ok(false);
+        }
+        self.schema.charge_scan(self.query.nodes.len())?;
+        Ok(!self.query.nodes.iter().any(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { relation: read }
+                    | Operator::PointRead { relation: read, .. }
+                    | Operator::CollectionPointRead {
+                        collection: CollectionSource::Relation { relation: read },
+                        ..
+                    } if read == relation
+            )
+        }))
     }
 
     fn function_dependencies(&self, id: FunctionId) -> Check {
@@ -1169,17 +1250,7 @@ impl QueryCheck<'_, '_> {
             } => {
                 let row = edge(from)?;
                 let key = self.function(*key, &[row])?;
-                require(
-                    s.ordered(key)?
-                        || matches!(
-                            s.ty(key)?,
-                            TypeDef::Record { .. }
-                                | TypeDef::Reference {
-                                    kind: RefKind::RowRef { .. }
-                                }
-                        ),
-                    QueryOperatorType,
-                )?;
+                require(s.groups(key)?, QueryOperatorType)?;
                 let columns = s.row(out)?;
                 require(columns.len() == aggregates.len() + 1, QueryOperatorType)?;
                 for (&field, ty) in columns {

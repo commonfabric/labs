@@ -197,6 +197,11 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             write.bytes(from.as_bytes())?;
             write.bytes(to.as_bytes())
         }
+        Change::ListReason { list, reason } => {
+            write.byte(14)?;
+            list_ref(write, list)?;
+            super::optional_reason(write, *reason)
+        }
         Change::Refused { event } => {
             write.byte(8)?;
             write.byte(u8::from(event.is_some()))?;
@@ -205,6 +210,12 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             }
             Ok(())
         }
+        Change::Threw { text } => {
+            write.byte(11)?;
+            write.text(&text.to_utf16())
+        }
+        Change::Outdated => write.byte(12),
+        Change::Baseline => write.byte(13),
     }
 }
 
@@ -508,6 +519,42 @@ fn arguments<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handler_message_follows_its_command_tag() {
+        let text = Text::from("Pick a day");
+        let mut output = Writer::payload();
+        change(&mut output, &Change::Threw { text: text.clone() }).unwrap();
+
+        let mut expected = Writer::payload();
+        expected.byte(11).unwrap();
+        expected.text(&text.to_utf16()).unwrap();
+        assert_eq!(output.finish(), expected.finish());
+    }
+
+    #[test]
+    fn the_reason_of_a_list_follows_its_place() {
+        for (reason, bytes) in [
+            (None, [0].as_slice()),
+            (Some(UnavailableReason::Syncing), &[1, 1]),
+            (Some(UnavailableReason::Error), &[1, 3]),
+        ] {
+            let list = ListRef {
+                instance: InstanceRef::Explicit(7),
+                list: 2,
+            };
+            let mut output = Writer::payload();
+            change(&mut output, &Change::ListReason { list, reason }).unwrap();
+
+            let mut expected = Writer::payload();
+            expected.byte(14).unwrap();
+            expected.byte(0).unwrap();
+            expected.u32(7).unwrap();
+            expected.u32(2).unwrap();
+            expected.bytes(bytes).unwrap();
+            assert_eq!(output.finish(), expected.finish());
+        }
+    }
 
     #[test]
     fn a_registration_carries_the_names_of_literal_cases() {

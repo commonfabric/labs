@@ -173,37 +173,45 @@ tests: a repository whose libraries hold doctests runs `cargo test --doc` as a
 check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
-the batch's targets with one `cargo test --no-run --no-fail-fast` that selects
-every package of the suite and turns on its features, so that every batch
-resolves its tests' features alike and reuses one set of dependency builds. A
-`cargo build` step takes only the suite's `cargoArgs`, and its own arguments
-choose what it builds. Cargo chooses targets by kind and name across the
-packages it selects, so a batch also builds, without running them, the other
-packages' targets of the kinds it chose, such as every library's tests where it
-runs one. A target Cargo built no binary for fails with the compiler's errors in
-it, or with every error of the build where none was in the target itself. It
-asks each test binary for its tests with `--list`, records each test the skip
-list names as skipped, and runs every other test in a process of its own, from
-its package's directory, with the variables and library search path `cargo test`
-would give it, in the order the run's seed shuffles them into and one for each
-processor at a time (`jobs` sets another number). Each result is in the spool as
-soon as its test ends. Where the batch measures a member, the driver builds the
-workspace's own crates with `-C instrument-coverage` through a
+the batch's targets with one `cargo test --no-run --no-fail-fast --workspace`
+that turns on the suite's features. A `cargo build` step selects the whole
+workspace too, takes the suite's `cargoArgs`, and builds the binaries it names.
+Cargo resolves features over the packages a command selects, so selecting the
+whole workspace makes a batch's test build resolve features as
+`cargo test --workspace` does, plus the suite's own features, and makes its
+build steps resolve them as a plain `cargo build --workspace` does. A batch then
+reuses what those commands and every other batch built. Cargo chooses targets by
+kind and name across the packages it selects, so a batch also builds, without
+running them, the other packages' targets of the kinds it chose, such as every
+library's tests where it runs one. A target Cargo built no binary for fails with
+the compiler's errors in it, or with every error of the build where none was in
+the target itself. It asks each test binary for its tests with `--list`, records
+each test the skip list names as skipped, and runs every other test in a process
+of its own, from its package's directory, with the variables and library search
+path `cargo test` would give it, in the order the run's seed shuffles them into
+and one for each processor at a time (`jobs` sets another number). Each result
+is in the spool as soon as its test ends. Where the batch measures a member, the
+driver builds the workspace's own crates with `-C instrument-coverage` through a
 `RUSTC_WORKSPACE_WRAPPER` kept in the workspace's target directory, so the
 dependencies are the ones an uninstrumented build uses and both builds stay
-cached side by side. It then writes an LCOV report of the member's measured
-targets, and of the binaries the build wrote for them to start, with the
-toolchain's `llvm-profdata` and `llvm-cov`. Listing a measured target's tests
-leaves a profile too, which runs none of its code, so a measured target whose
-tests all go unrun, or that has none, reports every line unrun rather than
-nothing. A binary holding none of the workspace's instrumented code, such as the
-host's build of a crate written for another architecture, has no coverage
-mapping, which `llvm-objdump` shows, and is left out of the report. Every other
-instrumented process writes its profile into the batch's own directory, outside
-the checkout. A suite needs the capability `cargoCapability(directories)`
-returns, which a repository registers under `cargo`. It provides the toolchain
-each listed directory pins and that toolchain's `llvm-tools` component. The
-tests in `test/cargo/` drive Cargo over a fixture workspace and need it too.
+cached side by side. The wrapper leaves out crates built for wasm32, which has
+no profiler runtime. Each test runs with the same variable, so a program that a
+test builds with Cargo itself is instrumented too. It can take the place of one
+that the batch built, so the driver keeps a link to each of those until the
+batch ends. The driver then writes an LCOV report of the member's measured
+targets, and of the binaries the build wrote for them to start, both as they
+were built and as the tests left them, with the toolchain's `llvm-profdata` and
+`llvm-cov`. Listing a measured target's tests leaves a profile too, which runs
+none of its code, so a measured target whose tests all go unrun, or that has
+none, reports every line unrun rather than nothing. A binary holding none of the
+workspace's instrumented code, such as the host's build of a crate written for
+another architecture, has no coverage mapping, which `llvm-objdump` shows, and
+is left out of the report. Every other instrumented process writes its profile
+into the batch's own directory, outside the checkout. A suite needs the
+capability `cargoCapability(directories)` returns, which a repository registers
+under `cargo`. It provides the toolchain each listed directory pins and that
+toolchain's `llvm-tools` component. The tests in `test/cargo/` drive Cargo over
+a fixture workspace and need it too.
 
 A runner other than `deno test` writes what a run did in the results-file format
 of `@commonfabric/test-support/records` into the spool the context names, reads

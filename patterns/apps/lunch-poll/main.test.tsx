@@ -1,6 +1,6 @@
 /** Exercises the roster with missing and explicitly supplied Home profiles. */
 
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, mockFile, test } from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { LunchPoll } from "./main.tsx";
@@ -43,6 +43,20 @@ export const join =
       guest.sends(poll.addOption, { detail: { value: "Ramen" } }).refused(
         "handler",
       ),
+      guest.sends(poll.storeImage, {
+        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
+      }).refused("handler"),
+      guest.presses(button("Manage option", poll)),
+      guest.sends(poll.storeImage, {
+        files: [{ name: "a.txt", file: mockFile("text/plain", "text") }],
+      }).refused("handler"),
+      owner.sends(poll.storeImage, {
+        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
+      }).refused("handler"),
+      guest.sends(poll.storeImage, {
+        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
+      }),
+      owner.sees(poll.options, (options) => options[0].image !== undefined),
     ];
   });
 

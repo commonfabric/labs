@@ -107,8 +107,10 @@ the trusted runner from that child's return handles. Match the sole TOOL-40
 `held:<call>` identity from `input` and require one string with a verified
 label. Reject missing, structured or ambiguous values. Only public inputs with
 at most web caveats qualify. The callback has no session name. After handoff,
-the child no longer observes the page. End with `close`. There is no checkpoint
-or named session access in this mode.
+the child no longer observes the page, even if the handoff fails, because the
+owner may have acted before that. Only a handoff that the host refuses as
+`invalid` or `wrong-kind` leaves the page readable. End with `close`. There is
+no checkpoint or named session access in this mode.
 
 ## Callbacks to the runner
 
@@ -161,8 +163,8 @@ model.
 
 Run `deno task test` in this directory. The tests use a scripted browser host
 and isolated model callbacks. From `runtime/core/`, run
-`cargo test --locked -p harness-binary --test browsing weaver_job -- --ignored`
-with Deno on PATH and the dependencies cached. This exercises the Rust starter
-and isolated main agent through separate TOOL-40 endpoints with a scripted
-gateway and browser. Verify the connected runner separately with the target
-Weaver and its signed-in and read-only host policies.
+`cargo test --locked --workspace --test browsing weaver_job -- --ignored` with
+Deno on PATH and the dependencies cached. This exercises the Rust starter and
+isolated main agent through separate TOOL-40 endpoints with a scripted gateway
+and browser. Verify the connected runner separately with the target Weaver and
+its signed-in and read-only host policies.

@@ -84,6 +84,8 @@ pub(super) struct Schema<'a> {
     states: Vec<Vec<&'a PlanTable<ParameterId, InputId>>>,
     /// The number of fields that a value of each record or row type must have.
     required_fields: Vec<usize>,
+    /// Whether every attribute is one that a new plan may set.
+    pub listed_attributes: Cell<bool>,
     pub facts: Facts<'a>,
 }
 
@@ -110,6 +112,11 @@ impl RecordFields<'_> {
 }
 
 impl<'a> Schema<'a> {
+    pub(super) fn list_attribute(&self, listed: bool) {
+        self.listed_attributes
+            .set(self.listed_attributes.get() && listed);
+    }
+
     pub(super) fn member_record(&self, id: TypeId) -> Check {
         let (role, subject) = match self.ty(id)? {
             TypeDef::Record { fields } if fields.len() == 2 => (fields.get(&0), fields.get(&1)),
@@ -166,6 +173,7 @@ impl<'a> Schema<'a> {
             grouped: PlanSet::new(),
             states: vec![Vec::new(); plan.functions.len()],
             required_fields: vec![0; plan.types.len()],
+            listed_attributes: Cell::new(true),
             facts: Facts::new(plan, budget, predecessor)?,
         };
         let mut grouped = Vec::new();
@@ -266,26 +274,22 @@ impl<'a> Schema<'a> {
                     kind: RefKind::RowRef { .. } | RefKind::Instance { .. },
                 }
                 | TypeDef::Blob
-                | TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                } => true,
+                | TypeDef::Null => true,
+                // Only the operations of JSON read an unknown value (LANG-142).
+                TypeDef::Opaque => false,
                 _ => kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL | kind::UNIT),
             };
-            let mut unstorable = matches!(
-                ty,
-                TypeDef::FunctionLocal { .. } | TypeDef::Map { .. } | TypeDef::Set { .. }
-            )
-            .then_some(id);
+            let mut unstorable =
+                matches!(ty, TypeDef::Map { .. } | TypeDef::Set { .. }).then_some(id);
             let mut reference = matches!(ty, TypeDef::Reference { .. });
             let mut library_type = profile::is_scalar(ty)
                 || matches!(
                     ty,
-                    TypeDef::Record { .. }
+                    TypeDef::Bytes
+                        | TypeDef::Record { .. }
                         | TypeDef::Array { .. }
                         | TypeDef::Optional { .. }
-                        | TypeDef::FunctionLocal {
-                            ty: FunctionType::Null
-                        }
+                        | TypeDef::Null
                 );
             visit_types(ty, |id| {
                 unstorable = unstorable.or(schema.unstorable_types[id.0 as usize]);
@@ -359,9 +363,6 @@ impl<'a> Schema<'a> {
     pub fn storable(&self, id: TypeId) -> Check {
         self.ty(id)?;
         match self.unstorable_types[id.0 as usize] {
-            Some(leaf) if matches!(self.ty(leaf)?, TypeDef::FunctionLocal { .. }) => {
-                Err(StoredNull(leaf))
-            }
             Some(leaf) => Err(StoredCollection(leaf)),
             None => Ok(()),
         }
@@ -595,21 +596,11 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
-            (
-                TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                },
-                JsonShape::Scalar,
-            ) => Ok(()),
+            (TypeDef::Opaque | TypeDef::Null, JsonShape::Scalar) => Ok(()),
             (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
                 numbered(types, 2)?;
                 require(
-                    matches!(
-                        self.ty(types[&0])?,
-                        TypeDef::FunctionLocal {
-                            ty: FunctionType::Null
-                        }
-                    ),
+                    matches!(self.ty(types[&0])?, TypeDef::Null),
                     InvalidConstant,
                 )?;
                 child(*value, types[&1])?;
@@ -621,7 +612,7 @@ impl<'a> Schema<'a> {
                             shape: JsonShape::Nullable { .. },
                             ..
                         }
-                    ),
+                    ) && !matches!(self.ty(types[&1])?, TypeDef::Opaque),
                     InvalidConstant,
                 )
             }
@@ -659,8 +650,10 @@ impl<'a> Schema<'a> {
                     let Constant::Json { shape, .. } = self.constant(*id)? else {
                         return Err(InvalidConstant);
                     };
+                    // An opaque case would match every value.
                     require(
-                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. }),
+                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. })
+                            && !matches!(self.ty(*ty)?, TypeDef::Opaque),
                         InvalidConstant,
                     )
                 })
@@ -776,6 +769,7 @@ impl<'a> Schema<'a> {
     fn literal(&self, id: TypeId, literal: &Literal) -> Check {
         match (self.ty(id)?, literal) {
             (TypeDef::Unit, Literal::Unit)
+            | (TypeDef::Null, Literal::Null)
             | (TypeDef::Bool, Literal::Bool { .. })
             | (TypeDef::Int, Literal::Int { .. })
             | (TypeDef::Time, Literal::Time { .. })
@@ -850,7 +844,7 @@ impl<'a> Schema<'a> {
 
     pub fn relations_and_inputs(&self) -> Check {
         for (&id, relation) in &self.plan.relations {
-            self.layout(relation)?;
+            self.layout(id, relation)?;
             for (&field, def) in &relation.fields {
                 if def.storage != StorageClass::Presence {
                     continue;
@@ -1034,13 +1028,7 @@ impl<'a> Schema<'a> {
                             relation: id,
                             field,
                         })
-                        && matches!(
-                            self.ty(def.ty.ty)?,
-                            TypeDef::Bool
-                                | TypeDef::String
-                                | TypeDef::Number
-                                | TypeDef::Enum { .. }
-                        ),
+                        && is_plain_scalar(&self.plan.types, def.ty.ty),
                     InvalidRelationShape,
                 )?;
             }
@@ -1080,7 +1068,7 @@ impl<'a> Schema<'a> {
         }
     }
 
-    fn layout(&self, relation: &RelationDef) -> Check {
+    fn layout(&self, id: RelationId, relation: &RelationDef) -> Check {
         let row = self.row(relation.row_type)?;
         for (&id, ty) in row {
             let slot = relation.fields.get(&id).ok_or(InvalidFieldLayout)?;
@@ -1262,7 +1250,7 @@ impl<'a> Schema<'a> {
                             InvalidRelationShape,
                         )?;
                     }
-                    self.index_filter(*filter, relation.row_type)?;
+                    self.index_filter(*filter, id, relation.row_type)?;
                 }
                 IndexDef::Vector { key, filter, .. } => {
                     require(
@@ -1272,7 +1260,7 @@ impl<'a> Schema<'a> {
                         ),
                         InvalidRelationShape,
                     )?;
-                    self.index_filter(*filter, relation.row_type)?;
+                    self.index_filter(*filter, id, relation.row_type)?;
                 }
                 IndexDef::Search {
                     key,
@@ -1281,9 +1269,8 @@ impl<'a> Schema<'a> {
                     spec,
                     ..
                 } => {
-                    self.index_filter(*filter, relation.row_type)?;
-                    let (params, result) = self.durable_pure(*key)?;
-                    require(params == [relation.row_type], FunctionSignature)?;
+                    self.index_filter(*filter, id, relation.row_type)?;
+                    let result = self.index_function(*key, id, relation.row_type)?;
                     match spec {
                         SearchSpec::Text { weights, .. } => {
                             require(
@@ -1308,24 +1295,8 @@ impl<'a> Schema<'a> {
                     }
                     self.charge(parts.len())?;
                     for &key in parts {
-                        let (params, result) = self.durable_pure(key)?;
-                        require(
-                            params == [relation.row_type] && self.equality_key(result)?,
-                            InvalidRelationShape,
-                        )?;
-                    }
-                    for function in [Some(*key), *filter]
-                        .into_iter()
-                        .flatten()
-                        .chain(parts.iter().copied())
-                    {
-                        let reads = &self.function(function)?.effects.reads;
-                        require(
-                            reads.inputs.is_empty()
-                                && reads.through_parameters.is_empty()
-                                && reads.queries.is_empty(),
-                            UndeclaredRead,
-                        )?;
+                        let result = self.index_function(key, id, relation.row_type)?;
+                        require(self.equality_key(result)?, InvalidRelationShape)?;
                     }
                 }
                 IndexDef::Inverse { reference } => {
@@ -1343,13 +1314,32 @@ impl<'a> Schema<'a> {
         Ok(())
     }
 
-    fn index_filter(&self, id: Option<FunctionId>, row: TypeId) -> Check {
+    /// Checks a function that decides how an index holds a row. The index is
+    /// written from that row alone, so the function can read nothing else.
+    fn index_function(&self, id: FunctionId, relation: RelationId, row: TypeId) -> Check<TypeId> {
+        let (params, result) = self.durable_pure(id)?;
+        let [param] = params else {
+            return Err(FunctionSignature);
+        };
+        let stored = matches!(
+            self.ty(*param)?,
+            TypeDef::Reference { kind: RefKind::RowRef { row_type } } if *row_type == row
+        );
+        require(*param == row || stored, FunctionSignature)?;
+        let mut charged = Ok(());
+        let fields = self.plan.row_fields(id, relation, |work| {
+            charged = self.charge(work);
+            charged.is_ok()
+        });
+        charged?;
+        require(fields.is_some(), UndeclaredRead)?;
+        Ok(result)
+    }
+
+    fn index_filter(&self, id: Option<FunctionId>, relation: RelationId, row: TypeId) -> Check {
         if let Some(id) = id {
-            let (params, result) = self.durable_pure(id)?;
-            require(
-                params == [row] && matches!(self.ty(result)?, TypeDef::Bool),
-                FunctionSignature,
-            )?;
+            let result = self.index_function(id, relation, row)?;
+            require(matches!(self.ty(result)?, TypeDef::Bool), FunctionSignature)?;
         }
         Ok(())
     }
@@ -1366,7 +1356,7 @@ impl<'a> Schema<'a> {
                 ParameterSource::Viewer => matches!(ty, TypeDef::Principal),
                 ParameterSource::CurrentDate => matches!(ty, TypeDef::Date),
                 ParameterSource::TimeBucket { seconds } => {
-                    seconds > 0 && matches!(ty, TypeDef::Time)
+                    seconds >= MIN_PERIOD_SECONDS && matches!(ty, TypeDef::Time)
                 }
                 ParameterSource::Owner => matches!(
                     ty,

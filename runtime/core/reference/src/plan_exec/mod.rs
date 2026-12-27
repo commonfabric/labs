@@ -21,6 +21,8 @@ use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 /// Authenticated inputs and the execution profile used for one run.
 pub struct Environment<'a> {
     pub origin: EventOrigin,
+    /// Names who wrote a delegate's event.
+    pub delegate: Option<&'a str>,
     pub world: &'a World,
     pub clearance: &'a Clearance,
     pub reader: Option<&'a dyn SnapshotReader>,
@@ -43,7 +45,6 @@ pub enum RunFault {
     DivisionByZero,
     IntegerOverflow,
     MissingRow,
-    NullInStoredValue,
     FailedAssertion(Text),
     ReadRefused,
     WriteRefused(InstructionSite),

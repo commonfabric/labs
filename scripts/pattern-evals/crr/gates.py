@@ -35,8 +35,7 @@ def binaries(labs, target, dry=False):
     """Never run the checkout's cargo-building bin/cf shell shim."""
     core = labs / "runtime/core"
     tools = {}
-    for var, package, name in (("CF_BIN", "cf", "cf"),
-                               ("COMPILER_BIN", "compiler", "commonfabric-compiler")):
+    for var, name in (("CF_BIN", "cf"), ("COMPILER_BIN", "commonfabric-compiler")):
         binary = core / "target/debug" / name
         fallback = labs / "bin/cf"
         if os.getenv(var):
@@ -50,7 +49,7 @@ def binaries(labs, target, dry=False):
         if not binary.is_file() and not os.getenv(var):
             binary = target / "debug" / name
             if not binary.exists():
-                build = execute(["cargo", "build", "--locked", "-p", f"commonfabric-core-{package}",
+                build = execute(["cargo", "build", "--locked", "--workspace",
                                  "--bin", name, "--target-dir", target], core, dry=dry)
                 if not dry and not build["passed"]:
                     raise RuntimeError(build.get("error") or build["stderr"][-2000:])

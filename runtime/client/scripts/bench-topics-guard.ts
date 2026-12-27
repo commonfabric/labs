@@ -31,8 +31,8 @@ Compares this checkout with the commit in topics-timing-baseline.json. Each
 version is built and run once untimed, then runs twice, in mirrored order. Its
 lowest time and its lowest byte count are compared.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
-growth in socket bytes that does. With --report-only either one is printed and
-the run passes.
+growth in socket bytes that does, for every action. With --report-only either
+one is printed and the run passes.
 Otherwise a failed comparison is repeated once. With --finding, the actions that
 fail again are written to FILE, with the commits that can hold the cause. The
 search builds and times versions between the baseline and this checkout, first
@@ -81,7 +81,11 @@ export function topicsRun(record: unknown): Run {
 
 /** The comparison of the Topics page. */
 export function topicsBenchmark(
-  limits: { ms: number; bytes: number },
+  limits: {
+    ms: number;
+    bytes: number;
+    actionBytes?: Record<string, number>;
+  },
   iterations: number,
 ): Benchmark {
   const measure = async (root: string, iterations: number) => {
@@ -113,7 +117,12 @@ export function topicsBenchmark(
     actions,
     measures: {
       ms: { name: "time", unit: "ms", limitPercent: limits.ms },
-      bytes: { name: "socket bytes", unit: "B", limitPercent: limits.bytes },
+      bytes: {
+        name: "socket bytes",
+        unit: "B",
+        limitPercent: limits.bytes,
+        actionLimits: limits.actionBytes,
+      },
     },
     order: {
       baselineTurns: [true, false, false, true],
@@ -142,17 +151,24 @@ async function main() {
   });
   if (flags.help) return console.log(usage);
   const options = readOptions(flags, baseline.commit);
+  const bytesLimit = flags["bytes-limit"];
   const limits = {
     ms: Number(flags.limit ?? baseline.limitPercent),
-    bytes: Number(flags["bytes-limit"] ?? baseline.bytesLimitPercent),
+    bytes: Number(bytesLimit ?? baseline.bytesLimitPercent),
   };
+  const actionBytes = bytesLimit === undefined
+    ? baseline.actionBytesLimitPercent
+    : undefined;
   const iterations = Number(flags.iterations ?? 5);
   if (
     !options ||
     !Object.values(limits).every((limit) => limit > 0 && limit < Infinity) ||
     !Number.isSafeInteger(iterations) || iterations < 1
   ) throw new Error(usage);
-  await guard(topicsBenchmark(limits, iterations), options);
+  await guard(
+    topicsBenchmark({ ...limits, actionBytes }, iterations),
+    options,
+  );
 }
 
 if (import.meta.main) await main();

@@ -199,8 +199,7 @@ export async function withDeployment<T>(
                 ...bin ? [] : [
                   "test",
                   "--locked",
-                  "-p",
-                  "commonfabric-core-server",
+                  "--workspace",
                   "--test",
                   "space_admin_wire",
                   "--",

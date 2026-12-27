@@ -11,6 +11,29 @@ import {
   type SettledState,
 } from "../protocol/mod.ts";
 
+/**
+ * Events a session sends ahead of the server. The server holds 32 unread
+ * messages for a session and ends the session at the next one, so half of them
+ * stay free for other requests.
+ */
+export const EVENT_WINDOW = 16;
+
+/**
+ * The larger window of a tab that closes. It leaves two places free, and one
+ * more for each view, which then gives up its subscription.
+ */
+const LAST_WINDOW = 30;
+
+/**
+ * How long the later events of a space wait with one that was answered `busy`,
+ * also if they can run first. The server holds them back for as long
+ * (SERVER-21), and a short delay then changes no order.
+ */
+const ORDER_MS = 5000;
+
+/** The last part of a delay, in which no later event is sent any more. */
+const LAST_MS = 1000;
+
 /** A miss proves non-execution only inside the retained, continuous history. */
 export function uncertainMiss(
   created: bigint,
@@ -63,6 +86,12 @@ interface Pending {
   /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
 
+  /** Earlier events that this one can run before (CLIENT-139). */
+  readonly independentOf: ReadonlySet<string>;
+
+  /** When this page took on the event, in milliseconds. */
+  readonly since: number;
+
   /** Number of send attempts whose replies still need to settle. */
   outstandingSends: number;
 
@@ -87,12 +116,62 @@ interface Transmission {
 
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
+
+  /** When the server last answered `busy`. */
+  busyAt?: number;
 }
+
+/** The events of one space that wait during a flush. */
+interface Waiting {
+  readonly ids: Set<string>;
+
+  /** When a later event can be sent, if it can run before all of them. */
+  until: number;
+}
+
+/** The actions of one space that have no final answer yet. */
+export interface WaitingActions {
+  /** The space whose server decides about them. */
+  readonly space: string;
+
+  /** The oldest action. */
+  readonly first: UnconfirmedAction;
+
+  /** How many there are, with the first. */
+  readonly count: number;
+
+  /** When this page took on the first one, in milliseconds. */
+  readonly since: number;
+}
+
+/**
+ * An answer to a question about one invocation. `busy` says that its space
+ * cannot answer now, and when to ask again.
+ */
+type Recovered =
+  | SettledState
+  | { kind: "rejected"; reason: { class: "not-found" } }
+  | { kind: "busy"; retryAfterMs: number };
+
+/** How long to wait before asking about an admitted invocation again. */
+const ADMITTED_MS = 100;
 
 /** Tracks unacknowledged events and their transmission state for one session. */
 export class PendingEvents {
   readonly #events = new Map<string, Pending>();
-  #replaying = false;
+
+  /**
+   * Events that the server may not have read, one entry for each send, oldest
+   * first. The server reads a session's messages in order, so a reply to one
+   * shows that it has read all before it, and a slow space cannot keep the
+   * window full. The transport holds a space's events back while it looks up
+   * the space's key, and only a reply from the space shows that this is over.
+   * Until then, `ordered` is false and other spaces' replies do not count.
+   */
+  #unread: { id: string; space: string; ordered: boolean }[] = [];
+
+  /** Spaces that have replied to an event on this connection. */
+  readonly #answered = new Set<string>();
 
   /** Whether an invocation still needs a terminal reply, including retries. */
   get pending() {
@@ -104,19 +183,30 @@ export class PendingEvents {
     return this.#events.get(clientEventId)?.space;
   }
 
+  /** Returns the subscription whose view made an event that is retained. */
+  subscriptionOf(clientEventId: string): number | undefined {
+    return this.#events.get(clientEventId)?.subId;
+  }
+
   /** Canceled sends can still have an ID while a reply is in flight. */
   hasTransmission(id: string): boolean {
     return this.#events.get(id)?.transmission !== undefined;
   }
 
-  /** Retains the canonical copy of an event the core has produced. */
+  /**
+   * Retains the canonical copy of an event the core has produced. It can be
+   * sent while an earlier one of its space waits only if `independentOf` names
+   * that one.
+   */
   add(
     subId: number,
     event: EventMessage,
     label?: string,
     generation?: bigint,
+    independentOf?: readonly string[],
   ): void {
-    this.#add(subId, event, encodeMessage(event), label, generation);
+    const bytes = encodeMessage(event);
+    this.#add(subId, event, bytes, label, generation, independentOf);
   }
 
   /** Preserves sends made while storage was opening, after the saved prefix. */
@@ -125,9 +215,24 @@ export class PendingEvents {
       if (this.#events.has(id)) throw new TypeError("Duplicate stored event");
       this.#events.set(id, pending);
     }
+    this.#unread = [...this.#unread, ...live.#unread];
   }
 
-  /** Imports an exact wire image, including fields unknown to this build. */
+  /** The wire images of the events that were never sent, in order. */
+  get neverSent(): Bytes[] {
+    const images = [];
+    for (const { transmission } of this.#events.values()) {
+      if (transmission && !transmission.attempted && !transmission.held) {
+        images.push(transmission.bytes);
+      }
+    }
+    return images;
+  }
+
+  /**
+   * Imports an exact wire image, including fields unknown to this build. The
+   * event keeps its place among those of its space.
+   */
   restore(action: UnconfirmedAction & { held?: true }, bytes: Bytes): void {
     const event = decodeClientMessage(bytes);
     if (
@@ -160,6 +265,32 @@ export class PendingEvents {
     return actions;
   }
 
+  /** The actions without a final answer, grouped by space, oldest first. */
+  get waiting(): WaitingActions[] {
+    const spaces = new Map<string, WaitingActions>();
+    for (
+      const { action, transmission, space, since } of this.#events.values()
+    ) {
+      if (!action || !transmission) continue;
+      const known = spaces.get(space);
+      spaces.set(
+        space,
+        known
+          ? { ...known, count: known.count + 1 }
+          : { space, first: { ...action }, count: 1, since },
+      );
+    }
+    return [...spaces.values()];
+  }
+
+  /** Whether an action still has to be sent, for the first time or again. */
+  get hasUnsent(): boolean {
+    for (const { action, transmission } of this.#events.values()) {
+      if (action && transmission && !transmission.sent) return true;
+    }
+    return false;
+  }
+
   /** Projects only unsettled wire images and their action labels. */
   snapshot() {
     const records = [];
@@ -183,19 +314,23 @@ export class PendingEvents {
     const reload = new Map<string, Set<number>>();
     const removed = new Set<string>();
     const failed = new Set<string>();
-    const retrying = new Set<string>();
+    const busy = new Set<string>();
 
     for (const outcome of outcomes) {
+      // A second send of an event can be answered after the event is gone.
+      this.#read(outcome.clientEventId);
       const pending = this.#events.get(outcome.clientEventId);
       if (!pending) continue;
       pending.outstandingSends = Math.max(0, pending.outstandingSends - 1);
+      const { transmission } = pending;
       if (outcome.kind === "busy") {
-        const { transmission } = pending;
         if (transmission) {
           transmission.retryAt = Math.max(
             transmission.retryAt ?? 0,
             now + outcome.retryAfterMs,
           );
+          transmission.busyAt = now;
+          busy.add(outcome.clientEventId);
         } else if (pending.outstandingSends === 0) {
           removed.add(outcome.clientEventId);
         }
@@ -219,6 +354,7 @@ export class PendingEvents {
       }
     }
 
+    const again = new Map<string, string[]>();
     // A core-produced dependency always points to an earlier event.
     for (const [id, pending] of this.#events) {
       if (
@@ -232,10 +368,32 @@ export class PendingEvents {
         continue;
       }
       if (!transmission) continue;
-      if (transmission.retryAt !== undefined) retrying.add(pending.space);
-      if (retrying.has(pending.space)) transmission.sent = false;
+      const { space, independentOf } = pending;
+      const earlier = again.get(space) ?? [];
+      if (busy.has(id) || !earlier.every((other) => independentOf.has(other))) {
+        transmission.sent = false;
+        again.set(space, [...earlier, id]);
+      }
     }
     return reload;
+  }
+
+  /** Drops the sends that a reply to this event shows as read. */
+  #read(id: string): void {
+    const index = this.#unread.findIndex((send) => send.id === id);
+    if (index < 0) return;
+    const { space } = this.#unread[index];
+    this.#answered.add(space);
+    this.#unread = this.#unread.filter((send, i) =>
+      i > index || (send.space !== space && !send.ordered)
+    );
+  }
+
+  /** Forgets the last send of an event that never left the page. */
+  unsent(id: string): void {
+    // The outcome made for it here says nothing about the events before it.
+    const index = this.#unread.findLastIndex((send) => send.id === id);
+    if (index >= 0) this.#unread = this.#unread.toSpliced(index, 1);
   }
 
   /** Finds the journaled invocation without copying the rest of the queue. */
@@ -334,11 +492,18 @@ export class PendingEvents {
     return { ids, unsent };
   }
 
-  /** Marks all outstanding events for retransmission. */
+  /**
+   * Marks all outstanding events for retransmission on a new connection. The
+   * delays that the server stated on the last one end with it, because the
+   * server can have been restarted to repair what they waited for.
+   */
   resend(): void {
-    this.#replaying = true;
+    this.#unread = [];
+    this.#answered.clear();
     for (const { transmission } of this.#events.values()) {
-      if (transmission) transmission.sent = false;
+      if (!transmission) continue;
+      transmission.sent = false;
+      transmission.retryAt = undefined;
     }
   }
 
@@ -368,47 +533,74 @@ export class PendingEvents {
     this.#cancel((id) => id === event);
   }
 
-  /** Sends ready events in order and returns the next retry deadline. */
+  /**
+   * Sends ready events in order until the server may have `limit` of them
+   * unread, and returns the next retry deadline. An event that waits keeps
+   * back the later ones of its space, except those that can run before it once
+   * its delay has lasted for a while (CLIENT-24). A reply makes room for more,
+   * so the caller flushes again after it settles one.
+   */
   flush(
     now: number,
     pausedSpaces: ReadonlyMap<string, ReadonlySet<number>>,
-    send: (bytes: Bytes) => boolean,
-    only?: ReadonlySet<string>,
+    send: (bytes: Bytes, independentOf: readonly string[]) => boolean,
+    { only, limit = EVENT_WINDOW }: {
+      only?: ReadonlySet<string>;
+      limit?: number;
+    } = {},
   ): number | undefined {
-    const waiting = new Set<string>();
+    const waiting = new Map<string, Waiting>();
     let nextRetry: number | undefined;
+    const retry = (at: number) => {
+      if (at < Infinity) nextRetry = Math.min(nextRetry ?? Infinity, at);
+    };
     for (const [id, pending] of this.#events) {
       if (only && !only.has(id)) continue;
-      const { space, transmission } = pending;
-      if (!transmission || waiting.has(space)) continue;
+      const { space, transmission, independentOf } = pending;
+      if (!transmission) continue;
+      const wait = (until: number) => {
+        const known = waiting.get(space);
+        if (known) {
+          known.ids.add(id);
+          known.until = Math.max(known.until, until);
+        } else waiting.set(space, { ids: new Set([id]), until });
+      };
       if (transmission.held || transmission.querying) {
-        waiting.add(space);
+        wait(Infinity);
         continue;
       }
-      if (transmission.sent) continue;
-      if (pausedSpaces.has(space)) {
-        if (this.#replaying) return nextRetry;
+      if (transmission.sent || pausedSpaces.has(space)) continue;
+      const earlier = waiting.get(space);
+      if (earlier) {
+        const first = earlier.ids.isSubsetOf(independentOf);
+        if (!first || earlier.until > now) {
+          if (first) retry(earlier.until);
+          wait(earlier.until);
+          continue;
+        }
+      }
+      const { retryAt, busyAt = 0 } = transmission;
+      if (retryAt !== undefined && retryAt > now) {
+        retry(retryAt);
+        wait(retryAt - now > LAST_MS ? busyAt + ORDER_MS : retryAt);
         continue;
       }
-      if (transmission.retryAt !== undefined && transmission.retryAt > now) {
-        if (this.#replaying) return transmission.retryAt;
-        waiting.add(space);
-        nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
-        continue;
-      }
-      if (!send(transmission.bytes)) return nextRetry;
+      if (this.#unread.length >= limit) return nextRetry;
+      if (!send(transmission.bytes, [...independentOf])) return nextRetry;
+      this.#unread.push({ id, space, ordered: this.#answered.has(space) });
       transmission.sent = true;
       transmission.attempted = true;
       pending.outstandingSends++;
       transmission.retryAt = undefined;
     }
-    this.#replaying = false;
     return nextRetry;
   }
 
   /** Drops the session's cached events. */
   clear(): void {
     this.#events.clear();
+    this.#unread = [];
+    this.#answered.clear();
   }
 
   #add(
@@ -417,6 +609,7 @@ export class PendingEvents {
     bytes: Bytes,
     label?: string,
     generation?: bigint,
+    independentOf?: readonly string[],
   ): void {
     const id = event.clientEventId;
     if (this.#events.has(id) || event.dependencies.includes(id)) {
@@ -428,6 +621,7 @@ export class PendingEvents {
       subId,
       space: event.space,
       dependencies: [...event.dependencies],
+      independentOf: new Set(independentOf),
       action: label === undefined ? undefined : {
         clientEventId: id,
         space: event.space,
@@ -435,6 +629,7 @@ export class PendingEvents {
         ...(generation === undefined ? {} : { sentGeneration: generation }),
         label,
       },
+      since: Date.now(),
       outstandingSends: 0,
       transmission: {
         bytes,
@@ -498,18 +693,26 @@ export class PendingEventsStore {
   #loading?: Promise<void>;
   #saved = false;
 
-  /** Constructs an instance scoped to one deployment, principal and tab. */
+  readonly #dropped?: (clientEventId: string) => void;
+
+  /**
+   * Constructs an instance scoped to one deployment, principal and tab. It
+   * calls `dropped` for each action that goes because an earlier one, on which
+   * it depends, did not commit.
+   */
   constructor(
     deployment: string,
     principal: string,
     tab: string,
     storage?: EventStorage,
+    dropped?: (clientEventId: string) => void,
   ) {
     if (!deployment || !principal || !tab) {
       throw new TypeError("Missing event scope");
     }
     this.#key = "cf.pending." + JSON.stringify([deployment, principal, tab]);
     this.#storage = storage;
+    this.#dropped = dropped;
   }
 
   /** Returns the exact ordered list for a storage failure prompt. */
@@ -517,10 +720,28 @@ export class PendingEventsStore {
     return this.#queue.actions;
   }
 
-  /** Records a gesture before transport, including events paused for a plan. */
-  track(event: EventMessage, label: string, generation?: bigint): void {
+  /** The actions without a final answer, grouped by space, oldest first. */
+  get waiting(): WaitingActions[] {
+    return this.#queue.waiting;
+  }
+
+  /** Whether an action still has to be sent, for the first time or again. */
+  get hasUnsent(): boolean {
+    return this.#queue.hasUnsent;
+  }
+
+  /**
+   * Records a gesture before transport, including events paused for a plan.
+   * `independentOf` names the earlier events that it can run before.
+   */
+  track(
+    event: EventMessage,
+    label: string,
+    generation?: bigint,
+    independentOf?: readonly string[],
+  ): void {
     if (!label.trim()) throw new TypeError("Invalid pending action");
-    this.#queue.add(0, event, label, generation);
+    this.#queue.add(0, event, label, generation, independentOf);
   }
 
   /** Validates the entire saved queue before making any event replayable. */
@@ -578,11 +799,7 @@ export class PendingEventsStore {
   /** Recovers an uncertain action from its exact journaled invocation. */
   async recover(
     id: string,
-    query: (
-      event: EventMessage,
-    ) => Promise<
-      SettledState | { kind: "rejected"; reason: { class: "not-found" } }
-    >,
+    query: (event: EventMessage) => Promise<Recovered>,
   ) {
     if (!this.#loaded && !this.#queue.spaceFor(id)) await this.load();
     const epoch = this.#epoch;
@@ -611,6 +828,7 @@ export class PendingEventsStore {
     if (!current || epoch !== this.#epoch) return;
     switch (state.kind) {
       case "admitted":
+      case "busy":
       case "rejected":
         await hold(true);
         return state;
@@ -638,10 +856,17 @@ export class PendingEventsStore {
     }
   }
 
-  /** Sends saved events once per connection and returns the next retry time. */
+  /**
+   * Sends all saved events once per connection and returns the next retry
+   * time. A page whose host sends the new events itself uses this, so no limit
+   * covers both.
+   */
   replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
     if (!this.#loaded) throw new Error("Load the queue before replay");
-    return this.#queue.flush(now, new Map(), send, this.#restored);
+    return this.#queue.flush(now, new Map(), send, {
+      only: this.#restored,
+      limit: Infinity,
+    });
   }
 
   /** Makes unsettled retries ready on the next authenticated connection. */
@@ -650,19 +875,35 @@ export class PendingEventsStore {
     this.#queue.resend();
   }
 
+  /** Forgets a send that failed in the page, before it is settled. */
+  unsent(id: string): void {
+    this.#queue.unsent(id);
+  }
+
   /** Removes terminal receipts and rejected dependencies, retaining busy events. */
   async settle(outcome: EventOutcome, now = Date.now()) {
     const id = outcome.clientEventId;
-    if (!this.#queue.spaceFor(id)) return;
+    const known = this.#queue.spaceFor(id) !== undefined;
+    const before = this.actions;
     this.#queue.settle([outcome], now);
+    for (const { clientEventId } of before) {
+      if (clientEventId === id) continue;
+      if (this.#queue.spaceFor(clientEventId) !== undefined) continue;
+      this.#dropped?.(clientEventId);
+    }
+    if (!known) return;
     if (outcome.kind !== "busy" && (this.#restored.delete(id) || this.#saved)) {
       await this.#saveQueue();
     }
   }
 
-  /** Sends both restored and new actions when the journal owns transmission. */
-  flush(send: (bytes: Bytes) => boolean, now: number) {
-    return this.#queue.flush(now, new Map(), send);
+  /**
+   * Sends both restored and new actions when the journal owns transmission.
+   * `closing` is the number of views that a closing tab gives up afterwards.
+   */
+  flush(send: (bytes: Bytes) => boolean, now: number, closing?: number) {
+    const limit = closing === undefined ? EVENT_WINDOW : LAST_WINDOW - closing;
+    return this.#queue.flush(now, new Map(), send, { limit });
   }
 
   /** Stops status checks when the authenticated session ends. */
@@ -671,7 +912,11 @@ export class PendingEventsStore {
     this.#cancelCheck?.();
   }
 
-  /** Checks receipts serially and revisits admissions without resending them. */
+  /**
+   * Checks receipts serially. An action that the server is still running is
+   * asked about again and not sent. The actions of a space that cannot answer
+   * now wait for it, and those of the other spaces go on.
+   */
   async resume(
     query: Parameters<PendingEventsStore["recover"]>[1] | undefined,
     settled: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
@@ -682,10 +927,18 @@ export class PendingEventsStore {
     const epoch = this.#epoch;
     const { ids, unsent } = this.#queue.recoveryIds(this.#restored, !!query);
     this.#queue.resend();
+    const later = new Map<string, number>();
+    // When each space that cannot answer is asked again.
+    const closed = new Map<string, number>();
     const check = async (ids: string[]) => {
-      const admitted: string[] = [];
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
+        const space = this.#queue.spaceFor(id);
+        const opens = space === undefined ? undefined : closed.get(space);
+        if (opens !== undefined && opens > Date.now() && !unsent.has(id)) {
+          later.set(id, opens);
+          continue;
+        }
         const result = unsent.has(id)
           ? { kind: "fresh-gesture-required" } as const
           : query
@@ -694,8 +947,14 @@ export class PendingEventsStore {
         if (!result || epoch !== this.#epoch) continue;
         switch (result.kind) {
           case "admitted":
-            admitted.push(id);
+            later.set(id, Date.now() + ADMITTED_MS);
             break;
+          case "busy": {
+            const at = Date.now() + result.retryAfterMs;
+            later.set(id, at);
+            if (space !== undefined) closed.set(space, at);
+            break;
+          }
           case "not-applied":
             break;
           case "fresh-gesture-required":
@@ -724,11 +983,14 @@ export class PendingEventsStore {
       }
       if (epoch !== this.#epoch) return;
       flush();
-      if (admitted.length) {
-        this.#cancelCheck = browserFrameScheduler.delay(() => {
-          check(admitted).catch(report);
-        }, 100);
-      }
+      if (!later.size) return;
+      let next = Infinity;
+      for (const at of later.values()) next = Math.min(next, at);
+      this.#cancelCheck = browserFrameScheduler.delay(() => {
+        const due = [...later].flatMap(([id, at]) => at <= next ? [id] : []);
+        for (const id of due) later.delete(id);
+        check(due).catch(report);
+      }, Math.max(0, next - Date.now()));
     };
     await check(ids);
   }

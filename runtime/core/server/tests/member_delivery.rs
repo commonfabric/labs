@@ -69,15 +69,31 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcom
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_sends_commit_both_plans_and_refresh_connected_viewers() {
-    timeout(LIMIT, exercise(false)).await.unwrap();
+    timeout(LIMIT, exercise(Call::Admitted)).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_provider_caller_integrity_rolls_back_the_parent() {
-    timeout(LIMIT, exercise(true)).await.unwrap();
+    timeout(LIMIT, exercise(Call::Unproved)).await.unwrap();
 }
 
-async fn exercise(requires_integrity: bool) {
+// CLIENT-70. The deployment lists the member's verb as one that needs a
+// reviewed press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_call_does_not_skip_the_review_that_a_verb_needs() {
+    timeout(LIMIT, exercise(Call::Unreviewed)).await.unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    Admitted,
+    /// The verb requires integrity that the caller does not have.
+    Unproved,
+    /// The verb needs a reviewed press.
+    Unreviewed,
+}
+
+async fn exercise(kind: Call) {
     let dir = tempfile::tempdir().unwrap();
     let public = dir.path().join("public");
     fs::create_dir(&public).unwrap();
@@ -87,7 +103,7 @@ async fn exercise(requires_integrity: bool) {
     let body = &mut plans[0].functions[1].body;
     body.instructions
         .push(body.instructions.last().unwrap().clone());
-    if requires_integrity {
+    if kind == Call::Unproved {
         let policy = PolicyId(8);
         plans[1].policies.insert(
             policy,
@@ -136,7 +152,19 @@ async fn exercise(requires_integrity: bool) {
         &[1, 2],
         serde_json::from_value(seed).unwrap(),
     );
-    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let reviewed = match kind {
+        Call::Unreviewed => vec![serde_json::json!({
+            "plan": hex(&child.0), "verb": 0, "template": hex(&[9; 32]),
+            "action": "confirm", "purpose": "add", "inputs": {}
+        })],
+        Call::Admitted | Call::Unproved => vec![],
+    };
+    let policy = serde_json::json!({ "reviewed_actions": reviewed });
+    let policy = serde_json::from_value(policy).unwrap();
+    fs::create_dir_all(dir.path().join("spaces")).unwrap();
+    let parking = r#"{"idle_ms":0,"sweep_ms":10}"#;
+    fs::write(dir.path().join("spaces/parking.json"), parking).unwrap();
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(child.0);
@@ -178,7 +206,12 @@ async fn exercise(requires_integrity: bool) {
         Outcome::Refused { .. }
     ));
     let receipt = call(&mut sender, parent, 42, child_id).await;
-    if requires_integrity {
+    if kind == Call::Unreviewed {
+        assert!(
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+            "{receipt:?}"
+        );
+    } else if kind == Call::Unproved {
         assert!(matches!(receipt, Outcome::Refused { .. }), "{receipt:?}");
     } else {
         assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
@@ -214,7 +247,7 @@ async fn exercise(requires_integrity: bool) {
                 })
             })
             .unwrap();
-        assert_eq!(rows.len(), if requires_integrity { 0 } else { i + 1 });
+        assert_eq!(rows.len(), if kind == Call::Admitted { i + 1 } else { 0 });
         for row in rows {
             assert!(ids.insert(row.id));
             assert_eq!(row.fields[&0], Stored::Int(if i == 0 { 7 } else { 23 }));

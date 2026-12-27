@@ -24,6 +24,9 @@ export interface Measure {
 
   /** The growth, in percent, that a version may have over the baseline. */
   limitPercent: number;
+
+  /** The growth allowed for each action that has a limit of its own. */
+  actionLimits?: Record<string, number>;
 }
 
 /** How the runs of two versions are ordered, and so how they are compared. */
@@ -106,6 +109,25 @@ export function checkEnvironment(names: string[]) {
   }
 }
 
+/** The growth, in percent, that a measure allows for an action. */
+function limitOf({ limitPercent, actionLimits }: Measure, action: string) {
+  return actionLimits?.[action] ?? limitPercent;
+}
+
+/** Describes the limits of each measure. */
+export function describeLimits(
+  { actions, measures }: Pick<Rules, "actions" | "measures">,
+): string[] {
+  return Object.values(measures).map(
+    ({ name, limitPercent, actionLimits = {} }) => {
+      const own = Object.entries(actionLimits)
+        .map(([action, limit]) => `${limit}% for "${actions[action]}"`);
+      return `${limitPercent}% for ${name}` +
+        (own.length ? ` (${own.join(", ")})` : "");
+    },
+  );
+}
+
 function valuesOf(runs: Run[], action: string, measure: string): number[] {
   return runs.map(({ values }) => {
     const value = values[action]?.[measure];
@@ -151,7 +173,7 @@ export function compareRuns(
   return Object.keys(rules.actions).map((action) => ({
     action,
     measures: Object.fromEntries(
-      Object.entries(rules.measures).map(([key, { limitPercent }]) => {
+      Object.entries(rules.measures).map(([key, measure]) => {
         const values = combined(
           rules.order,
           valuesOf(before, action, key),
@@ -161,7 +183,7 @@ export function compareRuns(
         return [key, {
           ...values,
           percent,
-          over: percent > limitPercent,
+          over: percent > limitOf(measure, action),
         }];
       }),
     ),
@@ -323,7 +345,13 @@ export function finding(
         action: actions[change.action],
         measures: Object.entries(change.measures).map((
           [key, { before, after }],
-        ) => ({ ...measures[key], before, after })),
+        ) => ({
+          name: measures[key].name,
+          unit: measures[key].unit,
+          limitPercent: limitOf(measures[key], change.action),
+          before,
+          after,
+        })),
         ...(cause && {
           cause: {
             ...cause,
@@ -463,8 +491,7 @@ export async function guard(benchmark: Benchmark, options: Options) {
     for (const dir of [root, old]) await benchmark.prepare(dir);
     const { before, after } = await runVersions(benchmark, old, root);
     const changes = compareRuns(benchmark, before, after);
-    const limits = Object.values(benchmark.measures)
-      .map(({ name, limitPercent }) => `${limitPercent}% for ${name}`);
+    const limits = describeLimits(benchmark);
     await report(
       `${benchmark.name} against ${baseline}, limits ${
         limits.join(" and ")

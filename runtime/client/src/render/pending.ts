@@ -78,19 +78,24 @@ export class PendingDisplays {
     };
   }
 
-  /** Captures checked hole values before a review can outlive the gesture. */
+  /**
+   * Captures checked hole values before a review can outlive the gesture, and
+   * returns whether the control supplies a display.
+   */
   capture(event: RenderEvent, element: DomElement) {
     const source = this.#controls.get(element);
-    if (!source || !this.#ordinary(element)) return;
+    if (!source || !this.#ordinary(element)) return false;
     const group = source.read("data-pending-group");
     const text = source.read("data-pending-text");
-    if (!group || text === undefined) return;
+    if (!group || text === undefined) return false;
     const scope = source.scope();
     const outputs = [...this.#outputs].filter((o) =>
       o.scope() === scope &&
       o.read("data-pending-output") === group
     );
-    if (outputs.length !== 1 || !this.#ordinary(outputs[0].element)) return;
+    if (outputs.length !== 1 || !this.#ordinary(outputs[0].element)) {
+      return false;
+    }
     const pressed = new Map<Display, string>();
     for (const control of this.#controls.values()) {
       if (
@@ -110,21 +115,37 @@ export class PendingDisplays {
       text,
       pressed,
     });
+    return true;
   }
 
-  /** Shows a dispatched gesture and adopts its event ID when the core replies. */
-  start(event: RenderEvent, id?: string) {
+  /**
+   * Captures the values again when the turn of a gesture comes. The earlier
+   * gestures can have changed them, for example the text of a field.
+   */
+  renew(event: RenderEvent) {
+    const origin = this.#origins.get(event);
+    if (origin) this.capture(event, origin.source.element);
+  }
+
+  /**
+   * Shows a dispatched gesture and adopts its event ID when the core replies.
+   * Returns whether the page shows it now.
+   */
+  start(event: RenderEvent, id?: string): boolean {
     const capture = this.#origins.get(event);
-    if (!capture) return;
+    if (!capture) return false;
     const early = this.#pending.get(event);
     if (
       !this.#matches(capture) ||
       capture.source.read("data-pending-text") !== capture.text
-    ) return this.discard(event);
+    ) {
+      this.discard(event);
+      return false;
+    }
     if (early) {
       this.#pending.delete(event);
       this.#pending.set(id ?? event, early);
-      return;
+      return !!early.restore;
     }
     const preview: Preview = { ...capture, conflict: false };
     // Two gestures from one confirmed state may compose differently.
@@ -132,13 +153,14 @@ export class PendingDisplays {
     for (const other of this.#pending.values()) {
       if (other.output !== capture.output) continue;
       // A gesture the core declines must leave the first preview intact.
-      if (id === undefined) return;
+      if (id === undefined) return false;
       other.restore?.();
       other.restore = undefined;
       other.conflict = preview.conflict = true;
     }
     this.#pending.set(id ?? event, preview);
     if (!preview.conflict) preview.restore = this.#paint(preview);
+    return !!preview.restore;
   }
 
   /** Restores the display when a dispatch produces no event. */

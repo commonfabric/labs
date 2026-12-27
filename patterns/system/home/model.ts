@@ -7,12 +7,15 @@ import {
   type Default,
   handler,
   type InstanceRef,
+  isSyncing,
+  isUnavailable,
   type MaxConfidentiality,
   type PerSession,
   type PerSpace,
   type PerUser,
   type Principal,
   type RequiresOwner,
+  type Verb,
 } from "@commonfabric/pattern-language";
 
 import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
@@ -61,6 +64,21 @@ export interface ProfileEntry {
   lastUsed: number;
 }
 
+/**
+ * Reads the profile space's live display name. The space can be on another
+ * server, so the name can still be loading. A space that is gone, or that the
+ * viewer can no longer read, has no name to show.
+ */
+export function profileLabel(entry: ProfileEntry): string {
+  if (isSyncing(entry.target.profile)) return "Loading…";
+  if (isUnavailable(entry.target.profile)) return "Profile unavailable";
+  const record = entry.target.profile;
+  if (record === undefined || record.displayName.trim() === "") {
+    return "Unnamed profile";
+  }
+  return record.displayName;
+}
+
 /** Private delegation credentials for an `IDENT-11` persona controlled by the owner. */
 export interface Persona {
   principal: Principal;
@@ -87,6 +105,12 @@ interface Run {
 interface Journal {
   narrative: string;
   timestamp: number;
+}
+
+/** A live piece whose reference the owner can offer to other patterns. */
+export interface SavedPiece {
+  /** Provider of the title, preview and pin action. */
+  item: InstanceRef<{ title: string; toggle: Verb<void> }>;
 }
 
 /** The owner's private directory and activity. */
@@ -131,12 +155,18 @@ interface HomeInput extends InboxState {
   selected: Draft;
   title: Draft;
   spaceLabel: Draft;
+
+  /** References saved for reuse. The provider controls access to its content. */
+  savedPieces: PerSpace<Private<Default<SavedPiece[], []>>>;
+
+  selectedPiece?: PerSpace<Private<SavedPiece>>;
+
   pieces: PerSpace<Private<Default<Piece[], []>>>;
   favorites: PerSpace<Private<Default<Favorite[], []>>>;
 }
 
 /** Every durable action requires the authenticated Home owner. */
-function requireOwner(owner: Principal, issuer: Principal): void {
+export function requireOwner(owner: Principal, issuer: Principal): void {
   if (owner !== issuer) {
     throw new Error("Only the Home owner can make this change.");
   }
@@ -357,9 +387,10 @@ const setUrl = handler<Edit, Pick<HomeInput, "owner" | "defaultAppUrl">>(
   },
 );
 
+/** Lists a space, or names a listed one, and empties the label field. */
 const addSpace = handler<
   { did: string; name: string },
-  Pick<HomeInput, "owner" | "spaces">
+  Pick<HomeInput, "owner" | "spaces" | "spaceLabel">
 >(({ did, name }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const label = name.trim();
@@ -370,6 +401,7 @@ const addSpace = handler<
   if (row === undefined) {
     state.spaces.push({ did, name: label, membershipId: "", role: "" });
   } else if (label !== "") row.name = label;
+  state.spaceLabel = "";
 });
 
 const renameSpace = handler<
@@ -422,9 +454,10 @@ const editTitle = handler<Edit, Pick<HomeInput, "owner" | "title">>(
   },
 );
 
+/** Lists a new piece and empties its title field. */
 const createPiece = handler<
   { did: string; title: string; task: boolean },
-  Pick<HomeInput, "owner" | "spaces" | "pieces">
+  Pick<HomeInput, "owner" | "spaces" | "pieces" | "title">
 >(({ did, title, task }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   if (
@@ -438,6 +471,7 @@ const createPiece = handler<
     summary: "",
     done: false,
   });
+  state.title = "";
 });
 
 const toggleTask = handler<
@@ -698,13 +732,15 @@ const removePersona = handler<
   if (existing !== undefined) state.personas.remove(existing);
 });
 
+/** Records an entry and empties its field. */
 const addJournalEntry = handler<
   { narrative: string },
-  Pick<HomeInput, "owner" | "journal">
+  Pick<HomeInput, "owner" | "journal" | "thought">
 >(({ narrative }, state, { issuer, time }) => {
   requireOwner(state.owner, issuer);
   if (narrative.trim() !== "") {
     state.journal.push({ narrative, timestamp: time });
+    state.thought = "";
   }
 });
 

@@ -5,33 +5,20 @@
 mod scenarios;
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, collect_modules, compile_in_process,
+};
 use commonfabric_core_exec::space_instance::following::release_bytes;
 use commonfabric_core_ir::plan::{PlanHash, decode_hashed_executable};
 use commonfabric_core_server::{auth::hex, http::PlanAssets};
 use commonfabric_core_store::binding::Store;
 use commonfabric_core_verify::InstalledPlan;
-use serde::Deserialize;
 use serde_json::json;
 
 const SURVEY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../base/pattern-language/survey/chat-extensions"
 );
-
-#[derive(Deserialize)]
-struct Manifest {
-    entry: String,
-    root: Artifact,
-    links: Vec<Artifact>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Artifact {
-    root: String,
-    plan: String,
-    plan_hash: String,
-}
 
 struct Bundle {
     lock: commonfabric_core_server::exec_core::composition::Lock,
@@ -44,35 +31,29 @@ struct Bundle {
 
 /// Compiles one entry from disk with its own lock and verifies its dependency closure.
 fn install(store: &mut Store, entry: &str) -> Bundle {
-    let out = tempfile::tempdir().unwrap();
-    let dir = out.path();
-    let command = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "run",
-            "--locked",
-            "--quiet",
-            "-p",
-            "commonfabric-core-compiler",
-            "--",
-            "--compile",
-        ])
-        .arg(Path::new(SURVEY).join(entry))
-        .arg("--out-dir")
-        .arg(dir)
-        .output()
-        .unwrap();
-    assert!(
-        command.status.success(),
-        "{entry}: {}",
-        String::from_utf8_lossy(&command.stderr)
-    );
-    let manifest: Manifest =
-        serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest.entry, entry);
+    let modules = collect_modules(entry, |name| {
+        let path = Path::new(SURVEY).join(name);
+        path.is_file().then(|| fs::read_to_string(path)).transpose()
+    })
+    .unwrap_or_else(|e| panic!("{entry}: {e:?}"));
+    let response = compile_in_process(&CompileRequest {
+        entry: entry.into(),
+        modules,
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{entry}: {response:?}")
+    };
     if entry == "chat.tsx" {
-        assert_eq!(manifest.root.root, "entry#Chat");
-        for link in &manifest.links {
+        assert_eq!(compiled.root, "entry#Chat");
+        for link in &compiled.links {
             assert!(
                 link.root.starts_with("entry#"),
                 "Chat imports {}",
@@ -80,17 +61,22 @@ fn install(store: &mut Store, entry: &str) -> Bundle {
             );
         }
     }
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path();
+    let links = compiled.links.iter();
+    let links = links.map(|link| (&link.root, &link.plan_bytes, link.plan_hash));
+    let own = (&compiled.root, &compiled.plan_bytes, compiled.plan_hash);
     let mut hashes = Vec::new();
-    for artifact in manifest.links.iter().chain([&manifest.root]) {
-        let bytes = fs::read(dir.join(&artifact.plan)).unwrap();
-        let (plan, hash) = decode_hashed_executable(&bytes).unwrap();
-        assert_eq!(hex(&hash.0), artifact.plan_hash);
+    for (name, bytes, expected) in links.chain([own]) {
+        let (plan, hash) = decode_hashed_executable(bytes).unwrap();
+        assert_eq!(hash.0, expected);
+        fs::write(dir.join(format!("{}.plan", hex(&hash.0))), bytes).unwrap();
         hashes.push(hash);
         println!(
             "{}",
             json!({
-                "stage": "compile", "entry": entry, "declaration": artifact.root,
-                "plan": artifact.plan_hash, "lineage": hex(&plan.header.lineage.0),
+                "stage": "compile", "entry": entry, "declaration": name,
+                "plan": hex(&hash.0), "lineage": hex(&plan.header.lineage.0),
                 "language": plan.header.language_version, "bytes": bytes.len()
             })
         );
@@ -110,9 +96,9 @@ fn install(store: &mut Store, entry: &str) -> Bundle {
         })
     );
     Bundle {
-        lock: serde_json::from_slice(&fs::read(dir.join("root.lock")).unwrap()).unwrap(),
-        name: manifest.root.root,
-        linked_names: manifest.links.into_iter().map(|a| a.root).collect(),
+        lock: compiled.updated_lock,
+        name: compiled.root,
+        linked_names: compiled.links.into_iter().map(|link| link.root).collect(),
         entry: entry.to_owned(),
         root,
         imports: hashes,

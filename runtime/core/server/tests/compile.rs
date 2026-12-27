@@ -141,7 +141,6 @@ fn child_confinement_and_failures_leave_the_next_compile_intact() {
 
     // Link the probe against the same native dependencies Cargo selected
     // for the production binary, including its private confinement module.
-    let artifacts = compiler::artifacts();
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("child");
     let mut rustc = Command::new("rustc");
@@ -149,12 +148,19 @@ fn child_confinement_and_failures_leave_the_next_compile_intact() {
         .args(["--edition=2024", "tests/support/child.rs", "-o"])
         .arg(&program);
     for name in ["libc", "commonfabric_core_compiler"] {
-        let file = &artifacts[name];
         rustc
             .arg("--extern")
-            .arg(format!("{name}={}", file.display()))
+            .arg(format!("{name}={}", compiler::artifact(name).display()));
+    }
+    // Each library's dependencies sit beside the files Cargo reports for them.
+    let directories: std::collections::BTreeSet<_> = compiler::artifacts()
+        .iter()
+        .filter_map(|(_, file)| file.parent())
+        .collect();
+    for directory in directories {
+        rustc
             .arg("-L")
-            .arg(format!("dependency={}", file.parent().unwrap().display()));
+            .arg(format!("dependency={}", directory.display()));
     }
     assert!(rustc.status().unwrap().success());
     let config = CompileConfig {

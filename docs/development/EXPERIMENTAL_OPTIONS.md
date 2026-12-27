@@ -19,6 +19,20 @@ gesture. See [reviewed pattern actions](cf.md#reviewed-pattern-actions).
 Remove the flag when the server can enforce the agreed trust policy for
 installed plans and their successors without a deployment allowlist.
 
+## Recording what a delegate writes
+
+The compiled-row server owns `record_delegate_authors` in `creation.json`.
+The default is `false`. An agent's session acts for a person, and what it
+writes never carries that person's `AuthoredBy`. Set the flag to `true` to
+store an `AuthoredFor` claim that names the person and the agent on fields
+that declare authorship. The flag decides only whether a new write stores
+that claim. A requirement for `authored-for` a person accepts `AuthoredBy`
+that person or a stored `AuthoredFor`, whatever the flag says. Turning the
+flag off again leaves stored claims in place, and they still meet such a
+requirement.
+[LABEL-112](../specs/compiled-row-runtime/08-labels-and-policy.md#the-acting-principal-and-evidence)
+states the rule. Remove the flag once every deployment stores the claim.
+
 ## FUSE mount cache tuning
 
 The row mount has a fixed cache policy. [Mount startup](../../runtime/fuse/mod.ts)

@@ -121,16 +121,16 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 7,
-    Request = 7,
+    Message = 9,
+    Request = 9,
     Response = 2,
     EventFrame = 5,
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
-    DescribeParams = 6,
+    DescribeParams = 8,
     CapabilityDescription = 3,
-    SessionOpenParams = 6,
+    SessionOpenParams = 8,
     SessionParams = 3,
     SessionListParams = 1,
     SessionResult = 2,
@@ -147,12 +147,12 @@ records!(
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
-    Event = 6,
+    Event = 7,
     SentEvent = 5,
     Notice = 1,
     // The records of a session.
-    Snapshot = 6,
-    TerminalReport = 2,
+    Snapshot = 8,
+    TerminalReport = 3,
     Failure = 2,
     HandleTable = 2,
     UsageLedger = 2,
@@ -160,12 +160,12 @@ records!(
     SessionRemoval = 1,
     ExportSeal = 2,
     // Profiles.
-    Profile = 5,
-    ProfileSet = 5,
+    Profile = 7,
+    ProfileSet = 7,
     // Tools and the external tools protocol.
     ToolDescriptor = 2,
     CallContext = 1,
-    ToolOutcome = 5,
+    ToolOutcome = 6,
     Health = 1,
     ToolList = 4,
     CallRequest = 4,

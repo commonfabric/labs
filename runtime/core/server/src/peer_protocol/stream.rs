@@ -7,6 +7,7 @@ use super::{
     Reader, Writer,
     commits::Subscription,
     evidence::{self, Viewer},
+    imports,
 };
 use crate::{
     HostResult,
@@ -23,7 +24,10 @@ use commonfabric_core_abi::peer::{
 };
 use commonfabric_core_abi::session::Closing;
 use commonfabric_core_identity::MlDsa65Did;
-use commonfabric_core_ir::{bundle::content_hash, plan::PlanHash};
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{PlanHash, decode_executable},
+};
 use commonfabric_core_kernel::Label;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::{
@@ -42,7 +46,7 @@ type SpaceId = [u8; 32];
 const _: () = assert!(MAX_VISITED_SPACES == crate::directory::wave::MAX_DERIVATION_HOPS);
 
 /// Limits the live watches of one stream, and so the images one turn makes.
-const MAX_WATCHES: usize = 64;
+pub(super) const MAX_WATCHES: usize = 64;
 
 /// Why a stream stops.
 enum Stop {
@@ -144,10 +148,11 @@ fn gate_stop(gate: &dyn InterconnectGate, space: &str, epoch: u64, refusal: Gate
 struct Watched {
     instance: [u8; 32],
     names: BTreeSet<String>,
+    open_levels: usize,
     basis: Option<Basis>,
     /// The digest of the last image sent, apart from its cut.
     sent: Option<[u8; 32]>,
-    /// The plans named by the images sent.
+    /// The plans named by the images sent, and by the plans sent for them.
     plans: BTreeSet<PlanHash>,
 }
 
@@ -156,6 +161,7 @@ impl Watched {
         Self {
             instance: watch.instance,
             names: watch.export_names,
+            open_levels: watch.open_levels.unwrap_or(0).into(),
             basis: None,
             sent: None,
             plans: BTreeSet::new(),
@@ -203,7 +209,7 @@ impl Watched {
                     )
                 })
                 .collect(),
-            height: exports.height.try_into().map_err(|_| ())?,
+            height: exports.levels.try_into().map_err(|_| ())?,
         };
         self.basis = Some(exports.basis);
         let encode = |image: &Image| {
@@ -254,7 +260,8 @@ fn update(
         {
             return true;
         }
-        let Some(exports) = source.exports(watched.instance, &watched.names) else {
+        let exports = source.exports(watched.instance, &watched.names, watched.open_levels);
+        let Some(exports) = exports else {
             update.frames.push(encode(Reply::Refused {
                 watch_id: Some(watch_id),
             }));
@@ -507,8 +514,10 @@ impl Stream {
         Ok(update.cut)
     }
 
-    /// Sends a plan that an image on this stream named. Any other hash gets
-    /// the uniform refusal, so the reply never shows which plans exist here.
+    /// Sends a plan that an image on this stream named, or that such a plan
+    /// imports, since the consumer verifies a plan against its imports. Any
+    /// other hash gets the uniform refusal, so the reply never shows which
+    /// plans exist here.
     async fn plan(&mut self, plan_hash: PlanHash) -> Step<()> {
         if !self
             .watches
@@ -521,6 +530,12 @@ impl Stream {
             .read(move |_, source| source.plan(plan_hash))
             .await?
             .ok_or(REFUSED)?;
+        let imports = decode_executable(&bytes).map_or_else(|_| BTreeSet::new(), |p| imports(&p));
+        for watched in self.watches.values_mut() {
+            if watched.plans.contains(&plan_hash) {
+                watched.plans.extend(&imports);
+            }
+        }
         let reply = Framed::from(Reply::PlanData { plan_hash, bytes })
             .encode()
             .map_err(|_| ended(EndReason::OverBudget))?;
@@ -556,13 +571,16 @@ impl Stream {
             .map_err(|_| ended(EndReason::Closing))?;
         match result {
             Ok(Some(result)) => Ok(result),
-            refused => {
-                if let Err(error) = refused {
-                    crate::auth::log_error("Cannot read a space for a peer", error);
-                }
+            Ok(None) => {
                 // Evidence revoked during the turn also reads as no access.
                 self.guard.check()?;
                 Err(REFUSED)
+            }
+            // The reader keeps what it has and asks again (XSPACE-1).
+            Err(error) => {
+                crate::auth::log_error("Cannot read a space for a peer", error);
+                self.guard.check()?;
+                Err(ended(EndReason::Closing))
             }
         }
     }

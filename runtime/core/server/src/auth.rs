@@ -4,10 +4,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use crate::lifecycle::{Deployment, SessionConfig, Sessions};
+use crate::{
+    directory::remote::RemoteView,
+    lifecycle::{Deployment, SessionConfig, Sessions},
+};
 use axum::http::uri::Authority;
 use commonfabric_core_identity::{MlDsa65Did, SigningKey};
 use tokio::sync::Semaphore;
@@ -28,6 +32,8 @@ pub struct Auth {
     pub(crate) interconnect: Option<crate::interconnect::Interconnect>,
     /// Other servers read the deployment's spaces here.
     pub(crate) peer_source: Option<crate::peer_protocol::PeerSource>,
+    /// Reads the spaces of other servers.
+    pub(crate) remote_view: Option<Arc<dyn RemoteView>>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -42,6 +48,7 @@ impl Auth {
             dev_reload: false,
             interconnect: None,
             peer_source: None,
+            remote_view: None,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -65,6 +72,14 @@ impl Auth {
     /// space.
     pub fn with_peer_source(mut self, source: crate::peer_protocol::PeerSource) -> Self {
         self.peer_source = Some(source);
+        self
+    }
+
+    /// Reads the spaces that this server's gate has no view of from `view`,
+    /// such as a [`crate::peer_protocol::consumer::RemoteExports`]. The
+    /// directory needs a gate.
+    pub fn with_remote_view(mut self, view: Arc<dyn RemoteView>) -> Self {
+        self.remote_view = Some(view);
         self
     }
 
@@ -369,7 +384,7 @@ pub(crate) fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut output = [0; N];
-    for (pair, byte) in bytes.chunks_exact(2).zip(&mut output) {
+    for (pair, byte) in bytes.as_chunks::<2>().0.iter().zip(&mut output) {
         *byte = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(output)

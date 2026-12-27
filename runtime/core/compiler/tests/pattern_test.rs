@@ -214,3 +214,66 @@ fn rejected_before_execution() {
         assert!(d.column > 0 && d.message.contains(message), "{d:?}");
     }
 }
+
+#[test]
+fn a_mocked_answer_has_a_status_and_headers() {
+    use commonfabric_core_ir::pattern_test::{Action, Reply};
+    let mocked = |answer: &str| {
+        let source = SOURCE.replacen("wait(", &format!("mock(\"http\", {answer}),\n    wait("), 1);
+        let source = source.replace("import {", "import { mock,");
+        compile_test_bundle(&request(source))
+    };
+    let reply = |answer: &str| {
+        let plan = mocked(answer).unwrap();
+        let steps = plan.tests.into_iter().flat_map(|test| test.steps);
+        steps
+            .map(|step| step.action)
+            .find_map(|action| match action {
+                Action::Mock(sink, reply) => Some((sink, reply)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let sent = |body: &str, status, headers: &[(&str, &str)]| {
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let reply = Reply {
+            body: body.into(),
+            status,
+            headers: headers.collect(),
+        };
+        ("http".to_string(), Ok(reply))
+    };
+    assert_eq!(reply(r#"{ ok: "yes" }"#), sent("yes", 200, &[]));
+    assert_eq!(
+        reply(r#"{ ok: "", status: 429, headers: { "Retry-After": "30", link: "</2>" } }"#),
+        sent("", 429, &[("link", "</2>"), ("retry-after", "30")]),
+    );
+    assert_eq!(
+        reply(r#"{ error: "Timeout" }"#),
+        ("http".to_string(), Err("Timeout".to_string())),
+    );
+    let shape = "expected `ok` with an optional `status` and `headers`, or `error`";
+    for (answer, message) in [
+        ("{}", shape),
+        ("{ ok: 'a', error: 'b' }", shape),
+        ("{ ok: 'a', ok: 'b' }", shape),
+        ("{ ok: 'a', other: 'b' }", shape),
+        ("{ ...{ ok: 'a' } }", shape),
+        ("{ ['o' + 'k']: 'a' }", shape),
+        ("{ ok: 'a', headers: { ...{} } }", shape),
+        ("{ ok: 'a', status: 99 }", "a status from 200 to 599"),
+        ("{ ok: 'a', status: 200.5 }", "a status from 200 to 599"),
+        ("{ ok: 'a', headers: 'b' }", "expected the headers by name"),
+        (
+            "{ ok: 'a', headers: { a: 'b\\n' } }",
+            "a header is one line",
+        ),
+        (
+            "{ ok: 'a', headers: { a: 'b', A: 'c' } }",
+            "case does not matter",
+        ),
+    ] {
+        let errors = mocked(answer).unwrap_err();
+        assert!(errors[0].message.contains(message), "{answer}: {errors:?}");
+    }
+}

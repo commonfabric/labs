@@ -16,7 +16,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, TemplateElement,
+        Argument, BindingPattern, ComputedMemberExpression, Expression, MemberExpression,
+        PropertyKey, StringLiteral, SwitchCase, SwitchStatement, TemplateElement,
     },
 };
 use oxc_parser::{ParseOptions, Parser};
@@ -144,6 +145,19 @@ macro_rules! diagnostic_offset {
         let offset = label.map_or(0, |l| l.offset());
         offset
     }};
+}
+
+/// The cases of a `switch` in groups that share statements, which the last case
+/// of a group has, and the position of the group with `default`.
+pub(crate) fn cases<'a, 's>(
+    sw: &'s SwitchStatement<'a>,
+) -> (Vec<&'s [SwitchCase<'a>]>, Option<usize>) {
+    let groups = sw.cases.split_inclusive(|case| !case.consequent.is_empty());
+    let groups = Vec::from_iter(groups);
+    let default = groups
+        .iter()
+        .position(|group| group.iter().any(|case| case.test.is_none()));
+    (groups, default)
 }
 
 /// Reconstructs JavaScript code units before interning a value or a literal type.
@@ -356,8 +370,29 @@ pub(crate) fn parse<'a>(
             )
         })
     };
+    let refused = |start: u32, message: &str| {
+        Err(Diagnostic::at(
+            file,
+            text,
+            start as usize,
+            "LANG-35",
+            message,
+        ))
+    };
     for node in nodes.iter() {
         match node.kind() {
+            AstKind::LabeledStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "a label is not supported, move the inner loop to a function and leave it with `return`",
+                );
+            }
+            AstKind::ForInStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "`for … in` is not supported, write `for (const key of Object.keys(record))`",
+                );
+            }
             AstKind::VariableDeclarator(var) => {
                 if let Some(binding) = var.id.get_binding_identifier()
                     && let Some(Expression::CallExpression(call)) =
@@ -818,7 +853,7 @@ pub(crate) fn analyze(
 }
 
 // A colon excludes this compiler module from all source bundle paths.
-pub(crate) const UTC: &str = "compiler:utc.ts";
+pub(crate) const DATES: &str = "compiler:dates.ts";
 
 struct Linked<'a> {
     sources: BTreeMap<&'a str, crate::types::Source<'a>>,
@@ -957,11 +992,11 @@ pub(crate) fn analyze_with(
         if stage == crate::Stage::Emit {
             // Link the pure helpers after bundle resolution so they cannot
             // change source identity or participate in authored imports.
-            if !facts.utc.is_empty() {
-                let text = include_str!("utc.ts");
-                let (module, mut source) = parse(UTC, text, budget, &arena)?;
+            if !facts.dates.is_empty() {
+                let text = include_str!("dates.ts");
+                let (module, mut source) = parse(DATES, text, budget, &arena)?;
                 let mut linker = Linker {
-                    file: UTC,
+                    file: DATES,
                     text,
                     paths: BTreeMap::new(),
                     linked: &linked,
@@ -969,17 +1004,18 @@ pub(crate) fn analyze_with(
                 };
                 let (exports, info) = linker.link(module, budget)?;
                 source.origins = linker.locals;
-                linked.insert(UTC.into(), exports);
-                let helpers = BTreeMap::from([(UTC, source)]);
+                linked.insert(DATES.into(), exports);
+                let helpers = BTreeMap::from([(DATES, source)]);
                 let checked = crate::types::check(
                     &helpers,
                     &linked,
-                    &mut BTreeMap::from([(UTC.into(), info)]),
+                    &mut BTreeMap::from([(DATES.into(), info)]),
                     budget,
                 )?;
                 facts.calls.extend(checked.calls);
                 facts.expressions.extend(checked.expressions);
                 facts.bindings.extend(checked.bindings);
+                facts.generic.extend(checked.generic);
                 sources.extend(helpers);
             }
         }
@@ -1042,6 +1078,18 @@ pub(crate) fn analyze_with(
         handlers,
         diagnostics,
     })
+}
+
+/// Whether `m` is `text.split(",", 1)[0]`. The first segment exists even for an
+/// empty text, unless the separator is empty.
+pub(crate) fn first_segment(m: &ComputedMemberExpression) -> bool {
+    matches!(m.expression.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.)
+        && matches!(m.object.get_inner_expression(), Expression::CallExpression(call)
+            if matches!(call.callee.get_inner_expression(),
+                Expression::StaticMemberExpression(m) if m.property.name == "split")
+                && matches!(call.arguments.as_slice(),
+                    [Argument::StringLiteral(sep), Argument::NumericLiteral(limit)]
+                        if !sep.value.is_empty() && limit.value == 1.))
 }
 
 /// The first optional access starts the short-circuit region. A nested

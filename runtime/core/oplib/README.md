@@ -19,11 +19,12 @@ deno run --allow-read=runtime/core/oplib/vectors runtime/core/oplib/generate-vec
 Each file holds an ordered list of cases with an operation, inputs, and an
 expected output. Numbers carry big-endian binary64 bits under `f64`, including
 signed zero, infinities, and canonical NaN. Bigints carry decimal text under
-`bigint`. Ill-formed strings carry their UTF-16 code units under `utf16`.
-`{"kind":"undefined"}` represents an absent value. A `record` pair list
-preserves own-property creation order when a case observes that order. `fault`
-records the JavaScript error class. Mutation fixtures include the returned value
-and the resulting container where applicable.
+`bigint`. Ill-formed strings carry their UTF-16 code units under `utf16`. Bytes
+carry hexadecimal digits under `bytes`. `{"kind":"undefined"}` represents an
+absent value. A `record` pair list preserves own-property creation order when a
+case observes that order. `fault` records the JavaScript error class. Mutation
+fixtures include the returned value and the resulting container where
+applicable.
 
 From `runtime/core`, run the same fixture assertions in both builds.
 
@@ -40,20 +41,30 @@ The default feature set replays these suites directly in the Rust library tests.
 | Number, Math, bigint       | Conversion, predicates, arithmetic, comparison, binary64 formatting including explicit radices, checked bigint shifts and exponentiation |
 | Boolean, array, collection | Typed truthiness and selection, dense reads and edits, callback traversal and stable sorting, detached ordered row edits                 |
 | Record, Map, Set, JSON     | Own-field order, typed patches, insertion order, SameValueZero for scalar keys, parsing into a declared boundary type and serialization  |
+| Bytes                      | Conversion to and from base64 and hexadecimal text and UTF-8, with malformed input from a fixed seed                                     |
 | RegExp                     | Validation, matching, capture records, search, splitting, and string substitution                                                        |
+| Time zone                  | Names in any case and links, offsets around changes of the clocks, local times that occur twice or not at all                            |
+| HTML                       | Conversion to Markdown: inline marks, blocks, lists, tables, preformatted text, links, hidden content and escaped text                   |
 | Search                     | Shared tokenizer and UTF-16 offsets, text scores and spans, vector conversion, cosine and Euclidean distance                             |
+
+JavaScript has no function that converts HTML, so `html.json` is written by hand
+and `generate-vectors.ts` leaves it alone.
 
 String comparison and the binary index key both use the canonical storage bytes.
 The vector generator uses the repository's code-point comparator. A test also
 checks the key ordering against an independent code-point comparison and detects
 a UTF-16-order mutant across astral, private-use, and lone-surrogate boundaries.
-Casing and normalization use pinned Unicode 17.0.0 tables. Search shares Unicode
-17.0.0 tables with the TypeScript reference. It canonically orders combining
-marks, strips them after Latin, Greek, and Cyrillic letters, and retains their
-original UTF-16 spans. Each letter of an unspaced script has its own token with
-its attached marks. Search vectors compare BM25 score bits, including when the
-final prefix repeats an earlier exact term. Math approximation and vector square
-roots use the pinned software implementation.
+Casing and normalization use pinned Unicode 18.0.0 tables, whatever the Rust
+toolchain. `generate-casing.py` writes the case mappings and final sigma
+contexts to `casing.json` from the character database, and the build encodes
+them. Search shares Unicode 18.0.0 tables with the TypeScript reference. It
+canonically orders combining marks, strips them after Latin, Greek, and Cyrillic
+letters, and retains their original UTF-16 spans. Each letter of an unspaced
+script has its own token with its attached marks. Search vectors compare BM25
+score bits, including when the final prefix repeats an earlier exact term. Math
+approximation and vector square roots use the pinned software implementation. To
+move to a later Unicode version, follow
+[Changing Unicode or time zone data](../../../docs/common/concepts/updating-patterns-and-the-runtime.md#changing-unicode-or-time-zone-data).
 
 ## Operation boundaries
 
@@ -65,7 +76,7 @@ roots use the pinned software implementation.
   `ASCII_Hex_Digit`, `Any`, and `White_Space`, with their supported aliases.
   With `v`, nested classes, intersection, difference, quoted strings, and the
   seven Unicode properties of strings share the same prioritized machine.
-  `generate-emoji.py` builds `emoji.bin` from Unicode 17.0 sequence data under
+  `generate-emoji.py` builds `emoji.bin` from Unicode 18.0 sequence data under
   the [Unicode license](../../../base/pattern-language/UNICODE-LICENSE.txt).
   Backreferences, lookaround, nullable repetitions, non-ASCII case-insensitive
   literals and ranges, and negated property escapes under `iu` matching are
@@ -79,5 +90,11 @@ roots use the pinned software implementation.
   declared type.
 - Persistent collection admission, embedding requests, and language lowering
   belong to the surrounding runtime. Local Map and Set keys use scalar identity.
-  Literal and regexp replacement each take a template or a pure callback. Date
-  arithmetic and grapheme segmentation require further specification.
+  Literal and regexp replacement each take a template or a pure callback.
+  Grapheme segmentation requires further specification.
+- `time_zone` finds a time zone in any case and gives its name as the database
+  writes it, its offset at an instant, and the instant of a local time.
+  `generate-time-zones.py` builds `time-zones.bin` from release 2026f of the
+  IANA database, which is in the public domain. It covers every name and the
+  whole recorded history, and needs `zic` on the path. The compiler's `dates.ts`
+  holds the arithmetic of dates.

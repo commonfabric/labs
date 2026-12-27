@@ -208,6 +208,7 @@ fn handler_runs(
             Datum::new(Value::Time(time), public.clone()),
         );
         let environment = Environment {
+            delegate: None,
             origin: match step["origin"].as_str() {
                 Some("session") => EventOrigin::Session,
                 Some("engine") | None => EventOrigin::Engine,
@@ -295,6 +296,7 @@ fn handler_runs(
                     world.query_parameters.insert((qid, param.id), value);
                 }
                 let env = Environment {
+                    delegate: None,
                     origin: Default::default(),
                     world: &world,
                     clearance: &actor,

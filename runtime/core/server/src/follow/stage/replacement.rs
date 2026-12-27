@@ -62,7 +62,7 @@ pub(super) fn install(
         return Ok(None);
     };
     let old = prior(&live.core, lineage)?.ok_or("Missing predecessor")?;
-    let plan = material.plan.verified();
+    let plan = material.plan_after(Some(old.hash))?.verified();
     let before = old.schema()?;
     let at = Occasion {
         space: live.core.space_id(),
@@ -160,7 +160,7 @@ pub(super) fn install(
             )
             .sign(deployment)
             .map_err(|_| guard())?;
-            replay::retain(dir, new, proof.digest(), &payload).map_err(|_| guard())?;
+            replay::retain(dir, new.follow_id, proof.digest(), &payload).map_err(|_| guard())?;
             let digest = signed.digest().map_err(|_| guard())?;
             tx.writer.advance_with_admission(
                 deployment.did(),

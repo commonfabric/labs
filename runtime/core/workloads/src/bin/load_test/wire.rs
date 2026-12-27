@@ -95,6 +95,7 @@ pub async fn subscribe(s: &mut Socket, room: Room, view: u32) -> Result<()> {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     s.send(Message::binary(request.encode()?)).await?;
     match ServerMessage::decode_positioned(&receive(s).await?.into_data())?.0 {

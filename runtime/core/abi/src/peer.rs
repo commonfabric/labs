@@ -11,14 +11,14 @@
 //! otherwise. It keeps the fields above that in [`Framed::extensions`] and
 //! writes them back unchanged.
 
-use crate::{Error, Result, wire};
+use crate::{Error, Result, browser::views::field_value, wire};
 use commonfabric_core_exec::client::views::Field;
 use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, PlanTable, RelationId},
 };
 use commonfabric_core_kernel::Label;
-use commonfabric_core_protocol::payload::{self, evidence, server};
+use commonfabric_core_protocol::payload::{self, evidence};
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Reader, Writer};
 
@@ -46,6 +46,9 @@ pub const MAX_ARGUMENT_BYTES: usize = 65_536;
 
 /// The first tag a reader may carry without understanding it.
 pub const FIRST_ADVISORY_TAG: u8 = 128;
+
+/// The advisory field of a [`Watch`] with its open levels.
+const OPEN_LEVELS: u8 = FIRST_ADVISORY_TAG;
 
 const MAX_FIELDS: usize = 256;
 const MAX_AUTHORITY_BYTES: usize = 1024;
@@ -152,6 +155,9 @@ pub struct Watch {
     /// an image also depends on the viewer and on deeper sources.
     pub last_cut: Option<Cut>,
     pub arguments: Option<QueryArguments>,
+    /// How many levels the derivation has open above the instance (XSPACE-59).
+    /// A source that does not know this field counts the spaces it crossed.
+    pub open_levels: Option<u8>,
 }
 
 /// A message from the consumer to the source.
@@ -180,8 +186,9 @@ pub enum Pending {
     /// The instance has no such export, the viewer may not read it, or its
     /// value cannot leave the source.
     Unavailable,
-    /// The instance inherits it from another plan than the image's. A watch
-    /// of its own reads it.
+    /// The instance inherits it from another plan than the image's, or through
+    /// inputs whose label the image's audience does not have. A watch of its
+    /// own reads it.
     Separate,
 }
 
@@ -206,7 +213,7 @@ pub struct Image {
     pub pending: BTreeMap<String, Pending>,
     /// The deeper sources read, by space.
     pub sources: BTreeMap<[u8; 32], SourceCut>,
-    /// How many edges the longest derivation follows below the source.
+    /// The most instances that the derivation has open below the watched one.
     pub height: u8,
 }
 
@@ -217,7 +224,7 @@ pub enum EndReason {
     Moving,
     /// The space is closed and has to be woken.
     Parking,
-    /// The source server is stopping.
+    /// The source server is stopping, or cannot read the space now.
     Closing,
     /// The viewer's evidence expired or was revoked.
     EvidenceExpired,
@@ -481,10 +488,16 @@ fn cut_out(out: &mut Writer, cut: &Cut) -> Result<()> {
 }
 
 fn field(input: &mut Reader<'_>) -> Result<Field> {
+    let (wrapped, reason, value) = payload::field_value(input)?;
+    let labels = payload::list(input, evidence::decode)?;
+    if reason.is_some() && labels.len() != 1 {
+        return Err(Error::Encoding);
+    }
     Ok(Field {
-        wrapped: payload::boolean(input)?,
-        value: payload::optional(input, |input| payload::stored(input, 0))?,
-        labels: payload::list(input, evidence::decode)?,
+        wrapped,
+        reason,
+        value,
+        labels,
         references: ascending(input, payload::MAX_ITEMS, |input| {
             Ok((input.fixed()?, RelationId(input.u32()?)))
         })?
@@ -494,8 +507,7 @@ fn field(input: &mut Reader<'_>) -> Result<Field> {
 }
 
 fn field_out(out: &mut Writer, field: &Field) -> Result<()> {
-    out.byte(u8::from(field.wrapped))?;
-    server::optional_value(out, field.value.as_ref(), 0)?;
+    field_value(out, field)?;
     payload::count(out, field.labels.len())?;
     for label in &field.labels {
         evidence::encode(out, label)?;
@@ -674,6 +686,9 @@ impl Message for Request {
                     arguments.check()?;
                     out.bytes(&arguments.hash)?;
                     out.bytes(&arguments.encoded)
+                })?;
+                out.put_some(OPEN_LEVELS, watch.open_levels.as_ref(), |out, levels| {
+                    out.byte(*levels)
                 })
             }
             Self::Renew { seq } => out.put(1, |out| out.u64(*seq)),
@@ -725,6 +740,7 @@ impl Message for Request {
                     arguments.check()?;
                     Ok(arguments)
                 })?,
+                open_levels: fields.maybe(OPEN_LEVELS, Reader::byte)?,
             }),
             RENEW => Self::Renew {
                 seq: fields.take(1, number)?,

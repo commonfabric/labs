@@ -18,10 +18,23 @@ enum EventSource {
     Guest,
 }
 
+/// The argument fields that hold a value which the event sends, with its name.
+fn payloads(event: &EventBinding) -> impl Iterator<Item = (FieldId, &Text)> {
+    event
+        .arguments
+        .iter()
+        .filter_map(|(&field, argument)| match argument {
+            EventArgument::Payload { name } => Some((field, name)),
+            _ => None,
+        })
+}
+
 /// One template with the results of two searches that its events share.
 struct Scene<'t> {
     id: TemplateId,
     template: &'t TemplateDef,
+    /// The row type of the template's view.
+    row: TypeId,
     /// The reviewed events by node.
     sites: PlanTable<u32, ReviewedSite<'t>>,
     /// The holes that a reviewed event can disclose.
@@ -29,9 +42,10 @@ struct Scene<'t> {
 }
 
 impl Schema<'_> {
+    /// Checks what a plan declares to other plans, and returns the handlers
+    /// that a sub-plan binds.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
-        let mut editors = editors::Editors::default();
+    pub fn bindings(&self) -> Check<PlanKeys<HandlerId>> {
         let mut bound = PlanKeys::new();
         self.exports()?;
         for (field, input) in &self.plan.interface.ref_inputs {
@@ -142,13 +156,48 @@ impl Schema<'_> {
                 DuplicateReviewedTemplate,
             )?;
         }
+        if !self.predecessor || writers != self.plan.interface.reviewed_writers {
+            for (&id, handler) in &self.plan.handlers {
+                if handler.bound && !self.gestures(id).is_empty() {
+                    writers.insert(id);
+                }
+            }
+        }
+        require(
+            writers == self.plan.interface.reviewed_writers,
+            InvalidPolicy,
+        )?;
+        for (&id, handler) in &self.plan.handlers {
+            if !handler.bound {
+                self.durable_handler(id)?;
+            }
+        }
+        Ok(bound)
+    }
+
+    /// Checks the pages. `bound` holds the handlers that a sub-plan binds.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn templates(&self, mut bound: PlanKeys<HandlerId>) -> Check<editors::Editors> {
+        let mut editors = editors::Editors::default();
+        let drawings = self.drawings()?;
         for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
+                let ty = self.ty(hole.ty)?;
+                let file = match ty {
+                    TypeDef::Optional { value } => self.ty(*value)?,
+                    ty => ty,
+                } == &TypeDef::Blob;
+                // An optional file can have another sink: a guest binding has
+                // its own, and the display check refuses a file as an address.
                 require(
-                    (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
+                    if hole.sink == SinkClass::BlobSource {
+                        file
+                    } else {
+                        ty != &TypeDef::Blob
+                    },
                     InvalidTemplate,
                 )?;
                 match hole.sink {
@@ -165,37 +214,24 @@ impl Schema<'_> {
             let scene = Scene {
                 id: template_id,
                 template,
+                row: view.row_type,
                 sites: template.reviewed_sites(),
                 shown: template.root.shown_holes(),
             };
             self.template_node(
                 &scene,
                 &template.root,
-                view.row_type,
                 &mut editors,
                 &mut bound,
                 &mut PlanTable::new(),
+                drawings.contains(&template_id),
             )?;
         }
-        if !self.predecessor || writers != self.plan.interface.reviewed_writers {
-            for (&id, handler) in &self.plan.handlers {
-                if handler.bound && !self.gestures(id).is_empty() {
-                    writers.insert(id);
-                }
-            }
-        }
-        require(
-            writers == self.plan.interface.reviewed_writers,
-            InvalidPolicy,
-        )?;
         for (&id, handler) in &self.plan.handlers {
             require(
                 handler.bound == bound.contains(&id),
                 InvalidBoundHandler(id),
             )?;
-            if !handler.bound {
-                self.durable_handler(id)?;
-            }
         }
         editors.finish();
         Ok(editors)
@@ -364,8 +400,7 @@ impl Schema<'_> {
                         reference: Binding::Verb { handler, .. },
                     } = &event.target
                     {
-                        if !self.predecessor
-                            && self.plan.interface.reviewed_writers.contains(handler)
+                        if self.plan.interface.reviewed_writers.contains(handler)
                             && !matches!(event.target, EventBindingTarget::Reviewed { .. })
                         {
                             require(
@@ -574,6 +609,21 @@ impl Schema<'_> {
         )
     }
 
+    /// Checks that `names` gives each argument of a row its own name.
+    fn argument_names(&self, row: TypeId, names: &[Text]) -> Check {
+        self.charge(names.len())?;
+        require(
+            !names.is_empty()
+                && self
+                    .row(row)?
+                    .keys()
+                    .map(|id| id.0)
+                    .eq(0..names.len() as u32)
+                && names.iter().collect::<PlanKeys<_>>().len() == names.len(),
+            InvalidBinding,
+        )
+    }
+
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
         for (&ty, names) in &interface.record_names {
@@ -586,6 +636,23 @@ impl Schema<'_> {
                     && names.iter().collect::<PlanKeys<_>>().len() == names.len(),
                 InvalidBinding,
             )?;
+        }
+        for (id, names) in &interface.verb_arguments {
+            let verb = interface.verbs.get(id).ok_or(UnknownVerb(*id))?;
+            self.argument_names(verb.argument_row_type, names)?;
+        }
+        for (id, verbs) in &interface.member_arguments {
+            require(!verbs.is_empty(), InvalidBinding)?;
+            for (verb, names) in verbs {
+                let mut declared = [&interface.requires, &interface.provides]
+                    .into_iter()
+                    .filter_map(|contracts| contracts.get(id)?.verbs.get(verb))
+                    .peekable();
+                require(declared.peek().is_some(), UnknownVerb(*verb))?;
+                for verb in declared {
+                    self.argument_names(verb.argument_row_type, names)?;
+                }
+            }
         }
         for view in &interface.sequences {
             require(interface.outputs.contains_key(view), InvalidBinding)?;
@@ -767,6 +834,18 @@ impl Schema<'_> {
                 )?;
             }
         }
+        // The engine checks the write policy of the field at each write, so the
+        // list says nothing about who may write.
+        for (control, columns) in &interface.commands {
+            require(
+                interface.reviewed_writers.contains(&control.handler) && !columns.is_empty(),
+                InvalidPolicy,
+            )?;
+            for column in columns {
+                let ty = self.field_use(column)?.ty;
+                require(self.plan.is_text(ty), InvalidPolicy)?;
+            }
+        }
         for (&id, &policy) in &interface.trusted_actions {
             let policy = self.policy(policy)?;
             require(
@@ -875,7 +954,7 @@ impl Schema<'_> {
             }
         }
         for &id in &interface.opened_handlers {
-            self.link_type(self.durable_handler(id)?.result, true, false)?;
+            self.link_type(self.durable_handler(id)?.result, true, true)?;
         }
         for (&id, output) in &interface.outputs {
             if output.kind() == OutputKind::Title {
@@ -1364,49 +1443,85 @@ impl Schema<'_> {
         Ok(value)
     }
 
-    /// Accepts static geometry and paint, with a fixed name for assistive
-    /// technology. No other template node inherits this namespace.
-    fn static_svg(&self, node: &TemplateNode) -> Check {
-        let children = match node {
-            TemplateNode::Text { value }
-                if value.index_key().iter().all(u8::is_ascii_whitespace) =>
-            {
-                return Ok(());
-            }
-            TemplateNode::Fragment { children } => children,
-            TemplateNode::Element {
-                tag,
-                events,
-                attributes,
-                children,
-            } if events.is_empty()
-                && matches!(
-                    tag.index_key(),
-                    b"svg"
-                        | b"g"
-                        | b"path"
-                        | b"circle"
-                        | b"rect"
-                        | b"line"
-                        | b"polyline"
-                        | b"polygon"
-                        | b"ellipse"
-                ) =>
-            {
-                for (name, attribute) in attributes {
-                    let Attribute::Constant { value } = attribute else {
-                        return Err(InvalidTemplate);
-                    };
-                    let value = self.attribute_constant(*value)?;
-                    let valid = drawing_attribute(name, value) == Some(true);
-                    require(valid, InvalidTemplate)?;
+    /// Finds the templates whose nodes are put inside an `svg` of another
+    /// template. The browser gives those nodes another namespace, so no template
+    /// may be used both inside and outside a drawing.
+    fn drawings(&self) -> Check<PlanKeys<TemplateId>> {
+        let mut drawings = PlanKeys::new();
+        let mut inside = Vec::new();
+        // The templates that each template refers to outside its own drawings.
+        let mut uses = PlanTable::<TemplateId, Vec<TemplateId>>::new();
+        for (&id, template) in &self.plan.templates {
+            let mut nodes = vec![(&template.root, false)];
+            while let Some((node, drawn)) = nodes.pop() {
+                let mut refer = |target| {
+                    if drawn {
+                        inside.push(target);
+                    } else {
+                        uses.entry(id).or_default().push(target);
+                    }
+                };
+                match node {
+                    TemplateNode::Element { tag, children, .. } => {
+                        let drawn = drawn || tag.index_key() == b"svg";
+                        nodes.extend(children.iter().map(|child| (child, drawn)));
+                    }
+                    TemplateNode::Component { children, .. }
+                    | TemplateNode::Fragment { children } => {
+                        nodes.extend(children.iter().map(|child| (child, drawn)));
+                    }
+                    TemplateNode::Region { arms, default, .. } => {
+                        arms.values().chain(default).copied().for_each(refer);
+                    }
+                    TemplateNode::List { item, .. } => refer(*item),
+                    _ => {}
                 }
-                children
+                self.charge(1)?;
             }
-            _ => return Err(InvalidTemplate),
-        };
-        for child in children {
-            self.static_svg(child)?;
+        }
+        while let Some(id) = inside.pop() {
+            if drawings.insert(id) {
+                inside.extend(uses.get(&id).into_iter().flatten());
+            }
+        }
+        for (id, targets) in &uses {
+            self.charge_scan(targets.len())?;
+            require(
+                drawings.contains(id) || !targets.iter().any(|id| drawings.contains(id)),
+                InvalidTemplate,
+            )?;
+        }
+        Ok(drawings)
+    }
+
+    /// Checks an element of a drawing, apart from its children.
+    fn drawing(
+        &self,
+        scene: &Scene<'_>,
+        tag: &Text,
+        attributes: &PlanTable<Text, Attribute>,
+        attributes_by_hole: &mut PlanTable<HoleId, bool>,
+    ) -> Check {
+        require(drawing_element(tag), InvalidTemplate)?;
+        for (name, attribute) in attributes {
+            let valid = match attribute {
+                Attribute::Constant { value } => {
+                    drawing_attribute(name, self.attribute_constant(*value)?) == Some(true)
+                }
+                Attribute::Hole { hole: id } => {
+                    let hole = scene.template.holes.get(id).ok_or(UnknownHole(*id))?;
+                    // The browser checks the value, and leaves out the attribute
+                    // if the value is refused. The hole must not write a style.
+                    computed_drawing_attribute(name)
+                        && hole.sink == SinkClass::Attribute
+                        && self.present_kind(hole.ty, kind::DRAWN)?
+                        && attributes_by_hole
+                            .insert(*id, false)
+                            .is_none_or(|style| !style)
+                }
+                Attribute::Named { .. } => false,
+            };
+            require(valid, InvalidTemplate)?;
         }
         Ok(())
     }
@@ -1481,13 +1596,38 @@ impl Schema<'_> {
         &self,
         scene: &Scene<'_>,
         node: &TemplateNode,
-        row: TypeId,
         editors: &mut editors::Editors,
         bound: &mut PlanKeys<HandlerId>,
         attributes_by_hole: &mut PlanTable<HoleId, bool>,
+        drawing: bool,
     ) -> Check {
-        let template = scene.template;
+        let Scene { template, row, .. } = *scene;
         match node {
+            TemplateNode::Element {
+                tag,
+                attributes,
+                children,
+                events,
+            } if drawing || tag.index_key() == b"svg" => {
+                require(events.is_empty(), InvalidTemplate)?;
+                self.drawing(scene, tag, attributes, attributes_by_hole)?;
+                for child in children {
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, true)?;
+                }
+            }
+            TemplateNode::Text { value } if drawing => {
+                let blank = value.index_key().iter().all(u8::is_ascii_whitespace);
+                require(blank, InvalidTemplate)?;
+            }
+            TemplateNode::Component { .. }
+            | TemplateNode::Hole { .. }
+            | TemplateNode::Guest { .. }
+            | TemplateNode::Application { .. }
+            | TemplateNode::MemberView { .. }
+                if drawing =>
+            {
+                return Err(InvalidTemplate);
+            }
             TemplateNode::Element {
                 tag,
                 attributes,
@@ -1502,9 +1642,6 @@ impl Schema<'_> {
                 events,
                 ..
             } => {
-                if tag.index_key() == b"svg" {
-                    return self.static_svg(node);
-                }
                 let native = node.uses_native_properties();
                 require(allowed_tag(tag, native), InvalidTemplate)?;
                 if tag.index_key() == b"cf-space-act" {
@@ -1552,13 +1689,18 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
-                if tag.index_key() == b"cf-principal-input" {
+                if matches!(
+                    tag.index_key(),
+                    b"cf-principal-input" | b"cf-person-input" | b"cf-people"
+                ) {
                     require(children.is_empty(), InvalidTemplate)?;
                 }
                 require(
                     !tag.index_key().eq_ignore_ascii_case(b"cf-iframe"),
                     InvalidTemplate,
                 )?;
+                // No client draws this element. Stored plans can hold it.
+                self.list_attribute(tag.index_key() != b"cf-link-preview");
                 if tag.index_key() == b"cf-file" {
                     // Progress and object locations belong exclusively to the browser host.
                     for (name, attribute) in attributes {
@@ -1576,9 +1718,8 @@ impl Schema<'_> {
                 }
                 let declared = attributes.contains_key(&Text::from("data-ui-action"));
                 require(
-                    self.predecessor
-                        || attributes.contains_key(&Text::from("data-ui-pattern"))
-                            == attributes.contains_key(&Text::from("data-ui-event-integrity")),
+                    attributes.contains_key(&Text::from("data-ui-pattern"))
+                        == attributes.contains_key(&Text::from("data-ui-event-integrity")),
                     InvalidTemplate,
                 )?;
                 let mut reviewed = false;
@@ -1589,18 +1730,14 @@ impl Schema<'_> {
                         let candidate =
                             declared && self.plan.interface.reviewed_writers.contains(&handler);
                         require(
-                            self.predecessor
-                                || (candidate
-                                    == matches!(event.target, EventBindingTarget::Reviewed { .. })
-                                    && !(candidate && reviewed)),
+                            candidate
+                                == matches!(event.target, EventBindingTarget::Reviewed { .. })
+                                && !(candidate && reviewed),
                             InvalidEventBinding,
                         )?;
                         // A label click can also activate its associated control.
                         // Require the gesture binding on the control itself.
-                        if !self.predecessor
-                            && candidate
-                            && tag.index_key().eq_ignore_ascii_case(b"label")
-                        {
+                        if candidate && tag.index_key().eq_ignore_ascii_case(b"label") {
                             require(
                                 !name.index_key().eq_ignore_ascii_case(b"click"),
                                 InvalidEventBinding,
@@ -1609,12 +1746,17 @@ impl Schema<'_> {
                         reviewed |= candidate;
                     }
                     let file_event = name.index_key() == b"cf-files";
-                    let principal_input = tag.index_key() == b"cf-principal-input";
+                    // A principal reaches a handler from the two controls
+                    // where the viewer chose it: the principal input, and
+                    // a finder's pick of a profile.
+                    let principal_input = tag.index_key() == b"cf-principal-input"
+                        || (tag.index_key() == b"cf-person-input"
+                            && name.index_key() == b"cf-pick-principal");
                     if principal_input {
                         require(
-                            name.index_key() == b"cf-change"
-                                && event.arguments.len() == 1
-                                && self.row(event.argument_row_type)?.len() == 1,
+                            (name.index_key() == b"cf-change"
+                                || tag.index_key() == b"cf-person-input")
+                                && payloads(event).count() == 1,
                             InvalidEventBinding,
                         )?;
                     }
@@ -1630,8 +1772,9 @@ impl Schema<'_> {
                         require(
                             tag.index_key() == b"cf-file"
                                 && event.prediction == Prediction::ConfirmedOnly
-                                && event.arguments.len() == 1
-                                && matches!(event.arguments.get(&FieldId(0)), Some(EventArgument::Payload { name }) if name.index_key() == b"files"),
+                                && payloads(event)
+                                    .map(|(_, name)| name.index_key())
+                                    .eq([b"files"]),
                             InvalidEventBinding,
                         )?;
                     }
@@ -1639,28 +1782,9 @@ impl Schema<'_> {
                         require(
                             tag.index_key() == b"cf-code-editor"
                                 && matches!(node, TemplateNode::Component { .. })
-                                && event.arguments.len() == 1
-                                && matches!(event.arguments.get(&FieldId(0)),Some(EventArgument::Payload{name}) if name.index_key()==b"detail"),
+                                && self.selection_data(event)?,
                             InvalidEventBinding,
                         )?;
-                        let detail = self.row_field(event.argument_row_type, FieldId(0))?;
-                        let TypeDef::Record { fields } = self.ty(detail.ty)? else {
-                            return Err(InvalidEventBinding);
-                        };
-                        // Record columns are ordered by their field names.
-                        require(!detail.optional && fields.len() == 4, InvalidEventBinding)?;
-                        for (i, ty) in [
-                            TypeDef::Number,
-                            TypeDef::Bool,
-                            TypeDef::Number,
-                            TypeDef::Number,
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let f = fields.get(&(i as u32)).ok_or(InvalidEventBinding)?;
-                            require(!f.optional && self.ty(f.ty)? == ty, InvalidEventBinding)?;
-                        }
                     }
                 }
                 let editor = self.editor(node);
@@ -1679,7 +1803,7 @@ impl Schema<'_> {
                     )?;
                     self.cfc_component(template, tag.index_key(), attributes, children)?;
                 }
-                let public_properties = cfc
+                let properties_only = cfc
                     || [
                         b"cf-empty-state".as_slice(),
                         b"cf-link-preview",
@@ -1714,6 +1838,7 @@ impl Schema<'_> {
                         Attribute::Constant { value } => {
                             let value = self.attribute_constant(*value)?;
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
+                            self.list_attribute(listed_attribute(tag, name, None, native));
                         }
                         Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
@@ -1726,10 +1851,9 @@ impl Schema<'_> {
                                 )?;
                                 self.value_shape(shape, self.ty(hole.ty)?, 0, false)?;
                             }
-                            // These components receive public properties. An attribute
-                            // hole would check only the viewer's display clearance.
-                            if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")
-                            {
+                            // These components receive every value as a property. An
+                            // attribute hole would skip the property's own check.
+                            if properties_only && !name.index_key().eq_ignore_ascii_case(b"style") {
                                 require(
                                     !native
                                         && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property == name),
@@ -1765,6 +1889,12 @@ impl Schema<'_> {
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
                             )?;
+                            self.list_attribute(listed_attribute(
+                                tag,
+                                name,
+                                Some(&hole.sink),
+                                native,
+                            ));
                             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
                             {
                                 let mut ty = hole.ty;
@@ -1788,19 +1918,19 @@ impl Schema<'_> {
                     return Ok(());
                 }
                 for child in children {
-                    self.template_node(scene, child, row, editors, bound, attributes_by_hole)?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, false)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(scene, child, row, editors, bound, attributes_by_hole)?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, drawing)?;
                 }
             }
             TemplateNode::Text { .. } => {}
             TemplateNode::Hole { hole } => {
                 let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                 require(
-                    !matches!(self.ty(hole.ty)?, TypeDef::Principal)
+                    !matches!(self.ty(hole.ty)?, TypeDef::Principal | TypeDef::Opaque)
                         && matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
                     InvalidTemplate,
                 )?;
@@ -1917,11 +2047,16 @@ impl Schema<'_> {
     }
 
     /// Checks whether every value of the hole type decodes to a browser scalar.
-    fn native_property_type(&self, mut id: TypeId) -> Check<bool> {
+    fn native_property_type(&self, id: TypeId) -> Check<bool> {
+        self.present_kind(id, kind::NATIVE)
+    }
+
+    /// Whether the type, apart from absence, is in one of the families.
+    fn present_kind(&self, mut id: TypeId, mask: u16) -> Check<bool> {
         loop {
             match self.ty(id)? {
                 TypeDef::Optional { value } | TypeDef::Available { value } => id = *value,
-                ty => return Ok(kind::accepts(ty, kind::NATIVE)),
+                ty => return Ok(kind::accepts(ty, mask)),
             }
         }
     }
@@ -1962,11 +2097,10 @@ impl Schema<'_> {
                     require(
                         self.plan.interface.reviewed_writers.contains(handler)
                             && event.prediction == Prediction::ConfirmedOnly
-                            && (self.predecessor
-                                || match site.contract(constants) {
-                                    Some(contract) => self.admits_action(*handler, &contract)?,
-                                    None => false,
-                                }),
+                            && match site.contract(constants) {
+                                Some(contract) => self.admits_action(*handler, &contract)?,
+                                None => false,
+                            },
                         InvalidEventBinding,
                     )?;
                     let mut columns = PlanKeys::new();
@@ -1991,7 +2125,7 @@ impl Schema<'_> {
                                 }
                                 _ => false,
                             },
-                            InvalidEventBinding,
+                            UndisclosedArgument(scene.id, *node),
                         )?;
                     }
                 }
@@ -2033,7 +2167,8 @@ impl Schema<'_> {
         };
         for (&field, binding) in &event.arguments {
             let expected = self.row_field(event.argument_row_type, field)?;
-            if source == EventSource::File {
+            let payload = matches!(binding, EventArgument::Payload { .. });
+            if source == EventSource::File && payload {
                 require(
                     !expected.optional
                         && expected.requires_integrity.is_none()
@@ -2056,7 +2191,7 @@ impl Schema<'_> {
                         && expected.requires_integrity.is_none(),
                     InvalidEventBinding,
                 )?;
-            } else if source == EventSource::Principal {
+            } else if source == EventSource::Principal && payload {
                 require(
                     matches!(binding, EventArgument::Payload { name } if name.index_key() == b"value")
                         && !expected.optional
@@ -2121,9 +2256,6 @@ impl Schema<'_> {
                 *self.session_reads(id)? == event.session_reads,
                 EventSessionReads,
             )?;
-            if self.predecessor {
-                return Ok(());
-            }
             require(
                 event.prediction == Prediction::ConfirmedOnly
                     || !effects.context.contains(&ContextValue::SessionKey),
@@ -2156,7 +2288,7 @@ impl Schema<'_> {
             require(lookups.is_empty(), EventLookups)?;
             require(event.session_reads.is_empty(), EventSessionReads)?;
             require(
-                self.predecessor || event.prediction == Prediction::ConfirmedOnly,
+                event.prediction == Prediction::ConfirmedOnly,
                 EventPrediction,
             )?;
         }
@@ -2310,6 +2442,48 @@ impl Schema<'_> {
         }
     }
 
+    /// Whether an event takes a selection as the editor sends it: the whole
+    /// record, or some of its fields, each in a field of the argument.
+    fn selection_data(&self, event: &EventBinding) -> Check<bool> {
+        let types = [
+            TypeDef::Number,
+            TypeDef::Bool,
+            TypeDef::Number,
+            TypeDef::Number,
+        ];
+        let sent: Vec<_> = SELECTION.into_iter().zip(types).collect();
+        let mut taken = 0;
+        for (field, name) in payloads(event) {
+            taken += 1;
+            let field = self.row_field(event.argument_row_type, field)?;
+            if name.index_key() == b"detail" {
+                let TypeDef::Record { fields } = self.ty(field.ty)? else {
+                    return Ok(false);
+                };
+                let columns = fields.keys().copied().eq(0..sent.len() as u32);
+                if field.optional || !columns || event.arguments.len() != 1 {
+                    return Ok(false);
+                }
+                for (field, (_, ty)) in fields.values().zip(&sent) {
+                    if field.optional || self.ty(field.ty)? != ty {
+                        return Ok(false);
+                    }
+                }
+                continue;
+            }
+            let Some((_, ty)) = sent
+                .iter()
+                .find(|(sent, _)| name.index_key() == sent.as_bytes())
+            else {
+                return Ok(false);
+            };
+            if self.ty(field.ty)? != ty {
+                return Ok(false);
+            }
+        }
+        Ok(taken > 0)
+    }
+
     fn event_argument(&self, binding: &EventArgument, row: TypeId, expected: &FieldType) -> Check {
         let actual = match binding {
             EventArgument::Column { field } => {
@@ -2388,15 +2562,18 @@ impl Schema<'_> {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
             let roles = [
-                (&policy.authorship, atom_kind::AUTHORED_BY),
+                (
+                    &policy.authorship,
+                    &[atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR][..],
+                ),
                 (
                     &policy.represented_principal,
-                    atom_kind::REPRESENTS_PRINCIPAL,
+                    &[atom_kind::REPRESENTS_PRINCIPAL],
                 ),
             ];
-            for (atom, kind) in roles {
+            for (atom, kinds) in roles {
                 require(
-                    atom.as_ref().is_none_or(|atom| atom.kind == kind),
+                    atom.as_ref().is_none_or(|atom| kinds.contains(&atom.kind)),
                     InvalidPolicy,
                 )?;
             }
@@ -2581,6 +2758,7 @@ impl Schema<'_> {
                     | atom_kind::HANDLER
                     | atom_kind::REVIEWED_HANDLER
                     | atom_kind::AUTHORED_BY
+                    | atom_kind::AUTHORED_FOR
                     | atom_kind::REPRESENTS_PRINCIPAL
                     | atom_kind::POLICY_CERTIFIED
             ),
@@ -2627,7 +2805,7 @@ impl Schema<'_> {
         }
         if matches!(
             atom.kind,
-            atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+            atom_kind::AUTHORED_BY | atom_kind::AUTHORED_FOR | atom_kind::REPRESENTS_PRINCIPAL
         ) {
             require(
                 atom.evidence.is_empty()
@@ -2720,8 +2898,8 @@ pub(super) fn instruction_site<'a>(
     mut block: &'a Block,
     site: &InstructionSite,
 ) -> Check<&'a Operation> {
-    let mut path = site.block_path.chunks_exact(2);
-    for pair in &mut path {
+    let (path, remainder) = site.block_path.as_chunks::<2>();
+    for pair in path {
         let op = &block
             .instructions
             .get(pair[0] as usize)
@@ -2744,7 +2922,7 @@ pub(super) fn instruction_site<'a>(
             _ => return Err(InvalidLabelTarget),
         };
     }
-    require(path.remainder().is_empty(), InvalidLabelTarget)?;
+    require(remainder.is_empty(), InvalidLabelTarget)?;
     Ok(&block
         .instructions
         .get(site.instruction as usize)
@@ -2754,7 +2932,7 @@ pub(super) fn instruction_site<'a>(
 
 /// Accepts a finite CSS number. A browser ignores one with a dot that no digit
 /// follows.
-fn is_svg_number(text: &str) -> bool {
+pub(crate) fn is_svg_number(text: &str) -> bool {
     let digit_follows = |(_, after): (&str, &str)| after.starts_with(|c: char| c.is_ascii_digit());
     is_finite_decimal(text) && text.split_once('.').is_none_or(digit_follows)
 }
@@ -2776,8 +2954,8 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
-        cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
-        cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+        cf-map cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
+        cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
         cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
         cf-vscroll cf-vstack
@@ -2802,18 +2980,53 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     if !attribute_sink(tag, name, &sink, native) {
         return false;
     }
-    if !native
-        && (name.index_key().eq_ignore_ascii_case(b"url")
-            || name.index_key().eq_ignore_ascii_case(b"avatar"))
-    {
-        return literal_text(value).is_some_and(|s| safe_preview_url(&s));
-    }
     match sink {
         SinkClass::Style => literal_text(value).is_some_and(|s| crate::safe_style(&s)),
         SinkClass::Url => literal_text(value).is_some_and(|s| safe_url(&s)),
         SinkClass::Attribute => true,
         _ => false,
     }
+}
+
+/// Accepts calls in the notation of SVG, whose numbers have no unit.
+fn drawing_transform(text: &str) -> bool {
+    let separator = |c: char| c.is_ascii_whitespace() || c == ',';
+    crate::css::calls(text, separator, |name, values| {
+        let mut count = 0;
+        values
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|v| !v.is_empty())
+            .inspect(|_| count += 1)
+            .all(is_svg_number)
+            && match name {
+                "translate" | "scale" => matches!(count, 1 | 2),
+                "rotate" => matches!(count, 1 | 3),
+                _ => false,
+            }
+    })
+}
+
+/// Whether an element belongs to a drawing. None of them is an HTML element.
+pub fn drawing_element(tag: &Text) -> bool {
+    matches!(
+        tag.index_key(),
+        b"svg"
+            | b"g"
+            | b"path"
+            | b"circle"
+            | b"rect"
+            | b"line"
+            | b"polyline"
+            | b"polygon"
+            | b"ellipse"
+    )
+}
+
+/// Whether an element of a drawing can have a computed value for the attribute.
+/// The role is fixed, because it says what kind of thing the drawing is.
+pub fn computed_drawing_attribute(name: &Text) -> bool {
+    let any = Literal::Bool { value: true };
+    name.index_key() != b"role" && drawing_attribute(name, &any).is_some()
 }
 
 /// Whether an element of a drawing accepts this value of the attribute. The
@@ -2837,7 +3050,9 @@ pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
         }
         b"stroke-linecap" => matches!(text, "butt" | "round" | "square"),
         b"stroke-linejoin" => matches!(text, "round" | "bevel" | "miter"),
-        b"opacity" => is_svg_number(text) && is_unit_decimal(text),
+        b"opacity" | b"fill-opacity" | b"stroke-opacity" => {
+            is_svg_number(text) && is_unit_decimal(text)
+        }
         b"viewBox" | b"points" => {
             let mut values = text
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -2849,6 +3064,7 @@ pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
                 n > 0 && n.is_multiple_of(2)
             }) && values.all(is_svg_number)
         }
+        b"transform" => drawing_transform(text),
         b"d" => {
             text.starts_with(['M', 'm'])
                 && text.bytes().all(|b| {
@@ -2938,6 +3154,55 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
         || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))
 }
 
+/// Attributes a new template can set on an HTML element, one element to a line.
+/// The line `*` holds for every HTML element.
+/// The browser renderer checks each write against an equal list.
+///
+/// An attribute is absent unless a view needs it. Many of the others act
+/// outside the element: they open or cover it, move focus, fetch, or name
+/// another element or window.
+const ELEMENT_ATTRIBUTES: &str = include_str!("element-attributes.txt");
+
+/// Lists the attributes every element and component accepts.
+fn common_attribute(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"class" | b"id" | b"role" | b"slot" | b"style" | b"title"
+    ) || name.starts_with(b"aria-")
+        || name.starts_with(b"data-")
+}
+
+/// Whether a new plan may set this attribute, which `constant_sink` or
+/// `attribute_sink` has accepted. A constant has no `sink`.
+fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: bool) -> bool {
+    let key = name.index_key().to_ascii_lowercase();
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/53
+    // A `src` is loaded without a gesture, so it takes a stored file and never
+    // an address.
+    if key == b"src" {
+        return sink == Some(&SinkClass::BlobSource);
+    }
+    // The address of a face, which nothing draws.
+    if tag.index_key() == b"cf-cfc-authorship" && key == b"avatar" {
+        return false;
+    }
+    if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
+        return true;
+    }
+    if native {
+        return ELEMENT_ATTRIBUTES.lines().any(|line| {
+            let mut words = line.split_ascii_whitespace();
+            words
+                .next()
+                .is_some_and(|w| w == "*" || w.as_bytes() == tag.index_key())
+                && words.any(|w| w.as_bytes() == key)
+        });
+    }
+    // A component receives a constant as a property.
+    (sink.is_none() && destination(name) == Some(SinkClass::Attribute))
+        || (tag.index_key(), name.index_key()) == (b"cf-markdown", b"content")
+}
+
 fn destination(name: &Text) -> Option<SinkClass> {
     // These ARIA attributes change how a screen reader presents elements
     // outside the one that carries them, which can belong to the shell or to
@@ -3005,15 +3270,6 @@ fn destination(name: &Text) -> Option<SinkClass> {
 
 /// Checks the URL grammar shared by static templates and display holes.
 pub fn safe_url(text: &str) -> bool {
-    checked_url(text, false)
-}
-
-/// A preview can fetch its destination without a gesture.
-pub fn safe_preview_url(text: &str) -> bool {
-    checked_url(text, true)
-}
-
-fn checked_url(text: &str, preview: bool) -> bool {
     if text
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
@@ -3026,7 +3282,7 @@ fn checked_url(text: &str, preview: bool) -> bool {
             .iter()
             .any(|prefix| text.starts_with(prefix))
     {
-        return !preview;
+        return true;
     }
     let Some(rest) = text
         .strip_prefix("https://")
@@ -3035,9 +3291,6 @@ fn checked_url(text: &str, preview: bool) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if preview {
-        return text.starts_with("https://") && public_authority(authority);
-    }
     let host = if let Some((host, port)) = authority.split_once(':') {
         if port.parse::<u16>().is_err() {
             return false;
@@ -3050,69 +3303,4 @@ fn checked_url(text: &str, preview: bool) -> bool {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }) && (host.parse::<std::net::Ipv4Addr>().is_ok()
         || host.ends_with(|c: char| c.is_ascii_alphabetic()))
-}
-
-/// Checks the written authority. A fetcher must also check resolved addresses
-/// and each redirect before connecting.
-fn public_authority(authority: &str) -> bool {
-    let port =
-        |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|n| n != 0);
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((address, suffix)) = rest.split_once(']') else {
-            return false;
-        };
-        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(port) {
-            return false;
-        }
-        let Ok(ip) = address.parse::<std::net::Ipv6Addr>() else {
-            return false;
-        };
-        let [a, b, ..] = ip.segments();
-        // Global unicast, excluding special-purpose, documentation and transition prefixes.
-        return (0x2000..=0x3fff).contains(&a)
-            && !matches!(
-                (a, b),
-                (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
-            );
-    }
-    let host = match authority.split_once(':') {
-        Some((host, p)) if port(p) => host,
-        Some(_) => return false,
-        None => authority,
-    };
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return !(ip.is_private()
-            || ip.is_loopback()
-            || ip.is_link_local()
-            || ip.is_documentation()
-            || matches!(
-                ip.octets(),
-                [0 | 224.., ..]
-                    | [100, 64..=127, ..]
-                    | [192, 0, 0, _]
-                    | [192, 88, 99, _]
-                    | [198, 18 | 19, ..]
-            ));
-    }
-    // A DNS suffix beginning with a letter excludes alternate numeric IPv4 forms.
-    let Some((_, suffix)) = host.rsplit_once('.') else {
-        return false;
-    };
-    const PRIVATE_SUFFIXES: &[&str] = &[
-        ".local",
-        ".localhost",
-        ".internal",
-        ".lan",
-        ".home",
-        ".arpa",
-    ];
-    !PRIVATE_SUFFIXES.iter().any(|s| host.ends_with(s))
-        && suffix.starts_with(|c: char| c.is_ascii_alphabetic())
-        && host.len() <= 253
-        && host.split('.').all(|part| {
-            (1..=63).contains(&part.len())
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }

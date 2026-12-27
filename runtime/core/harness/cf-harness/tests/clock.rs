@@ -3,7 +3,7 @@
 //! would be in its figures. It needs the feature `faults`:
 //!
 //! ```sh
-//! cargo test --locked -p harness-binary --features faults --test clock
+//! cargo test --locked --workspace --features harness-binary/faults --test clock
 //! ```
 
 #![cfg(all(feature = "faults", not(target_arch = "wasm32")))]

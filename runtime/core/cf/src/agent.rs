@@ -126,41 +126,34 @@ async fn window(
 /// The requests the home lists, each with its queue's address.
 async fn listed(client: &mut Client) -> Result<Vec<Row>> {
     let home = client.home_address()?;
-    let root = at(&home, Entity::Root, vec![])?;
+    let list = at(&home, Entity::Root, vec!["agentRuns".into()])?;
     let missing = || {
         usage(
             "Your home lists no agent requests. Run cf home setup, or name the queue with --queue",
         )
     };
-    let rows = window(client, &root, "agentRuns", Read::default())
-        .await
-        .map_err(|e| match e {
-            ClientError::NotFound(_) => missing().into(),
-            e => Box::<dyn std::error::Error + Send + Sync>::from(e),
-        })?;
+    let items = client.read_list(&list).await.map_err(|e| match e {
+        ClientError::NotFound(_) => missing().into(),
+        e => Box::<dyn std::error::Error + Send + Sync>::from(e),
+    })?;
     let mut runs = Vec::new();
-    for (_, list) in rows {
-        let Some(TypedValue::Array(list)) = list else {
-            continue;
+    for run in items.into_iter().flatten() {
+        let run = named(run, &RUN).ok_or("Unrecognized list of agent requests")?;
+        let text = |name: &str| run[name].as_str().unwrap_or_default().to_owned();
+        // Some runs in a home carry no queue address.
+        let queue = match fixed(&text("queue")) {
+            Ok(id) => {
+                let space =
+                    Address::new(home.authority().clone(), Some(text("space")), None, vec![])?;
+                at(&space, Entity::Row(id), vec![])?.to_string().into()
+            }
+            Err(_) => Value::Null,
         };
-        for run in list.into_iter().flatten() {
-            let run = named(run, &RUN).ok_or("Unrecognized list of agent requests")?;
-            let text = |name: &str| run[name].as_str().unwrap_or_default().to_owned();
-            // Some runs in a home carry no queue address.
-            let queue = match fixed(&text("queue")) {
-                Ok(id) => {
-                    let space =
-                        Address::new(home.authority().clone(), Some(text("space")), None, vec![])?;
-                    at(&space, Entity::Row(id), vec![])?.to_string().into()
-                }
-                Err(_) => Value::Null,
-            };
-            runs.push(Row::from_iter([
-                ("id".into(), text("requestId").into()),
-                ("queue".into(), queue),
-                ("status".into(), text("status").into()),
-            ]));
-        }
+        runs.push(Row::from_iter([
+            ("id".into(), text("requestId").into()),
+            ("queue".into(), queue),
+            ("status".into(), text("status").into()),
+        ]));
     }
     Ok(runs)
 }

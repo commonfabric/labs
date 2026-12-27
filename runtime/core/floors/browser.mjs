@@ -11,7 +11,7 @@ import { createServer, request } from "node:http";
 // deno-lint-ignore no-external-import
 import { tmpdir } from "node:os";
 // deno-lint-ignore no-external-import
-import { join } from "node:path";
+import { basename, join } from "node:path";
 // deno-lint-ignore no-external-import
 import { createInterface } from "node:readline";
 // deno-lint-ignore no-external-import
@@ -44,17 +44,6 @@ async function endpoint(handler) {
 
 async function serve(wasmPath) {
   const wasm = await readFile(wasmPath);
-  const module = await WebAssembly.compile(wasm);
-  const stamps = WebAssembly.Module.customSections(
-    module,
-    "commonfabric.floor-build",
-  );
-  assert(stamps.length === 1, "Expected one floor Wasm build stamp");
-  const [revision, dirty] = new TextDecoder().decode(stamps[0]).split("\n");
-  assert(
-    dirty === "true" || dirty === "false",
-    "Invalid floor Wasm build stamp",
-  );
   const backend = await endpoint((req, res) => {
     const url = new URL(req.url, "http://local");
     if (url.pathname === "/empty") {
@@ -124,7 +113,7 @@ async function serve(wasmPath) {
     upstream.end();
   });
   process.stdout.write(
-    JSON.stringify({ proxy, revision, dirty: dirty === "true" }) + "\n",
+    JSON.stringify({ proxy }) + "\n",
   );
   for await (const id of createInterface({ input: process.stdin })) {
     const observation = observations.get(id);
@@ -376,14 +365,58 @@ function emit(floor, endpoint, raw, evidence, build) {
   );
 }
 
-async function drive(samples, chromium, wasmPath) {
+/** Build the floors module from this checkout and return its path. */
+function buildModule() {
+  const cargo = spawnSync("cargo", [
+    "build",
+    "--locked",
+    "-p",
+    "commonfabric-core-floors",
+    "--profile",
+    "wasm-release",
+    "--target",
+    "wasm32-unknown-unknown",
+    "--lib",
+    "--message-format=json-render-diagnostics",
+  ], {
+    cwd: new URL("..", import.meta.url),
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  if (cargo.error) throw cargo.error;
+  assert(cargo.status === 0, "Building the floor Wasm module failed");
+  const wasmPath = cargo.stdout.split("\n").filter(Boolean).map(JSON.parse)
+    .flatMap((message) =>
+      message.reason === "compiler-artifact" ? message.filenames : []
+    )
+    .find((file) => basename(file) === "commonfabric_core_floors.wasm");
+  assert(wasmPath, "Cargo reported no floor Wasm module");
+  return wasmPath;
+}
+
+/** The commit of this checkout, and whether it has changes or is unreadable. */
+function readCheckout() {
+  const git = (args) =>
+    spawnSync("git", args, {
+      cwd: new URL(".", import.meta.url),
+      encoding: "utf8",
+    });
+  const head = git(["rev-parse", "HEAD"]);
+  const status = git(["--no-optional-locks", "status", "--porcelain"]);
+  return {
+    revision: (head.stdout ?? "").trim(),
+    dirty: head.status !== 0 || status.status !== 0 ||
+      status.stdout.length > 0,
+  };
+}
+
+async function drive(samples, chromium) {
   const resources = [];
   try {
-    const git = (args) =>
-      spawnSync("git", args, {
-        cwd: new URL(".", import.meta.url),
-        encoding: "utf8",
-      });
+    const before = readCheckout();
+    const wasmPath = buildModule();
+    const build = readCheckout();
+    build.dirty ||= before.dirty || before.revision !== build.revision;
     const script = fileURLToPath(import.meta.url);
     const server = useChild(resources, process.execPath, [
       script,
@@ -391,15 +424,7 @@ async function drive(samples, chromium, wasmPath) {
       wasmPath,
     ], ["pipe", "pipe", "inherit"]);
     const readServer = lineReader(server.stdout);
-    const { proxy, revision, dirty } = JSON.parse(await readServer());
-    const checkout = git(["rev-parse", "HEAD"]);
-    const status = git(["status", "--porcelain"]);
-    const build = {
-      revision,
-      dirty: dirty || checkout.status !== 0 ||
-        checkout.stdout.trim() !== revision ||
-        status.status !== 0 || status.stdout.length > 0,
-    };
+    const { proxy } = JSON.parse(await readServer());
     const peer = useChild(resources, process.execPath, [
       script,
       "--peer",
@@ -573,12 +598,12 @@ if (mode === "--serve") {
   }
 } else {
   const testing = mode === "--test";
-  const [chromium, wasm, raw = "300"] = process.argv.slice(testing ? 3 : 2);
+  const [chromium, raw = "300"] = process.argv.slice(testing ? 3 : 2);
   const samples = testing ? 2 : Number(raw);
   assert(
-    chromium && wasm && Number.isSafeInteger(samples) &&
+    chromium && Number.isSafeInteger(samples) &&
       (testing || samples >= 300),
-    "Usage: node browser.mjs [--test] CHROMIUM WASM [SAMPLES >= 300]",
+    "Usage: node browser.mjs [--test] CHROMIUM [SAMPLES >= 300]",
   );
-  await drive(samples, chromium, wasm);
+  await drive(samples, chromium);
 }

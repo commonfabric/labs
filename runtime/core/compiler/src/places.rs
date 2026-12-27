@@ -80,6 +80,8 @@ struct Allocation<T, F> {
     writes: Rc<Set<T>>,
     // A write of a constant can have an empty trace.
     last_write: usize,
+    // The last write that took elements out of this array.
+    last_removal: usize,
 }
 
 impl<T, F> Default for Allocation<T, F> {
@@ -88,6 +90,7 @@ impl<T, F> Default for Allocation<T, F> {
             contents: Map::new(),
             writes: Rc::default(),
             last_write: 0,
+            last_removal: 0,
         }
     }
 }
@@ -184,6 +187,18 @@ impl<T: Ord + Clone, F: Ord + Clone> Sites<T, F> {
             .is_some_and(|site| site.last_write > before)
     }
 
+    pub(crate) fn mark_removal(&mut self, roots: &Allocations, sequence: usize) {
+        for &id in &roots.ids {
+            self.sites.entry(id).or_default().last_removal = sequence;
+        }
+    }
+
+    pub(crate) fn removed(&self, id: usize, before: usize) -> bool {
+        self.sites
+            .get(&id)
+            .is_some_and(|site| site.last_removal > before)
+    }
+
     pub(crate) fn wrote_capture(
         &self,
         first_local: usize,
@@ -255,6 +270,7 @@ impl<T: Ord + Clone, F: Ord + Clone> Sites<T, F> {
         for (&id, site) in &inner.sites {
             let target = self.sites.entry(id).or_default();
             target.last_write = target.last_write.max(site.last_write);
+            target.last_removal = target.last_removal.max(site.last_removal);
             if !Rc::ptr_eq(&target.writes, &site.writes) {
                 changed |= target.merge_writes(&site.writes, file, budget)?;
             }
