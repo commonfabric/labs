@@ -202,7 +202,7 @@ impl Drop for Peer {
 }
 
 /// The next place among the events of the queues. Zero is before every place.
-fn next_place() -> u64 {
+pub(crate) fn next_place() -> u64 {
     static PLACE: AtomicU64 = AtomicU64::new(1);
     PLACE.fetch_add(1, Ordering::Relaxed)
 }
@@ -2865,8 +2865,10 @@ impl Shared {
             return Ok(());
         }
         let admission = if admission.deferred {
-            let queued = admission.aside.is_some();
-            let Some(admitted) = self.admit(peer, &mut request, false, queued) else {
+            // The event has its turn, so every event that the session still
+            // has in the queue comes after it.
+            let place = admission.aside.is_some().then_some(0);
+            let Some(admitted) = self.admit(peer, &mut request, false, place) else {
                 return Ok(());
             };
             Admission {
@@ -6892,15 +6894,16 @@ pub(crate) struct Admission {
 impl Shared {
     /// Removes presented secrets and charges capacity before waiting for the
     /// writer. Only the reserved instance interprets handlers 5 and 8 here.
-    /// `queued` says whether an event goes through the queue of its space. If
-    /// it does and is answered `busy` here, the session's later events of the
-    /// space wait until it comes again (SERVER-21).
+    /// `place` is the place of an event that goes through the queue of its
+    /// space, and none for another. If such an event is answered `busy` here,
+    /// the session's events after that place wait in the space until it comes
+    /// again (SERVER-21).
     pub(crate) fn admit(
         &self,
         peer: &Peer,
         request: &mut Request,
         defer: bool,
-        queued: bool,
+        place: Option<u64>,
     ) -> Option<Admission> {
         use commonfabric_core_abi::space::{preview, space_verb};
         use commonfabric_core_exec::space_instance::SpaceVerb;
@@ -6987,8 +6990,8 @@ impl Shared {
                     return None;
                 };
                 q.charge(actor, peer.verified.cap(), now).map_err(|_| {
-                    if queued {
-                        peer.await_repeat_at(space, &m.client_event_id, next_place());
+                    if let Some(place) = place {
+                        peer.await_repeat_at(space, &m.client_event_id, place);
                     }
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {

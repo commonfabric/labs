@@ -672,7 +672,8 @@ impl Host {
         let peer = client.peer.clone();
         let permit = shared.admit_local(self.home).unwrap();
         let mut request = Request::View(ClientMessage::Event(event), Default::default());
-        let admission = shared.admit(&peer, &mut request, true, true).unwrap();
+        let place = Some(crate::directory::next_place());
+        let admission = shared.admit(&peer, &mut request, true, place).unwrap();
         tokio::spawn(async move {
             let admission = (admission, permit);
             shared
@@ -1106,6 +1107,7 @@ async fn an_event_that_depends_on_one_that_has_no_room_is_not_refused() -> HostR
 /// has the one place, and then frees the place. `queued` says whether the
 /// press goes through the queue of its space, as the socket tells admission.
 async fn busy_at_admission(queued: bool) -> HostResult<(Host, Client, EventMessage)> {
+    let place = queued.then(crate::directory::next_place);
     let mut host = Host::new(RemoteLookup::Pending).await?;
     let (mut other, mut browser) = (host.connect(), host.browse());
     let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
@@ -1119,7 +1121,7 @@ async fn busy_at_admission(queued: bool) -> HostResult<(Host, Client, EventMessa
     let shared = &host.directory.shared;
     assert!(
         shared
-            .admit(&browser.peer, &mut request, true, queued)
+            .admit(&browser.peer, &mut request, true, place)
             .is_none()
     );
     let (event, outcome) = browser.outcome().await;
@@ -1146,6 +1148,49 @@ async fn an_event_that_depends_on_one_that_could_not_wait_is_not_refused() -> Ho
 
     drop(host.directory.shared.turn(host.home).await?);
     committed(host.settle(&mut browser, clear).await?);
+    Ok(())
+}
+
+/// Two events of a session wait for a parked space, and the second depends on
+/// the first. The first is answered `busy` at its turn, because no event may
+/// wait. The second, which has a place in the queue already, is answered
+/// `busy` and not refused when room is free again (SERVER-23).
+#[tokio::test]
+async fn an_event_queued_behind_one_that_is_busy_at_its_turn_is_not_refused() -> HostResult<()> {
+    let host = Host::new(RemoteLookup::Pending).await?;
+    let (other, mut browser) = (host.connect(), host.connect());
+    let shared = host.directory.shared.clone();
+    let name = did(&host.home);
+    host.gate.seal(&name);
+    shared.evict(host.home).await?;
+    host.gate.open(&name, 2);
+    let mut turn = shared.turn(host.home).await?;
+    // All are admitted without a charge while the space is parked.
+    let one = host.sign("one", 2);
+    let first = host.send(&browser, one.clone());
+    tokio::task::yield_now().await;
+    let mut fillers = vec![];
+    for id in 100..160 {
+        fillers.push(host.send(&other, host.sign("filler", id)));
+        tokio::task::yield_now().await;
+    }
+    let mut dependent = host.sign("two", 3);
+    dependent.dependencies.push(one.client_event_id.clone());
+    let second = host.send(&browser, dependent);
+    tokio::task::yield_now().await;
+    turn.slot.wake(&shared, host.home)?;
+    shared.bound_waiting(host.home, 0);
+    drop(turn);
+    let (event, outcome) = browser.outcome().await;
+    assert_eq!(event, one.client_event_id);
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    shared.bound_waiting(host.home, 100);
+    first.await??;
+    second.await??;
+    let (event, outcome) = browser.outcome().await;
+    assert_eq!(event, [3; 32]);
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    drop(fillers);
     Ok(())
 }
 
