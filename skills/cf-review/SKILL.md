@@ -197,6 +197,11 @@ that the guide lists as not holding. So is the removal of a check that prevents
 a leak, a forged author or an act without its evidence, unless the same change
 repairs the cause.
 
+A new refusal names the CFC section that requires it or the resource it protects
+and the numerical limit. Without either justification it is Blocking. A changed
+rule needs a test with two people. The act works for one, and the other cannot
+see the value.
+
 ### 5. Changeset hygiene
 
 Stray cruft is trivial to fix but shouldn't merge: leftover debug logging /
