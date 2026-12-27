@@ -1,4 +1,4 @@
-//! Reads what a session states with an event (CLIENT-138). The server decides
+//! Reads what a session states with an event (CLIENT-140). The server decides
 //! nothing with it.
 
 use commonfabric_core_protocol::{

@@ -1,4 +1,4 @@
-//! Checks what the page states about an event (CLIENT-138).
+//! Checks what the page states about an event (CLIENT-140).
 
 use super::*;
 use commonfabric_core_ir::identity::Id;
@@ -332,6 +332,30 @@ impl Page {
     fn presses_suggest(&mut self) {
         assert_eq!(self.event(3, "click", None), None);
     }
+}
+
+#[test]
+fn a_submit_input_distinguishes_fresh_text_from_a_literal() {
+    let source = r#"
+import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { saved: string };
+const save = handler<{value: string}, State>(({value}, s) => { s.saved = value; });
+export const ListView = pattern((s: PatternState<State>) => ({
+    [UI]: <div>
+        <cf-submit-input onSubmit={save(s)} />
+        <cf-submit-input value="Milk" onSubmit={save(s)} />
+    </div>
+}));
+"#;
+    let (core, instance) = session_draft::mount_draft(source, |_| {});
+    let mut page = Page {
+        core,
+        instance,
+        now: 1.,
+    };
+    assert!(page.event(0, "submit", Some("Milk")).unwrap().typed);
+    assert!(!page.event(1, "submit", Some("Milk")).unwrap().typed);
+    assert!(!page.event(1, "submit", Some("Milk!")).unwrap().typed);
 }
 
 #[test]

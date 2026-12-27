@@ -34,9 +34,9 @@ use self::{
 };
 
 pub use change_index::{
-    ChangeWindow, IndexedChange, change_floor, read_change_range, read_changes,
+    ChangeWindow, IndexedChange, change_floor, index_change_floor, read_change_range, read_changes,
 };
-pub(crate) use change_index::{advance_floors, trim_changes};
+pub(crate) use change_index::{advance_floors, forget_redefined_indexes, trim_changes};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.
@@ -473,6 +473,12 @@ impl SequencerState {
         &self.durable
     }
 
+    /// The generation of the store and the number of its last batch, as this
+    /// state knows them.
+    pub fn last_batch(&self) -> (u64, u64) {
+        (self.durable.generation, self.durable.batch)
+    }
+
     /// Moves the newer claim between two turns of the same space writer.
     /// Keep each turn's input limits. The next commit still checks the
     /// epoch and durable head against the store (STORE-27).
@@ -491,8 +497,14 @@ impl SequencerState {
     /// or a failed write of this one, makes it `false`. Each transaction
     /// still verifies the epoch before it writes (STORE-27).
     pub fn holds(&self, store: &Store) -> Result<bool> {
-        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
+        Ok(!self.needs_reopen && commit::holds_head(&store.db(), self.epoch, &self.durable)?)
     }
+}
+
+/// The generation of the store and the number of its last batch. Every commit
+/// of events raises the number, whoever writes it.
+pub fn last_batch(store: &Store) -> Result<(u64, u64)> {
+    commit::last_batch(&store.db())
 }
 
 impl<'a> Sequencer<'a> {

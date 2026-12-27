@@ -60,22 +60,34 @@ permanent identifiers, and a reader and a writer agree by identifier
 
 | Change | What it needs | What is rewritten |
 | --- | --- | --- |
-| A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
+| A new field that is optional or has a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; an optional field becomes required; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Nothing for confidentiality, because each read adds the installed declaration to the labels that a row stores (LABEL-72). A raised floor rewrites the rows it verifies, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
-- **LIFE-6.** A default supplied for old rows carries the declared label of
-  its field and none of the integrity that a write by a principal carries.
+- **LIFE-6.** A default supplied for old rows has the declared label of its
+  field, as each read adds it, and none of the integrity that a write by a
+  principal carries. So a new field with a default and an integrity floor needs
+  what a raised floor needs. One that is optional and has no default gives an
+  old row no value, and needs nothing. The value of a nested field can already
+  be in the field around it, so a floor of its own always needs what a raised
+  floor needs.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
   than its inputs' or with integrity its inputs lacked. Whoever may know that
   the new row exists may know the same of each row it came from, by the
-  rules of those rows' relations too.
+  rules of those rows' relations too. A row that is copied for a new index,
+  field, or layout keeps its labels and its evidence. A rule that the installed
+  plan has in the same place is neither worked out nor checked again for it. So
+  it can name the current principal, although a migration has none, and it can
+  require a claim of the writer. A value that comes from a function, or from a
+  default that only the new plan has, is checked against each rule. A default
+  that the installed plan already gives the row is copied without evidence
+  when the migration can determine the default's label without a session.
 - **LIFE-8.** A migration runs as logged batches in background turns of
   about one millisecond
   ([SERVER-4](11-server-host.md#the-process)), followed by one cutover
@@ -112,9 +124,14 @@ source with the plan.
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
   A save rewrites no row, so it also refuses a change that has to, such as a
-  tightened label or a field's new type. Such a change needs a migration
-  (LIFE-8). A tightened confidentiality label needs one too, although its author
-  writes no function.
+  raised integrity floor or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs none and applies to stored
+  rows from the save on. It also applies in an instance that keeps an earlier
+  plan and was given one of the lists, because each read of such a list adds what
+  the plan of its owner declares. The exception is a rule that names the current
+  principal. In a declaration that is whoever reads, so such a rule closes no
+  stored row, and the answer to the save and to its check says which fields and
+  lists it leaves as they were.
   A new index can still change how a relation is stored. The save then copies
   each row unchanged. Where the changed relations hold more rows than one commit
   should rewrite, the save copies them into private tables in earlier commits,
@@ -250,14 +267,14 @@ source with the plan.
   to come from the stored bundle. The server takes the bundle from its own
   record and never from the client.
 
-  This holds for the saves that owners send. A server installs the patterns
-  it ships, and the releases of a follow, against the plan the space runs
-  alone.
+  This holds for the saves that owners send. A server installs the patterns it
+  ships, the releases of a follow, and the plans that it compiles again
+  (LIFE-99) against the plan the space runs alone.
 
-  Which rows need work follows from the plan the space runs alone, so a
-  label that the compiler tightened still needs its rows rewritten. A
-  looser declaration applies to stored rows too, and no row is rewritten
-  for it. A label that a row stores with its value stays. A handler that
+  Which rows need work follows from the plan the space runs alone. A label
+  that the compiler tightened or loosened applies to stored rows too, and no
+  row is rewritten for it. A label that a row stores with its value stays. A
+  handler that
   computes the field's next value from such a value is refused, because the
   result has a label that the field no longer allows. A check, a rehearsal
   on a branch, and a merge decide as the save does, and the report of a
@@ -309,13 +326,18 @@ source with the plan.
   report is a declared release of information about sources that may be
   private, and §9.6.1 gives its rules and what it still discloses.
 
-  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  the four is built. LIFE-96 and LIFE-97 are. LIFE-90
-  also needs a change in how an upgrade tightens a label. It joins the new
-  clauses into the labels that each row stores, and a later correction
-  cannot tell them there from labels of other data. The upgrade has to keep
-  the two apart, or a correction does not reach the rows that a mistaken
-  compiler tightened.
+  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. LIFE-90 is
+  built for the plans named in LIFE-99, including refused and outdated plans
+  under a follow.
+  The parts on rewriting stored rows, on statements about the old plan, and on
+  a looser label or integrity floor remain open. LIFE-91 through LIFE-93 are
+  not built. LIFE-96 and LIFE-97 are.
+
+  An upgrade that tightens a confidentiality label writes nothing into
+  the rows. A later correction opens the rows that a mistaken compiler closed.
+  A value keeps the declared label if it took it over while the mistake was
+  installed. This includes a value that a handler derived from such a field,
+  one passed to a new instance in a list, and one that an undo restored.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-98.** A space opens when it holds a plan that the core cannot run,
@@ -330,24 +352,27 @@ source with the plan.
   A rule's event, a rule that another space's change fires, and an effect's
   reply wait as long as the lineage keeps that plan, and run when a build of
   the core runs it. Of several changes of one other space, only the last one
-  fires the rule. A rule that runs as the person who made the change (VIEW-90)
-  no longer does if that space has changed again without a person's event, for
-  example by a release that it follows. History keeps the batch of a request
-  only until the request expires (STORE-64), so a reply that waits longer can
-  be lost. An upgrade of the lineage treats waiting work as it treats that of
-  any instance: a reply to the replaced plan is refused, and its result is not
-  delivered. A rule on new members does not run for those who join while its
-  plan cannot run.
+  fires the rule. Where a call waited for an event of a person that an earlier
+  one had made due, it reads the error of VIEW-95 when such a build runs the
+  plan. A rule that runs as the person who made the change (VIEW-90) no longer
+  does if that space has changed again without a person's event, for example by
+  a release that it follows. History keeps the batch of a request only until the
+  request expires (STORE-64), so a reply that waits longer can be lost. An
+  upgrade of the lineage treats waiting work as it treats that of any instance:
+  a reply to the replaced plan is refused, and its result is not delivered. A
+  rule on new members does not run for those who join while its plan cannot run.
 
-  An owner can save a new version of an unavailable instance, or of one that
-  is bound to it. The comparison (LIFE-10) needs the replaced plan and its
-  imports to decode and to pass the checks for a stored plan. When they do
-  not, the save is refused as `unavailable`. A new check of the plan verifier
-  that a stored plan can fail therefore leaves stored plans out where the
-  comparison does not rely on it. When the plan at the other end of a binding
-  does not decode or pass, the binding counts as broken (LIFE-12). A follow
-  installs no release over a plan that does not decode or pass, and keeps no
-  refusal of that release.
+  An owner can save a new version of an unavailable instance, or of one that is
+  bound to it. The comparison (LIFE-10) needs the replaced plan and its imports
+  to decode and to pass the checks for a stored plan. These are all checks of
+  the plan verifier except those inside a page's template, which count only for
+  a plan that runs. When they fail, the save is refused as `unavailable`. A new
+  check outside the templates therefore leaves stored plans out where the
+  comparison does not rely on it. A check of label flows does not, because the
+  comparison relies on the label flows of the replaced plan. When the plan at
+  the other end of a binding does not decode or pass, the binding counts as
+  broken (LIFE-12). A follow installs no release over a plan that does not
+  decode or pass, and keeps no refusal of that release.
 
   An undo or an event on a branch is refused as `unavailable` when it would
   write a row whose declarations are those of a plan that does not decode
@@ -368,6 +393,99 @@ source with the plan.
   `unavailable` for a person who may see the instance, and as `not-found` for
   anyone else. A call that still waits when the plan that made it is refused
   ends as `unavailable`.
+- **LIFE-99.** The server replaces three kinds of running plan under LIFE-90,
+  once a space has opened and first uses the plan. A _refused_ plan is one
+  that the core does not run, or that links such a plan (LIFE-98). An
+  _outdated_ plan runs, but has a form that the compiler no longer gives and
+  that a space serves only in part, or it links such a plan. The core names
+  each such form. There is one: a page that reads the response to a request
+  through an input, and so shows only the input's default. An _unfixed_ plan
+  runs too. Its compiler predates a fix listed for installed patterns. The
+  compiler lists what each fix does. A change belongs there only if installed
+  patterns show a wrong result without it, or if measurements on installed
+  patterns show that it saves enough work. No plan is replaced for its age
+  alone.
+
+  The space is open meanwhile, and an outdated or unfixed plan runs until it
+  is replaced. The server compiles only a plan whose source record names a
+  lower version than its own compiler has (PLAN-96), because the same
+  compiler gives the same plan. It runs these compiles one at a time, under
+  its own principal's bounds (SERVER-53). A refused plan waits for at most
+  one that still runs, besides the one that is compiled. The server installs
+  the result only if the lineage still runs the old plan. Spaces that run one
+  plan from one bundle share the compiler's result. A version that an owner
+  saves in the meantime stays. If an owner goes back to an outdated or
+  unfixed plan that the server has replaced, that stays too. If a compiler
+  with every fix gives an unfixed plan again, or the space refuses the result
+  for good, the server leaves the plan until the compiler lists another fix.
+
+  A followed lineage stays followed, and the next release replaces the
+  server's plan as it would replace the release's own (LIFE-90). A space that
+  was restored from a backup first gets the releases that it lacks
+  (FOLLOW-46). A retraction does not stop a release that a space runs
+  (FOLLOW-6), so the server also compiles the bundle of a retracted one. In
+  this build, an unfixed plan of a followed lineage stays, and the next
+  release brings the fix.
+
+  Until LABEL-126 is built, what names the old plan by its hash does not
+  cover the plan that the server made from the same source. The server
+  therefore keeps a plan of any of the three kinds in these cases. Its log
+  names the plan and the reason, except for an unfixed plan, which can stay
+  for good:
+
+  - A setting of the operator names plans by their hashes: `reviewed_actions`
+    or `require_plan_endorsement` (CLIENT-70). The server then replaces no plan
+    that such a setting could name.
+  - The plan is a release of the Proposals pattern, to which the server applies
+    rules of its own (EFFECT-54).
+
+  A person who may only read a published pattern can create a room from it
+  while the publisher's space runs the plan of a release. The server
+  therefore also keeps an outdated or unfixed plan of which the space offers
+  a release. It does so until that release is retracted or the lineage is
+  deprecated. It replaces a refused plan, which no room can run either. The
+  pattern can be used for a room again once its publisher releases the
+  version that the server made.
+
+  The first two cases end with changes 7.3 and 11.6a of [this
+  plan](../../plans/runtime-layers/README.md), which remove the settings and
+  the rules. One loss is left. The replacement map of a deprecated lineage
+  names the release's plan (FOLLOW-57), so a space whose plan the server has
+  replaced does not take the lineage that the map names.
+
+  In this build, writer lists and stored values lose nothing. A writer list
+  names only handlers of its own plan, by numbers that the lock keeps, and the
+  evidence that a value carries names no plan and no handler. The forms that
+  LABEL-126 describes for both are not built.
+
+  The space records for the lineage which plan and source bundle the compiler
+  tried, which compiler version tried, and why the try gave no plan. If the source does not compile, or the space does not take
+  the result, the same compiler version does not try again.
+
+  A try can also end without a lasting result. The compile took too long, or
+  the compiler or the server stopped. Or the rest of the space was the reason,
+  because a binding to another lineage would break or the installation was too
+  large for one commit. The second try may start a minute after the first one,
+  the third one ten minutes after the second, and each further one a day after
+  the one before. The server waits for the second and the third one where the
+  compiler gave no answer. In all other cases, it tries when the space opens
+  anew.
+
+  The server's log names the plans by their hashes, and gives the reason why
+  one was not replaced. The compiler's own errors can quote the source, so for
+  them the log says only that the compiler gives no plan. The space keeps the
+  full text, and the inspector shows it.
+
+  The comparison with a refused plan works under the conditions that LIFE-98
+  sets for an owner's save. A plan that does not decode is therefore not
+  replaced.
+
+  The points of LIFE-90 on what may loosen and on stored rows are built only in
+  part. A result can change who may write and which gesture a write needs. The
+  server compares its result only with the plan that the space runs, and not as
+  LIFE-96 compares an owner's save. It therefore still refuses a looser label
+  and a looser integrity floor. It also refuses a result that needs stored rows
+  rewritten.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -378,6 +496,7 @@ source with the plan.
   host for a runtime update (LIFE-90), or a follow with the release it
   installed and the upgrade record of
   [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
+  The `bundle` message does not carry yet what admitted an upgrade.
   It is a record of what the space did. It is not a statement of trust.
   What carries trust from a plan to its successor is LABEL-126 for a
   recompilation and LABEL-97 for new source.
@@ -448,11 +567,11 @@ that space's queue.
   both plans declare have the fields and the indexes of the installed one. The
   instance does not see a field that only the installed plan has. A row that
   it changes keeps the value and the label of such a field. A row that it adds
-  has the default, with the confidentiality that the installed plan declares
-  for the field. An event that would add a row without a value for a required
-  field is refused with `unsupported`. A field that the save removed has the
-  default of the earlier plan in every row, unless the label of that default
-  depends on the reader. What the instance writes there is dropped, and the
+  has the default without a label, as a row that the save converted (LIFE-6),
+  and each read adds the readers that the plan declares for the field. An event
+  that would add a row without a value for a required field is refused with
+  `unsupported`. A field that the save removed has the default of the earlier
+  plan in every row. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
@@ -512,17 +631,35 @@ anything in this section.
   reports such a column as skipped if the event gave it a value. A restored row
   has an entry in each index of its table's present layout and in no other
   one. The entry has the labels of the columns by which the table orders that
-  index, whatever the version that wrote the row declares.
+  index, whatever the version that wrote the row declares. On a branch, any other
+  instance runs the version with which the branch was made or that was saved on
+  it. A read there also adds the labels that the instance's plan on the main line
+  declares, so a stricter label closes the rows of a branch made before the save.
+  If the main line's plan does not decode, the instance is unavailable on the
+  branch. A relation that the main line's plan no longer has keeps the rules
+  of the last version that had it, because its rows stay stored. The same
+  holds for a field, because a branch can restore a value of it from the log,
+  and for a list that an instance of an earlier version was given. The versions
+  include saves and releases that a follow installed, in installation order.
+  Where the server cannot read a version that may have these rules, or cannot
+  resolve one of them, it withholds only that field or relation.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
   its own log. A read on a branch sees the base at that position and the
-  overlay. Its effects are recorded and do not send.
+  overlay. Its effects are recorded and do not send. A page on a branch
+  receives only the fields its version of the plan declares, even when a row
+  at the base position has other fields.
+  If a branch cannot take what an event wrote, the branch records the event as
+  refused, and the space goes on. A merge runs it again, as it does every event
+  of the branch (LIFE-23).
 - **LIFE-22.** A branch consults the live grants and revocations. A change
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged.
+  reports each outcome. Row states are never merged. A merge has no
+  evidence of a reviewed press, so it refuses a verb that needs one, whether
+  a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
@@ -771,7 +908,7 @@ and a case that shows it:
   | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
   | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
-  | `p.lacks(control)` | That the principal is shown no such control |
+  | `p.lacks(control)` | That the principal is shown no such control. The test draws the view of one instance without the patterns that the view applies. If one of these can show a control with this role and a fixed name, the expectation fails and names the pattern. It passes if such a pattern computes the name, or if the view selects the pattern from a value |
   | `wait(duration)` | A wait |
   | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
@@ -837,7 +974,10 @@ an outcome, a retry key, and a place in the batch log
   event tests the condition when it commits. Where the lineage's
   revision differs, the event is refused with class `guard`, installs
   nothing, and tells an owner the present revision. A save with no
-  condition installs over whatever the space holds.
+  condition installs over whatever the space holds. A version that the
+  server compiled from the same bundle (LIFE-90) does not count as a
+  difference, because the editor has read its source. A save on a branch
+  has to name the present revision also then.
 - **LIFE-65.** The condition and the claim of LIFE-54 are two checks, and
   a save may carry either, both, or neither:
 
@@ -877,7 +1017,7 @@ an outcome, a retry key, and a place in the batch log
 
   | View | Rows |
   | --- | --- |
-  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
+  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62), in which each link says whether the server compiled the new plan (LIFE-99) |
   | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
@@ -1044,6 +1184,13 @@ an outcome, a retry key, and a place in the batch log
   the next revision's page all have that instance. If each person has the
   input, everyone without a row of their own has the instance too, also a
   person who comes later and one whose page was open.
+  A home is set up with a title bound to an input and a collection of
+  instances in one state. The owner reads the title in every case. The page
+  opens while the collection is empty, and is refused to the owner once the
+  collection holds an instance that the owner may not know of (LABEL-85). An
+  instance that only the owner may read is shown with the title, also after a
+  later save and a restart. A session that may read public data alone gets
+  neither of the two (IDENT-17).
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
@@ -1127,7 +1274,7 @@ an outcome, a retry key, and a place in the batch log
   space, for a lineage with a follow and for one without. The follow and
   the lock are unchanged, the recorded input names the host, and an owner
   reads the list of changes in the succession. A compiler that tightens a
-  label installs, and stored rows carry the tighter label. A compiler that
+  label installs, and the tighter label holds for stored rows. A compiler that
   loosens one installs, and a member reads a stored row that the old label
   kept closed. A row whose value was computed from its author's private
   data stays closed. An endorsement of the old plan holds for the new one
@@ -1182,12 +1329,39 @@ an outcome, a retry key, and a place in the batch log
   declaration, and a field whose stored value carries a label of its own is
   not. A save whose source loosens a label is refused, whether or not the
   compiler also changed it. Where that build gave a looser label, a save
-  that would tighten it is refused until its rows can be rewritten. Where a
+  tightens it, and a field of a row written before the save is closed to
+  whoever the new label leaves out, on a page, in a search, on a branch from
+  before or after the save, and to an instance in another space. Where a
   newer compiler gave a stricter label, a save by an older one keeps it. A
   stored lock that numbers its requests (PLAN-12) changes none of this. A
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
+- **T-LIFE-31. An installed plan is compiled again.** A space runs plans of
+  an older compiler. A server whose verifier refuses one of them opens the
+  space and compiles that plan's bundle. The instances then run with the rows
+  they had, without an act of an owner. The bundle and the lock are the same,
+  the source record names the server's compiler, and the version names the
+  host. The same holds for a plan that links the refused one, and for the
+  plan of a followed release in two spaces, which share one compile. The next
+  release then installs in one of them. That space is restored from a backup
+  from before the server's plan, and runs the server's plan and the release
+  again in that order. Where the source does not compile, or the space cannot
+  take the result, the plan stays unavailable, and the next server with that
+  compiler does not compile it. After three compiles that ended without an
+  answer, the server waits for a day. A version that an owner saves during
+  the compile stays, and a save on the revision before the server's version
+  is accepted. A page that reads a response through an input opens before and
+  after its plan is replaced, and an owner who goes back to the old plan
+  keeps it. A server whose settings name plans by their hashes replaces none,
+  and the next server without them does. A server also keeps a plan of the
+  Proposals pattern and an outdated or unfixed plan of which the space
+  offers a release. A plan from before a fix for installed patterns is
+  compiled once when a page uses it, and runs until then. If the result is
+  the same plan, or one that the space refuses, the plan goes on running,
+  and a later compiler without another fix does not compile it. The plan of
+  a followed release stays. A plan of an older compiler that is of none of
+  the three kinds is not compiled, and the space records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

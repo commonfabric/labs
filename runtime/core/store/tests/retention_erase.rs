@@ -395,6 +395,7 @@ fn t_store_15_partition_cursors_survive_interrupted_cleanup_and_shared_keys() {
     let path = dir.path().join("partitions.sqlite");
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
+    store.name_index(NOTES, Index::Declared(3)).unwrap();
     let mut note = Note::new(1, "garden", b"shared", &[1., 2.]);
     note.payload.truncate(1024);
     {
@@ -694,6 +695,7 @@ fn t_store_15_a_steady_stream_of_large_replacements_keeps_the_file_bounded() {
     let path = dir.path().join("steady.sqlite");
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
+    store.name_index(NOTES, Index::Declared(3)).unwrap();
     let mut state = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
     let mut note = Note::new(1, "steady", b"changing-payload", &[1., 2.]);
     for batch in 1..=32 {

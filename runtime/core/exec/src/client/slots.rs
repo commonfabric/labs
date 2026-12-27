@@ -95,7 +95,7 @@ impl Occurrence<'_> {
     pub fn event(
         &self,
         gesture: &Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
     ) -> Option<EventSource> {
         let hash = self.plan;
         let plan = plans.get(&hash)?.verified();
@@ -188,6 +188,13 @@ impl Tree {
         let target = explicit(&mut painted);
         *target = *self.ids.iter().find(|(_, global)| *global == target)?.0;
         Some(painted)
+    }
+}
+
+#[cfg(test)]
+impl Trees {
+    pub fn windows_of(&self, id: u32) -> &projected::Windows {
+        self.trees[&id].windows.as_ref().unwrap()
     }
 }
 
@@ -327,10 +334,11 @@ impl Trees {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
+        evidence: super::projected::Evidence,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
@@ -346,6 +354,7 @@ impl Trees {
             mounts,
             undrawn,
             confirmed,
+            evidence,
             evaluator,
             roots,
             labels,
@@ -439,7 +448,7 @@ pub(super) struct Paint<'a> {
 // contexts in stable pages and retain only the mounted ones after publication.
 type Page = OnceCell<Vec<OnceCell<Rc<Context>>>>;
 pub(super) struct Library<'a> {
-    plans: &'a PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &'a PlanMap<PlanHash, SharedPlan>,
     policy: &'a BrowserPolicy,
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
@@ -508,6 +517,7 @@ impl<'a> Library<'a> {
         request: &'a Subscription,
         evaluator: &Evaluator<'a>,
         snapshot: &super::Snapshot,
+        references: &crate::runtime::RowTable<Row>,
     ) -> Result<Self, Refusal> {
         let image = &snapshot.views;
         let mut bases = PlanTable::new();
@@ -564,13 +574,20 @@ impl<'a> Library<'a> {
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
+        // `references` has the rows that this page's rows refer to. The page
+        // itself does not see them, so that they extend no list.
+        for (key, row) in references {
+            // The server's copy has the declared labels. It is never older, because
+            // the tab changes only rows that the server never sends as references.
+            if !support.contains_key(key) {
+                support.insert(key.clone(), row.clone());
+            }
+        }
         for (key, row) in &evaluator.world.rows {
             if !evaluator.in_scope(key) {
                 continue;
             }
-            if parent.relations[&key.relation].scope == Scope::PerSpace
-                && !support.contains_key(key)
-            {
+            if !support.contains_key(key) {
                 support.insert(key.clone(), row.clone());
             }
             if !row
@@ -770,8 +787,12 @@ impl render::Snapshot for Library<'_> {
                 && !world.rows.contains_key(key)
                 && let Some(row) = self.support.get(key)
                 && let Some(relation) = plan.relations.get(&key.relation)
-                && relation.scope == Scope::PerSpace
             {
+                if relation.scope != Scope::PerSpace {
+                    world
+                        .partitions
+                        .insert(key.clone(), self.policy.partition.to_le_bytes().to_vec());
+                }
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
                     // A value that the row lacks fails only where it is used.

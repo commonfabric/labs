@@ -117,10 +117,19 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
   With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of
   another server for a page does not list it either.
+  The optional `parts` feature says that the page opens the instances it shows
+  with subscriptions of their own. The server then sends the address of each
+  instance and draws none of them (CLIENT-41).
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -138,7 +147,7 @@ named features.
   view and in no part of it, and the server refuses it if a part has an
   editor at the same hole. The optional `event-provenance` feature adds
   what the client states about the origin of the values to an event and to a
-  subscription ([CLIENT-138](09-client-and-rendering.md)). A server without the
+  subscription ([CLIENT-140](09-client-and-rendering.md)). A server without the
   feature ignores the field of an unsigned event. A signed event carries it only
   if the server offers the feature. The optional `replica` feature covers the
   fields and the message that [Client replica](30-client-replica.md) adds: a
@@ -315,7 +324,8 @@ closes that connection without an `open`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. It asks for a change list if the session listed
+     `first-drawing`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.

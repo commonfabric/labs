@@ -151,8 +151,7 @@ export class EngineSession {
       opening.target?.space !== sub.space ||
       opening.target.instance !== sub.instance || sub.branch !== undefined ||
       sub.parameters.length || sub.window.cursor.length ||
-      sub.window.count !== 65536 ||
-      sub.includeChanges
+      sub.window.count !== 65536
     ) return;
     this.#opening = undefined;
     opening.callbacks.settle = settle;

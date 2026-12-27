@@ -122,8 +122,8 @@ struct Element<'a, 'b> {
     /// How many regions, lists and slots of the template have been passed.
     passed: (usize, usize, u32),
     labels: Vec<TimedLabel>,
-    /// The tag, and the hole that fills its text.
-    tag: Option<(Text, Option<HoleId>)>,
+    /// The tag and the source of the text that the control shows.
+    tag: Option<(Text, Option<Attribute>)>,
 }
 
 impl Element<'_, '_> {
@@ -161,7 +161,7 @@ impl Element<'_, '_> {
                 let found = self.events(events.len());
                 if found {
                     let value = attributes.get(&Text::from("value"));
-                    self.tag = Some((tag.clone(), value.and_then(|value| value.hole())));
+                    self.tag = Some((tag.clone(), value.cloned()));
                 }
                 let outer = self.inside;
                 self.inside |= found;
@@ -232,7 +232,9 @@ pub(super) struct Pressed {
 struct TextField {
     /// The names under which its events send the text.
     payloads: &'static [&'static [u8]],
-    /// Absent if the pattern never gives the field a text.
+    /// The pattern supplied a nonempty constant instead of a hole.
+    prefilled: bool,
+    /// The values supplied through a hole.
     given: Option<Given>,
     /// The column of the text that the field has from the pattern now.
     column: Option<FieldId>,
@@ -262,9 +264,16 @@ impl BrowserCore {
             tag: None,
         };
         element.visit(&template.root);
-        let text = element.tag.and_then(|(tag, hole)| {
+        let text = element.tag.and_then(|(tag, value)| {
+            let payloads = text_payloads(&tag)?;
+            let hole = value.as_ref().and_then(Attribute::hole);
+            let prefilled = matches!(value, Some(Attribute::Constant { value })
+                if matches!(plan.constants.get(value.0 as usize),
+                    Some(Constant::Value { value: Literal::String { value }, .. })
+                        if !value.index_key().is_empty()));
             Some(TextField {
-                payloads: text_payloads(&tag)?,
+                payloads,
+                prefilled,
                 given: hole.and_then(|hole| mount.given(hole)).cloned(),
                 column: hole.map(|hole| template.holes[&hole].field),
                 now: hole.and_then(|hole| mount.shown(hole)).cloned(),
@@ -422,10 +431,11 @@ impl Sources<'_> {
 
     /// Whether the person entered every part of what is now in a text field.
     fn entered(&self, field: &TextField) -> bool {
-        field.given.as_ref().is_none_or(|given| {
-            let mut labels = given.labels.iter();
-            given.entered && !labels.any(|(label, text)| *text && self.others(label))
-        })
+        !field.prefilled
+            && field.given.as_ref().is_none_or(|given| {
+                let mut labels = given.labels.iter();
+                given.entered && !labels.any(|(label, text)| *text && self.others(label))
+            })
     }
 
     /// States the origin of the text that a text field sends.

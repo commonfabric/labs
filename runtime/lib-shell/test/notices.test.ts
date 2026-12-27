@@ -25,6 +25,11 @@ class TestElement {
     this.#children.unshift(child);
   }
 
+  replaceChildren(...children: TestElement[]) {
+    for (const child of [...this.#children]) child.remove();
+    for (const child of children) this.append(child);
+  }
+
   remove() {
     this.#parent?.drop(this);
     this.#parent = undefined;
@@ -43,7 +48,7 @@ class TestElement {
 }
 
 describe("unsavedNotices", () => {
-  it("keeps each text until the view closes", () => {
+  it("keeps each text until the mount closes", () => {
     const page = new TestElement();
     const unsaved = unsavedNotices(page as unknown as HTMLElement);
     for (const text of ["Milk", "Eggs"]) {
@@ -52,7 +57,15 @@ describe("unsavedNotices", () => {
       unsaved.show(notice as unknown as HTMLElement);
     }
     expect(page.texts).toEqual(["Eggs", "Milk"]);
+    unsaved.replaceView();
+    expect(page.texts).toEqual(["Eggs", "Milk"]);
+    const replacement = new TestElement();
+    replacement.textContent = "Reopened";
+    unsaved.replaceView(replacement as unknown as HTMLElement);
+    expect(page.texts).toEqual(["Eggs", "Milk", "Reopened"]);
     unsaved.close();
-    expect(page.texts).toEqual([]);
+    unsaved.replaceView();
+    unsaved.show(new TestElement() as unknown as HTMLElement);
+    expect(page.texts).toEqual(["Reopened"]);
   });
 });

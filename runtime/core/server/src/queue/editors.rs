@@ -626,6 +626,19 @@ impl Running {
 }
 
 impl Paused {
+    /// Directory pages keep their subscriptions when the queue retires.
+    /// Their editors must resume on the replacement queue.
+    pub(crate) fn directory_editor_sessions(&self) -> BTreeSet<SessionId> {
+        self.subscribed
+            .editors
+            .streams
+            .keys()
+            .filter_map(|(session, editor)| {
+                (!self.is_subscribed(*session, editor.sub_id)).then_some(*session)
+            })
+            .collect()
+    }
+
     /// Ends the streams of a subscription that the directory serves. Returns
     /// whether a room has changed whose members do not know it.
     pub(crate) fn forget_editors(&mut self, session: SessionId, sub: u32) -> bool {

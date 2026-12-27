@@ -2725,7 +2725,6 @@ fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
         .unwrap();
     drop(store);
     let binding = Binding {
-        grant: [3; 32],
         idempotent: true,
         response_label: Default::default(),
         instance,
