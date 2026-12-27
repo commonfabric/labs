@@ -684,8 +684,8 @@ instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
 The instance can use any pattern that exports the declared fields. Its controls
-work as on its own page, except for `PerSession` fields
-([their limit](#choose-the-lifetime-and-the-readers)).
+work as on its own page, with limits on `PerSession` fields and shared editors
+([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
 If the instance was removed, its pattern has no `[UI]`, the reader has no access
 to it, or its view fails, its place shows "This item is not available." and the
@@ -1560,9 +1560,13 @@ is visible and again after it leaves.
 **Shared editors in a shown instance.**
 A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
-`<cf-code-editor $value={note.body} />`. A person can type in it there, and the
-text is saved in that instance. This includes an editor in a condition or in a
-list of that view. An editor in a pattern that the view applies can be read-only,
+`<cf-code-editor $value={note.body} />`. When the server offers
+`editor-occurrence`, a person can type in it there, and the text is saved in
+that instance. Without that offer, open the instance's own page to edit the
+text. The editor on the page that shows the instance is read-only.
+
+The same rules apply to an editor in a condition or in a list of that view.
+An editor in a pattern that the view applies can be read-only,
 and then it says why. Put such an editor into the view itself, or show an
 instance that has it.
 

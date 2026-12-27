@@ -3474,6 +3474,45 @@ describe("host", () => {
       expect(f.scheduler.timers.size).toBe(0);
     });
 
+    it("counts editor packets only against the shared byte limit", async () => {
+      const packet = (seq: bigint) => ({
+        kind: "editors" as const,
+        seq,
+        updates: [{
+          editors: [{
+            subId: 1,
+            view: 2,
+            hole: 3,
+            at: {
+              space: "a1".repeat(32),
+              instance: "a2".repeat(32),
+              path: [],
+              planHash: "a3".repeat(32),
+              template: 4,
+              mount: 5,
+            },
+          }],
+          update: { kind: "snapshot" as const, version: 4n, text: "Milk" },
+        }],
+      });
+      const limit = 257 * encodeMessage(packet(3n)).length +
+        encodeMessage(frame(260n)).length;
+      const f = fixture(undefined, { maxQueuedDeliveryBytes: limit });
+      f.show();
+      const stalled = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => stalled.promise);
+      f.transport.receive(frame(2n));
+      for (let seq = 3n; seq < 260n; seq++) f.transport.receive(packet(seq));
+      f.transport.receive(frame(260n));
+      expect(f.errors).toEqual([]);
+      f.transport.receive(packet(261n));
+      expect(f.errors).toEqual([
+        new Error("Row client delivery backlog exceeded"),
+      ]);
+      await f.host.close();
+      stalled.resolve(success());
+    });
+
     it("closes on delivery byte overflow while a core call is stalled", async () => {
       const bytesPerFrame = encodeMessage(frame(2n)).byteLength;
       const f = fixture(undefined, {

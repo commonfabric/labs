@@ -222,7 +222,10 @@ export async function mountPattern(
     input: Readonly<Record<string, unknown>>,
     planHash: string,
   ) => Promise<void>,
-  callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
+  callbacks: MountCallbacks & {
+    onWithdrawn?: () => void;
+    unsaved?: ReturnType<typeof unsavedNotices>;
+  } = {},
 ) {
   // The events that this view has issued, on any of its connections.
   const issued = new Set<string>();
@@ -281,7 +284,7 @@ export async function mountPattern(
       );
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
-    const unsaved = unsavedNotices(root);
+    const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
       sub.space,
@@ -418,7 +421,7 @@ export async function mountPattern(
         }
       },
       onUnsavedText(notice) {
-        if (!closed) unsaved.show(notice);
+        unsaved.show(notice);
       },
       onError: session.errors(
         assets.wasm,
@@ -441,7 +444,7 @@ export async function mountPattern(
     };
     const detach = session.attach((outcome) => drawing.settle(outcome));
     drawing.subscribe(sub);
-    root.replaceChildren(provider);
+    unsaved.replaceView(provider);
     return {
       /** The socket of the session the view is on now. */
       get socket() {
@@ -462,7 +465,7 @@ export async function mountPattern(
         session.releaseRecovered(forwardRecovered);
         detach();
         notice.remove();
-        unsaved.close();
+        if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;
       },
@@ -666,6 +669,7 @@ export async function mountAddress(
     ? address
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
+  const unsaved = unsavedNotices(element);
   let pattern: Mounted | undefined;
   let current: { connection: DeviceConnection; retire(): void } | undefined;
   let theme = options.theme;
@@ -700,6 +704,7 @@ export async function mountAddress(
     stopRenewals();
     session.close();
     const closing = release();
+    unsaved.close();
     element.replaceChildren();
     ended.resolve(end);
     return closing;
@@ -912,7 +917,7 @@ export async function mountAddress(
             connection,
             report,
             undefined,
-            { ...options, theme, onWithdrawn: reopen },
+            { ...options, theme, onWithdrawn: reopen, unsaved },
           );
           if (!active) {
             // A fresh subscription the session asked for mounted instead,
@@ -950,7 +955,7 @@ export async function mountAddress(
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {
         release();
-        element.replaceChildren();
+        unsaved.replaceView();
       },
       replace(build) {
         finish({ kind: "update", build, journal, unconfirmed });

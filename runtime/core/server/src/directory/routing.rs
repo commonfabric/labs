@@ -1858,7 +1858,10 @@ impl Drop for StageGuard {
     }
 }
 
-fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
+fn undo_subscribe(slot: &mut SpaceSlot, peer: &Peer, id: SpaceId, sub_id: u32) -> HostResult<()> {
+    let Some(live) = slot.live.as_mut() else {
+        return Ok(());
+    };
     peer.subs
         .lock()
         .expect("session subscriptions")
@@ -1872,7 +1875,10 @@ fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
             live.remove_subscriber(peer.id);
         }
     }
-    live.forget_editors(peer, sub_id);
+    if live.forget_editors(peer, sub_id) {
+        slot.update(Live::send_carets)?;
+    }
+    Ok(())
 }
 
 impl Shared {
@@ -5433,10 +5439,8 @@ impl Shared {
                         })?;
                         if let Err(refusal) = finish_permit(permit) {
                             drop(stage);
-                            if !options.once
-                                && let Some(live) = slot.live.as_mut()
-                            {
-                                undo_subscribe(live, peer, id, m.sub_id);
+                            if !options.once {
+                                undo_subscribe(slot, peer, id, m.sub_id)?;
                             }
                             return peer.refuse_permit(&request, refusal);
                         }
@@ -5458,10 +5462,8 @@ impl Shared {
                         })?;
                         if let Err(refusal) = finish_permit(permit) {
                             drop(stage);
-                            if !options.once
-                                && let Some(live) = slot.live.as_mut()
-                            {
-                                undo_subscribe(live, peer, id, m.sub_id);
+                            if !options.once {
+                                undo_subscribe(slot, peer, id, m.sub_id)?;
                             }
                             return peer.refuse_permit(&request, refusal);
                         }
@@ -5529,22 +5531,7 @@ impl Shared {
                 }
             }
             Request::View(ClientMessage::Unsubscribe(m), _) => {
-                peer.subs
-                    .lock()
-                    .expect("session subscriptions")
-                    .remove(&m.sub_id);
-                if let Some(s) = live.subscribers.get_mut(&peer.id) {
-                    s.demands.remove(&m.sub_id);
-                    peer.update_presence(id, |reads| {
-                        reads.directory.remove(&m.sub_id);
-                    });
-                    if s.demands.is_empty() {
-                        live.remove_subscriber(peer.id);
-                    }
-                }
-                if live.forget_editors(peer, m.sub_id) {
-                    slot.update(Live::send_carets)?;
-                }
+                undo_subscribe(slot, peer, id, m.sub_id)?;
                 return Ok(());
             }
             Request::View(ClientMessage::Event(m), _)
@@ -6085,7 +6072,7 @@ impl Shared {
                 if let Request::View(ClientMessage::Subscribe(m), options) = &request
                     && !options.once
                 {
-                    undo_subscribe(live, peer, id, m.sub_id);
+                    undo_subscribe(slot, peer, id, m.sub_id)?;
                 }
                 return peer.refuse_permit(&request, refusal);
             }
@@ -12937,43 +12924,45 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 text(0, "")
             );
             // A button on the card writes the text while the editor is open.
-            let event = crate::protocol::EventMessage {
-                space: turn.id.to_vec(),
-                instance: card.instance.to_vec(),
-                handler: card.verb,
-                plan: Some(card.plan.hash.0),
-                session_values: vec![],
-                ..setter_message(41, "first")
-            };
-            shared.serve(
-                &mut turn.slot,
-                owner,
-                Request::View(ClientMessage::Event(event), Default::default()),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                &mut false,
-            )?;
-            let mut updates = vec![];
-            while let Ok(packet) = inbox.try_recv() {
-                let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
-                updates.extend(deliveries.map(|d| (d.editor, d.update)));
+            for (n, version, to, value) in [(41, 1, 0, "first"), (42, 2, 5, "other")] {
+                let event = crate::protocol::EventMessage {
+                    space: turn.id.to_vec(),
+                    instance: card.instance.to_vec(),
+                    handler: card.verb,
+                    plan: Some(card.plan.hash.0),
+                    session_values: vec![],
+                    ..setter_message(n, value)
+                };
+                shared.serve(
+                    &mut turn.slot,
+                    owner,
+                    Request::View(ClientMessage::Event(event), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    &mut false,
+                )?;
+                let mut updates = vec![];
+                while let Ok(packet) = inbox.try_recv() {
+                    let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                    updates.extend(deliveries.map(|d| (d.editor, d.update)));
+                }
+                let change = commonfabric_core_ir::collaborative::Change {
+                    from: 0,
+                    to,
+                    insert: value.encode_utf16().collect(),
+                };
+                let edit = Update::Edit {
+                    version,
+                    event: None,
+                    changes: vec![change],
+                };
+                assert_eq!(updates, [(editor.clone(), edit)]);
             }
-            let change = commonfabric_core_ir::collaborative::Change {
-                from: 0,
-                to: 0,
-                insert: "first".encode_utf16().collect(),
-            };
-            let edit = Update::Edit {
-                version: 1,
-                event: None,
-                changes: vec![change],
-            };
-            assert_eq!(updates, [(editor.clone(), edit)]);
 
             // No stream is left when the page closes.
             close_view(shared, turn, owner, inbox, 1)?;
-            fill_editor(shared, turn, owner, inbox, &card, 42, "second")?;
+            fill_editor(shared, turn, owner, inbox, &card, 43, "second")?;
             assert_eq!(
                 ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?,
                 Update::Closed(End::Changed)

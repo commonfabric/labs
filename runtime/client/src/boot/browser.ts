@@ -75,6 +75,11 @@ let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
+const unsaved: HTMLElement[] = [];
+
+function clearUnsaved() {
+  for (const notice of unsaved.splice(0)) notice.remove();
+}
 let branch: bigint | undefined;
 let baseline: PromiseWithResolvers<void> | undefined;
 let loaded = false;
@@ -100,6 +105,7 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
+  clearUnsaved();
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -237,7 +243,9 @@ export const host = createHost({
     if (outcome.kind === "busy") replay();
     checkDrained();
   },
-  onUnsavedText(notice) {
+  onUnsavedText(notice, subId) {
+    if (subId !== subscription) return;
+    unsaved.push(notice);
     notice.setAttribute("role", "alert");
     root.before(notice);
   },
@@ -369,6 +377,7 @@ export const host = createHost({
     };
   },
   releaseCore() {
+    clearUnsaved();
     events.stopRecovery();
     clearTimeout(retry);
     mounted.disconnect();
