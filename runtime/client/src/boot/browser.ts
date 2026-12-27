@@ -75,11 +75,9 @@ let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
-const unsaved: HTMLElement[] = [];
+const unsaved = new Map<HTMLElement, HTMLElement>();
+let closed = false;
 
-function clearUnsaved() {
-  for (const notice of unsaved.splice(0)) notice.remove();
-}
 let branch: bigint | undefined;
 let baseline: PromiseWithResolvers<void> | undefined;
 let loaded = false;
@@ -105,7 +103,7 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
-  clearUnsaved();
+  for (const title of unsaved.values()) title.hidden = false;
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -244,10 +242,21 @@ export const host = createHost({
     checkDrained();
   },
   onUnsavedText(notice, subId) {
-    if (subId !== subscription) return;
-    unsaved.push(notice);
-    notice.setAttribute("role", "alert");
-    root.before(notice);
+    if (closed) return;
+    const alert = document.createElement("section");
+    alert.setAttribute("role", "alert");
+    const dismiss = document.createElement("button");
+    dismiss.textContent = "Dismiss";
+    dismiss.onclick = () => {
+      unsaved.delete(alert);
+      alert.remove();
+    };
+    const title = document.createElement("strong");
+    title.textContent = "Unsaved text from a previous view";
+    title.hidden = subId === subscription;
+    alert.append(title, notice, dismiss);
+    unsaved.set(alert, title);
+    root.before(alert);
   },
   renderer: { components: first.components },
   entryCounter: {
@@ -377,7 +386,9 @@ export const host = createHost({
     };
   },
   releaseCore() {
-    clearUnsaved();
+    closed = true;
+    for (const notice of unsaved.keys()) notice.remove();
+    unsaved.clear();
     events.stopRecovery();
     clearTimeout(retry);
     mounted.disconnect();

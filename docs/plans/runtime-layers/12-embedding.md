@@ -138,6 +138,9 @@ evaluation of other instances inside a page's delivery.
    `cf-url-param` stay with the page's own. _Which applied sub-pattern_ (ways 1,
    2): the evidence adds the path from the root, a template, a row and a slot
    for each level, as `Mount` and the address of an editor have them.
+   With `editor-occurrence` a person can edit in the instance's own view,
+   including its conditions and lists. Editors in applied patterns stay
+   read-only until change 7.
    `ReviewLabels` (`client/src/trusted/interaction.ts`) keeps labels for each
    mount. `review_path` follows `Application`, and `review_action` evaluates the
    sub-pattern for that row, as `collect` does. The instance is always the one

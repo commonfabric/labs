@@ -249,9 +249,10 @@ individual lists. By default, the server requires `base` and offers `base`,
 `acts-for-write-bound`, `lock-edits`, `d52-compact`, `first-view` and
 `editor-occurrence`. Include `first-view` in a custom offer list to let an
 engine request a view during the handshake, and `editor-occurrence` to let
-people type in a shared editor that is in a conditional part, in a list or in a
-shown instance. Use `CF_CREATION_FILE` to select a policy file or `CF_CREATION`
-to supply the policy as JSON.
+people type in shared editors in an instance's own view, including its
+conditions and lists, even when another page shows that instance. Editors in
+patterns that the view applies stay read-only. Use `CF_CREATION_FILE` to select
+a policy file or `CF_CREATION` to supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or

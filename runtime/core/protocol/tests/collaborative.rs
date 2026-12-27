@@ -117,7 +117,7 @@ fn shared_editor_vectors() {
         {
             let delivery = Delivery {
                 editor: editor.clone(),
-                update,
+                update: update.into(),
             };
             let bytes = vectors.next().unwrap();
             assert_eq!(delivery.clone().encode().unwrap(), bytes);
@@ -135,7 +135,7 @@ fn shared_editor_vectors() {
             let each = all.into_iter().flat_map(|(update, editors)| {
                 let to = move |editor| Delivery {
                     editor,
-                    update: update.clone(),
+                    update: update.clone().into(),
                 };
                 editors.into_iter().map(to)
             });
@@ -163,12 +163,36 @@ fn shared_editor_vectors() {
 fn a_session_without_occurrences_gets_one_reason() {
     let delivery = |end| Delivery {
         editor: EDITOR,
-        update: Update::Closed(end),
+        update: Update::Closed(end).into(),
     };
     assert_eq!(
         delivery(End::Limit).encode(),
         delivery(End::Withheld).encode()
     );
+}
+
+#[test]
+fn mixed_addresses_keep_their_order_and_share_the_text() {
+    let placed = Editor {
+        at: Some(at()),
+        ..EDITOR
+    };
+    let update = Update::Snapshot {
+        version: 1,
+        value: vec![65; 50_000],
+    };
+    let mut editors = vec![placed.clone(); MAX_STREAMS + 1];
+    editors.extend([EDITOR, placed]);
+    let messages = pack(&[(update, editors.clone())]).unwrap();
+    let deliveries: Vec<_> = messages
+        .iter()
+        .flat_map(|m| Delivery::decode(m).unwrap())
+        .collect();
+    assert!(std::sync::Arc::ptr_eq(
+        &deliveries[0].update,
+        &deliveries[MAX_STREAMS - 1].update
+    ));
+    assert!(deliveries.iter().map(|d| &d.editor).eq(&editors));
 }
 
 #[test]
@@ -187,7 +211,9 @@ fn starts_another_message_when_one_is_long() {
     assert_eq!(messages.len(), 3);
     let read = messages.iter();
     let read = read.flat_map(|bytes| Delivery::decode(bytes).unwrap());
-    let read: Vec<_> = read.map(|d| (d.update, vec![d.editor])).collect();
+    let read: Vec<_> = read
+        .map(|d| (std::sync::Arc::unwrap_or_clone(d.update), vec![d.editor]))
+        .collect();
     assert!(read == updates);
 }
 

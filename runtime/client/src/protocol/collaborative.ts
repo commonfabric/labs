@@ -65,7 +65,7 @@ export interface PatternStep {
 export type EditorEnd =
   /** The text is not there, or the person may not read it. */
   | "withheld"
-  /** The session has `maxEditors` open editors. */
+  /** The session has `maxEditors` open editors in this space. */
   | "limit"
   /** The page does not have this editor any more. */
   | "changed"
@@ -75,8 +75,11 @@ export type EditorEnd =
   /** A reason that this client does not know. */
   | "unknown";
 
-/** The most editors that a session can have open. */
+/** The most editors that a session can have open in one space. */
 export const maxEditors = 1024;
+
+/** The protocol list limit also applies to the groups in a delivery. */
+const maxGroups = 65_536;
 
 /** The most nested patterns around an editor that an address can have. */
 export const maxPath = 32;
@@ -369,8 +372,14 @@ export function writeEditor(
     );
     return;
   }
+  if (m.updates.length > maxGroups) {
+    throw new RangeError("Too many editor groups");
+  }
   const groups = new FrameWriter("payload");
   for (const { update, editors } of m.updates) {
+    if (!editors.length || editors.length > maxEditors) {
+      throw new RangeError("Invalid editor group size");
+    }
     groups.u8(updateKind(update));
     writeUpdate(groups, update);
     groups.list(editors, (editor) => {
@@ -450,13 +459,16 @@ export function readEditor(
   const groups = new FrameReader(r.blob(), "payload");
   const updates = [];
   while (!groups.done) {
-    updates.push({
-      update: readUpdate(groups, groups.u8()),
-      editors: groups.list(
-        () => ({ ...address(groups), at: readOccurrence(groups) }),
-        maxEditors,
-      ),
-    });
+    if (updates.length === maxGroups) {
+      throw new RangeError("Too many editor groups");
+    }
+    const update = readUpdate(groups, groups.u8());
+    const editors = groups.list(
+      () => ({ ...address(groups), at: readOccurrence(groups) }),
+      maxEditors,
+    );
+    if (!editors.length) throw new TypeError("Empty editor group");
+    updates.push({ update, editors });
   }
   return { kind: "editors", seq, updates };
 }
@@ -485,11 +497,11 @@ function readUpdate(r: FrameReader, tag: number): EditorUpdate {
       };
     case 2:
       return { kind: "editorClosed", reason: "withheld" };
-    case 3:
-      return {
-        kind: "editorClosed",
-        reason: reasons[r.u8()] ?? "unknown",
-      };
+    case 3: {
+      const reason = r.u8();
+      if (!reason) throw new TypeError("Invalid editor close reason");
+      return { kind: "editorClosed", reason: reasons[reason] ?? "unknown" };
+    }
     default:
       throw new TypeError("Invalid editor delivery");
   }

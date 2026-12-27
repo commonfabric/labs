@@ -7,6 +7,7 @@
 use crate::wire::{Reader, Writer, text};
 use crate::{Error, Result};
 use commonfabric_core_ir::collaborative::Change;
+use std::sync::Arc;
 
 /// Reserved invocation site for a versioned replacement event.
 pub const EDIT: u32 = u32::MAX - 1;
@@ -20,11 +21,13 @@ pub const ROOM: u8 = 35;
 pub const PRESENCE: u8 = 36;
 /// Updates for the editors of a session with [`FEATURE`].
 pub const PLACED: u8 = 45;
-/// The most editors with a stream in one session. A page can have an editor in
+/// The most streams in a session in one space. A page can have an editor in
 /// each row of a list and in each instance that it shows.
 pub const MAX_STREAMS: usize = 1024;
 /// The length at which [`pack`] starts another message.
 const MESSAGE_BYTES: usize = 256 * 1024;
+/// A message cannot allocate more than this many groups, even of short updates.
+const MAX_GROUPS: usize = 65_536;
 /// The most nested patterns around an editor.
 const MAX_PATH: usize = 32;
 
@@ -277,13 +280,13 @@ impl Request {
     pub fn refusal(&self, end: End) -> Delivery {
         Delivery {
             editor: self.editor.clone(),
-            update: match self.action {
+            update: Arc::new(match self.action {
                 Action::Snapshot | Action::Resume { .. } => Update::Closed(end),
                 _ => Update::Presence {
                     admitted: false,
                     records: vec![],
                 },
-            },
+            }),
         }
     }
 
@@ -501,34 +504,38 @@ pub fn pack(updates: &[(Update, Vec<Editor>)]) -> Result<Vec<Vec<u8>>> {
     let mut messages = Vec::new();
     let mut body = Vec::new();
     for (update, editors) in updates {
-        let mut placed = Vec::new();
-        for editor in editors {
-            if let Some(at) = &editor.at {
-                placed.push((editor, at));
+        for run in editors.chunk_by(|a, b| a.at.is_some() == b.at.is_some()) {
+            if run[0].at.is_none() {
+                if !body.is_empty() {
+                    messages.push(placed_message(&body)?);
+                    body.clear();
+                }
+                for editor in run {
+                    let mut w = Writer::message(update.kind());
+                    w.u64(1)?;
+                    editor.write(&mut w)?;
+                    update.write(&mut w, false)?;
+                    messages.push(w.finish_message()?);
+                }
                 continue;
             }
-            let mut w = Writer::message(update.kind());
-            w.u64(1)?;
-            editor.write(&mut w)?;
-            update.write(&mut w, false)?;
-            messages.push(w.finish_message()?);
+            for placed in run.chunks(MAX_STREAMS) {
+                let mut w = Writer::payload();
+                w.byte(update.kind())?;
+                update.write(&mut w, true)?;
+                w.len(placed.len())?;
+                for editor in placed {
+                    editor.write(&mut w)?;
+                    editor.at.as_ref().ok_or(Error::Encoding)?.write(&mut w)?;
+                }
+                let group = w.finish();
+                if !body.is_empty() && body.len() + group.len() > MESSAGE_BYTES {
+                    messages.push(placed_message(&body)?);
+                    body.clear();
+                }
+                body.extend(group);
+            }
         }
-        if placed.is_empty() {
-            continue;
-        }
-        let mut w = Writer::payload();
-        w.byte(update.kind())?;
-        update.write(&mut w, true)?;
-        w.len(placed.len())?;
-        for (editor, at) in placed {
-            editor.write(&mut w)?;
-            at.write(&mut w)?;
-        }
-        let group = w.finish();
-        if !body.is_empty() && body.len() + group.len() > MESSAGE_BYTES {
-            messages.push(placed_message(&std::mem::take(&mut body))?);
-        }
-        body.extend(group);
     }
     if !body.is_empty() {
         messages.push(placed_message(&body)?);
@@ -548,12 +555,15 @@ fn placed_message(groups: &[u8]) -> Result<Vec<u8>> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Delivery {
     pub editor: Editor,
-    pub update: Update,
+    /// All editors in a group share one text, edit or list of carets.
+    pub update: Arc<Update>,
 }
 
 impl Delivery {
     pub fn encode(self) -> Option<Vec<u8>> {
-        pack(&[(self.update, vec![self.editor])]).ok()?.pop()
+        pack(&[(Arc::unwrap_or_clone(self.update), vec![self.editor])])
+            .ok()?
+            .pop()
     }
 
     /// Reads everything that a message has for the editors of a session.
@@ -568,7 +578,7 @@ impl Delivery {
         }
         if kind != PLACED {
             let editor = Editor::read(&mut r)?;
-            let update = Update::read(kind, &mut r)?;
+            let update = Arc::new(Update::read(kind, &mut r)?);
             r.finish_message()?;
             return Ok(vec![Self { editor, update }]);
         }
@@ -576,10 +586,19 @@ impl Delivery {
         let mut groups = Reader::payload(r.take(len)?);
         r.finish_message()?;
         let mut deliveries = Vec::new();
+        let mut count = 0;
         while !groups.remaining().is_empty() {
+            count += 1;
+            if count > MAX_GROUPS {
+                return Err(Error::Limit);
+            }
             let kind = groups.byte()?;
-            let update = Update::read(kind, &mut groups)?;
-            for _ in 0..groups.count(MAX_STREAMS, 12)? {
+            let update = Arc::new(Update::read(kind, &mut groups)?);
+            let editors = groups.count(MAX_STREAMS, 12)?;
+            if editors == 0 {
+                return Err(Error::Encoding);
+            }
+            for _ in 0..editors {
                 let mut editor = Editor::read(&mut groups)?;
                 editor.at = Some(Occurrence::read(&mut groups)?);
                 deliveries.push(Self {

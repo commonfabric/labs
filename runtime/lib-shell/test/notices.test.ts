@@ -11,6 +11,10 @@ class TestElement {
   readonly ownerDocument = { createElement: () => new TestElement() };
   textContent = "";
 
+  get parentNode() {
+    return this.#parent;
+  }
+
   setAttribute() {}
 
   append(child: TestElement) {
@@ -48,6 +52,17 @@ class TestElement {
 }
 
 describe("unsavedNotices", () => {
+  it("leaves a removed notice out of the next view", () => {
+    const page = new TestElement();
+    const unsaved = unsavedNotices(page as unknown as HTMLElement);
+    const notice = new TestElement();
+    notice.textContent = "Milk";
+    unsaved.show(notice as unknown as HTMLElement);
+    notice.parentNode!.remove();
+    unsaved.replaceView();
+    expect(page.texts).toEqual([]);
+  });
+
   it("keeps each text until the mount closes", () => {
     const page = new TestElement();
     const unsaved = unsavedNotices(page as unknown as HTMLElement);
