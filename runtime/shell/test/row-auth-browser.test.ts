@@ -123,6 +123,7 @@ async function checkDevice(page: Page, did: string, seed: Uint8Array) {
   expect(state.local).toEqual({});
   const stored = await page.evaluate(readBrowserDevice);
   expect(stored.principal).toBe(did);
+  expect(stored.version).toBe(1);
   expect(stored.deviceSeed).toBeUndefined();
   expect(didFromPublicKey(Uint8Array.fromHex(stored.publicKey!))).not.toBe(did);
   expect(stored.chain).toHaveLength(1);

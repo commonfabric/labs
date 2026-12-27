@@ -25,6 +25,13 @@ commonfabric_core_oplib::select_build! {
     }
 }
 
+// Membership only. The index accepts unsorted insertions and never supplies
+// the order in which values or their labels are visited.
+#[cfg(target_arch = "wasm32")]
+pub(crate) use commonfabric_core_kernel::index::Seen;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::collections::BTreeSet as Seen;
+
 pub mod collaborative;
 mod value;
 mod withheld;
@@ -41,7 +48,7 @@ pub(crate) struct DisplayReads {
 pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
-pub(crate) use machine::{ExecutionOrigin, Handed, Positions, QueryInputs, execute};
+pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
