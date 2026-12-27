@@ -39,7 +39,7 @@ to who wrote the value.
 | `operations.rs`, `collaborative.rs` in the same folder | `Issue`, the event of a rule; `stage_editor`, a live edit | drops | pass on; compute |
 | `exec/src/cfc/mod.rs`, `exec/src/sources/mod.rs`, `exec/src/eval/mod.rs` | `project_field`, `project_label`; `observe`; `input`, `list_input` | keeps | read |
 | `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | drops | read |
-| `exec/src/instances/query.rs`, `exec/src/rules/trigger.rs`, `server/src/exec_core.rs` | the row loop; `row_label`; `RowAccess::effective` | differs, own code | read |
+| `exec/src/instances/query.rs`, `server/src/exec_core.rs` | the row loop; `RowAccess::effective` | differs, own code | read |
 | `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | drops, own code | read |
 | `exec/src/eval/query.rs` | `depend`, `share`, `observe` | limits only | observation |
 | | `guarded_parameter` | drops | pass on |
@@ -207,14 +207,74 @@ four functions for nested values.
    which find a copy by the shape of the code, go. `direct_author` takes the
    author only from a label whose integrity is a single `AuthoredBy`. Look for
    other places that do so before the event's label gets a second entry.
-   Bookmarks checks the trimmed text, stores it as entered, and draws
-   `<a href>` in place of `cf-link-preview`, which draws nothing. Tests, in the
+   Bookmarks checks the trimmed text and stores it as entered. Tests, in the
    guide's four places: a typed address stored after an `if`, in a loop and
    through a helper opens; `trim`, `+` and a template do not have the mark;
    neither has a call by export ID, a value from a guest frame, or one that an
    agent sends. Until change 5 of plan 3, a text that the pattern put into the
    field counts as typed, as today. *A person notices:* bookmarks open in a
    private space. Depends on `may_follow` alone, which is in the kernel.
+
+## Open question: does the existence of a row take away a certificate?
+
+A new value keeps `PolicyCertified` only if every input has it. Reading a stored
+field also observes the existence of its row, and that label names no
+certificate. If it counts as an input, nothing computed from a stored field is
+ever certified. Change 1 has to know, because it decides what is given to
+`depend`.
+
+Today it counts. `read_stored_field` (`exec/src/runtime/machine/state.rs`) gives
+the existence label to `use_read_label`, which joins it into the branch label. A
+query starts with a label without certificates (`ExecutionOrigin::Query` and
+`Machine::query`), so a list that a view makes has none either. In a handler
+that stores into a field with `RequiresIntegrity`, where `sealed`, `other`,
+`open` and the list `both` are certified:
+
+| Stored value | Result |
+| --- | --- |
+| `s.sealed`, `s.both` | stored; `copied_integrity` restores the certificate |
+| `[s.sealed]`, `s.open ? [s.sealed] : []` | refused |
+| `s.sealed + s.other`, `s.sealed.trim()` | refused |
+| `s.sealed` inside `if (s.open)` | refused |
+| `s.both.filter(...)`, `[]` | refused |
+| the same with a text that is not certified | refused |
+
+The CFC specification supports both answers:
+
+- _It counts._ Joining several observations keeps only what every one of them
+  has, and the example there includes observations of shape (§4.2.2). The
+  default transition intersects over all inputs (§8.9.3).
+- _It adds readers only._ A read of a scalar joins the observations of shape
+  into its confidentiality and may keep its integrity (§4.5.2). `taintPc` leaves
+  integrity as it is (§8.9.2). Control integrity is "not a value-label source"
+  (§3.4).
+
+The result of today conforms with either answer, because claiming too little is
+sound (§8.9.3, "Staged conformance"). The second answer lets values keep more
+certificates, so it goes through the specification first. With it, these must
+stay refused in a view and in a handler: a certified text that a condition
+without a certificate chose, a list with one text that is not certified, a list
+filtered by such a text, and a certified text joined with one.
+
+The check of an input then has to read the elements too. The specification wants
+one certificate that every label within the value has (§8.10.3,
+`collectConsumedLabelsOverlapping`). `meets_requirements`
+(`exec/src/cfc/parts.rs`) reads the label of the list alone, and a list that a
+view makes does not have the labels of its elements in its own
+(`machine/collections.rs`). Today the label of the query hides this. With the
+second answer and a certified `open`, `s.open ? [s.plain] : []` would pass
+although `plain` has no certificate.
+
+An empty list belongs to the same question. A list that is computed from
+certified texts and turns out empty has no element whose certificate could
+count. Today it has none, so a reader that requires the certificate does not get
+it. That conforms: joining no labels gives no integrity (`intersectAtoms`,
+§8.9.2), and the check needs a certificate on the list itself (§8.10.3). The
+weakest link (§5.5.3) does not say what holds for no inputs. Decide whether an
+empty list takes the certificate that all its sources share.
+
+The tests in `server/tests/support/part_requirements.rs` show what a view gives
+today. The question is only which certified values are held back.
 
 ## Stored data and running clients
 
@@ -224,8 +284,8 @@ which ones those are. Plans do not change.
 
 ## Cost
 
-- *Per event and per page:* more values will have integrity. `passed_on` has a
-  memo, as `join_ids` does.
+- *Per event and per page:* more values will have integrity. For a value
+  chosen by data, `passed_on` uses the memo of `observe`.
 
 - *Per stored row:* one class number for a field whose label differs from the
   row's. The table of classes grows with pairs of author and readers.

@@ -83,7 +83,8 @@ struct Engine {
 /// session may not see, so this names both.
 const PRIVATE_SPACE: &str = "The Fabric instance does not exist, or not everyone can read its \
     space. A session with a public ceiling is shown nothing of such a space. To work there, name \
-    the person in the profile's `ceiling` and in the gateway's `service` label.";
+    the person in the profile's `ceiling` and in the gateway's `service` label, which \
+    `cf-harness config person` does.";
 
 fn fault(class: Class, detail: impl ToString) -> Fault {
     Fault {
@@ -231,6 +232,16 @@ pub struct Delegated {
 }
 
 impl Settings {
+    /// The person the agent acts for: the issuer of the first link.
+    pub fn person(&self) -> Result<MlDsa65Did> {
+        let path = self.delegation.first().ok_or("Missing delegation")?;
+        let read = || Result::Ok(Delegation::decode(&fs::read(path)?)?.issuer);
+        read().map_err(|error| {
+            let path = path.display();
+            format!("The delegation {path} cannot be used: {error}.").into()
+        })
+    }
+
     /// Whether a provider opens on the same deployment with this signing
     /// key and chain, independently of its target and journal.
     pub fn same_authority(&self, settings: &Map<String, Value>) -> bool {

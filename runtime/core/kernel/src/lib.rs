@@ -26,7 +26,6 @@ mod order;
 mod prompt_slot;
 pub mod ref_writes;
 use ref_writes::Writer;
-pub mod succession;
 pub mod text;
 pub mod trusted;
 
@@ -39,7 +38,7 @@ pub use decisions::{
 pub use denied::{Access, Check, Checked, Denied};
 pub use dictionary::{
     KernelFault, LabelClass, LabelDictionary, LabelId, LedBy, MemoPosition, Observed,
-    PrincipalClaim, TimedLabel,
+    PrincipalClaim, TimedLabel, Trace,
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};

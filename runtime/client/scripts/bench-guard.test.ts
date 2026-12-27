@@ -9,6 +9,7 @@ import {
   compareRuns,
   confirmed,
   describeLimits,
+  describeProcessors,
   finding,
   hasSlowdown,
   lastRelated,
@@ -274,6 +275,23 @@ describe("bench-guard", () => {
     it("adds the actions with a limit of their own", () => {
       expect(describeLimits(lenient)[1])
         .toBe('2% for socket bytes (10% for "Fry a donut")');
+    });
+  });
+
+  describe("describeProcessors()", () => {
+    it("names a model once, with the number of processors", () => {
+      expect(describeProcessors([{ model: "Oven 9 " }, { model: "Oven 9 " }]))
+        .toBe("Oven 9, logical processors: 2");
+    });
+
+    it("names each model of a machine that has several", () => {
+      expect(describeProcessors([{ model: "Oven 9" }, { model: "Grill 2" }]))
+        .toBe("Oven 9 and Grill 2, logical processors: 2");
+    });
+
+    it("says when the model is unknown", () => {
+      expect(describeProcessors([{ model: "" }]))
+        .toBe("unknown processor, logical processors: 1");
     });
   });
 

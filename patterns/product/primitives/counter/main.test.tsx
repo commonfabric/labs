@@ -56,7 +56,7 @@ export const buttons =
       owner.sees(score.name, "Score: 7"),
       owner.presses(button("−")),
       reader.sees(score.value, 2),
-      reader.sends(score.increment, {}).refused("policy"),
+      reader.sends(score.increment, {}).refused("role"),
       writer.sees(score.value, 2),
       owner.presses(button("+")),
       writer.presses(button("Reset")),

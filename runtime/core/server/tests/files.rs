@@ -18,7 +18,9 @@ mod installed;
 mod socket;
 
 use commonfabric_core_compiler::CompiledPlan;
+use commonfabric_core_fetch::{Error, Hold, Network, Reply};
 use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
@@ -26,22 +28,26 @@ use commonfabric_core_server::{
     directory::CreationPolicy,
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
-    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage},
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, Unsupported},
 };
 use commonfabric_core_store::{
     binding::Store,
     events::PrincipalId,
+    labels::LabelStore,
     members::{Role, Subject},
     schema::{Value, projection::Edit},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use socket::{Socket, hex, key};
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{Notify, oneshot},
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -757,7 +763,7 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
                 };
                 assert_eq!(
                     reason.class(),
-                    ReasonClass::Policy,
+                    ReasonClass::Unsupported(Unsupported::File),
                     "{name}, mounted: {mounted}"
                 );
             }
@@ -1093,7 +1099,7 @@ async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
         match outcome {
             Outcome::Committed { .. } if name == "tell" => {}
             Outcome::Refused { reason } if name == "pass" => {
-                assert_eq!(reason.class(), ReasonClass::Policy);
+                assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::File));
             }
             outcome => panic!("{name}: {outcome:?}"),
         }
@@ -1152,7 +1158,7 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
         match app.fire(0, gesture::click(name)).await.outcome {
             Some(Outcome::Committed { .. }) if name == "Tell" => {}
             Some(Outcome::Refused { reason }) if name == "Pass" => {
-                assert_eq!(reason.class(), ReasonClass::Policy);
+                assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::File));
             }
             outcome => panic!("{name}: {outcome:?}"),
         }
@@ -1459,7 +1465,7 @@ export const Files=pattern((s:PatternState<State>)=>({
         let lock = &compiled.updated_lock;
         let relation = lock.relations.active["entry#Files/PerSession"];
         let partition = u32::from_le_bytes(installed::id(3)[..4].try_into().unwrap()).max(1);
-        edit.session_values.insert(
+        edit.session_values.fields.insert(
             (
                 client::session_key(socket.instance, RelationId(relation), partition),
                 FieldId(lock.fields[&relation].active["filter"]),
@@ -1682,4 +1688,357 @@ async fn upload_early_reject_with_large_body_returns_clean_status_without_reset(
     drop(writer);
     limited.stop.send(()).unwrap();
     limited.task.await.unwrap().unwrap();
+}
+
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\nloaf";
+
+/// Outside hosts for a server under test. Every connection reaches one
+/// listener on this machine, whatever address the server chose.
+struct Outside {
+    listener: SocketAddr,
+    dialed: Mutex<Vec<SocketAddr>>,
+    /// Signals that a lookup of `stalled.example` began, and that it ended.
+    lookup: Arc<Notify>,
+    /// Ends the lookup of `stalled.example`.
+    answer: Arc<Notify>,
+}
+
+impl Network for Outside {
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, hold: Hold) -> Reply<'a, Vec<SocketAddr>> {
+        if host == "stalled.example" {
+            // Like a system's lookup, this goes on when its caller stops.
+            let (lookup, answer) = (self.lookup.clone(), self.answer.clone());
+            tokio::spawn(async move {
+                lookup.notify_one();
+                answer.notified().await;
+                drop(hold);
+                lookup.notify_one();
+            });
+            return Box::pin(std::future::pending());
+        }
+        let ip = match host {
+            "pictures.example" => Ok([93, 184, 216, 34]),
+            "pantry.example" => Ok([10, 0, 0, 7]),
+            _ => Err(Error::Network),
+        };
+        Box::pin(async move { Ok(vec![SocketAddr::from((ip?, port))]) })
+    }
+
+    fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream> {
+        self.dialed.lock().unwrap().push(address);
+        Box::pin(async {
+            TcpStream::connect(self.listener)
+                .await
+                .map_err(|_| Error::Network)
+        })
+    }
+}
+
+/// A site that can store pictures of `max_file_bytes` from `Outside`.
+struct PictureSite {
+    site: Site,
+    outside: Arc<Outside>,
+    /// Signals that the outside host has a request for `/slow`.
+    waiting: Arc<Notify>,
+    /// Lets the outside host answer `/slow`.
+    release: Arc<Notify>,
+}
+
+impl PictureSite {
+    async fn start(path: &std::path::Path, max_file_bytes: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outside = Arc::new(Outside {
+            listener: listener.local_addr().unwrap(),
+            dialed: Default::default(),
+            lookup: Default::default(),
+            answer: Default::default(),
+        });
+        let (waiting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (asked, answer) = (waiting.clone(), release.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (asked, answer) = (asked.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let mut request = vec![];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let redirect = |to| format!("302 Found\r\nLocation: {to}\r\n\r\n").into_bytes();
+                    let ok =
+                        |body: &[u8]| [b"200 OK\r\nContent-Type: image/png\r\n\r\n", body].concat();
+                    let reply = match request.split(' ').nth(1).unwrap() {
+                        "/loaf" => ok(PICTURE),
+                        "/moved" => redirect("/loaf"),
+                        "/pantry" => redirect("http://pantry.example/loaf"),
+                        "/metadata" => redirect("http://169.254.169.254/loaf"),
+                        "/large" => ok(&[PICTURE, b"and more"].concat()),
+                        "/page" => ok(b"<p>loaf</p>"),
+                        "/slow" => {
+                            asked.notify_one();
+                            answer.notified().await;
+                            ok(PICTURE)
+                        }
+                        _ => b"404 Not Found\r\nContent-Type: image/png\r\n\r\n".to_vec(),
+                    };
+                    let reply = [b"HTTP/1.1 ", reply.as_slice()].concat();
+                    // The server hangs up on a reply that it does not want.
+                    let _ = stream.write_all(&reply).await;
+                });
+            }
+        });
+        let policy = CreationPolicy {
+            max_file_bytes,
+            max_pending_file_bytes: 1000,
+            upload_lifetime_ms: 60_000,
+            network: Some(outside.clone()),
+            ..Default::default()
+        };
+        Self {
+            site: Site::with_policy(path, policy).await,
+            outside,
+            waiting,
+            release,
+        }
+    }
+
+    /// Asks the server to add the picture at `address`.
+    async fn add(&self, token: [u8; 32], address: &str) -> (u16, Vec<u8>) {
+        let body = json!({ "address": address }).to_string();
+        let path = "upload/address";
+        let (status, _, reply) = self.site.post(token, path, body.as_bytes(), "").await;
+        (status, reply)
+    }
+
+    /// The number of connections that the server made since the last call.
+    fn dialed(&self) -> usize {
+        std::mem::take(&mut *self.outside.dialed.lock().unwrap()).len()
+    }
+
+    async fn stop(self) {
+        self.site.stop.send(()).unwrap();
+        self.site.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn t_effect_20_a_picture_from_an_address_is_a_stored_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let site = &pictures.site;
+    let (mut writer, token, _) = site.connect(2).await;
+    let (status, body) = pictures.add(token, "http://pictures.example/moved").await;
+    assert_eq!((status, pictures.dialed()), (200, 2));
+    let mut reply: Json = serde_json::from_slice(&body).unwrap();
+    let code = hex::decode(reply["receipt"].take().as_str().unwrap()).unwrap();
+    let hash = commonfabric_core_ir::bundle::content_hash(PICTURE);
+    // The reply does not repeat the address or say where it led.
+    assert_eq!(
+        reply,
+        json!({"hash": hex(&hash), "mediaType": "image/png", "size": PICTURE.len(), "receipt": null})
+    );
+    let file = BlobRef {
+        space: installed::id(7),
+        hash,
+        size: PICTURE.len() as u64,
+        media_type: "image/png".into(),
+        upload: None,
+    };
+    let argument = Some(Argument::Blob(Box::new(file), code));
+    let outcome = site.invoke(&mut writer, "append", argument).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let (viewer, view_token, rows) = site.connect(3).await;
+    let at = site.locations(&rows)[0].to_string();
+    let (status, _, body) = site.post(view_token, "fetch", at.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, PICTURE));
+    drop((writer, viewer));
+    pictures.stop().await;
+
+    // The label says that the picture is from the web, and not from where.
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let mut channels = Vec::new();
+    for relation in store.read(|s| Ok(s.relations())).unwrap() {
+        for row in store.read(|s| s.scan_relation(relation)).unwrap() {
+            for (field, value) in &row.fields {
+                if !matches!(value, Value::Blob(_)) {
+                    continue;
+                }
+                let label = labels.class_shape(row.field_labels[field]).unwrap();
+                assert!(!format!("{label:?}").contains("pictures.example"));
+                for atom in label.integrity() {
+                    if let IntegrityAtom::ExternalIngest(ingest) = atom {
+                        let ExternalIngest::Channel {
+                            channel,
+                            value_digest,
+                            ..
+                        } = ingest
+                        else {
+                            panic!("{ingest:?}");
+                        };
+                        assert_eq!(*value_digest, hex(&hash));
+                        channels.push(channel.clone());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(channels, ["picture-address"]);
+}
+
+#[tokio::test]
+async fn t_effect_20_an_address_that_yields_no_picture_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let (writer, token, _) = pictures.site.connect(2).await;
+    for (address, status, dialed) in [
+        // The server reaches no private address, at first or by a redirect.
+        ("http://127.0.0.1/loaf", 422, 0),
+        ("http://169.254.169.254/loaf", 422, 0),
+        ("http://pantry.example/loaf", 422, 0),
+        ("http://pictures.example/pantry", 422, 1),
+        ("http://pictures.example/metadata", 422, 1),
+        ("http://unknown.example/loaf", 422, 0),
+        ("http://pictures.example/missing", 422, 1),
+        ("file:///etc/passwd", 422, 0),
+        ("loaf.png", 422, 0),
+        ("http://pictures.example/large", 413, 1),
+        ("http://pictures.example/page", 415, 1),
+    ] {
+        let (answer, body) = pictures.add(token, address).await;
+        assert_eq!((answer, pictures.dialed()), (status, dialed), "{address}");
+        assert!(body.is_empty(), "{address}");
+    }
+    for body in [
+        "",
+        "{}",
+        r#"{"address":"http://pictures.example/loaf","follow":1}"#,
+    ] {
+        let (status, ..) = pictures
+            .site
+            .post(token, "upload/address", body.as_bytes(), "")
+            .await;
+        assert_eq!((status, pictures.dialed()), (400, 0), "{body}");
+    }
+    assert!(
+        !installed::path(dir.path(), 7)
+            .with_file_name("files.sqlite")
+            .exists()
+    );
+    drop(writer);
+    pictures.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_only_a_writer_has_the_server_request_an_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let address = "http://pictures.example/loaf";
+    let (reader, token, _) = pictures.site.connect(3).await;
+    assert_eq!(pictures.add(token, address).await.0, 403);
+    assert_eq!(pictures.add([9; 32], address).await.0, 401);
+    assert_eq!(pictures.dialed(), 0);
+    drop(reader);
+    pictures.stop().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let disabled = PictureSite::start(dir.path(), 0).await;
+    let (writer, token, _) = disabled.site.connect(2).await;
+    assert_eq!(disabled.add(token, address).await.0, 403);
+    assert_eq!(disabled.dialed(), 0);
+    drop(writer);
+    disabled.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_a_space_that_cannot_open_asks_for_its_address_again() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), 8, &gesture::compile(SOURCE));
+    let mut pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let (writer, token, _) = pictures.site.connect(2).await;
+    std::fs::write(installed::path(dir.path(), 8), b"damaged").unwrap();
+    pictures.site.page.space = 8;
+    let address = "http://pictures.example/loaf";
+    assert_eq!(pictures.add(token, address).await.0, 503);
+    assert_eq!(pictures.dialed(), 0);
+    drop(writer);
+    pictures.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_one_download_at_a_time_for_each_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let (writer, token, _) = pictures.site.connect(2).await;
+    let (other, other_token, _) = pictures.site.connect(1).await;
+    let mut slow = Box::pin(pictures.add(token, "http://pictures.example/slow"));
+    tokio::select! {
+        early = &mut slow => panic!("{early:?}"),
+        () = pictures.waiting.notified() => {}
+    }
+    let address = "http://pictures.example/loaf";
+    assert_eq!(pictures.add(token, address).await.0, 429);
+    assert_eq!(pictures.add(other_token, address).await.0, 200);
+    pictures.release.notify_one();
+    assert_eq!(slow.await.0, 200);
+    let again = pictures.add(token, address).await;
+    assert_eq!(again.0, 200);
+    drop((writer, other));
+    pictures.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_a_download_ends_with_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let address = "http://pictures.example/loaf";
+
+    let (writer, token, _) = pictures.site.connect(2).await;
+    let mut slow = Box::pin(pictures.add(token, "http://pictures.example/slow"));
+    tokio::select! {
+        early = &mut slow => panic!("{early:?}"),
+        () = pictures.waiting.notified() => {}
+    }
+    drop(writer);
+    assert_eq!(slow.await.0, 401);
+
+    // A lookup goes on after its session closed, and still counts.
+    let (writer, token, _) = pictures.site.connect(2).await;
+    let mut stalled = Box::pin(pictures.add(token, "http://stalled.example/loaf"));
+    tokio::select! {
+        early = &mut stalled => panic!("{early:?}"),
+        () = pictures.outside.lookup.notified() => {}
+    }
+    drop(writer);
+    assert_eq!(stalled.await.0, 401);
+    let (writer, token, _) = pictures.site.connect(2).await;
+    assert_eq!(pictures.add(token, address).await.0, 429);
+    pictures.outside.answer.notify_one();
+    pictures.outside.lookup.notified().await;
+    assert_eq!(pictures.add(token, address).await.0, 200);
+    drop(writer);
+    pictures.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_a_writer_who_leaves_during_a_download_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let (mut writer, token, _) = pictures.site.connect(2).await;
+    let mut slow = Box::pin(pictures.add(token, "http://pictures.example/slow"));
+    tokio::select! {
+        early = &mut slow => panic!("{early:?}"),
+        () = pictures.waiting.notified() => {}
+    }
+    pictures.site.leave(&mut writer).await;
+    pictures.release.notify_one();
+    assert_eq!(slow.await.0, 403);
+    assert!(
+        !installed::path(dir.path(), 7)
+            .with_file_name("files.sqlite")
+            .exists()
+    );
+    drop(writer);
+    pictures.stop().await;
 }
