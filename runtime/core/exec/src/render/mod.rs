@@ -823,7 +823,7 @@ pub(crate) use diff::{Mounted, Renderer};
 mod tests {
     use super::*;
     use crate::{browser_fixture as fixture, runtime::QueryOrder};
-    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
 
     #[test]
     fn list_bindings_follow_their_keys_and_recheck_display_access() {
@@ -910,66 +910,81 @@ mod tests {
         assert!(hidden.lists[0].iter().all(|(_, m)| m.holes.is_empty()));
     }
 
-    /// A default stands for a value that no arm names. It says nothing about a map
-    /// that is left out, so it does not take its place.
-    #[test]
-    fn a_default_does_not_stand_for_an_element_that_is_left_out() {
+    /// A page with a map in the first arm of a condition, with or without a default,
+    /// and its only row, which is there for a reason with the label `existence`.
+    fn page_with_a_map(
+        default: Option<TemplateId>,
+        [existence, public]: [TimedLabel; 2],
+    ) -> (ExecutablePlan, OutputRow) {
         let mut plan = fixture::fixture();
         fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
-        let (map, other) = (TemplateId(1), TemplateId(2));
-        let root = plan.templates[&TemplateId(0)].clone();
+        let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
         let selector = *root.holes.keys().next().unwrap();
+        root.root = TemplateNode::Region {
+            selector,
+            arms: [(1, MAP)].into(),
+            default,
+        };
+        let map = TemplateNode::Component {
+            component: "cf-map".into(),
+            properties: Default::default(),
+            events: Default::default(),
+            children: vec![],
+        };
+        let mut arm = root.clone();
+        arm.holes.clear();
         for (id, node) in [
-            (
-                map,
-                TemplateNode::Component {
-                    component: "cf-map".into(),
-                    properties: Default::default(),
-                    events: Default::default(),
-                    children: vec![],
-                },
-            ),
-            (other, TemplateNode::Fragment { children: vec![] }),
+            (MAP, map),
+            (OTHER, TemplateNode::Fragment { children: vec![] }),
         ] {
-            let mut arm = root.clone();
-            arm.holes.clear();
             arm.root = node;
-            plan.templates.insert(id, arm);
+            plan.templates.insert(id, arm.clone());
         }
-        let public = LabelDictionary::default().public();
+        let key = Datum::new(Value::Int(1), public.clone());
         let row = OutputRow {
-            existence: None,
+            existence: Some(existence),
             id: Id::from_bytes([1; 32]),
-            record: Datum::new(
-                Value::Record([(fixture::KEY.0, Datum::new(Value::Int(1), public.clone()))].into()),
-                public,
-            ),
+            record: Datum::new(Value::Record([(fixture::KEY.0, key)].into()), public),
             order: Rc::new(QueryOrder::Ordinal(0)),
         };
-        for default in [None, Some(other)] {
-            plan.templates.get_mut(&TemplateId(0)).unwrap().root = TemplateNode::Region {
-                selector,
-                arms: [(1, map)].into(),
-                default,
-            };
-            for place in [true, false] {
+        (plan, row)
+    }
+    const MAP: TemplateId = TemplateId(1);
+    const OTHER: TemplateId = TemplateId(2);
+
+    /// The page asks for the reason why the row is there too. A default stands for a
+    /// value that no arm names. It says nothing about a map that is left out, so it
+    /// does not take its place.
+    #[test]
+    fn a_map_is_left_out_for_the_reason_of_its_row_and_no_default_stands_for_it() {
+        let mut labels = LabelDictionary::default();
+        let public = labels.public();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Label::default()
+        };
+        let private = labels.intern(private).unwrap();
+        for default in [None, Some(OTHER)] {
+            for existence in [&public, &private] {
+                let (plan, row) = page_with_a_map(default, [existence.clone(), public.clone()]);
                 let scene = scene(
                     &plan,
                     executable_hash(&plan).unwrap(),
                     fixture::VIEW,
-                    std::slice::from_ref(&row),
+                    &[row],
                     None,
                     &mut |_, _| Err(Refusal::Missing),
                     Show {
                         hole: &mut |_, _, _, value| Ok(Some(value.clone())),
-                        place: &mut |_| place,
+                        place: &mut |around| around.iter().all(|label| *label == public),
                         fits: &mut |_, _, _, _| Ok(true),
                     },
                 );
-                if place || default.is_none() {
+                let there = *existence == public;
+                if there || default.is_none() {
                     let root = scene.unwrap().root.unwrap();
                     let shown = root.regions[0].1.as_ref().map(|node| node.template);
-                    assert_eq!(shown, place.then_some(map));
+                    assert_eq!(shown, there.then_some(MAP));
                 } else {
                     assert!(scene.is_err());
                 }

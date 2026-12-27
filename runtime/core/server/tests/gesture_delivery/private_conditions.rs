@@ -677,6 +677,105 @@ async fn an_element_in_a_list_inside_a_row_needs_a_public_reason_for_that_row() 
     }
 }
 
+/// The tab itself computes the rows that a value of the tab brings, and gives the
+/// same answer.
+#[tokio::test]
+async fn a_tab_leaves_out_an_element_in_a_row_that_its_own_private_value_brings() {
+    for (test, there) in [
+        (r#"box.text !== """#, false),
+        (r#"s.title !== "none""#, true),
+    ] {
+        for element in [PLAIN, "<cf-map zoom={3} />"] {
+            let body = format!(
+                "const box = {{ text: s.note, title: s.title }};@@{{s.items.filter((item) => {test}).map((item) => <p>{{item.name}}{element}</p>)}}"
+            );
+            let plan = compile_modules(modules("PerSession", "CurrentPrincipal", &body));
+            let mut app = Harness::install(plan, &[1]).await;
+            for button in ["Add", "Write"] {
+                app.fire(0, click(button)).await;
+            }
+            let view = app.view(0);
+            assert_eq!(view.all("p").count(), 1, "{body}");
+            let count = handed(view) + view.all("cf-map").count();
+            assert_eq!(count, usize::from(there), "{body}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// Whether an element is there is the same for each private value, also for one
+/// that fails, or that ends the function of a step.
+#[tokio::test]
+async fn an_element_is_there_or_missing_for_every_private_value() {
+    let ends = r#"if (box.text === "other") throw new Error("note");"#;
+    let shows = |rows: &str, row: &str| format!("{{{rows}.map((item) => <p>{row}</p>)}}");
+    for (body, there) in [
+        // A step before the last one gives each row such a value.
+        (shows("s.items.map((item) => strict(box.text))", PLAIN), 0),
+        (
+            shows(
+                &format!("s.items.map((item) => {{ {ends} return item.name; }})"),
+                PLAIN,
+            ),
+            0,
+        ),
+        // The row itself has it.
+        (shows("s.items", "<b>{strict(box.text)}</b><Plain />"), 1),
+        (
+            shows(
+                "s.items",
+                r#"{s.names.some((n) => strict(box.text) === n) ? "x" : "y"}<Plain />"#,
+            ),
+            1,
+        ),
+        (
+            shows("s.items", r#"{strict(box.text) === "word" && <Plain />}"#),
+            0,
+        ),
+        (
+            format!("{{s.items.map((item) => {{ {ends} return <p>x<Plain /></p>; }})}}"),
+            0,
+        ),
+        // A filter needs it for its answer.
+        (
+            shows(
+                r#"s.items.filter((item) => strict(box.text) === "word")"#,
+                PLAIN,
+            ),
+            0,
+        ),
+        (
+            shows(
+                &format!(r#"s.items.filter((item) => {{ {ends} return item.name !== ""; }})"#),
+                PLAIN,
+            ),
+            0,
+        ),
+    ] {
+        for element in [PLAIN, "<cf-map zoom={3} />"] {
+            let body = format!(
+                "const box = {{ text: s.note, title: s.title }};@@<b>open</b>{}",
+                body.replace(PLAIN, element)
+            );
+            for note in ["fine", "other"] {
+                let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+                let source = modules.get_mut("main.tsx").unwrap();
+                *source = source.replace(
+                    r#"Private<Default<string, "">>"#,
+                    &format!(r#"Private<Default<string, "{note}">>"#),
+                );
+                let mut app = Harness::install(compile_modules(modules), &[1]).await;
+                app.fire(0, click("Add")).await;
+                let view = app.view(0);
+                assert!(view.all("b").count() > 0, "{note} {body}");
+                let count = handed(view) + view.all("cf-map").count();
+                assert_eq!(count, there, "{note} {body}");
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
 /// A style refuses the page for a text that it does not take, also without such an
 /// element. The page then does not open without the element instead, which would
 /// be an answer to the text and not to its label.

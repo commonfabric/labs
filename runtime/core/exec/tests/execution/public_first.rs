@@ -201,10 +201,14 @@ fn a_row_says_what_decided_that_it_is_there() {
         (r#"if (t.text === "a") throw new Error("a");"#.into(), false),
     ] {
         let item = format!("{statement} return <div><i>{{t.text}}</i></div>;");
-        let mut tasks = view_of(&item, "z");
-        let row = tasks.view().unwrap().rows.remove(0);
-        assert_eq!(*row.existence() == tasks.labels.public(), public, "{item}");
-        assert_ne!(row.record.label, tasks.labels.public(), "{item}");
+        // The label is the same if the private text ends the row.
+        for text in ["a", "z"] {
+            let mut tasks = view_of(&item, text);
+            let row = tasks.view().unwrap().rows.remove(0);
+            let everyone = *row.existence() == tasks.labels.public();
+            assert_eq!(everyone, public, "{item} {text}");
+            assert_ne!(row.record.label, tasks.labels.public(), "{item} {text}");
+        }
     }
 }
 

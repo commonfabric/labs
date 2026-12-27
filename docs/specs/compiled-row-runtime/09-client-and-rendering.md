@@ -1219,9 +1219,10 @@ the server and in the browser.
     shown. The answer comes from labels alone, never from a value. The server
     and the browser ask the same question, and the page draws the element once
     the labels allow it. The compiler gives each of them a condition of its
-    own, and also a list with a guest or a map in its rows. In a plan without them, the page leaves out what the nearest
-    condition around the element shows, and the view is refused if there is
-    none.
+    own, and also a list with a guest or a map in its rows. In a plan without
+    them, the page leaves out what the nearest condition around the element
+    shows. The view is refused if there is none, or if the element is in a list
+    below that condition and may not show why its row is there.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

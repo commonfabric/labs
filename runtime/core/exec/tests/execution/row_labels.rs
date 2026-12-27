@@ -572,7 +572,11 @@ fn a_row_that_a_window_of_a_view_shows_covers_the_whole_list() {
         ty,
         value: Literal::Int { value: 2 },
     });
-    let output = tasks.list().unwrap();
+    let mut output = tasks.list().unwrap();
+    // As in a page, each row says why it is there, and only one reason is private.
+    for row in &mut output.rows {
+        row.existence = Some(row.record.label.clone());
+    }
     let window = Window {
         order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
             .into_iter()
@@ -601,6 +605,7 @@ fn a_row_that_a_window_of_a_view_shows_covers_the_whole_list() {
     for row in &shown.rows {
         assert_eq!(row.record.label, shown.existence);
         assert_ne!(row.record.label, labels.public());
+        assert_ne!(*row.existence(), labels.public());
     }
 }
 
@@ -660,6 +665,23 @@ fn a_fault_of_a_view_stays_in_its_row_and_under_the_label_of_the_row() {
         }));
     }
     assert_eq!(shown[0], shown[1]);
+}
+
+/// The first row is here for its rank. The private text decides about the others,
+/// which no function gives a label after the filter.
+#[test]
+fn a_row_of_a_view_has_the_label_of_the_answer_of_a_filter() {
+    let list =
+        r#"{ list: s.tasks.filter((t) => t.rank === 1 || s.tasks.every((o) => o.text !== "z")) }"#;
+    let mut tasks = with_secret(list, "a");
+    let public = tasks.labels.public();
+    let rows = tasks.view().unwrap().rows;
+    assert_eq!(rows.len(), 4);
+    for (index, row) in rows.iter().enumerate() {
+        for label in [row.existence(), &row.record.label] {
+            assert_eq!(*label == public, index == 0, "{index}");
+        }
+    }
 }
 
 #[test]
