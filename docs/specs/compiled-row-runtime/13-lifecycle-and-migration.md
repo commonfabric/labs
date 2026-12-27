@@ -65,16 +65,16 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; an optional field becomes required; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Nothing for confidentiality, because each read adds the installed declaration to the labels that a row stores (LABEL-72). A raised floor rewrites the rows it verifies, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
-- **LIFE-6.** A default supplied for old rows carries the declared label of
-  its field and none of the integrity that a write by a principal carries.
-  So a new field with a default and an integrity floor needs what a raised
-  floor needs. One that is optional and has no default gives an old row no
-  value, and needs nothing. The value of a nested field can already be in the
-  field around it, so a floor of its own always needs what a raised floor
-  needs.
+- **LIFE-6.** A default supplied for old rows has the declared label of its
+  field, as each read adds it, and none of the integrity that a write by a
+  principal carries. So a new field with a default and an integrity floor needs
+  what a raised floor needs. One that is optional and has no default gives an
+  old row no value, and needs nothing. The value of a nested field can already
+  be in the field around it, so a floor of its own always needs what a raised
+  floor needs.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
@@ -124,9 +124,14 @@ source with the plan.
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
   A save rewrites no row, so it also refuses a change that has to, such as a
-  tightened label or a field's new type. Such a change needs a migration
-  (LIFE-8). A tightened confidentiality label needs one too, although its author
-  writes no function.
+  raised integrity floor or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs none and applies to stored
+  rows from the save on. It also applies in an instance that keeps an earlier
+  plan and was given one of the lists, because each read of such a list adds what
+  the plan of its owner declares. The exception is a rule that names the current
+  principal. In a declaration that is whoever reads, so such a rule closes no
+  stored row, and the answer to the save and to its check says which fields and
+  lists it leaves as they were.
   A new index can still change how a relation is stored. The save then copies
   each row unchanged. Where the changed relations hold more rows than one commit
   should rewrite, the save copies them into private tables in earlier commits,
@@ -266,10 +271,10 @@ source with the plan.
   ships, the releases of a follow, and the plans that it compiles again
   (LIFE-99) against the plan the space runs alone.
 
-  Which rows need work follows from the plan the space runs alone, so a
-  label that the compiler tightened still needs its rows rewritten. A
-  looser declaration applies to stored rows too, and no row is rewritten
-  for it. A label that a row stores with its value stays. A handler that
+  Which rows need work follows from the plan the space runs alone. A label
+  that the compiler tightened or loosened applies to stored rows too, and no
+  row is rewritten for it. A label that a row stores with its value stays. A
+  handler that
   computes the field's next value from such a value is refused, because the
   result has a label that the field no longer allows. A check, a rehearsal
   on a branch, and a merge decide as the save does, and the report of a
@@ -322,14 +327,17 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. LIFE-90 is
-  built for refused and outdated plans (LIFE-99), including followed plans.
+  built for the plans named in LIFE-99, including refused and outdated plans
+  under a follow.
   The parts on rewriting stored rows, on statements about the old plan, and on
   a looser label or integrity floor remain open. LIFE-91 through LIFE-93 are
-  not built. LIFE-96 and LIFE-97 are. LIFE-90 also needs a change in how an
-  upgrade tightens a label. It joins the new clauses into the labels that each
-  row stores, and a later correction cannot tell them there from labels of
-  other data. The upgrade has to keep the two apart, or a correction does not
-  reach the rows that a mistaken compiler tightened.
+  not built. LIFE-96 and LIFE-97 are.
+
+  An upgrade that tightens a confidentiality label writes nothing into
+  the rows. A later correction opens the rows that a mistaken compiler closed.
+  A value keeps the declared label if it took it over while the mistake was
+  installed. This includes a value that a handler derived from such a field,
+  one passed to a new instance in a list, and one that an undo restored.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-98.** A space opens when it holds a plan that the core cannot run,
@@ -385,35 +393,45 @@ source with the plan.
   `unavailable` for a person who may see the instance, and as `not-found` for
   anyone else. A call that still waits when the plan that made it is refused
   ends as `unavailable`.
-- **LIFE-99.** The server replaces two kinds of running plan under LIFE-90,
+- **LIFE-99.** The server replaces three kinds of running plan under LIFE-90,
   once a space has opened and first uses the plan. A _refused_ plan is one
   that the core does not run, or that links such a plan (LIFE-98). An
   _outdated_ plan runs, but has a form that the compiler no longer gives and
   that a space serves only in part, or it links such a plan. The core names
   each such form. There is one: a page that reads the response to a request
-  through an input, and so shows only the input's default. No plan is replaced
-  for its age alone.
+  through an input, and so shows only the input's default. An _unfixed_ plan
+  runs too. Its compiler predates a fix listed for installed patterns. The
+  compiler lists what each fix does. A change belongs there only if installed
+  patterns show a wrong result without it, or if measurements on installed
+  patterns show that it saves enough work. No plan is replaced for its age
+  alone.
 
-  The space is open meanwhile, and an outdated plan runs until it is
-  replaced. The server compiles only a plan whose source record names a lower
-  version than its own compiler has (PLAN-96), because the same compiler
-  gives the same plan. It runs these compiles one at a time, under its own
-  principal's bounds (SERVER-53), and installs the result only if the lineage
-  still runs the old plan. Spaces that run one plan from one bundle share the
-  compiler's answer. A version that an owner saves in the meantime stays. If an
-  owner goes back to an outdated plan that the server has replaced, that stays
-  too.
+  The space is open meanwhile, and an outdated or unfixed plan runs until it
+  is replaced. The server compiles only a plan whose source record names a
+  lower version than its own compiler has (PLAN-96), because the same
+  compiler gives the same plan. It runs these compiles one at a time, under
+  its own principal's bounds (SERVER-53). A refused plan waits for at most
+  one that still runs, besides the one that is compiled. The server installs
+  the result only if the lineage still runs the old plan. Spaces that run one
+  plan from one bundle share the compiler's result. A version that an owner
+  saves in the meantime stays. If an owner goes back to an outdated or
+  unfixed plan that the server has replaced, that stays too. If a compiler
+  with every fix gives an unfixed plan again, or the space refuses the result
+  for good, the server leaves the plan until the compiler lists another fix.
 
   A followed lineage stays followed, and the next release replaces the
   server's plan as it would replace the release's own (LIFE-90). A space that
   was restored from a backup first gets the releases that it lacks
   (FOLLOW-46). A retraction does not stop a release that a space runs
-  (FOLLOW-6), so the server also compiles the bundle of a retracted one.
+  (FOLLOW-6), so the server also compiles the bundle of a retracted one. In
+  this build, an unfixed plan of a followed lineage stays, and the next
+  release brings the fix.
 
-  Until LABEL-126 is built, what names the old plan by its hash does not cover
-  the plan that the server made from the same source. The server therefore keeps
-  a plan, refused or outdated, in these cases, and its log names the plan and
-  the reason:
+  Until LABEL-126 is built, what names the old plan by its hash does not
+  cover the plan that the server made from the same source. The server
+  therefore keeps a plan of any of the three kinds in these cases. Its log
+  names the plan and the reason, except for an unfixed plan, which can stay
+  for good:
 
   - A setting of the operator names plans by their hashes: `reviewed_actions`
     or `require_plan_endorsement` (CLIENT-70), or a connector binding for the
@@ -422,11 +440,12 @@ source with the plan.
     rules of its own (EFFECT-54).
 
   A person who may only read a published pattern can create a room from it
-  while the publisher's space runs the plan of a release. The server therefore
-  also keeps an outdated plan of which the space offers a release. It does so
-  until that release is retracted or the lineage is deprecated. It replaces a
-  refused plan, which no room can run either. The pattern can be used for a
-  room again once its publisher releases the version that the server made.
+  while the publisher's space runs the plan of a release. The server
+  therefore also keeps an outdated or unfixed plan of which the space offers
+  a release. It does so until that release is retracted or the lineage is
+  deprecated. It replaces a refused plan, which no room can run either. The
+  pattern can be used for a room again once its publisher releases the
+  version that the server made.
 
   The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
@@ -548,11 +567,11 @@ that space's queue.
   both plans declare have the fields and the indexes of the installed one. The
   instance does not see a field that only the installed plan has. A row that
   it changes keeps the value and the label of such a field. A row that it adds
-  has the default, with the confidentiality that the installed plan declares
-  for the field. An event that would add a row without a value for a required
-  field is refused with `unsupported`. A field that the save removed has the
-  default of the earlier plan in every row, unless the label of that default
-  depends on the reader. What the instance writes there is dropped, and the
+  has the default without a label, as a row that the save converted (LIFE-6),
+  and each read adds the readers that the plan declares for the field. An event
+  that would add a row without a value for a required field is refused with
+  `unsupported`. A field that the save removed has the default of the earlier
+  plan in every row. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
@@ -612,7 +631,18 @@ anything in this section.
   reports such a column as skipped if the event gave it a value. A restored row
   has an entry in each index of its table's present layout and in no other
   one. The entry has the labels of the columns by which the table orders that
-  index, whatever the version that wrote the row declares.
+  index, whatever the version that wrote the row declares. On a branch, any other
+  instance runs the version with which the branch was made or that was saved on
+  it. A read there also adds the labels that the instance's plan on the main line
+  declares, so a stricter label closes the rows of a branch made before the save.
+  If the main line's plan does not decode, the instance is unavailable on the
+  branch. A relation that the main line's plan no longer has keeps the rules
+  of the last version that had it, because its rows stay stored. The same
+  holds for a field, because a branch can restore a value of it from the log,
+  and for a list that an instance of an earlier version was given. The versions
+  include saves and releases that a follow installed, in installation order.
+  Where the server cannot read a version that may have these rules, or cannot
+  resolve one of them, it withholds only that field or relation.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
@@ -1241,7 +1271,7 @@ an outcome, a retry key, and a place in the batch log
   space, for a lineage with a follow and for one without. The follow and
   the lock are unchanged, the recorded input names the host, and an owner
   reads the list of changes in the succession. A compiler that tightens a
-  label installs, and stored rows carry the tighter label. A compiler that
+  label installs, and the tighter label holds for stored rows. A compiler that
   loosens one installs, and a member reads a stored row that the old label
   kept closed. A row whose value was computed from its author's private
   data stays closed. An endorsement of the old plan holds for the new one
@@ -1296,33 +1326,40 @@ an outcome, a retry key, and a place in the batch log
   declaration, and a field whose stored value carries a label of its own is
   not. A save whose source loosens a label is refused, whether or not the
   compiler also changed it. Where that build gave a looser label, a save
-  that would tighten it is refused until its rows can be rewritten. Where a
+  tightens it, and a field of a row written before the save is closed to
+  whoever the new label leaves out, on a page, in a search, on a branch from
+  before or after the save, and to an instance in another space. Where a
   newer compiler gave a stricter label, a save by an older one keeps it. A
   stored lock that numbers its requests (PLAN-12) changes none of this. A
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
-- **T-LIFE-31. An installed plan is compiled again.** A space runs plans of an
-  older compiler. A server whose verifier refuses one of them opens the space
-  and compiles that plan's bundle. The instances then run with the rows they
-  had, without an act of an owner. The bundle and the lock are the same, the
-  source record names the server's compiler, and the version names the host.
-  The same holds for a plan that links the refused one, and for the plan of a
-  followed release in two spaces, which share one compile. The next release
-  then installs in one of them. That space is restored from a backup from
-  before the server's plan, and runs the server's plan and the release again in
-  that order. Where the source does not compile, or the space cannot take the
-  result, the plan stays unavailable, and the next server with that compiler
-  does not compile it. After three compiles that ended without an answer, the
-  server waits for a day. A version that an owner saves during the compile
-  stays, and a save on the revision before the server's version is accepted. A
-  page that reads a response through an input opens before and after its plan
-  is replaced, and an owner who goes back to the old plan keeps it. A server
-  whose settings name plans by their hashes replaces none, and the next server
-  without them does. A server also keeps a plan of the Proposals pattern, every
-  plan of a space with a connector binding, and an outdated plan of which the
-  space offers a release. A plan of an older compiler that is neither refused
-  nor outdated is not compiled, and the space records nothing for it.
+- **T-LIFE-31. An installed plan is compiled again.** A space runs plans of
+  an older compiler. A server whose verifier refuses one of them opens the
+  space and compiles that plan's bundle. The instances then run with the rows
+  they had, without an act of an owner. The bundle and the lock are the same,
+  the source record names the server's compiler, and the version names the
+  host. The same holds for a plan that links the refused one, and for the
+  plan of a followed release in two spaces, which share one compile. The next
+  release then installs in one of them. That space is restored from a backup
+  from before the server's plan, and runs the server's plan and the release
+  again in that order. Where the source does not compile, or the space cannot
+  take the result, the plan stays unavailable, and the next server with that
+  compiler does not compile it. After three compiles that ended without an
+  answer, the server waits for a day. A version that an owner saves during
+  the compile stays, and a save on the revision before the server's version
+  is accepted. A page that reads a response through an input opens before and
+  after its plan is replaced, and an owner who goes back to the old plan
+  keeps it. A server whose settings name plans by their hashes replaces none,
+  and the next server without them does. A server also keeps a plan of the
+  Proposals pattern, every plan of a space with a connector binding, and an
+  outdated or unfixed plan of which the space offers a release. A plan from
+  before a fix for installed patterns is compiled once when a page uses it,
+  and runs until then. If the result is the same plan, or one that the space
+  refuses, the plan goes on running, and a later compiler without another fix
+  does not compile it. The plan of a followed release stays. A plan of an
+  older compiler that is of none of the three kinds is not compiled, and the
+  space records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

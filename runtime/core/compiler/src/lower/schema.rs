@@ -1242,18 +1242,29 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
-                let mut cases = Map::new();
-                for (i, item) in items.iter().enumerate() {
-                    cases.insert(i as u32, self.scalar(item)?);
+                let mut cases = Vec::new();
+                for item in items.iter() {
+                    // The functions of `dates.ts` use the plain types.
+                    cases.push((item.undated(), self.scalar(item)?));
                 }
-                let definition = TypeDef::Union { cases };
-                // The functions of `dates.ts` use the plain types.
-                let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if *variants == items {
+                    if variants.len() == cases.len()
+                        && cases.iter().all(|(item, _)| variants.contains(item))
+                    {
                         return Ok(*id);
                     }
                 }
+                // The type of a call's result can list the cases of the handler's
+                // result in another order. Both have to number them alike.
+                let items: Vec<_> = cases.iter().map(|(item, _)| item.clone()).collect();
+                if let Some(order) = self.variants.values().find_map(|v| same_tags(&items, v)) {
+                    let mut order = order.into_iter();
+                    cases.sort_by_cached_key(|_| order.next());
+                }
+                let (items, types): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+                let definition = TypeDef::Union {
+                    cases: (0..).zip(types).collect(),
+                };
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
                 self.variants.insert(id, items);
@@ -1929,6 +1940,29 @@ impl Lower<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Finds the place of each record in `variants`, if both lists name the same
+/// records with the same tags.
+fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
+    if items.len() != variants.len() {
+        return None;
+    }
+    items.first()?.fields()?.keys().find_map(|key| {
+        let place = |item: &Ty| {
+            let fields = item.fields()?;
+            let Ty::Literal(tag) = &fields.get(key)?.ty else {
+                return None;
+            };
+            Ty::tagged_case(items, key, tag)?;
+            let place = Ty::tagged_case(variants, key, tag)?;
+            fields
+                .keys()
+                .eq(variants[place].fields()?.keys())
+                .then_some(place)
+        };
+        items.iter().map(place).collect()
+    })
 }
 
 #[cfg(test)]

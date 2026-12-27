@@ -189,9 +189,11 @@ the stored absence of a field.
 A scan of the in-memory table visits at most 51 slots. If the scan
 cannot finish there, an ordinary root keeps its window. For an instance
 added to a directory, the server can instead seek that instance's rows
-by owner in the store. A configured collection in a directory can have
-several authors as owners, so it keeps its window without a scan. A
-sibling instance's size cannot change the choice.
+by owner in the store. A configured collection can have several authors
+as owners. If the server already has the complete selection for this reader
+at the current revision, it reads those rows by identifier and checks them
+again. Otherwise a collection with excluded owners keeps its window. The
+size of a sibling instance cannot change the choice.
 
 The limit across the page is 50 rows and 512 KiB of decoded field values.
 Positions start at zero and have no gaps. A large value or an unreadable
@@ -363,7 +365,7 @@ d446443222 opens it with 300. More were not tried.
 | --- | --- |
 | 0 | 0, and about 2,300 bytes of script before compression |
 | 1 | Below 1 KB |
-| 2 | Measured growth of 5,208 bytes with gzip, to 660,080 bytes |
+| 2 | Measured growth of 7,918 bytes with gzip, to 649,736 bytes |
 | 3 | Close to 0 |
 | 4 | Below 1 KB |
 | 5 | Unknown |

@@ -120,6 +120,13 @@ pub(super) fn explicit(instance: &mut InstanceRef) -> &mut u32 {
 
 pub(super) const CHILD: u32 = 1 << 31;
 
+#[cfg(test)]
+impl Trees {
+    pub fn windows_of(&self, id: u32) -> &projected::Windows {
+        self.trees[&id].windows.as_ref().unwrap()
+    }
+}
+
 impl Trees {
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
@@ -250,6 +257,7 @@ impl Trees {
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
+        evidence: super::projected::Evidence,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
@@ -265,6 +273,7 @@ impl Trees {
             mounts,
             undrawn,
             confirmed,
+            evidence,
             evaluator,
             roots,
             labels,

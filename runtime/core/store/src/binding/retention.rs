@@ -116,7 +116,7 @@ impl Store {
     // guard as a batch, with a synchronous checkpoint at the final barrier.
     fn maintenance<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
         self.check_copies()?;
-        if self.wal_at_high_water()? {
+        if self.wal_needs_drain()? {
             self.truncate_wal()?;
         }
         bounded_transaction(&self.db, self.page_size, COMMIT_PAGES, f)

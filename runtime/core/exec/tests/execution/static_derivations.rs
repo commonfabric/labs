@@ -317,12 +317,7 @@ fn replay(
     case: Case,
     bit: u8,
     depth: u8,
-) -> (
-    VisibleRun,
-    VisibleRun,
-    VisibleRun,
-    Result<Vec<Change>, Refusal>,
-) {
+) -> (VisibleRun, VisibleRun, VisibleRun, Vec<Change>) {
     let mut first = baseline(plan);
     let installed = InstalledPlan::install(&first.plans[0].bytes, first.subscription.plan).unwrap();
     let verified = installed.verified();
@@ -551,14 +546,12 @@ fn replay(
         handles: Default::default(),
         payload: Default::default(),
     };
-    let submitted = browser.submit(gesture, 0.0).map(|s| {
-        assert_eq!(s.event.unwrap().handler, HANDLER);
-        s.render.changes
-    });
     // Even when the server runs out of fuel, the browser sends the scan
     // without inspecting the hidden branch of the handler.
-    assert_eq!(submitted, Ok(vec![]), "{case:?}");
-    (low, high, partial, submitted)
+    let submitted = browser.submit(gesture, 0.0).unwrap();
+    assert_eq!(submitted.event.unwrap().handler, HANDLER);
+    assert!(submitted.render.changes.is_empty(), "{case:?}");
+    (low, high, partial, submitted.render.changes)
 }
 
 #[test]
