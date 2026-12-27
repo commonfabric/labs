@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/collection_reads.rs"]
 mod collection_reads;
+#[path = "gesture_delivery/first_texts.rs"]
+mod first_texts;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/lost_rows.rs"]

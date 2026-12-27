@@ -3473,12 +3473,27 @@ impl Bindings for BrowserBindings {
         *self.unread.lock().unwrap() = None;
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
-            .map_err(|error| {
+            .or_else(|error| {
                 self.report_event(hash, request, &*error);
-                error
+                // A refusal of the evaluator comes from the event and the rows
+                // that it reads, and it would come again. It ends this event.
+                // Any other error can come from the store or the engine, and
+                // ends the batch.
+                if error.is::<Failure>()
+                    && let Some(root) = &self.root
+                {
+                    worlds.invalidate_instance(request.target.instance);
+                    let generation = root.positions().generation;
+                    let refused = refused(ReasonClass::Policy);
+                    return Ok(EventOverlay::new(EventOutcome::Invocation {
+                        applied: false,
+                        receipt: Box::new(receipt(request, generation, refused)),
+                    }));
+                }
+                Err(error
                     .downcast::<binding::Error>()
                     .map(|e| *e)
-                    .unwrap_or(binding::Error::Format("Event preparation failed"))
+                    .unwrap_or(binding::Error::Format("Event preparation failed")))
             })?;
         // An error ends the batch before it writes anything.
         if self.unread.lock().unwrap().is_some() {

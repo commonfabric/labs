@@ -103,6 +103,8 @@ pub(super) struct Edits {
     /// Whether a change is a request to a service.
     requests: bool,
     text: Vec<Staged>,
+    /// The texts that the first edits found, by the field that holds them.
+    before: BTreeMap<(commonfabric_core_exec::RowKey, FieldId), commonfabric_core_exec::Datum>,
 }
 
 impl Edits {
@@ -166,7 +168,13 @@ impl Edits {
                     }
                     self.edited.insert(row.clone());
                 }
-                Change::Set(..) if matches!(entry.text, Some(TextWrite::Edit(_))) => {}
+                Change::Set(row, field, _) if matches!(entry.text, Some(TextWrite::Edit(_))) => {
+                    let fields = world.rows.get(row).map(|row| &row.fields);
+                    if let Some(text) = fields.and_then(|fields| fields.get(field)) {
+                        let address = (row.clone(), *field);
+                        self.before.entry(address).or_insert_with(|| text.clone());
+                    }
+                }
                 Change::Remove(row) | Change::Set(row, ..) => {
                     self.edited.insert(row.clone());
                 }
@@ -223,7 +231,7 @@ impl Edits {
     }
 
     fn persist_rows(
-        self,
+        mut self,
         context: &RowContext,
         plan: &ExecutablePlan,
         projection: &world::Projection,
@@ -263,6 +271,16 @@ impl Edits {
                     field: *field,
                 }) == Some(&Scope::PerSession)
             });
+        // The first edit of a text also stores its row. Until then a reader
+        // gets the declared defaults of a row that does not exist.
+        for (row, _) in self.before.keys() {
+            let stored = |row: &commonfabric_core_exec::RowKey| {
+                overlay.get(key(plan, row.relation), row.id.as_bytes())
+            };
+            if plan.relations[&row.relation].scope != Scope::PerSession && stored(row)?.is_none() {
+                self.edited.insert(row.clone());
+            }
+        }
         for row_key in self.edited {
             let r = row_key.relation;
             let k = key(plan, r);
@@ -422,6 +440,7 @@ impl Edits {
                     initial
                         .get(&row_key)
                         .and_then(|row| row.fields.get(field))
+                        .or_else(|| self.before.get(&(row_key.clone(), *field)))
                         .ok_or("Missing initial text")?
                 } else {
                     value
