@@ -4,6 +4,7 @@
  * searches for the commit that made it slower.
  */
 
+import { cpus } from "@node/os";
 import { fromFileUrl, join, resolve } from "@std/path";
 
 import { type Cause, findCause } from "./bench-cause.ts";
@@ -57,7 +58,7 @@ export interface Benchmark {
   /** The name that starts each report, such as `Topics page`. */
   name: string;
 
-  /** The description of each action. A Topic is found again by it. */
+  /** The description of each action. Reports of a slowdown name it. */
   actions: Record<string, string>;
 
   measures: Record<string, Measure>;
@@ -317,7 +318,7 @@ export async function runVersions(
   };
 }
 
-/** A commit as a Topic shows it. */
+/** A commit as a report of a slowdown shows it. */
 export interface Commit {
   sha: string;
   author: string;
@@ -325,7 +326,7 @@ export interface Commit {
 }
 
 /**
- * The slowdowns in the format that `tasks/benchmark-topic.ts` reads. `causes`
+ * The slowdowns in the format that `tasks/benchmark-comment.ts` reads. `causes`
  * holds the result of each search that has finished.
  */
 export function finding(
@@ -361,6 +362,14 @@ export function finding(
       };
     }),
   };
+}
+
+/** Names the model and the number of a machine's logical processors. */
+export function describeProcessors(processors: { model: string }[]): string {
+  const models = new Set(processors.map(({ model }) => model.trim()));
+  const names = [...models].filter(Boolean).join(" and ");
+  return (names || "unknown processor") +
+    `, logical processors: ${processors.length}`;
 }
 
 async function git(root: string, ...args: string[]) {
@@ -470,7 +479,7 @@ export function readOptions(
 }
 
 /** Prints the text, and adds it to the summary of a CI run. */
-async function report(text: string) {
+export async function report(text: string) {
   console.log("\n" + text);
   const summary = Deno.env.get("GITHUB_STEP_SUMMARY");
   if (summary) {
@@ -492,15 +501,23 @@ export async function guard(benchmark: Benchmark, options: Options) {
     const { before, after } = await runVersions(benchmark, old, root);
     const changes = compareRuns(benchmark, before, after);
     const limits = describeLimits(benchmark);
+    const machine = describeProcessors(cpus());
     await report(
       `${benchmark.name} against ${baseline}, limits ${
         limits.join(" and ")
-      }\n\n` + table(benchmark, changes),
+      }\n\nMachine: ${machine}\n\n` + table(benchmark, changes),
     );
     if (options.output) {
       await Deno.writeTextFile(
         options.output,
-        JSON.stringify({ baseline, limits, changes, before, after }) + "\n",
+        JSON.stringify({
+          baseline,
+          machine,
+          limits,
+          changes,
+          before,
+          after,
+        }) + "\n",
       );
     }
     if (options.reportOnly || !changes.some(isOver)) return;

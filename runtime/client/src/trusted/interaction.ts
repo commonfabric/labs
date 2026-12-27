@@ -888,7 +888,10 @@ export function checkDelivery(
   delivery: {
     expected: Review;
     renderedAtMs: bigint;
-    validityMs: bigint;
+
+    /** Until when the action can commit (CLIENT-68). */
+    validUntilMs: bigint;
+
     actsFor: boolean;
   },
   evidence: Review,
@@ -899,9 +902,7 @@ export function checkDelivery(
     delivery.actsFor || nowMs < delivery.renderedAtMs ||
     !same(review(delivery.expected, true), review(evidence, true))
   ) return "invalid";
-  if (nowMs - delivery.renderedAtMs > delivery.validityMs) {
-    return "stale-render";
-  }
+  if (nowMs > delivery.validUntilMs) return "stale-render";
   return same(snapshotDigest(current), evidence.snapshotDigest) &&
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
@@ -918,6 +919,7 @@ export const understoodFeatures = [
   "mount-reuse",
   "list-reason",
   "first-view",
+  "first-drawing",
   "d52",
   compactEvidence,
 ] as const;

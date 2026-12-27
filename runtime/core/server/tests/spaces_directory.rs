@@ -693,6 +693,9 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         br#""Deleted""#,
     )
     .unwrap();
+    // A stop interrupted the removal of a third space.
+    let moved = root.join("data").join(format!(".tmp-{}", hex(&id(12))));
+    fs::create_dir(&moved).unwrap();
     remove_catalog(&root);
     fs::write(root.join("catalog.sqlite"), [b'x'; 4096]).unwrap();
     for _ in 0..2 {
@@ -701,6 +704,7 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         };
         assert!(refusal.to_string().contains("catalog.sqlite"), "{refusal}");
         assert!(data.iter().all(|d| d.join("space.sqlite").is_file()));
+        assert!(moved.exists());
     }
 
     // The registrations give the catalog again, and with it the deletion that
@@ -710,6 +714,7 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         drop(Directory::open(&root, policy()).unwrap());
         assert!(data[0].join("space.sqlite").is_file());
         assert!(!data[1].exists());
+        assert!(!moved.exists());
     }
 }
 
