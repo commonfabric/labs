@@ -1451,6 +1451,18 @@ export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI
     // the whole list. Both buttons wait for the server.
     let counted = source.replace("s.items.push", "if(s.items.length===0)s.items.push");
     assert_eq!(notices(&counted), [at(6), at(7), at(8), at(11)]);
+
+    // Only a direct child can use the root's handler for a verb with no data.
+    let direct = r#"import {UI,pattern,handler,type PatternState,type Default,type Verb} from '@commonfabric/pattern-language';
+type State={n:Default<number,0>};
+const next=handler<void,State>((_,s)=>{s.n=s.n+1;});
+export const Button=pattern((s:PatternState<{next:Verb<void>}>)=>({[UI]:<button onClick={()=>s.next()}>Next</button>}));
+export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)}/>}));"#;
+    assert_eq!(notices(direct), []);
+    let nested = format!(
+        "{direct}\nexport const App=pattern((s:PatternState<State>)=>({{[UI]:<Panel n={{s.n}}/>}}));"
+    );
+    assert_eq!(notices(&nested), [at(4)]);
 }
 
 #[test]
