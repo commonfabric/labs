@@ -1071,6 +1071,77 @@ async fn a_smaller_event_does_not_pass_one_that_has_no_room() -> HostResult<()> 
     Ok(())
 }
 
+/// An event that depends on one that found no room is answered `busy` and
+/// not refused, though it has room itself (SERVER-23). The first runs when
+/// the session sends it again.
+#[tokio::test]
+async fn an_event_that_depends_on_one_that_has_no_room_is_not_refused() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut writer = host.connect();
+    let peer = Arc::get_mut(&mut writer.peer).unwrap();
+    peer.limits.max_queue_bytes = 20_000;
+    let first = host.send(&writer, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    // Each character takes two bytes. The large text fits only an empty queue.
+    let large = host.sign(&"a".repeat(9_600), 2);
+    let mut dependent = host.sign("small", 3);
+    dependent.dependencies.push(large.client_event_id.clone());
+    for event in [&large, &dependent] {
+        let outcome = host.settle(&mut writer, event.clone()).await?;
+        assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    }
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    let (settled, outcome) = writer.outcome().await;
+    assert_eq!(settled, [1; 32]);
+    let position = committed(outcome);
+    first.await??;
+    drop(host.directory.shared.turn(host.home).await?);
+    let outcome = host.settle(&mut writer, large).await?;
+    assert_eq!(committed(outcome), position + 1);
+    Ok(())
+}
+
+/// An event that depends on one that was answered `busy` before it could wait
+/// is answered `busy` and not refused, though it can wait itself (SERVER-23).
+/// The first runs when the session sends it again.
+#[tokio::test]
+async fn an_event_that_depends_on_one_that_could_not_wait_is_not_refused() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let (mut other, mut browser) = (host.connect(), host.browse());
+    let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    host.show(&mut browser, page).await?;
+    // The event of another session takes the one place.
+    host.directory.shared.bound_waiting(host.home, 1);
+    let first = host.send(&other, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+
+    let clear = host.action("clear", 2);
+    let mut request = Request::View(ClientMessage::Event(clear.clone()), Default::default());
+    let admitted = host
+        .directory
+        .shared
+        .admit(&browser.peer, &mut request, true);
+    assert!(admitted.is_none());
+    let (event, outcome) = browser.outcome().await;
+    assert_eq!(event, clear.client_event_id);
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+
+    // The place is free again when the other session's event has run.
+    host.peers.answer(ready(profile("Ada", 1)));
+    committed(other.outcome().await.1);
+    first.await??;
+    drop(host.directory.shared.turn(host.home).await?);
+    let mut dependent = host.action("clear", 3);
+    dependent.dependencies.push(clear.client_event_id.clone());
+    let outcome = host.settle(&mut browser, dependent.clone()).await?;
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+
+    drop(host.directory.shared.turn(host.home).await?);
+    committed(host.settle(&mut browser, clear).await?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_event_that_wakes_its_space_waits_for_its_image() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;
