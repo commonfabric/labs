@@ -459,7 +459,7 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         let _display = live.application.display(peer);
-        let mut read = super::compose::ViewRead::new(&live.application);
+        let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
         self.unread.take();
         self.missing_requests.clear();
@@ -526,10 +526,6 @@ impl Subscription {
         } else {
             self.window.sources(&request, installed.plan.windows())
         };
-        if check_loads() && delta && names.is_some() {
-            let others = self.dependencies.union(&self.upstream).copied();
-            read.reserve(others.filter(|&space| space != live.core.space_id()));
-        }
         // The full-load oracle scans all relations but confirms the same
         // authored windows and retains only handles from their shown rows.
         let windows = names

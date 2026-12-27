@@ -123,7 +123,6 @@ impl Attempt {
 pub(super) struct ViewRead<'a> {
     worker: &'a Worker,
     earlier: Attempt,
-    reserved: Vec<Space>,
 }
 
 impl<'a> ViewRead<'a> {
@@ -134,45 +133,12 @@ impl<'a> ViewRead<'a> {
         worker
             .remote_dependencies
             .replace(std::mem::take(&mut earlier.asked));
-        Self {
-            worker,
-            earlier,
-            reserved: Vec::new(),
-        }
-    }
-
-    /// Keep the local providers of a delta at one cut while comparing its
-    /// two loads. A change of role can otherwise come between the reads.
-    pub fn reserve(&mut self, spaces: impl Iterator<Item = Space>) {
-        let Some(directory) = self.worker.directory.upgrade() else {
-            return;
-        };
-        let mut sources = self.worker.sources.borrow_mut();
-        for space in spaces {
-            if directory.elsewhere(space) || directory.heads.get(space).is_none() {
-                continue;
-            }
-            let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(space) else {
-                continue;
-            };
-            match directory.available(space) {
-                Ok(turn) => {
-                    slot.insert(turn);
-                    self.reserved.push(space);
-                }
-                Err(_) => {
-                    self.worker.busy_sources.borrow_mut().insert(space);
-                }
-            }
-        }
+        Self { worker, earlier }
     }
 }
 
 impl Drop for ViewRead<'_> {
     fn drop(&mut self) {
-        for space in &self.reserved {
-            self.worker.sources.borrow_mut().remove(space);
-        }
         let mut turn = std::mem::take(&mut self.earlier);
         let mut read = Attempt::default();
         read.swap(self.worker);
@@ -1867,8 +1833,7 @@ impl Live {
             let rows = nested.provider_rows.take().unwrap_or_default();
             let classes = nested.portable_classes(&rows)?;
             let entries = if reader.reads_space_members() {
-                let mut current = live.core.store().members().snapshot()?;
-                current.sort_unstable_by_key(|entry| entry.member.changed_at);
+                let current = live.core.store().members().snapshot()?;
                 Some(current.into_iter().map(Into::into).collect())
             } else {
                 None
@@ -4515,31 +4480,6 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
-}
-
-#[tokio::test]
-async fn comparing_two_loads_keeps_the_same_provider_turn() {
-    let root = tempfile::tempdir().unwrap();
-    let (directory, [target, provider, lent, busy]) = some_spaces(root.path(), [1, 2, 3, 4]);
-    let shared = &directory.shared;
-    let turn = shared.turn(target).await.unwrap();
-    let live = turn.slot.live.as_ref().unwrap();
-    let worker = &live.application;
-    let held = shared.turn(busy).await.unwrap();
-    let loan = shared.turn(lent).await.unwrap();
-    worker.sources.borrow_mut().insert(lent, loan);
-
-    let mut view = ViewRead::new(worker);
-    view.reserve([provider, lent, busy].into_iter());
-    drop(held);
-    assert!(worker.busy_sources.borrow().contains(&busy));
-    assert_eq!(live.source(provider).unwrap().id, provider);
-    assert!(shared.available(provider).is_err());
-    assert_eq!(live.source(provider).unwrap().id, provider);
-    drop(view);
-
-    assert!(shared.available(provider).is_ok());
-    assert!(worker.sources.borrow().contains_key(&lent));
 }
 
 #[tokio::test]
