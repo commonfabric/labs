@@ -332,6 +332,10 @@ impl Fixture {
             ),
         };
         let world = World {
+            context: BTreeMap::from([(
+                ContextValue::Time,
+                Datum::new(Value::Time(0), public.clone()),
+            )]),
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
             destinations: [
@@ -2387,6 +2391,12 @@ fn collection_append_and_insert_keep_nested_null() {
             assert_eq!((fields.len(), items.len()), (1, 1));
             assert_eq!(*items[0].value, leaf);
         }
+        // The identifier of the new entry begins with the event's time (DATA-17).
+        fixture.world.context.clear();
+        let entry = fixture.public(Value::Int(9));
+        let args = vec![collection.clone(), entry, collection];
+        let run = fixture.run(&plan, handler, args, 256);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
     }
 }
 

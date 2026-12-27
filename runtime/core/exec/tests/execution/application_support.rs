@@ -12,6 +12,8 @@ const ITEM: TypeId = TypeId(9);
 const LINK: TypeId = TypeId(10);
 const INPUT: InputId = InputId(0);
 const LIST: QueryId = QueryId(1);
+/// The partition of `session(_, _, 0)`.
+const OWN: [u8; 1] = [0];
 
 fn key(id: u8) -> RowKey {
     RowKey {
@@ -20,10 +22,11 @@ fn key(id: u8) -> RowKey {
     }
 }
 
-fn graph_plan() -> ExecutablePlan {
+fn graph_plan(scope: Scope) -> ExecutablePlan {
     let mut plan = linked_plan();
     let array = plan_type(&mut plan, TypeDef::Array { element: LINK });
     let relation = plan.relations.get_mut(&ITEMS).unwrap();
+    relation.scope = scope;
     let mut column = relation.fields[&COUNT].clone();
     column.ty.ty = array;
     column.ty.optional = true;
@@ -35,8 +38,8 @@ fn graph_plan() -> ExecutablePlan {
     plan
 }
 
-fn child() -> ExecutablePlan {
-    let mut plan = graph_plan();
+fn child(scope: Scope) -> ExecutablePlan {
+    let mut plan = graph_plan(scope);
     plan.header.lineage = LineageId([2; 32]);
     plan.inputs.insert(
         INPUT,
@@ -126,10 +129,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let child = child();
+        Self::scoped(Scope::PerSpace)
+    }
+
+    fn scoped(scope: Scope) -> Self {
+        let child = child(scope);
         let hash = executable_hash(&child).unwrap();
         let child = InstalledPlan::from_executable(child, hash).unwrap();
-        let mut parent = graph_plan();
+        let mut parent = graph_plan(scope);
         let sub_plan = SubPlanUseId(0);
         parent.sub_plans.insert(
             sub_plan,
@@ -153,7 +160,7 @@ impl Fixture {
         let mut labels = LabelDictionary::new();
         let mut target = linked(3, 2);
         target.row.fields.insert(KEY.0, Stored::Int(93));
-        let world = materialize(
+        let mut world = materialize(
             &Default::default(),
             &parent,
             [linked(1, 2), linked(2, 3), target],
@@ -161,6 +168,11 @@ impl Fixture {
             &Default::default(),
         )
         .unwrap();
+        if scope != Scope::PerSpace {
+            for id in 1..=3 {
+                world.partitions.insert(key(id), OWN.into());
+            }
+        }
         let mut window = Evaluator::new(
             &verified,
             &world,
@@ -307,6 +319,27 @@ fn either_clearance_can_withhold_a_row_and_its_descendants_like_an_absent_target
         } else {
             assert_eq!(row.fields[&KEY.0].labels, [private]);
         }
+    }
+}
+
+/// A row of another person is left out as if it were not there, even if a row of
+/// this person names it.
+#[test]
+fn only_a_row_of_the_own_partition_is_delivered() {
+    let mut f = Fixture::scoped(Scope::PerUser);
+    let all = f.pack("reader", "reader").unwrap();
+    assert_eq!(all.support.len(), 2);
+    let target = f.world.rows.remove(&key(3)).unwrap();
+    let absent = f.pack("reader", "reader").unwrap();
+    assert!(absent.support.contains_key(&key(2)));
+    assert_eq!(absent.support.len(), 1);
+    f.world.rows.insert(key(3), target);
+    for other in [Some(vec![1]), None] {
+        f.world.partitions.remove(&key(3));
+        if let Some(other) = other {
+            f.world.partitions.insert(key(3), other);
+        }
+        assert_eq!(f.pack("reader", "reader").unwrap(), absent);
     }
 }
 
@@ -476,10 +509,10 @@ fn references_in_uncaptured_columns_do_not_start_a_traversal() {
 }
 
 /// Paints a parent whose child has a child of its own with a computed input.
-fn nested_computed_capture(fails: bool) -> Vec<Command> {
-    let mut f = Fixture::new();
+fn nested_computed_capture(fails: bool, scope: Scope) -> Vec<Command> {
+    let mut f = Fixture::scoped(scope);
     let leaf = f.child.verified();
-    let mut middle = child();
+    let mut middle = child(scope);
     middle.header.lineage = LineageId([3; 32]);
     let optional = plan_type(&mut middle, TypeDef::Optional { value: LINK });
     let projection = plan_type(
@@ -600,28 +633,30 @@ fn nested_computed_capture(fails: bool) -> Vec<Command> {
 
 #[test]
 fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row() {
-    let children = nested_computed_capture(false);
-    let mut mounts = children.iter().filter_map(|c| match c {
-        Command::MountSlot {
-            instance, parent, ..
-        } => Some((*instance, &parent.instance)),
-        _ => None,
-    });
-    let (outer, _) = mounts.next().unwrap();
-    let (inner, parent) = mounts.next().unwrap();
-    assert_eq!(*parent, InstanceRef::Explicit(outer));
-    assert!(children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
+    for scope in [Scope::PerSpace, Scope::PerUser, Scope::PerSession] {
+        let children = nested_computed_capture(false, scope);
+        let mut mounts = children.iter().filter_map(|c| match c {
+            Command::MountSlot {
+                instance, parent, ..
+            } => Some((*instance, &parent.instance)),
+            _ => None,
+        });
+        let (outer, _) = mounts.next().unwrap();
+        let (inner, parent) = mounts.next().unwrap();
+        assert_eq!(*parent, InstanceRef::Explicit(outer));
+        assert!(children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
+    }
 }
 
 /// The position of a child whose input failed stays empty, without an error
 /// and without an effect on the child around it.
 #[test]
 fn a_child_whose_computed_input_fails_is_not_mounted() {
-    let children = nested_computed_capture(true);
+    let children = nested_computed_capture(true, Scope::PerSpace);
     let mounts = children
         .iter()
         .filter(|command| matches!(command, Command::MountSlot { .. }));
-    let working = nested_computed_capture(false);
+    let working = nested_computed_capture(false, Scope::PerSpace);
     let working = working
         .iter()
         .filter(|command| matches!(command, Command::MountSlot { .. }));

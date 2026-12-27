@@ -21,6 +21,12 @@ impl Service {
     /// cannot be removed is named and stays. An unusable export root concerns
     /// every session that is due, so the harness does not start with it.
     pub(crate) async fn retain(self: &Arc<Self>) -> Result<(), String> {
+        let retained = self.retain_sessions().await;
+        self.sweep_skills();
+        retained
+    }
+
+    async fn retain_sessions(self: &Arc<Self>) -> Result<(), String> {
         let Some(policy) = &self.retention else {
             return Ok(());
         };
@@ -36,7 +42,7 @@ impl Service {
                     let left = closed.saturating_add(policy.age_ms).saturating_sub(now);
                     if left == 0 {
                         self.archive_root()?;
-                        self.expire(id).await;
+                        self.remove(&id).await;
                     } else {
                         self.expire_after(id, left);
                     }
@@ -63,21 +69,37 @@ impl Service {
             .ok_or_else(|| "Closed session has no close event.".into())
     }
 
+    /// Removes acquired skills that no session of the store still names. A
+    /// failure keeps them for a later attempt and stops nothing.
+    fn sweep_skills(&self) {
+        let (home, work) = &self.skills;
+        let swept = harness_skills::sweep(home, work, |session| {
+            self.store
+                .session(session)
+                .map(|held| held.is_some())
+                .map_err(std::io::Error::other)
+        });
+        if let Err(error) = swept {
+            eprintln!("cf-harness: acquired skills were not removed: {error}");
+        }
+    }
+
     pub(super) fn expire_after(self: &Arc<Self>, id: SessionId, ms: u64) {
         let service = Arc::downgrade(self);
         self.spawn(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             if let Some(service) = service.upgrade() {
-                service.expire(id).await;
+                service.remove(&id).await;
+                service.sweep_skills();
             }
         });
     }
 
-    async fn expire(&self, id: SessionId) {
-        let slot = self.slot(&id);
+    async fn remove(&self, id: &SessionId) {
+        let slot = self.slot(id);
         let _lock = slot.lifecycle.lock().await;
-        if let Err(problem) = self.expire_locked(&id).await {
-            stays(&id, &problem);
+        if let Err(problem) = self.remove_locked(id).await {
+            stays(id, &problem);
         }
     }
 
@@ -118,6 +140,12 @@ impl Service {
     }
 
     pub(super) async fn expire_locked(&self, id: &SessionId) -> Result<(), String> {
+        self.remove_locked(id).await?;
+        self.sweep_skills();
+        Ok(())
+    }
+
+    async fn remove_locked(&self, id: &SessionId) -> Result<(), String> {
         let exported_to = if let Some(root) = self.archive_root()? {
             let path = root.join(format!("{id}-{}", private::random_hexadecimal::<8>()?));
             // This fails where the name is taken, so a failed archive that is

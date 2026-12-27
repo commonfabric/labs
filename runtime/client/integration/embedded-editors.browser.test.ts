@@ -189,21 +189,46 @@ async function saved(card: Locator, version: number, texts: string[]) {
  * element that stays.
  */
 async function shows(place: Locator, n: number, text: string) {
-  await place.evaluate(async (place, { n, text }) => {
-    const end = performance.now() + 30_000;
-    while (true) {
-      const editor = place.querySelectorAll<HTMLElement>("cf-code-editor")[n];
-      const input = editor?.shadowRoot?.querySelector("textarea");
-      const { value, readOnly } = input ?? {};
-      const pending = editor?.dataset.pending;
-      if (value === text && !readOnly && pending === "false") return;
-      if (performance.now() > end) {
-        const state = JSON.stringify({ value, readOnly, pending });
-        throw new Error(`Editor ${n} has to show "${text}" and has ${state}`);
+  await place.evaluate((place, { n, text }) => {
+    return new Promise<void>((resolve, reject) => {
+      const observer = new MutationObserver(check);
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        reject(
+          new Error(
+            `Editor ${n} in ${place.tagName} did not show the saved text`,
+          ),
+        );
+      }, 30_000);
+      function check() {
+        const editor = place.querySelectorAll<HTMLElement>("cf-code-editor")[n];
+        const input = editor?.shadowRoot?.querySelector("textarea");
+        if (
+          input?.value === text && !input.readOnly &&
+          editor.dataset.pending === "false"
+        ) {
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve();
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+      observer.observe(place, {
+        childList: true,
+        subtree: true,
+        attributeFilter: ["data-pending", "data-version", "readonly"],
+      });
+      check();
+    });
   }, { n, text });
+}
+
+/** Places the caret at the end on platforms where End scrolls the page. */
+async function append(input: Locator, text: string) {
+  await input.focus();
+  await input.evaluate((node: HTMLTextAreaElement) =>
+    node.setSelectionRange(node.value.length, node.value.length)
+  );
+  await input.pressSequentially(text);
 }
 
 describe("A page with editors that shows other cards", {
@@ -254,12 +279,7 @@ describe("A page with editors that shows other cards", {
         /** Types at the end of both texts of one card on the page. */
         const type = async (card: Locator, texts: string[]) => {
           for (const [n, text] of texts.entries()) {
-            const input = card.nth(n).locator("textarea");
-            await input.focus();
-            await input.evaluate((node: HTMLTextAreaElement) =>
-              node.setSelectionRange(node.value.length, node.value.length)
-            );
-            await input.pressSequentially(text);
+            await append(card.nth(n).locator("textarea"), text);
           }
         };
         /** Waits until both places on `page` show `texts`. */
@@ -322,8 +342,7 @@ describe("A page with editors that shows other cards", {
         await turn.click();
         await shows(header, 0, "left");
         for (const n of [0, 1]) await shows(sections.nth(n), 0, "right");
-        await items.last().press("End");
-        await items.last().pressSequentially("!");
+        await append(items.last(), "!");
         await shows(sections.first(), 0, "right!");
         await turn.click();
         await shows(header, 0, "right!");

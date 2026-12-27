@@ -43,7 +43,13 @@ export type SubmitResult =
   & RenderBatch
   & (
     | { readonly event?: undefined }
-    | { readonly event: EventMessage; readonly subId: number }
+    | {
+      readonly event: EventMessage;
+      readonly subId: number;
+
+      /** The pending events that this one can run before (CLIENT-139). */
+      readonly independentOf?: readonly string[];
+    }
   );
 
 /** What a painted template belongs to. A press on it has the same address. */
