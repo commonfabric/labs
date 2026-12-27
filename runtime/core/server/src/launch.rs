@@ -27,6 +27,9 @@ pub struct Options {
     pub compile_mode: Option<CompileMode>,
     pub dev_origins: Vec<String>,
     pub dev_reload: bool,
+    /// Replaces the network of this machine in a test of downloads (EFFECT-76).
+    /// No configuration can name one.
+    pub network: Option<std::sync::Arc<dyn commonfabric_core_fetch::Network>>,
 }
 
 /// The stack of every thread of the server that may evaluate a pattern: the
@@ -280,6 +283,7 @@ pub async fn serve(
             serde_json::from_slice(&fs::read(file)?)?
         }
     };
+    policy.network = options.network;
     policy.composition = crate::directory::CompositionPolicy {
         release_by_gesture: config.release_by_gesture,
         skip_for_integrity: config.skip_for_integrity,

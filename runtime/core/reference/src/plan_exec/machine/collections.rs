@@ -370,8 +370,8 @@ impl Machine<'_, '_, '_> {
                         (_, Value::Undefined) => false,
                         _ => {
                             self.charge(1)?;
-                            let mut args = captures.to_vec();
-                            args.extend([Slot::of(a), Slot::of(b)]);
+                            let mut args = vec![Slot::of(a), Slot::of(b)];
+                            args.extend_from_slice(captures);
                             let result = self.evaluate(compare, args, calls)?;
                             self.operand(&result.label)?;
                             self.branch_on()?;

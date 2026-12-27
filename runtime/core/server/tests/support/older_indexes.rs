@@ -239,7 +239,7 @@ fn listed((select, lookup): (&str, &str)) -> String {
 
 /// What a tab shows of the lists of a view.
 #[derive(Default)]
-struct Lists(BTreeMap<(ViewId, u32), Shown>);
+pub(super) struct Lists(BTreeMap<(ViewId, u32), Shown>);
 
 /// The rows of a list in their order, and the texts of each.
 type Shown = (Vec<Id>, BTreeMap<Id, Vec<String>>);
@@ -256,7 +256,7 @@ fn texts_in(value: &Value, found: &mut Vec<String>) {
 }
 
 impl Lists {
-    fn apply(&mut self, bytes: &[u8], delta: bool) {
+    pub(super) fn apply(&mut self, bytes: &[u8], delta: bool) {
         for (&list, edits) in decode_projection(bytes, delta).unwrap().iter() {
             let (order, texts) = self.0.entry(list).or_default();
             for edit in edits {
@@ -285,7 +285,7 @@ impl Lists {
         }
     }
 
-    fn texts(&self) -> Vec<&str> {
+    pub(super) fn texts(&self) -> Vec<&str> {
         let lists = self.0.values();
         lists
             .flat_map(|(order, texts)| order.iter().filter_map(|id| texts.get(id)))

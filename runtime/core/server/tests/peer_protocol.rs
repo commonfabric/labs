@@ -6,10 +6,15 @@
 #[path = "support/cluster.rs"]
 mod cluster;
 #[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
+#[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[path = "support/host.rs"]
 mod host;
+#[path = "peer_protocol/parts.rs"]
+mod parts;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
@@ -271,12 +276,24 @@ impl Peer {
     }
 
     async fn watch<const N: usize>(&mut self, watch_id: u64, on: &Installed, of: [&str; N]) {
+        self.watch_below(None, watch_id, on, of).await;
+    }
+
+    /// Watches for a reader that says how many levels it has open.
+    async fn watch_below<const N: usize>(
+        &mut self,
+        open_levels: Option<u8>,
+        watch_id: u64,
+        on: &Installed,
+        of: [&str; N],
+    ) {
         self.send(Request::Watch(Watch {
             watch_id,
             instance: on.row(),
             export_names: names(of),
             last_cut: None,
             arguments: None,
+            open_levels,
         }))
         .await;
     }
@@ -830,24 +847,42 @@ async fn t_xspace_59_a_deeper_source_is_followed_and_waited_for() {
     let position = |image: &Image| image.sources[&profile.space()].position;
     assert!(position(&second) > position(&first));
 
-    // A consumer that came through the profile's space may not go back.
-    let mut cyclic = host.peer().await;
-    cyclic
-        .send(Request::Open(Open {
+    let after = async |visited_path| {
+        let mut peer = host.peer().await;
+        let evidence = Box::new(host.evidence(OWNER));
+        peer.send(Request::Open(Open {
             space: card.space(),
             expected_epoch: 1,
-            viewer_evidence: ViewerEvidence::ForwardedSession(Box::new(host.evidence(OWNER))),
-            visited_path: vec![profile.space()],
+            viewer_evidence: ViewerEvidence::ForwardedSession(evidence),
+            visited_path,
         }))
         .await;
-    cyclic.watch(1, &card, ["title"]).await;
-    let cut = cyclic.image().await;
-    assert!(
-        !cut.fields
-            .values()
-            .any(|field| { field.value == Some(Value::text(&"Grace".into())) })
-    );
-    assert!(cut.sources.is_empty());
+        peer.watch(1, &card, ["title"]).await;
+        peer
+    };
+    // A consumer that came through the profile's space may not go back, and one
+    // that has no level left may not go on.
+    let far = |spaces| (0..spaces).map(|n| id(200 + n)).collect::<Vec<_>>();
+    let last = after(far(15)).await.settled("title").await;
+    assert_eq!((text(&last, "title"), last.height), ("Grace".into(), 1));
+    let ends = |cut: Image| {
+        let shown = Some(Value::text(&"Grace".into()));
+        assert!(cut.fields.values().all(|field| field.value != shown));
+        assert!(cut.sources.is_empty());
+        assert_eq!(cut.height, 0);
+    };
+    for path in [vec![profile.space()], far(16)] {
+        ends(after(path).await.image().await);
+    }
+    // It can have more levels open than the spaces it crossed.
+    let below = async |open_levels| {
+        let mut peer = host.open(OWNER, card.space()).await;
+        let watch = peer.watch_below(Some(open_levels), 1, &card, ["title"]);
+        watch.await;
+        peer.settled("title").await
+    };
+    assert_eq!(text(&below(15).await, "title"), "Grace");
+    ends(below(16).await);
 
     host.gate.seal(profile.name());
     let mut late = host.open(OWNER, card.space()).await;
@@ -922,6 +957,7 @@ async fn a_malformed_stream_closes() {
         export_names: names(["name"]),
         last_cut: None,
         arguments: Some(QueryArguments::new(vec![1])),
+        open_levels: None,
     }))
     .await;
     assert_eq!(peer.frame().await.unwrap(), refusal(Some(3)));
