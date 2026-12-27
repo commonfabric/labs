@@ -70,6 +70,10 @@ These decisions govern the modules listed here.
 | Every interaction is signed with zero pre-flight nonce exchange; reviewed actions verify current-value disclosure digests at commit; and high-frequency burst edits reflect live to other clients as pending overlays that revert automatically if unsealed at their deadline | The owner. D52 | STORE-86, STORE-88, STORE-89, LABEL-111, CLIENT-65 to CLIENT-72, CLIENT-80, CLIENT-90, CLIENT-112 to CLIENT-116, CONN-26, SPACE-25 |
 | A session of the principal's own key deletes, with no evidence of a gesture, a space that nobody else can read | The owner, 2026-12-22 | SPACE-26, which also refuses a space with a publication or an active invitation. Every other `delete` needs evidence of a gesture (SPACE-18), and a session under a delegation or with a scope deletes nothing without it |
 | An agent's access lasts 30 days by default | The owner, 2026-12-23 | IDENT-8, for a delegation of the kind `acts-for`. A deployment may set another bound. The lifetimes of the other kinds are not part of this ruling |
+| What a person removes leaves the space's file after 30 days, and the backups follow after a time of their own | The owner, 2026-12-25 | STORE-64, SERVER-46, EFFECT-60. A deployment may state another window. A lifetime that a pattern declares, and how a store stays verifiable after a deletion, are open questions of module 06 |
+| Work that a person's own device left waiting goes ahead after the device is removed | The owner, 2026-12-25 | IDENT-20 |
+| One event may make several instances, up to a stated bound | The owner, 2026-12-25 | LANG-88 |
+| An agent's request for a picture at a web address is treated as its request for text. What an agent has read is to mark what it writes, later and for both | The owner, 2026-12-25 | EFFECT-76, AGENT-56 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions

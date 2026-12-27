@@ -108,9 +108,9 @@ impl ExecSpaceCore {
             policy_time(read.sequencer)?,
         )?;
         if !host.roots.can_read(actor)
-            || !crate::describe::visible(
+            || !host.roots.sees(
+                actor,
                 read.store(),
-                actor.principal,
                 read.labels,
                 Id::from_bytes(policy.instance),
             )

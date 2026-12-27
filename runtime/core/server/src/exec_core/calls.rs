@@ -205,10 +205,9 @@ impl States<'_> {
         let instance = Id::from_bytes(self.release.policy.instance);
         let calling = Id::from_bytes(row.owner);
         let user = (scope == Scope::PerUser).then(|| self.session.principal_key());
-        let key = Value::Text("".into());
         let made_by = |owner| {
-            issues::marker(self.identity, instance, site, owner, user, &key)
-                .is_ok_and(|id| *id.as_bytes() == row.id)
+            let id = issues::keyless_marker(self.identity, instance, site, owner, user);
+            *id.as_bytes() == row.id
         };
         // A plan makes few calls outside a list.
         let owner = if made_by(Some(calling)) {

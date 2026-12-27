@@ -1,6 +1,6 @@
 //! The events that a rule's trigger query sends, and their identity. Issue
 //! identity excludes the payload, time, delivery and label class.
-use crate::{Datum, Refusal, Value, eval::order::Key};
+use crate::{Datum, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
     plan::{PlanTable, RelationId, RuleId, SiteId},
@@ -14,7 +14,7 @@ mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reads::{Reads, keyless, markers, reads};
+pub use reads::{Reads, keyless, markers, reads, reads_instance};
 #[cfg(not(target_arch = "wasm32"))]
 pub use rows::RowSteps;
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,14 +46,33 @@ pub fn held(rule: RuleId, owner: Id) -> Id {
     crate::client::session_key(*owner.as_bytes(), RelationId(rule.0), 0).id
 }
 
-pub fn marker(
+/// The stored marker of a call whose author gave no key.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn keyless_marker(
     space: &SpaceIdentity,
     instance: Id,
     site: SiteId,
     owner: Option<Id>,
     user: Option<&[u8]>,
-    key: &Value,
-) -> Result<Id, Refusal> {
+) -> Id {
+    marker(
+        space,
+        instance,
+        site,
+        owner,
+        user,
+        &Key::Text(Vec::new(), false),
+    )
+}
+
+pub(crate) fn marker(
+    space: &SpaceIdentity,
+    instance: Id,
+    site: SiteId,
+    owner: Option<Id>,
+    user: Option<&[u8]>,
+    key: &Key<'_>,
+) -> Id {
     let source = mint(
         space,
         &Cause::Derived {
@@ -74,7 +93,7 @@ pub fn marker(
             },
         },
     );
-    Ok(Key::new(key)?.with(|key| {
+    key.with(|key| {
         mint(
             space,
             &Cause::Derived {
@@ -82,5 +101,5 @@ pub fn marker(
                 from: Derivation::SubKey { input, key },
             },
         )
-    }))
+    })
 }

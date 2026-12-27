@@ -8,25 +8,30 @@ use super::{
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, embedded, install},
     http::PlanAssets,
     plans::verified::SpacePlans,
     protocol::{ClientMessage, ServerMessage, with_generation},
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
+use commonfabric_core_exec::roles::SpaceRoles;
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
     EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
     UnavailableReason, VerbId,
 };
+use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     binding::Store,
     instances::{ExternalInstance, Instance},
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::mpsc;
 
@@ -35,6 +40,58 @@ struct Client {
     session: Arc<Session>,
     output: mpsc::Receiver<Outbound>,
     presence_position: Option<commonfabric_core_kernel::MemoPosition>,
+}
+
+/// A retired queue cannot resume its mounts. Until the write permit finishes,
+/// the sockets still own their subscription IDs and have received no ends.
+#[derive(Default)]
+pub(super) struct BrowserEnds(Vec<BrowserEnd>);
+
+struct BrowserEnd {
+    peer: Arc<Peer>,
+    requests: Vec<(u32, u32)>,
+}
+
+impl BrowserEnds {
+    fn take(&mut self, engine: &mut Engine) {
+        let core = engine.core.borrow();
+        for client in std::mem::take(&mut engine.clients).into_values() {
+            if let Some(peer) = client.peer.upgrade() {
+                let requests = core.subscription_requests(client.session.acting.id);
+                self.0.push(BrowserEnd { peer, requests });
+            }
+        }
+    }
+
+    pub(super) fn release(mut self, live: &Live) {
+        for BrowserEnd { peer, requests } in self.0.drain(..) {
+            peer.update_presence(live.core.space_id(), |reads| reads.engine.clear());
+            // Queue the end before another space can reuse the same ID.
+            let mut subs = peer.subs.lock().unwrap();
+            forget_mounts(&peer, &mut subs, &requests);
+            live.end_subscriptions(&peer, &requests);
+        }
+    }
+}
+
+impl Drop for BrowserEnds {
+    fn drop(&mut self) {
+        // As in Engine::drop, reconnect clients whose mounts the server lost.
+        // No frame from a refused write may reach them.
+        for end in &self.0 {
+            if !end.requests.is_empty() {
+                end.peer.closed.cancel();
+            }
+        }
+    }
+}
+
+fn forget_mounts(peer: &Peer, subs: &mut BTreeMap<u32, Vec<u8>>, ended: &[(u32, u32)]) {
+    let mut rooms = peer.rooms.lock().unwrap();
+    for &(sub, _) in ended {
+        subs.remove(&sub);
+        rooms.retain(|e| e.sub_id != sub);
+    }
 }
 
 // A projection contains Rc values. Keep it on one worker even when the
@@ -231,7 +288,7 @@ pub(super) struct Engine {
     upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
-    membership_reply: Option<(SpaceId, FrameDelivery)>,
+    administrative_reply: Option<(SpaceId, FrameDelivery)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -642,6 +699,8 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
             "expected GateRefusal from load_home for {location:?} Home, got: {err}"
         );
         assert!(directory.shared.homes.get(remote).is_none());
+        let waits = location != SpaceLocation::Elsewhere;
+        assert_eq!(directory.shared.home_wait(remote).is_some(), waits);
     }
 
     let sealed_home = SigningKey::from_seed(&[21; 32]).did().digest();
@@ -653,6 +712,17 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
         err.is::<GateRefusal>(),
         "expected GateRefusal for sealed Home: {err}"
     );
+    assert!(directory.shared.home_wait(sealed_home).is_some());
+
+    // 4. A rule waits for a Home that is mounted here, also while the gate does
+    // not know it. After an unmount it goes on without the Home.
+    let mounted = SigningKey::from_seed(&[22; 32]).did().digest();
+    let files = tempfile::tempdir()?;
+    assert_eq!(directory.shared.home_wait(mounted), None);
+    directory.shared.mount(mounted, files.path()).await?;
+    assert!(directory.shared.home_wait(mounted).is_some());
+    directory.shared.unmount(mounted).await?;
+    assert_eq!(directory.shared.home_wait(mounted), None);
     Ok(())
 }
 
@@ -696,14 +766,56 @@ struct Destinations {
     space: SpaceId,
     directory: Weak<Shared>,
     peer: Weak<Peer>,
+    /// Set only by an external read that lost its recipient. Closing a
+    /// socket after both reads finished leaves the comparison valid.
+    departed: AtomicBool,
+}
+
+impl Destinations {
+    fn record_departure(&self, peer: &Peer) {
+        if peer.closed.is_cancelled() {
+            self.departed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Reads another space of this host. `None` if it is busy or closed.
+    fn with_target<T>(
+        &self,
+        directory: &Shared,
+        space: SpaceId,
+        read: impl FnOnce(&Live) -> T,
+    ) -> Option<T> {
+        // Parallel recipients share this lock. Release the exclusive
+        // destination turn before the next recipient tries to acquire it.
+        let mut reads = self.reads.lock().unwrap();
+        let reserved = reads.reserved.contains_key(&space);
+        let turn = reads.target(directory, space)?;
+        let result = turn.slot.live.as_deref().map(read);
+        if reserved {
+            reads.reserved.insert(space, turn);
+        }
+        result
+    }
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn departed(&self) -> bool {
+        self.departed.load(Ordering::Relaxed)
+    }
+
     fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
         Some(self.columns.clone())
     }
     fn busy(&self) -> bool {
         !self.reads.lock().unwrap().busy.is_empty()
+    }
+    fn returns_in_ms(&self, space: SpaceId) -> Option<u32> {
+        let directory = self.directory.upgrade()?;
+        let peer = self.peer.upgrade()?;
+        let soon = peer.limits.retry_after_ms;
+        directory
+            .returns(space)
+            .then(|| directory.fenced_for_ms(space).unwrap_or(soon))
     }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
@@ -721,17 +833,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 return None;
             }
             let directory = self.directory.upgrade()?;
-            // Parallel recipients share this lock. Release the exclusive
-            // destination turn before the next recipient tries to acquire it.
-            let mut reads = self.reads.lock().unwrap();
             if directory.elsewhere(target.space) {
-                return reads.remote.address(&peer, &target);
+                return self.reads.lock().unwrap().remote.address(&peer, &target);
             }
-            let reserved = reads.reserved.contains_key(&target.space);
-            let turn = reads.target(&directory, target.space)?;
-            let result = (|| {
-                let live = turn.slot.live.as_ref()?;
-                let role = peer.access(live).filter(|r| r.can_read())?;
+            return self.with_target(&directory, target.space, |live| {
+                let role = peer.direct_read(live).filter(|r| r.can_read())?;
                 let address = Address::new(
                     peer.authority.clone(),
                     Some(crate::auth::did(&target.space)),
@@ -745,11 +851,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                     }
                     _ => None,
                 }
-            })();
-            if reserved {
-                reads.reserved.insert(target.space, turn);
-            }
-            return result;
+            })?;
         }
         let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
@@ -779,6 +881,40 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         super::application::outside_url(url)
     }
 
+    fn part(&self, target: &ExternalInstance) -> Option<String> {
+        embedded::address(&self.peer.upgrade()?.authority, target)
+    }
+
+    fn watchers(
+        &self,
+        handle: commonfabric_core_ir::identity::Id,
+        target: &ExternalInstance,
+    ) -> Option<Label> {
+        // Nobody can be shown to read the reference while the plan and the
+        // members of the target are not known.
+        let unknown = Some(Label::default());
+        let peer = self.peer.upgrade()?;
+        if !peer.active() || !peer.verified.covers(&target.space) {
+            return None;
+        }
+        let Some(directory) = self.directory.upgrade() else {
+            return unknown;
+        };
+        // A handle from the person's home has no lease on its address. Record
+        // the space also if the read has to be tried again.
+        let mut reads = self.reads.lock().unwrap();
+        let sources = reads.upstream.entry((peer.id, *handle.as_bytes()));
+        sources.or_default().insert(target.space);
+        drop(reads);
+        if directory.elsewhere(target.space) {
+            return unknown;
+        }
+        self.with_target(&directory, target.space, |live| {
+            live.watchers(&peer, target.instance)
+        })
+        .unwrap_or(unknown)
+    }
+
     fn project_external(
         &self,
         external: &dyn Fn(
@@ -795,13 +931,16 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
+        trail: &super::application::Trail,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
         let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
+            self.departed.store(true, Ordering::Relaxed);
             return refused;
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
+            self.record_departure(&peer);
             return refused;
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -829,14 +968,18 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .or_default()
             .insert(target.space);
         reads.remote.begin(&peer, display);
+        let Some(trail) = trail.leave(*target.instance.as_bytes()) else {
+            return Ok(Err(UnavailableReason::Error));
+        };
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
                 return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
-            let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
-            else {
+            let above = trail.outer();
+            let key = super::remote::ImageKey::new(&peer, target, reader, interface, path, above);
+            let Some(key) = key else {
                 return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
@@ -844,12 +987,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             else {
                 return Ok(Err(reads.absence(&directory, &target)));
             };
-            // XSPACE-59. The provider followed these edges without knowing
-            // the edge that leads to it from here.
-            if image.hops >= super::wave::MAX_DERIVATION_HOPS
-                || image.sources.iter().any(|s| s.space_id == self.space)
-            {
-                return refused;
+            // The provider ended at the levels that were left for it (XSPACE-59).
+            // Its image takes no stack here.
+            trail.reach(image.levels);
+            if image.sources.iter().any(|s| s.space_id == self.space) {
+                return Ok(Err(UnavailableReason::Error));
             }
             let LinkReads {
                 observed, remote, ..
@@ -869,13 +1011,20 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 match image.project(&peer, reader, world, session, edge, labels) {
                     Some(Ok(())) => Ok((target, current)),
                     Some(Err(error)) => Err(failure(&*error)),
-                    None => Err(UnavailableReason::Refused),
+                    None => {
+                        self.record_departure(&peer);
+                        Err(UnavailableReason::Refused)
+                    }
                 },
             );
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
-            return Ok(Err(reads.absence(&directory, &target)));
+            let reason = reads.absence(&directory, &target);
+            if !display && matches!(reason, UnavailableReason::Syncing) {
+                world.withheld.instance(handle, target.space);
+            }
+            return Ok(Err(reason));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
             return refused;
@@ -899,7 +1048,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             (handle, interface, audience),
             target,
             labels,
+            &trail,
         );
+        if result.is_none() {
+            self.record_departure(&peer);
+        }
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
@@ -947,7 +1100,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
             Some(Err(error)) => Ok(Err(failure(&*error))),
             // Another source on the path is busy or shows a different cut.
-            _ if !ready => Ok(Err(UnavailableReason::Syncing)),
+            _ if !ready => {
+                if !display {
+                    world.withheld.instance(handle, target.space);
+                }
+                Ok(Err(UnavailableReason::Syncing))
+            }
             _ => Ok(Err(reads.absence(&directory, &target))),
         }
     }
@@ -955,6 +1113,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 
 /// Reports a provider that failed, and says what its reader learns.
 fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
+    if error.is::<super::application::Ended>() {
+        return UnavailableReason::Error;
+    }
     if let Some(unfit) = error.downcast_ref() {
         crate::exec_core::diagnostics::unfit(unfit);
         return UnavailableReason::Error;
@@ -1297,6 +1458,7 @@ impl Live {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn engine_turn(
         mut self,
         peer: &Arc<Peer>,
@@ -1305,6 +1467,7 @@ impl Live {
         policy: &CreationPolicy,
         permit: &mut Option<crate::interconnect::WritePermit>,
         refused: &mut Option<crate::interconnect::GateRefusal>,
+        repeats: &mut bool,
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
@@ -1438,6 +1601,7 @@ impl Live {
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
                 Arc::new(Destinations {
+                    departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
@@ -1547,6 +1711,13 @@ impl Live {
                     );
                 }
             }
+            let unread = engine.core.borrow().take_unread();
+            if let Some(space) = unread {
+                let directory = self.application.directory.upgrade();
+                *repeats = directory.is_some_and(|directory| directory.returns(space));
+                self.finish_links();
+                self.application.forget_reads();
+            }
             self.release_frames(
                 replies.into_iter().map(|reply| (peer.as_ref(), reply)),
                 frames,
@@ -1556,6 +1727,7 @@ impl Live {
                     target.ok_or("Missing event instance")?,
                     None,
                     origin,
+                    None,
                 ),
             )?;
         }
@@ -1595,7 +1767,7 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+        if !peer.read_access(&self).is_some_and(|r| r.can_read()) {
             self.end_browser_reads(peer, ended);
             return self.disconnect(peer.id, policy);
         }
@@ -1611,14 +1783,7 @@ impl Live {
                 .core
                 .borrow()
                 .subscription_requests(client.session.acting.id);
-            {
-                let mut subs = peer.subs.lock().unwrap();
-                let mut rooms = peer.rooms.lock().unwrap();
-                for &(sub, _) in ended.iter() {
-                    subs.remove(&sub);
-                    rooms.retain(|e| e.sub_id != sub);
-                }
-            }
+            forget_mounts(peer, &mut peer.subs.lock().unwrap(), ended);
         }
     }
 
@@ -1640,6 +1805,41 @@ impl Live {
         }
     }
 
+    /// Designation binds the space's open wishes to this instance. As with
+    /// a membership change, keep the caller's deltas for its receipt.
+    pub(super) fn root_designated(
+        mut self,
+        policy: &CreationPolicy,
+        author: &Peer,
+        frames: &mut BrowserFrames,
+        ended: &mut BrowserEnds,
+    ) -> HostResult<Self> {
+        let Some(engine) = &mut self.engine else {
+            return self.advance_image(policy);
+        };
+        let root = self.core.store().read(|s| s.root_instance())?;
+        if !root.is_some_and(|root| engine.writer().can_publish_root(root.plan)) {
+            // A plan installed only as a library needs a new set of assets.
+            // Keep the old mounts until the permit confirms the change.
+            ended.take(engine);
+            self.retire_engine()?;
+            return self.advance_image(policy);
+        }
+        engine.administrative_reply = Some((author.id, Default::default()));
+        self = self.bindings_changed(policy)?;
+        self.take_administrative_reply(author.id, frames);
+        Ok(self)
+    }
+
+    fn take_administrative_reply(&mut self, author: SpaceId, frames: &mut BrowserFrames) {
+        if let Some(engine) = &mut self.engine
+            && let Some((_, pending)) = engine.administrative_reply.take()
+            && !pending.deltas.is_empty()
+        {
+            frames.insert(author, pending);
+        }
+    }
+
     pub(super) fn membership_changed(
         mut self,
         policy: &CreationPolicy,
@@ -1647,7 +1847,7 @@ impl Live {
         frames: &mut BrowserFrames,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
-            engine.membership_reply = Some((author, Default::default()));
+            engine.administrative_reply = Some((author, Default::default()));
         }
         let store = self.core.store();
         let change = store
@@ -1676,10 +1876,10 @@ impl Live {
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
-                    if !self
-                        .core
-                        .role(peer.session.principal)
-                        .is_some_and(|r| r.can_read())
+                    let own = self.core.role(peer.session.principal);
+                    let members = SpaceRoles::new(self.core.store().members());
+                    if !own.is_some_and(Role::can_read)
+                        && peer.access_by(&engine.id, &members).is_none()
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();
@@ -1691,12 +1891,7 @@ impl Live {
             let (store, resume) = self.core.pause_rows()?;
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         }
-        if let Some(engine) = &mut self.engine
-            && let Some((_, pending)) = engine.membership_reply.take()
-            && !pending.deltas.is_empty()
-        {
-            frames.insert(author, pending);
-        }
+        self.take_administrative_reply(author, frames);
         Ok(self)
     }
 
@@ -1945,7 +2140,7 @@ impl Engine {
         Ok((
             Engine {
                 journal_gap_gen: 0,
-                membership_reply: None,
+                administrative_reply: None,
                 id,
                 landing: root,
                 queue,
@@ -2201,9 +2396,9 @@ impl Engine {
                     if let Some(packet) = client.session.next_write(Some(wake)) {
                         let mut bytes = packet.bytes;
                         let mut message = ServerMessage::decode(&bytes);
-                        // Join the author's checked roster delta to the
+                        // Join the author's checked queue delta to the
                         // directory receipt before advancing its visible IDs.
-                        if let Some((author, pending)) = &mut self.membership_reply
+                        if let Some((author, pending)) = &mut self.administrative_reply
                             && *author == peer.id
                             && packet.baseline.is_none()
                             && let Ok(ServerMessage::Frame(frame)) = &mut message
@@ -2776,7 +2971,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let pool = WorldPool::new(1)?;
     let mut engine = Engine {
         journal_gap_gen: 0,
-        membership_reply: None,
+        administrative_reply: None,
         id: [1; 32],
         landing: Some(Instance {
             id,
@@ -2894,7 +3089,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
     );
     let mut engine = Engine {
         journal_gap_gen: 0,
-        membership_reply: None,
+        administrative_reply: None,
         id: space_id,
         landing: Some(Instance {
             id: instance_id,
@@ -3787,14 +3982,21 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         })?;
         if editor.is_some() {
             use crate::queue::SpaceCore;
-            let assets = PlanAssets::from_store(&store, hash)?;
             let mut seed = crate::exec_core::Bootstrap::default();
             let (&relation, def) = plan.relations.iter().next().unwrap();
             let field = def.fields.keys().next().unwrap();
             for input in plan.inputs.keys() {
                 seed.inputs.push([input.0, relation.0, field.0]);
             }
-            ExecSpaceCore::new(assets, vec![principal], seed).open(&mut store)?;
+            let open = |store: &mut Store| {
+                let assets = PlanAssets::from_store(store, hash)?;
+                ExecSpaceCore::new(assets, vec![principal], seed.clone()).open(store)
+            };
+            open(&mut store)?;
+            // Opening a space again finds everything that it would write.
+            let unchanged = store.unchanged();
+            open(&mut store)?;
+            assert!(unchanged(&store));
         }
         store.park()?;
         let shared = &directory.shared;
@@ -4060,6 +4262,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let sources = (source()?, source()?);
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
+                    departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: reads.clone(),
                     space: [8; 32],
@@ -4141,7 +4344,13 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
             let upload = |data: &[u8]| -> HostResult<_> {
                 let reply = shared
-                    .upload(shared.blocking_turn(id), &writer, "image/png".into(), data)
+                    .upload(
+                        shared.blocking_turn(id),
+                        &writer,
+                        "image/png".into(),
+                        data,
+                        false,
+                    )
                     .unwrap()
                     .unwrap()
                     .unwrap();
