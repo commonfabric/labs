@@ -227,14 +227,17 @@ invocation. It has these parts:
   template: the 32-byte space and instance, a list of the nested patterns around
   the template (a u32 template, a 32-byte row and a u32 slot, from the outside),
   the 32-byte plan hash, the u32 template, an optional 32-byte row, and a u32
-  number that the client chose for the mounted element.
+  mount number from the renderer. The control omits the view number. Its plan
+  and template identify the view. The template lookup for an editor also returns
+  the view number, and the host assigns the editor its own mount number and adds
+  the hole number.
 - The provenance. It starts with a list of confidentiality clauses, each a blob
   of [policy evidence](#policy-evidence). The limits of a value are a list of
   u32 positions in it. The limits of the event itself follow, then a list of the
-  arguments, each with its u32 field, and a list of the session values in the
-  order of the event. A value is a byte of flags and what they announce: 1 if
-  the person entered the value, 2 with the u32 column that it was copied from,
-  and 4 with its limits.
+  arguments in strictly increasing order of their u32 field numbers, and a list
+  of the session values in the order of the event. A value is a byte of flags
+  and what they announce: 1 if the person entered the value, 2 with the u32
+  column that it was copied from, and 4 with its limits.
 
 Tagged field 12 of a `subscribe` holds only the provenance of its session
 values. When each value is given its own copy of its clauses, they may take 1

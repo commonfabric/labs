@@ -124,6 +124,8 @@ struct Element<'a, 'b> {
     labels: Vec<TimedLabel>,
     /// The tag and the source of the text that the control shows.
     tag: Option<(Text, Option<Attribute>)>,
+
+    input_type: Option<Attribute>,
 }
 
 impl Element<'_, '_> {
@@ -162,6 +164,7 @@ impl Element<'_, '_> {
                 if found {
                     let value = attributes.get(&Text::from("value"));
                     self.tag = Some((tag.clone(), value.cloned()));
+                    self.input_type = attributes.get(&Text::from("type")).cloned();
                 }
                 let outer = self.inside;
                 self.inside |= found;
@@ -262,10 +265,36 @@ impl BrowserCore {
             passed: (0, 0, 0),
             labels: Vec::new(),
             tag: None,
+            input_type: None,
         };
         element.visit(&template.root);
         let text = element.tag.and_then(|(tag, value)| {
             let payloads = text_payloads(&tag)?;
+            // Keep the history of values across changes of type. Only a text
+            // control at the time of the event can state that a person typed.
+            if tag.index_key() == b"input"
+                && let Some(kind) = element.input_type
+            {
+                let kind = match kind {
+                    Attribute::Constant { value } => {
+                        let Constant::Value {
+                            value: Literal::String { value },
+                            ..
+                        } = plan.constants.get(value.0 as usize)?
+                        else {
+                            return None;
+                        };
+                        value
+                    }
+                    _ => shown_text(mount.shown(kind.hole()?)?)?,
+                };
+                if !matches!(
+                    kind.index_key().to_ascii_lowercase().as_slice(),
+                    b"" | b"text" | b"search" | b"email" | b"url" | b"tel" | b"password"
+                ) {
+                    return None;
+                }
+            }
             let hole = value.as_ref().and_then(Attribute::hole);
             let prefilled = matches!(value, Some(Attribute::Constant { value })
                 if matches!(plan.constants.get(value.0 as usize),

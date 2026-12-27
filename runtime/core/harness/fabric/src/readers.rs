@@ -210,9 +210,13 @@ impl Engine {
     /// The label of what is known of `call` before it asks the server: of the
     /// target the session opened on, and of what the call refers to.
     pub(super) fn known(&self, call: Call<'_>) -> Label {
-        let referents = call.references.iter().map(|r| self.label(r));
-        referents.fold(self.catalog.label.clone(), |all, one| {
-            views::join(&all, &one)
+        self.with_references(self.catalog.label.clone(), call.references)
+    }
+
+    /// A handle can carry limits of its own as well as those of its referent.
+    pub(super) fn with_references(&self, label: Label, references: &[Reference]) -> Label {
+        references.iter().fold(label, |all, reference| {
+            views::join(&all, &self.label(reference))
         })
     }
 

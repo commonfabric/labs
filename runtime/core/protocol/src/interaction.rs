@@ -23,10 +23,11 @@ fn finish(mut r: Reader<'_>) -> Result<Vec<u8>> {
     for _ in 0..r.count(65536, 5)? {
         let tag = r.byte()?;
         check(!matches!(tag, 6 | 13))?;
-        let field = read_blob(&mut r)?;
+        let size = r.u32()? as usize;
+        let field = r.take(size)?;
         if tag == FIELD {
             check(statement.is_empty() && !field.is_empty())?;
-            statement = field;
+            statement = field.to_vec();
         }
     }
     r.finish()?;

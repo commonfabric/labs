@@ -8,7 +8,7 @@
 
 use commonfabric_core_kernel::{Clause, Confidentiality, Stated};
 
-use crate::payload::{count, entries, evidence};
+use crate::payload::{MAX_ITEMS, count, evidence};
 use crate::place::Occurrence;
 use crate::wire::{Reader, Writer};
 use crate::{Error, Result};
@@ -83,7 +83,7 @@ impl Statement {
             1 => Some(Control {
                 sub_id: r.u32()?,
                 node: r.u32()?,
-                at: Occurrence::read(&mut r)?,
+                at: Occurrence::read(&mut r).map_err(|_| Error::Encoding)?,
             }),
             _ => return Err(Error::Encoding),
         };
@@ -95,6 +95,21 @@ impl Statement {
             provenance,
         })
     }
+}
+
+/// A bad count is a malformed statement. Only expanding a clause can exhaust
+/// the event's byte allowance.
+fn entries<T>(
+    r: &mut Reader<'_>,
+    minimum: usize,
+    mut read: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let count = r.count(MAX_ITEMS, minimum).map_err(|_| Error::Encoding)?;
+    let mut items = Vec::new();
+    for _ in 0..count {
+        items.push(read(r)?);
+    }
+    Ok(items)
 }
 
 const TYPED: u8 = 1;
@@ -353,6 +368,19 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect();
         assert!(Provenance::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn an_invalid_count_is_distinct_from_the_clause_budget() {
+        let mut bytes = Statement::default().encode().unwrap();
+        // Delivery and control flag precede the first list.
+        bytes[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(Statement::decode(&bytes), Err(Error::Encoding)));
+        let mut bytes = statement().encode().unwrap();
+        // The control starts with two numbers and two identifiers.
+        let path = 9 + 8 + 64;
+        bytes[path..path + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(Statement::decode(&bytes), Err(Error::Encoding)));
     }
 
     #[test]

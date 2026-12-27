@@ -476,6 +476,9 @@ impl Queue {
         let Some(target) = event_target(&event) else {
             return Ok(Some(rejected(ReasonClass::Invalid)));
         };
+        if let Err(reason) = statement::read(&event.statement) {
+            return Ok(Some(Outcome::Rejected { reason }));
+        }
         let admission = state.admission.as_mut().expect("active admission");
         let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
         if admission.events.needs_ingress() {
@@ -510,9 +513,7 @@ impl Queue {
                 Ok(Some(rejected(ReasonClass::Expired)))
             }
             Some(Admission::New(entry)) => {
-                let input = (admission.prepare)(session.acting, &event)
-                    .map_err(Reason::new)
-                    .and_then(|input| statement::read(&event.statement).map(|_| input));
+                let input = (admission.prepare)(session.acting, &event).map_err(Reason::new);
                 let input = match input {
                     Ok(input) => input,
                     Err(reason) => {

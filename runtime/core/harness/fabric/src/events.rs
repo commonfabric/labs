@@ -233,7 +233,8 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
-        let limits = &readers::stated(&call.context.conversation);
+        let read = self.with_references(call.context.conversation.clone(), call.references);
+        let limits = &readers::stated(&read);
         self.client.submit_through(None)?;
         if entry.is_some() {
             // The call was sent before. A second time, it goes as it went.

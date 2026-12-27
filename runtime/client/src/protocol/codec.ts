@@ -361,6 +361,9 @@ export function encodeMessage(message: RowMessage): Bytes {
       extensions.push([10, message.sessionValues]);
     }
     if (message.provenance?.length) {
+      if (!message.sessionValues?.length) {
+        throw new TypeError("Provenance without session values");
+      }
       extensions.push([statementTag, message.provenance]);
     }
   }
@@ -511,6 +514,9 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       generation = new FrameReader(value, "payload").u64();
     });
     if (message.kind === "subscribe") {
+      if (provenance && !sessionValues) {
+        throw new TypeError("Provenance without session values");
+      }
       if (generation !== undefined && !message.positions) {
         throw new TypeError("Missing generation positions");
       }

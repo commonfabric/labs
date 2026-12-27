@@ -728,6 +728,23 @@ describe("codec", () => {
         .toThrow();
     });
 
+    it("requires session values with subscription provenance in either field order", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 0)!;
+      const sub = decodeClientMessage(frame);
+      if (sub.kind !== "subscribe") throw new Error("Expected subscription");
+      const provenance = new Uint8Array(16);
+      const field = [12, 16, 0, 0, 0, ...provenance];
+      expect(() => encodeMessage({ ...sub, provenance })).toThrow();
+      expect(() => decodeClientMessage(withFields(frame, 1, field))).toThrow();
+      const paired = { ...sub, provenance, sessionValues: Uint8Array.of(1) };
+      expect(decodeClientMessage(encodeMessage(paired))).toEqual(paired);
+      expect(
+        decodeClientMessage(
+          withFields(frame, 2, [...field, 10, 1, 0, 0, 0, 1]),
+        ),
+      ).toEqual(paired);
+    });
+
     it("carries what the core states with an event, and removes its delivery number", () => {
       const frame = vectors().find((bytes) => bytes[5] === 3)!;
       const event = decodeClientMessage(frame);

@@ -335,6 +335,29 @@ impl Page {
 }
 
 #[test]
+fn only_a_text_input_can_state_that_a_value_was_typed() {
+    let source = r#"
+import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { saved: string };
+const save = handler<{value: string}, State>(({value}, s) => { s.saved = value; });
+export const ListView = pattern((s: PatternState<State>) => ({
+    [UI]: <div>
+        <input type="text" onChange={save(s)} />
+        <input type="range" onChange={save(s)} />
+    </div>
+}));
+"#;
+    let (core, instance) = session_draft::mount_draft(source, |_| {});
+    let mut page = Page {
+        core,
+        instance,
+        now: 1.,
+    };
+    assert!(page.event(0, "change", Some("10")).unwrap().typed);
+    assert!(!page.event(1, "change", Some("10")).unwrap().typed);
+}
+
+#[test]
 fn a_submit_input_distinguishes_fresh_text_from_a_literal() {
     let source = r#"
 import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";

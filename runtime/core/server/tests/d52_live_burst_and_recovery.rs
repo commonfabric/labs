@@ -2103,7 +2103,7 @@ async fn an_event_sent_again_without_its_delivery_number_gets_the_first_answer()
     let server = Server::start(dir.path(), 99).await;
     let setter = install_live_setter(&server).await;
     let (text, created) = (call::Value::text(&"Kitchen".into()), now());
-    let sign = |session: &wire::Session, delivery| {
+    let sign = |session: &wire::Session, delivery, malformed: bool| {
         let typed = Stated {
             typed: true,
             ..Default::default()
@@ -2139,7 +2139,11 @@ async fn an_event_sent_again_without_its_delivery_number_gets_the_first_answer()
                     session_scope_values: vec![],
                     sealed_burst: None,
                     after_burst_id: None,
-                    statement: statement.encode().unwrap(),
+                    statement: if malformed {
+                        vec![1]
+                    } else {
+                        statement.encode().unwrap()
+                    },
                 })),
             }),
         };
@@ -2150,12 +2154,20 @@ async fn an_event_sent_again_without_its_delivery_number_gets_the_first_answer()
     let mut answers = Vec::new();
     for delivery in [Some(7), None] {
         let (mut socket, session) = signed_socket(&server).await;
-        let reply = exchange(&mut socket, sign(&session, delivery)).await;
+        let reply = exchange(&mut socket, sign(&session, delivery, false)).await;
         let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
         assert_committed(&reply);
         answers.push(reply.outcomes);
     }
     assert_eq!(answers[0], answers[1]);
+    let (mut socket, session) = signed_socket(&server).await;
+    let reply = exchange(&mut socket, sign(&session, None, true)).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::Invalid),
+        "{reply:?}"
+    );
     server.stop().await;
 }
 
