@@ -165,8 +165,8 @@ The job that comments does not run the measured programs. It reads their results
 data. It needs no stored key and no access to the private network: the token that
 GitHub issues for the run may write to pull requests and nothing else.
 
-An author may not read a comment on a pull request that has merged. The comment is
-the first step, and the red `ci` tile stays until the slowdown is repaired or
+An author might not notice a comment on a pull request that has merged. The comment
+is the first step, and the red `ci` tile stays until the slowdown is repaired or
 accepted.
 
 ## What to build

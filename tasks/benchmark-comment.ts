@@ -115,8 +115,8 @@ function row(action: string, measure: Measure) {
   const { name, unit, before, after, limitPercent } = measure;
   const growth = (after - before) / before * 100;
   const change = `${growth < 0 ? "" : "+"}${growth.toFixed(1)}%`;
-  return `| ${literal(action)} | ${name} | ${amount(before)} ${unit} ` +
-    `| ${amount(after)} ${unit} ` +
+  return `| ${literal(action)} | ${literal(name)} ` +
+    `| ${amount(before)} ${unit} | ${amount(after)} ${unit} ` +
     `| ${growth > limitPercent ? `**${change}**` : change} ` +
     `| ${limitPercent}% |`;
 }
