@@ -23,7 +23,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Datum, Value,
-    client::{self, BrowserSession},
+    client,
     eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     roles::{self, SpaceRoles},
@@ -4058,30 +4058,8 @@ impl Execution<'_> {
         }
         effects.basis = basis.into_values().collect();
         let plan = &installed.plan;
-        let writes = run
-            .changes
-            .iter()
-            .map(|e| labels.resolve(&e.label))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ReasonClass::Policy)?;
-        // The core merge callback admits only current writers. Senders
-        // can enter through the ordinary space writer alone.
         if let Some(core) = self.core {
-            core.check_sender_commit(actor, Some(required), writes, |owner, label| {
-                client::BrowserPolicy {
-                    access: Default::default(),
-                    ..policy.clone()
-                }
-                .session(
-                    &BrowserSession {
-                        id: vec![],
-                        principal: did(&owner.0),
-                    },
-                    0,
-                    &labels,
-                )
-                .is_ok_and(|(_, display)| display.allows(label))
-            })?;
+            core.check_sender_commit(actor, Some(required))?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
         // Numbers a label, also one that the space has not stored before, for
@@ -6393,7 +6371,7 @@ impl super::Worker {
             return Err(ReasonClass::ENDED.into());
         }
         let needed = required.max(Role::Writer);
-        let person = role(store.members(), actor, false);
+        let person = role(store.members(), actor);
         if person.is_none_or(|role| role < needed) {
             return Err(ReasonClass::missing_role(person, needed).into());
         }

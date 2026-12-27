@@ -2465,7 +2465,7 @@ impl Shared {
             .ok()??;
         let me = me?;
         let role = me.role;
-        if (role == Role::Sender && !self.policy.sender_role) || !peer.direct() {
+        if !peer.direct() {
             return None;
         }
         match request {

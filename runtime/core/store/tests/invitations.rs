@@ -231,7 +231,6 @@ fn reviewed_owner_terms_and_deployment_bounds_control_issuance() {
     for (request, secret, settings) in [
         (open(1), None, ON),
         (open(1), Some(&SECRET[..15]), ON),
-        (open(1), Some(SECRET), OFF),
         (open(0), Some(SECRET), ON),
         (
             Issue {
@@ -404,6 +403,22 @@ fn two_uses_admit_the_first_two_distinct_principals_in_every_order() {
         assert_eq!(redeem(&mut store, first, OPEN, 102), Ok(result));
         assert!(store.members().get(Subject::Principal(first)).is_none());
         assert_eq!(redemptions(&store, OWNER).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn one_use_link_admits_one_person_before_expiry_without_a_switch() {
+    for now in [2, 101] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = setup(dir.path());
+        issue_invitation(&mut store, SPACE, (open(1), Some(SECRET)), OFF, 1).unwrap();
+        let first = redeem(&mut store, A, OPEN, now);
+        if now == 2 {
+            first.unwrap();
+        } else {
+            assert_eq!(first, REFUSED);
+        }
+        assert_eq!(redeem(&mut store, B, OPEN, now), REFUSED);
     }
 }
 

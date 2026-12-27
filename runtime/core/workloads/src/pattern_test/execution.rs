@@ -454,7 +454,6 @@ impl Runner<'_> {
             self.actors[self.session_principals[actor]]
                 .session
                 .principal,
-            true,
         )
     }
 
@@ -840,7 +839,7 @@ impl Runner<'_> {
     }
 
     fn check_readable(&self, actor: usize) -> Result<()> {
-        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read) {
             return Err("read refused: not-found".into());
         }
         Ok(())
@@ -1486,7 +1485,7 @@ impl Runner<'_> {
                 .contains(&handler)
                 .then_some(space::Role::Sender)
         };
-        if !space::admit_sender_verb(role, declared, true) {
+        if !space::admit_sender_verb(role, declared) {
             let required = declared.unwrap_or(space::Role::Writer);
             return Ok(refused(ReasonClass::missing_role(Some(role), required)));
         }
@@ -1773,41 +1772,6 @@ impl Runner<'_> {
                 (vec![], d)
             }
         };
-        if role == space::Role::Sender {
-            let owners = self.actors.iter().filter(|a| {
-                space::role(self.store.members(), a.session.principal, true)
-                    == Some(space::Role::Owner)
-            });
-            let mut owners_clearance = std::collections::HashMap::new();
-            for a in owners {
-                let browser = client::BrowserSession {
-                    id: vec![],
-                    principal: a.key.did().to_string(),
-                };
-                owners_clearance.insert(
-                    a.session.principal,
-                    client::BrowserPolicy::default()
-                        .session(&browser, self.time / 1000, &self.labels)
-                        .map_err(debug)?
-                        .0,
-                );
-            }
-            for change in &changes {
-                let label = self.labels.resolve(&change.label).map_err(debug)?;
-                if space::check_sender_write_owner_readable(
-                    role,
-                    label,
-                    owners_clearance.keys().copied(),
-                    |id, l| owners_clearance[&id].clearance().allows(l),
-                )
-                .is_err()
-                {
-                    disposition = refused(ReasonClass::Policy);
-                    changes.clear();
-                    break;
-                }
-            }
-        }
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));

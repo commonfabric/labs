@@ -639,14 +639,7 @@ impl<'a> Pattern<'a> {
         }
         let changes =
             eval.handler(handler, args, event.ingress(), &mut self.labels, 1_000_000).unwrap();
-        let owner = self.viewer("owner");
-        home.check_sender_commit(
-            actor,
-            Some(role),
-            changes.iter().map(|c| self.labels.resolve(&c.label).unwrap()),
-            |principal, label| principal == OWNER && owner.clearance().allows(label),
-        )
-        .unwrap();
+        home.check_sender_commit(actor, Some(role)).unwrap();
         let receipt = EventOutcome { event: &event, outcome: b"committed" };
         events.write_batch(event.ingress(), &[receipt], |_| Ok(())).unwrap();
         events.clear_completed_retries();
@@ -717,7 +710,7 @@ impl<'a> Pattern<'a> {
     }
 
     fn first(&mut self, space: &SpaceInstance, instance: [u8; 32], view: &str) -> Vec<Delta> {
-        assert!(admits_message(space.role(OWNER), SpaceMessageKind::Subscribe, true));
+        assert!(admits_message(space.role(OWNER), SpaceMessageKind::Subscribe));
         let verified = verify_plan(self.plan).unwrap();
         let session = self.viewer("owner");
         let identity = SpaceIdentity::new(&space.space_id());
@@ -759,7 +752,7 @@ fn main() {
     let mut home = create("home.sqlite", OWNER.0, OWNER, lineage);
     reviewed(&mut home, OWNER, &[9; 32], SpaceVerb::Grant(Subject::Everyone, Role::Sender));
     assert!(!home.admits_verb(ISSUER, Some(Role::Owner)));
-    assert!(!admits_message(home.role(ISSUER), SpaceMessageKind::Subscribe, true));
+    assert!(!admits_message(home.role(ISSUER), SpaceMessageKind::Subscribe));
     let mut store = create("target.sqlite", TARGET, ISSUER, lineage).into_store().unwrap();
     store.prepare_instances().unwrap();
     store

@@ -31,9 +31,7 @@ impl Revocations for Records {
 fn policy() -> CreationPolicy {
     CreationPolicy {
         creators: [(did(&id(1)), 2)].into(),
-        sender_role: true,
         invitation_lifetime_ms: 60_000,
-        invitation_by_secret: true,
         ..Default::default()
     }
 }

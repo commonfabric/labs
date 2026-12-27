@@ -76,8 +76,10 @@ can join existing spaces but cannot create one.
 }
 ```
 
-The optional booleans `sender_role` and `invitation_by_secret` default to false.
-Set `invitation_lifetime_ms` to a positive bound for invitations.
+Owners can grant the `sender` role and issue invitation links. Set
+`invitation_lifetime_ms` to a positive bound for invitations. The server accepts
+`sender_role` and `invitation_by_secret` in `creation.json`, logs each key it
+finds and ignores its value.
 
 The temporary `require_plan_endorsement` flag in `creation.json` defaults to
 false. Any pattern can declare a trusted action in its verified template. To
