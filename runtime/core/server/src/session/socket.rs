@@ -761,7 +761,8 @@ impl Routing {
             Ok(permit) => permit,
             Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
         };
-        let Some(mut admission) = directory.admit(&peer, &mut request, true) else {
+        let queues = queued(&request, &extensions);
+        let Some(mut admission) = directory.admit(&peer, &mut request, true, queues) else {
             return Ok(());
         };
         let prepare = matches!(

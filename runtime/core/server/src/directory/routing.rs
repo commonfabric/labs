@@ -2865,7 +2865,8 @@ impl Shared {
             return Ok(());
         }
         let admission = if admission.deferred {
-            let Some(admitted) = self.admit(peer, &mut request, false) else {
+            let queued = admission.aside.is_some();
+            let Some(admitted) = self.admit(peer, &mut request, false, queued) else {
                 return Ok(());
             };
             Admission {
@@ -6891,11 +6892,15 @@ pub(crate) struct Admission {
 impl Shared {
     /// Removes presented secrets and charges capacity before waiting for the
     /// writer. Only the reserved instance interprets handlers 5 and 8 here.
+    /// `queued` says whether an event goes through the queue of its space. If
+    /// it does and is answered `busy` here, the session's later events of the
+    /// space wait until it comes again (SERVER-21).
     pub(crate) fn admit(
         &self,
         peer: &Peer,
         request: &mut Request,
         defer: bool,
+        queued: bool,
     ) -> Option<Admission> {
         use commonfabric_core_abi::space::{preview, space_verb};
         use commonfabric_core_exec::space_instance::SpaceVerb;
@@ -6982,9 +6987,9 @@ impl Shared {
                     return None;
                 };
                 q.charge(actor, peer.verified.cap(), now).map_err(|_| {
-                    // The session's later events of the space wait for this one,
-                    // as for one that found the queue full.
-                    peer.await_repeat_at(space, &m.client_event_id, next_place());
+                    if queued {
+                        peer.await_repeat_at(space, &m.client_event_id, next_place());
+                    }
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {
                         client_event_id: m.client_event_id.clone(),

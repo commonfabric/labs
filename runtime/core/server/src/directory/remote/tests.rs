@@ -672,7 +672,7 @@ impl Host {
         let peer = client.peer.clone();
         let permit = shared.admit_local(self.home).unwrap();
         let mut request = Request::View(ClientMessage::Event(event), Default::default());
-        let admission = shared.admit(&peer, &mut request, true).unwrap();
+        let admission = shared.admit(&peer, &mut request, true, true).unwrap();
         tokio::spawn(async move {
             let admission = (admission, permit);
             shared
@@ -1102,43 +1102,60 @@ async fn an_event_that_depends_on_one_that_has_no_room_is_not_refused() -> HostR
     Ok(())
 }
 
-/// An event that depends on one that was answered `busy` before it could wait
-/// is answered `busy` and not refused, though it can wait itself (SERVER-23).
-/// The first runs when the session sends it again.
-#[tokio::test]
-async fn an_event_that_depends_on_one_that_could_not_wait_is_not_refused() -> HostResult<()> {
+/// Answers a press `busy` at admission, because the event of another session
+/// has the one place, and then frees the place. `queued` says whether the
+/// press goes through the queue of its space, as the socket tells admission.
+async fn busy_at_admission(queued: bool) -> HostResult<(Host, Client, EventMessage)> {
     let mut host = Host::new(RemoteLookup::Pending).await?;
     let (mut other, mut browser) = (host.connect(), host.browse());
     let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
     host.show(&mut browser, page).await?;
-    // The event of another session takes the one place.
     host.directory.shared.bound_waiting(host.home, 1);
     let first = host.send(&other, host.remote("addProfile", 1));
     host.requests.recv().await.unwrap();
 
     let clear = host.action("clear", 2);
     let mut request = Request::View(ClientMessage::Event(clear.clone()), Default::default());
-    let admitted = host
-        .directory
-        .shared
-        .admit(&browser.peer, &mut request, true);
-    assert!(admitted.is_none());
+    let shared = &host.directory.shared;
+    assert!(
+        shared
+            .admit(&browser.peer, &mut request, true, queued)
+            .is_none()
+    );
     let (event, outcome) = browser.outcome().await;
     assert_eq!(event, clear.client_event_id);
     assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
 
-    // The place is free again when the other session's event has run.
     host.peers.answer(ready(profile("Ada", 1)));
     committed(other.outcome().await.1);
     first.await??;
     drop(host.directory.shared.turn(host.home).await?);
+    Ok((host, browser, clear))
+}
+
+/// An event that depends on one that was answered `busy` before it could wait
+/// is answered `busy` and not refused, though it can wait itself (SERVER-23).
+/// The first runs when the session sends it again.
+#[tokio::test]
+async fn an_event_that_depends_on_one_that_could_not_wait_is_not_refused() -> HostResult<()> {
+    let (host, mut browser, clear) = busy_at_admission(true).await?;
     let mut dependent = host.action("clear", 3);
     dependent.dependencies.push(clear.client_event_id.clone());
-    let outcome = host.settle(&mut browser, dependent.clone()).await?;
+    let outcome = host.settle(&mut browser, dependent).await?;
     assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
 
     drop(host.directory.shared.turn(host.home).await?);
     committed(host.settle(&mut browser, clear).await?);
+    Ok(())
+}
+
+/// An event that does not go through the queue of its space, as a merge or an
+/// event on a branch, takes no turn in the order of the session's events
+/// (SERVER-21). The session's later events do not wait for it.
+#[tokio::test]
+async fn an_event_outside_the_queue_that_could_not_wait_holds_no_later_one() -> HostResult<()> {
+    let (host, mut browser, _) = busy_at_admission(false).await?;
+    committed(host.settle(&mut browser, host.action("clear", 3)).await?);
     Ok(())
 }
 
