@@ -19,6 +19,7 @@ import {
   readTopics,
   type SnapshotTopic,
 } from "./import-topics-snapshot.ts";
+import { receivedMessage } from "../integration/received.ts";
 
 const cards = (page: Page) => page.locator("aside li button");
 const button = (page: Page, name: string) =>
@@ -33,7 +34,7 @@ async function open(page: Page, url: string, topics: SnapshotTopic[]) {
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload === "string") return;
-      const { kind } = decodeServerMessage(new Uint8Array(payload));
+      const { kind } = decodeServerMessage(receivedMessage(payload));
       if (kind === "first") frame.resolve(payload.byteLength);
       if (kind === "frame") console.log({ deltaBytes: payload.byteLength });
     });

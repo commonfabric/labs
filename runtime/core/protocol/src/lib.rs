@@ -27,6 +27,8 @@ pub mod administration;
 #[cfg(feature = "tooling")]
 pub mod collaborative;
 #[cfg(feature = "tooling")]
+pub mod compressed;
+#[cfg(feature = "tooling")]
 pub mod describe;
 #[cfg(feature = "tooling")]
 pub mod outcome_query;

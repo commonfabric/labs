@@ -17,7 +17,10 @@ import {
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
-import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
+import {
+  arrivedAt,
+  socketFeatures,
+} from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -110,6 +113,7 @@ export async function connectDevice(
             "base",
             "presence",
             "first-drawing",
+            ...socketFeatures(socket),
             ...firstView ? ["first-view" as const] : [],
           ],
           homeRoot,

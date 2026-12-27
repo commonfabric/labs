@@ -12,6 +12,7 @@ import { commitGesture, transfers } from "../scripts/browser-transfers.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { chrome, root, run, unitOnly, withShell } from "./browser.ts";
 import { type Wire, withProxy } from "./wire.ts";
+import { receivedMessage } from "./received.ts";
 
 const builder = "runtime/client/scripts/build-browser.ts";
 const origin = "http://demo.localhost:8092";
@@ -232,7 +233,7 @@ async function exercise(
                   if (typeof payload === "string") {
                     return errors.push("Unexpected text frame");
                   }
-                  const message = decodeServerMessage(new Uint8Array(payload));
+                  const message = decodeServerMessage(receivedMessage(payload));
                   if (message.kind === "frame") {
                     for (const outcome of message.outcomes) {
                       if (outcome.kind !== "committed") {

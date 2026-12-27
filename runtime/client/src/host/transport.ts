@@ -26,7 +26,11 @@ import {
   signInvocation,
   signSave,
 } from "../trusted/interaction.ts";
-import { rememberServerKey, welcomeServerKey } from "./session-sockets.ts";
+import {
+  rememberServerKey,
+  socketFeatures,
+  welcomeServerKey,
+} from "./session-sockets.ts";
 import {
   bindSigningQueue,
   closeInOrder,
@@ -648,8 +652,10 @@ export function authenticateSocket(
   options: SessionOptions,
 ): Promise<Welcome> {
   const { identity, key } = options;
-  const understands: readonly Feature[] = options.understands ??
-    ["base", "presence"];
+  const understands: readonly Feature[] = [
+    ...options.understands ?? ["base", "presence"] as const,
+    ...socketFeatures(socket),
+  ];
   const authority = options.authority ?? authorities.get(socket) ??
     new URL(socket.url).host;
   const ready = Promise.withResolvers<Welcome>();

@@ -35,6 +35,7 @@ import {
 import { chrome, root, unitOnly, withShell } from "./browser.ts";
 
 import { receive } from "./directory.ts";
+import { receivedMessage } from "./received.ts";
 
 const workspace = fromFileUrl(root);
 const server = () =>
@@ -77,7 +78,7 @@ async function open(page: Page, url: string, errors: string[]) {
         errors.push("Unexpected text frame.");
         return;
       }
-      const message = decodeServerMessage(new Uint8Array(payload));
+      const message = decodeServerMessage(receivedMessage(payload));
       if (message.kind === "refusal") errors.push(message.reason);
       if (message.kind === "frame") {
         for (const refusal of message.refusals ?? []) errors.push(refusal.code);

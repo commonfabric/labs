@@ -45,6 +45,7 @@ import {
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
+import { receivedMessage } from "../../client/integration/received.ts";
 
 // Playwright's stable Chrome channel on headless Linux images.
 const unavailable = Deno.build.os === "linux" &&
@@ -162,7 +163,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               page.on("websocket", (socket) => {
                 socket.on("framereceived", ({ payload }) => {
                   if (typeof payload === "string") return;
-                  const msg = decodeServerMessage(new Uint8Array(payload));
+                  const msg = decodeServerMessage(receivedMessage(payload));
                   if (msg.kind !== "first") return;
                   const ids = new FrameReader(msg.identifiers, "payload");
                   ids.identifier(); // Session ID changes across reload.
@@ -405,7 +406,7 @@ async function exerciseInstance(
         page.on("websocket", (socket) => {
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
-            const message = decodeServerMessage(new Uint8Array(payload));
+            const message = decodeServerMessage(receivedMessage(payload));
             if (message.kind === "presence" && message.admitted) {
               admitted = true;
             }

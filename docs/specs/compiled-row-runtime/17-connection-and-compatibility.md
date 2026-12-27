@@ -191,6 +191,7 @@ closes that connection without an `open`.
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
 | `release` | Client to server | The session number to retire when both sides support `release-session` (CONN-24) |
+| `compressed` | Server to client | The length of one other message and a DEFLATE stream of its bytes, in a session that listed `compressed` (CONN-27) |
 
 - **CONN-8.** `open` carries the client's kind, the features it understands
   and requires, a nonce of its own, the signing key's public key, the
@@ -464,6 +465,27 @@ struct Welcome {
   one generation treats the server as a different generation and reports it,
   because a store has been replaced without its generation being raised.
 
+- **CONN-27.** In a session whose `open` lists `compressed` and whose
+  `welcome` confirms it, the server may send a message inside `compressed`.
+  The stream is raw DEFLATE (RFC 1951). Only a message after the `welcome` is
+  compressed, and a client never sends one.
+
+  Each stored text of 256 or more UTF-16 units in the rows and deltas of a
+  `first` or a `frame` is compressed alone: the compressor keeps nothing
+  from one text to the next, and stores all other bytes as they are. The
+  length of the stream is therefore a sum of terms, each of which depends on
+  one text or on the lengths of the bytes between. An observer of the network
+  who sees that length learns, for each text, no more than how well that text
+  compresses by itself. The length shows nothing about what two texts have in
+  common, so a person who writes one text cannot use it to test a guess about
+  another ([Labels and policy](08-labels-and-policy.md)). The server sends a message as it is where the
+  compressed form is not smaller.
+
+  A client handles messages in the order they arrive, compressed or not. It
+  refuses a stated length above the bound on a message, a stream that does not
+  hold exactly the stated length, and a compressed message inside another, and
+  it ends the connection.
+
 ### Ending a session
 
 - **CONN-17.** Before the server ends a session it sends `closing` with
@@ -563,6 +585,7 @@ struct Welcome {
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+| The length of a compressed message shows what a private text has in common with a text that an observer wrote | CONN-27 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
@@ -709,6 +732,14 @@ struct Welcome {
   the second session and on the reconnected session, a `renew` keeps the
   first session's `session_anchor` and `session_slot` valid, and a `micro`
   frame authenticated with another session's `micro_mac_key` is refused.
+
+- **T-CONN-17. Compressed messages.** A session that lists `compressed`
+  receives an opening view with a long text inside `compressed`, and its
+  contents equal those that a session without the feature receives. Two
+  messages with the same first text and different second texts differ in length
+  by the same amount for any first text, including one equal to a second text.
+  Messages that arrive while one is restored keep their order. Each invalid
+  envelope of CONN-27 ends the connection.
 
 ## Interfaces to other modules
 

@@ -10,6 +10,8 @@ import { decodeClientMessage, decodeServerMessage } from "../src/mod.ts";
 import type { RowProbe } from "./page.ts";
 
 import { provision } from "../demo/serve.ts";
+import { receivedMessage } from "./received.ts";
+
 declare global {
   interface Document {
     /** In-page controls for observing pending events across a paint. */
@@ -39,7 +41,7 @@ async function open(browser: Browser, origin: string, viewer: number) {
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload === "string") textFrames.push(payload);
-      else received.push(new Uint8Array(payload));
+      else received.push(receivedMessage(payload));
     });
     socket.on("framesent", ({ payload }) => {
       if (typeof payload !== "string") sent.push(new Uint8Array(payload));

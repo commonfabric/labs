@@ -1,5 +1,7 @@
 //! One deployment socket multiplexes space workers in a single delivery order.
 
+#[path = "compression.rs"]
+mod compression;
 #[path = "first_view.rs"]
 mod first_view;
 
@@ -261,6 +263,10 @@ fn authenticate(
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
+            (
+                lease.compressed,
+                commonfabric_core_protocol::compressed::FEATURE,
+            ),
             (lease.parts, session::PARTS),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
@@ -1912,20 +1918,24 @@ async fn write(
     limit: Option<u32>,
     bytes: Vec<u8>,
 ) -> Option<()> {
-    let bytes = if bytes.get(5) == Some(&43) {
+    write_bytes(socket, routed_bytes(number, limit, bytes)?).await
+}
+
+/// Names the session that a message is for.
+fn routed_bytes(number: u32, limit: Option<u32>, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if bytes.get(5) == Some(&43) {
         let failure = commonfabric_core_protocol::interaction::Failure::decode(&bytes).ok()?;
-        if failure.session != number {
-            return None;
-        }
-        bytes
-    } else {
-        Route {
-            session: number,
-            max_sessions: limit,
-            ..Default::default()
-        }
-        .attach(bytes)?
-    };
+        return (failure.session == number).then_some(bytes);
+    }
+    Route {
+        session: number,
+        max_sessions: limit,
+        ..Default::default()
+    }
+    .attach(bytes)
+}
+
+async fn write_bytes(socket: &mut WebSocket, bytes: Vec<u8>) -> Option<()> {
     timeout(WRITE_DEADLINE, socket.send(Message::Binary(bytes.into())))
         .await
         .ok()?
@@ -1964,8 +1974,9 @@ async fn multiplex(
                 write(socket, number, Some(limit), bytes).await?;
                 let (tx, rx) = mpsc::channel(32);
                 let inbox = first_view::Inbox::new(rx, first, lease.first_drawing);
+                let compressed = lease.compressed;
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
-                sessions.insert(number, (tx, worker));
+                sessions.insert(number, (tx, worker, compressed));
             }
             let deadline = pending.as_ref().map(|p| p.expires).or(idle_until);
             let bytes = tokio::select! {
@@ -1981,8 +1992,10 @@ async fn multiplex(
                 result=workers.join_next(),if !workers.is_empty()=>{if let Err(e)=result? && !e.is_cancelled(){return None} continue;}
                 packet=packets.recv()=>{
                     let packet=packet?;
-                    if !sessions.contains_key(&packet.number){continue;}
-                    write(socket,packet.number,None,packet.bytes).await?;
+                    let Some(&(_, _, compressed)) = sessions.get(&packet.number) else {continue;};
+                    let bytes = routed_bytes(packet.number, None, packet.bytes)?;
+                    let bytes = if compressed {compression::compress(bytes).await?} else {bytes};
+                    write_bytes(socket, bytes).await?;
                     if let Some(end) = packet.end {
                         sessions.remove(&packet.number);
                         if sessions.is_empty() && pending.is_none() {
@@ -2054,7 +2067,7 @@ async fn multiplex(
                     else {
                         return write(socket, 0, None, end_message(End::Protocol)?).await;
                     };
-                    if let Some((tx, worker)) = sessions.get(&number) {
+                    if let Some((tx, worker, _)) = sessions.get(&number) {
                         if kind == commonfabric_core_protocol::presence::PRESENT && tx.capacity() <= 1 {
                             continue;
                         }

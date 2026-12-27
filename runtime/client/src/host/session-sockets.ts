@@ -2,13 +2,18 @@
 
 import type { Bytes } from "../protocol/binary.ts";
 import { routeFrame } from "../protocol/codec.ts";
+import { COMPRESSED, decompress } from "../protocol/compressed.ts";
 import {
   decodeControl,
   encodeControl,
   encodeRelease,
   type Welcome,
 } from "../protocol/session.ts";
-import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
+import {
+  decodeFailure,
+  encodeFailure,
+  type Feature,
+} from "../trusted/interaction.ts";
 import { signingQueue } from "./signing-queue.ts";
 
 /**
@@ -48,6 +53,15 @@ export function rememberServerKey(
   if (socket && welcome.serverKey) {
     serverKeys.set(connectionOf(socket), welcome.serverKey);
   }
+}
+
+/**
+ * Returns the features that `socket` adds to those of the session it carries.
+ * A shared connection restores compressed messages, and a plain socket hands
+ * them on as they are.
+ */
+export function socketFeatures(socket: WebSocket): readonly Feature[] {
+  return socket instanceof Channel ? ["compressed"] : [];
 }
 
 /**
@@ -347,6 +361,11 @@ class Wire {
   readonly #sessions = new Map<number, Channel>();
   readonly #socket: WebSocket;
   readonly #changed: (finished?: Wire, retry?: Channel) => void;
+
+  /** A compressed message that is being restored, and what arrived after it. */
+  readonly #held: (Bytes | Promise<Bytes>)[] = [];
+
+  #disconnected = false;
   #opening?: Channel;
   #challenged = false;
   #proof = false;
@@ -364,14 +383,18 @@ class Wire {
     this.#socket = socket;
     this.#changed = changed;
     socket.binaryType = "arraybuffer";
-    socket.addEventListener("close", () => this.stop(true));
+    socket.addEventListener("close", () => {
+      // The messages that arrived before the end are still delivered.
+      if (this.#held.length && !this.#draining) this.#disconnected = true;
+      else this.stop(true);
+    });
     socket.addEventListener("message", ({ data }) => {
       if (this.#stopped || this.#draining) return;
       try {
         if (!(data instanceof ArrayBuffer)) {
           throw new TypeError("Expected binary reply");
         }
-        this.#receive(new Uint8Array(data));
+        this.#accept(new Uint8Array(data));
       } catch {
         this.stop();
       }
@@ -483,6 +506,7 @@ class Wire {
   stop(disconnected = false) {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#held.length = 0;
     this.#socket.close();
     const opening = this.#opening;
     // An idle connection can expire between selecting it and the server
@@ -501,6 +525,34 @@ class Wire {
   #idle(keepAlive = false) {
     if (!this.#sessions.size && !this.busy && !keepAlive) this.#socket.close();
     this.#changed();
+  }
+
+  /**
+   * Receives a message, or holds it while an earlier one is being restored, so
+   * that messages keep their order.
+   */
+  #accept(bytes: Bytes) {
+    const compressed = bytes[5] === COMPRESSED;
+    if (!compressed && !this.#held.length) return this.#receive(bytes);
+    const message = compressed ? decompress(bytes) : bytes;
+    // `#deliverHeld()` reports a failure when the message's turn comes.
+    if (message instanceof Promise) message.catch(() => {});
+    this.#held.push(message);
+    if (this.#held.length === 1) this.#deliverHeld();
+  }
+
+  async #deliverHeld() {
+    try {
+      while (this.#held.length) {
+        const bytes = await this.#held[0];
+        if (this.#stopped || this.#draining) break;
+        this.#held.shift();
+        this.#receive(bytes);
+      }
+      if (this.#disconnected) this.stop(true);
+    } catch {
+      this.stop();
+    }
   }
 
   #receive(bytes: Bytes) {

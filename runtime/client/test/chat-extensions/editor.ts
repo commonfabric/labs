@@ -12,6 +12,7 @@ import { decodeTextEdit, textHandler } from "../../src/protocol/mod.ts";
 import { provision } from "./catalog.ts";
 import { instantiatePlan } from "./instantiate.ts";
 import type { Person } from "./server.ts";
+import { receivedMessage } from "../../integration/received.ts";
 
 /** Resolves on an editor mutation or rejects when the browser reports a fault. */
 async function observe(page: Page, selector: string, absent = false) {
@@ -93,7 +94,7 @@ export async function mountSurvey(
     sockets.push(socket);
     if (onFrame) {
       socket.on("framereceived", ({ payload }) => {
-        if (typeof payload !== "string") onFrame(new Uint8Array(payload));
+        if (typeof payload !== "string") onFrame(receivedMessage(payload));
       });
     }
     socket.on("framesent", ({ payload }) => {

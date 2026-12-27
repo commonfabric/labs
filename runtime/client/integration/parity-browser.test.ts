@@ -21,6 +21,7 @@ import {
   unitOnly,
   withShell,
 } from "./browser.ts";
+import { receivedMessage } from "./received.ts";
 
 const workspace = fromFileUrl(root);
 const exact = { exact: true };
@@ -45,7 +46,7 @@ async function open(
         errors.push("Unexpected text frame.");
         return;
       }
-      const bytes = new Uint8Array(payload);
+      const bytes = receivedMessage(payload);
       frames.push(bytes);
       const message = decodeServerMessage(bytes);
       if (message.kind === "frame") {

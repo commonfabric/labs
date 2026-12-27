@@ -12,6 +12,7 @@ import {
   decodeServerMessage,
 } from "../src/protocol/mod.ts";
 import { chrome, unitOnly, withShell } from "./browser.ts";
+import { receivedMessage } from "./received.ts";
 
 /** Observes traffic across reloads, including the scope of every UI action. */
 function observe(page: Page, errors: string[]) {
@@ -36,7 +37,7 @@ function observe(page: Page, errors: string[]) {
         if (reply.error) errors.push(reply.error);
         return;
       }
-      const message = decodeServerMessage(new Uint8Array(payload));
+      const message = decodeServerMessage(receivedMessage(payload));
       if (message.kind === "first") positions.push(message.positions.space);
       if (message.kind === "refusal") errors.push(message.reason);
       if (message.kind === "frame") {

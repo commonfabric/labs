@@ -13,8 +13,9 @@ import {
 import {
   authenticateSocket,
   bindBootstrapKey,
-  sessionSocket,
+  directoryEndpoint,
 } from "../src/host/transport.ts";
+import { SessionSockets } from "../src/host/session-sockets.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 
 /** Private development credentials live in the shell process. */
@@ -44,10 +45,13 @@ export async function connectDirectory(
 ) {
   const { identity, keys } = signers;
   if (!keys[viewer]) throw new Error("Unknown viewer");
-  const socket = await sessionSocket(origin, identity);
+  const base = new URL(origin);
+  const endpoint = await directoryEndpoint(base, identity);
+  const socket = new SessionSockets().open(endpoint.socket);
   try {
     const welcome = await authenticateSocket(socket, {
       identity,
+      authority: base.host,
       key: keys[viewer],
       core: browserSupport,
     });

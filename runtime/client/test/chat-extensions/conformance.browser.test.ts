@@ -21,6 +21,7 @@ import type { Argument } from "./actions.ts";
 import { contains, editorControl } from "./editor.ts";
 import { reviewControl } from "./review.ts";
 import { deployment, type Person } from "./server.ts";
+import { receivedMessage } from "../../integration/received.ts";
 
 /** Loads the browser driver before the first signed deployment request. */
 async function open(
@@ -44,7 +45,7 @@ async function open(
     socket.on("socketerror", (e) => errors.push(String(e)));
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload === "string") errors.push("Unexpected text frame");
-      else received.push(new Uint8Array(payload));
+      else received.push(receivedMessage(payload));
     });
   });
   const url = person.origin + "/probe.js";

@@ -13,6 +13,7 @@ import { developmentOrigins } from "../demo/origins.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { commitGesture, transfers } from "./browser-transfers.ts";
 import { build } from "./build-browser.ts";
+import { receivedMessage } from "../integration/received.ts";
 
 export { commitGesture };
 
@@ -140,7 +141,7 @@ async function verify(
         });
         socket.on("framereceived", ({ payload }) => {
           if (typeof payload !== "string") {
-            const msg = decodeServerMessage(new Uint8Array(payload));
+            const msg = decodeServerMessage(receivedMessage(payload));
             if (msg.kind === "frame") {
               for (const outcome of msg.outcomes) {
                 if (outcome.kind !== "committed") {

@@ -18,6 +18,7 @@ import {
   FrameReader,
 } from "../src/protocol/mod.ts";
 import { chrome, root, run, serve } from "./browser.ts";
+import { receivedMessage } from "./received.ts";
 
 const workloads = {
   "Lunch Poll": [
@@ -146,7 +147,7 @@ export async function openScreen(
               if (typeof payload === "string") {
                 throw new Error("Unexpected text frame");
               }
-              const message = decodeServerMessage(new Uint8Array(payload));
+              const message = decodeServerMessage(receivedMessage(payload));
               if (
                 message.kind === "frame" &&
                 message.outcomes.some((o) => o.kind === "committed")

@@ -42,6 +42,7 @@ import {
   publishFiles,
   withDirectory,
 } from "./row-shell-directory.ts";
+import { receivedMessage } from "../../client/integration/received.ts";
 
 const encode = (s: string) => new TextEncoder().encode(s);
 
@@ -200,8 +201,8 @@ async function loseRedemptionReceipt(page: Page, space: string) {
       upstream.send(payload);
     });
     upstream.onMessage((payload) => {
-      if (redeem && typeof payload !== "string" && payload[5] === 5) {
-        const frame = decodeServerMessage(new Uint8Array(payload));
+      if (redeem && typeof payload !== "string") {
+        const frame = decodeServerMessage(receivedMessage(payload));
         if (
           frame.kind === "frame" &&
           frame.outcomes.some((outcome) =>

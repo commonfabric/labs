@@ -1,7 +1,9 @@
 # Compress large messages to the browser
 
-Status: proposed. It needs the approval of the owner, the agreement of the
+Status: the owner has approved the design. It needs the agreement of the
 protocol's maintainer and a security review before it merges.
+[CONN-27](../specs/compiled-row-runtime/17-connection-and-compatibility.md)
+states the protocol.
 
 ## The problem
 
@@ -23,7 +25,9 @@ Opening a large Topic on the live board takes about 0.8 s from a machine with a
    stored as they are.
 4. The server finds the texts with the decoder of the message format, never by
    searching for bytes that look like text. A message that this step does not
-   understand is sent uncompressed.
+   understand is sent uncompressed. It covers the texts of rows and of changes to
+   rows and views. Texts in the ready-made drawing of an opening view, and in the
+   windows of child views, are stored as they are.
 5. Only the server compresses, and only for the browser's session socket.
    Messages from the browser stay as they are.
 
@@ -57,26 +61,25 @@ label rule and adds no check. It is a host arrangement in the terms of
   limit of 16 MiB and stops reading when the stream exceeds the stated length.
 - **Order.** The browser's decompressor answers later, not at once. Messages
   that arrive meanwhile wait, so that their order stays the same.
-- **Server work.** Messages below a minimum size are not compressed. No state is
-  kept between messages. A large message is compressed away from the threads
-  that serve sockets. The time for each message is to be measured.
+- **Server work.** A message without a long text is not compressed. No state is
+  kept between messages. A message above 32 KiB is compressed away from the
+  threads that serve sockets. The largest message below took about 15 ms on a
+  developer's machine that was running other work.
 - **Browser download.** The browser's own decompressor is used, so the
   WebAssembly module does not grow.
 
 ## Expected gain
 
-The largest message of the generated board of 4,800 Topics, 831,918 bytes, with
-DEFLATE level 6. The times are calculated for 15 Mbit/s, not measured.
+The largest message of the generated board of 4,800 Topics, with DEFLATE level 6.
+The size for this design comes from the implementation. The times are calculated
+for 15 Mbit/s, not measured.
 
 | Method | Bytes | Time to transfer |
 | --- | --- | --- |
 | As now | 831,918 | 444 ms |
 | One byte for each character, no compression | 464,889 | 248 ms |
-| This design | about 305,000 | 163 ms |
+| This design | 313,978 | 167 ms |
 | The whole message compressed together | 183,018 | 98 ms |
-
-The long texts in this comparison were found by an approximate search, not by
-the decoder that the design uses.
 
 ## Alternatives
 
@@ -84,7 +87,7 @@ the decoder that the design uses.
   also compress what it sends, and the page cannot prevent that. It can then mix
   texts in one message. The server's WebSocket library does not support the
   extension.
-- **The whole message together.** It saves about 65 ms more on this message and
+- **The whole message together.** It saves about 70 ms more on this message and
   permits the attack described above.
 - **One byte for each character.** It is simpler and avoids compression, and
   gives about 70% of this design's gain. It is the fallback if the security

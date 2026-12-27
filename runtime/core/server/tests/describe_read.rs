@@ -121,7 +121,41 @@ fn row_id(n: u32) -> [u8; 32] {
     id
 }
 
+/// A second field of each row, which holds `LONG_NOTE`.
+const NOTE: FieldId = FieldId(1);
+
+fn plan_with_notes() -> ExecutablePlan {
+    let mut p = plan();
+    let text = fixture::field(TypeId(p.types.len() as u32));
+    p.types.push(TypeDef::String);
+    let TypeDef::Row { fields } = &mut p.types[fixture::ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(NOTE, text.clone());
+    let fields = &mut p.relations.get_mut(&fixture::REL).unwrap().fields;
+    let note = FieldDef {
+        ty: text,
+        ..fields[&fixture::KEY].clone()
+    };
+    fields.insert(NOTE, note);
+    // The button supplies no note for the row that it would create.
+    let root = &mut p.templates.get_mut(&TemplateId(0)).unwrap().root;
+    if let TemplateNode::Element { events, .. } = root {
+        events.clear();
+    }
+    p.handlers.get_mut(&fixture::HANDLER).unwrap().bound = false;
+    p
+}
+
+fn long_note() -> String {
+    "A long note about one topic. ".repeat(40)
+}
+
 fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
+    seed_rows(store, n, private, None)
+}
+
+fn seed_rows(store: &mut Store, n: u32, private: Option<i64>, note: Option<String>) -> u32 {
     let mut labels = LabelStore::open(store).unwrap();
     let indexes = store.indexes(REL).unwrap();
     let owner = *store
@@ -150,6 +184,12 @@ fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
                     } else {
                         i64::from(i)
                     };
+                    let mut fields: std::collections::BTreeMap<_, _> =
+                        [(0, Value::Int(value))].into();
+                    fields.extend(
+                        note.iter()
+                            .map(|text| (NOTE.0, Value::Text(text.clone().into()))),
+                    );
                     tx.upsert_row(
                         REL,
                         &Row {
@@ -164,7 +204,7 @@ fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
                             expiry: None,
                             version: 1,
                             occurrence: None,
-                            fields: [(0, Value::Int(value))].into(),
+                            fields,
                             field_labels: Default::default(),
                             reference_labels: Default::default(),
                             visibility: indexes.iter().map(|&i| (i, existence)).collect(),
@@ -359,7 +399,8 @@ impl Server {
         let instance = installed::root(dir.path(), 1, &key(1), &p);
         {
             let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
-            seed(&mut store, n, private);
+            let notes = p.relations[&fixture::REL].fields.contains_key(&NOTE);
+            seed_rows(&mut store, n, private, notes.then(long_note));
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -597,6 +638,54 @@ async fn an_opening_view_carries_changes_only_for_a_browser_that_draws_them() {
         };
         assert_eq!(first.changes.is_some(), draws);
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_long_text_is_compressed_only_for_a_client_that_restores_it() {
+    use commonfabric_core_protocol::compressed;
+    use std::io::Read;
+
+    let server = Server::start(plan_with_notes(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    let mut rows = vec![];
+    for features in [&[FIRST_VIEW][..], &[FIRST_VIEW, compressed::FEATURE]] {
+        let restores = features.contains(&compressed::FEATURE);
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[address.as_bytes()],
+            features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(
+            offers.iter().any(|name| name == compressed::FEATURE),
+            restores
+        );
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let mut bytes = receive(&mut browser).await;
+        assert_eq!(bytes[5] == compressed::COMPRESSED, restores);
+        if let Some((size, stream)) = compressed::decode(&bytes) {
+            assert!(bytes.len() < size);
+            let mut message = vec![];
+            flate2::read::DeflateDecoder::new(stream)
+                .read_to_end(&mut message)
+                .unwrap();
+            bytes = message;
+        }
+        assert_eq!(compressed::long_texts(&bytes).len(), 1);
+        let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!("Expected a mounted view")
+        };
+        rows.push(first.rows);
+    }
+    assert_eq!(rows[0], rows[1]);
     server.stop().await;
 }
 

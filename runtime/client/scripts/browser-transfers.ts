@@ -9,6 +9,7 @@ import {
   decodeClientMessage,
   decodeServerMessage,
 } from "../src/protocol/mod.ts";
+import { receivedMessage } from "../integration/received.ts";
 
 /** Runs in both Chrome performance timelines. The worker fetches the core. */
 export function httpResources() {
@@ -60,7 +61,7 @@ export async function commitGesture(
   });
   const committed = socket.waitForEvent("framereceived", ({ payload }) => {
     if (!id || typeof payload === "string") return false;
-    const message = decodeServerMessage(new Uint8Array(payload));
+    const message = decodeServerMessage(receivedMessage(payload));
     if (message.kind !== "frame") return false;
     const outcome = message.outcomes.find((item) => item.clientEventId === id);
     if (!outcome) return false;

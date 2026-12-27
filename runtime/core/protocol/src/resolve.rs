@@ -4,6 +4,7 @@ use commonfabric_core_ir::plan::{FieldId, LineageId, PlanHash};
 
 use crate::{
     Error, Result,
+    compressed::LONG_TEXT_BYTES,
     wire::{Reader, Writer},
 };
 
@@ -301,59 +302,28 @@ pub fn first_target(metadata: &[u8]) -> Option<([u8; 32], [u8; 32])> {
     Some((id()?, id()?))
 }
 
-/// Visits only typed identifiers in a server-produced row table or delta.
-/// Text, arbitrary bytes and scalar values are skipped without allocating.
+/// Returns only the typed identifiers in a server-produced row table or delta.
 pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
-    if bytes.is_empty() {
-        return Some(vec![]);
-    }
-    let mut ids = Identifiers::default();
-    let mut r = Reader::payload(bytes);
-    for _ in 0..r.count(65536, 1).ok()? {
-        match if delta { r.byte().ok()? } else { 0 } {
-            0 | 2 => ids.row(&mut r).ok()?,
-            1 => {
-                r.take(36).ok()?;
-            }
-            3 => ids.views(&mut r).ok()?,
-            4 => ids.0.extend(session_rows(&mut r).ok()?),
-            _ => return None,
-        }
-    }
-    let rest = r.rest();
-    if !delta && !rest.is_empty() {
-        let mut tail = Reader::payload(rest);
-        ids.views(&mut tail).ok()?;
-        tail.finish().ok()?;
-    }
-    Some(ids.0)
+    let mut walk = Walk::default();
+    walk.table(bytes, delta).ok()?;
+    Some(walk.ids)
 }
 
 /// Reads the session values that an event left in its tab, and returns the rows
 /// that they name.
 pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
-    let len = frame.u32()? as usize;
-    let mut r = Reader::payload(frame.take(len)?);
-    let mut ids = Identifiers::default();
-    crate::payload::identifier(&mut r)?;
-    r.take(32)?;
-    for _ in 0..r.count(65536, 9)? {
-        r.take(8)?;
-        ids.field(&mut r)?;
-        for _ in 0..r.count(65536, 4)? {
-            skip_blob(&mut r)?;
-        }
-        for _ in 0..r.count(65536, 36)? {
-            ids.0.push(r.fixed()?);
-            r.u32()?;
-        }
-    }
-    r.finish()?;
-    Ok(ids.0)
+    let mut walk = Walk::default();
+    walk.session(frame)?;
+    Ok(walk.ids)
 }
 
+/// What a walk over rows and deltas found. It copies no text and no bytes.
 #[derive(Default)]
-struct Identifiers(Vec<[u8; 32]>);
+pub(crate) struct Walk<'a> {
+    ids: Vec<[u8; 32]>,
+    /// Each stored text that is long enough to compress, in order.
+    pub(crate) long_texts: Vec<&'a [u8]>,
+}
 
 fn skip_blob(r: &mut Reader<'_>) -> Result<()> {
     let len = r.u32()? as usize;
@@ -361,10 +331,55 @@ fn skip_blob(r: &mut Reader<'_>) -> Result<()> {
     Ok(())
 }
 
-impl Identifiers {
-    fn row(&mut self, r: &mut Reader<'_>) -> Result<()> {
+impl<'a> Walk<'a> {
+    /// Visits a complete row table, or a complete delta.
+    pub(crate) fn table(&mut self, bytes: &'a [u8], delta: bool) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut r = Reader::payload(bytes);
+        for _ in 0..r.count(65536, 1)? {
+            match if delta { r.byte()? } else { 0 } {
+                0 | 2 => self.row(&mut r)?,
+                1 => {
+                    r.take(36)?;
+                }
+                3 => self.views(&mut r)?,
+                4 => self.session(&mut r)?,
+                _ => return Err(Error::Encoding),
+            }
+        }
+        let rest = r.rest();
+        if !delta && !rest.is_empty() {
+            let mut tail = Reader::payload(rest);
+            self.views(&mut tail)?;
+            tail.finish()?;
+        }
+        Ok(())
+    }
+
+    fn session(&mut self, frame: &mut Reader<'a>) -> Result<()> {
+        let len = frame.u32()? as usize;
+        let mut r = Reader::payload(frame.take(len)?);
+        crate::payload::identifier(&mut r)?;
+        r.take(32)?;
+        for _ in 0..r.count(65536, 9)? {
+            r.take(8)?;
+            self.field(&mut r)?;
+            for _ in 0..r.count(65536, 4)? {
+                skip_blob(&mut r)?;
+            }
+            for _ in 0..r.count(65536, 36)? {
+                self.ids.push(r.fixed()?);
+                r.u32()?;
+            }
+        }
+        r.finish()
+    }
+
+    fn row(&mut self, r: &mut Reader<'a>) -> Result<()> {
         r.u32()?;
-        self.0.push(r.fixed()?);
+        self.ids.push(r.fixed()?);
         r.take(12)?;
         for _ in 0..2 {
             if r.byte()? != 0 {
@@ -379,7 +394,7 @@ impl Identifiers {
     }
 
     /// Reads what a field of a view has: a value, or the reason that it has none.
-    fn field(&mut self, r: &mut Reader<'_>) -> Result<()> {
+    fn field(&mut self, r: &mut Reader<'a>) -> Result<()> {
         if r.byte()? == 2 {
             r.byte()?;
             return Ok(());
@@ -387,14 +402,14 @@ impl Identifiers {
         self.optional(r, 0)
     }
 
-    fn optional(&mut self, r: &mut Reader<'_>, depth: usize) -> Result<()> {
+    fn optional(&mut self, r: &mut Reader<'a>, depth: usize) -> Result<()> {
         if r.byte()? != 0 {
             self.stored(r, depth)?;
         }
         Ok(())
     }
 
-    fn stored(&mut self, r: &mut Reader<'_>, depth: usize) -> Result<()> {
+    fn stored(&mut self, r: &mut Reader<'a>, depth: usize) -> Result<()> {
         if depth >= 32 {
             return Err(Error::Limit);
         }
@@ -407,14 +422,17 @@ impl Identifiers {
                 r.take(8)?;
             }
             4 => {
-                r.text_bytes()?;
+                let text = r.text_bytes()?;
+                if text.len() >= LONG_TEXT_BYTES {
+                    self.long_texts.push(text);
+                }
             }
             5 | 13 => skip_blob(r)?,
             14 => {
                 r.take(72)?;
                 skip_blob(r)?;
             }
-            6 => self.0.push(r.fixed()?),
+            6 => self.ids.push(r.fixed()?),
             7 => {
                 r.u32()?;
             }
@@ -445,7 +463,7 @@ impl Identifiers {
         Ok(())
     }
 
-    fn views(&mut self, r: &mut Reader<'_>) -> Result<()> {
+    fn views(&mut self, r: &mut Reader<'a>) -> Result<()> {
         let mut classes = 0;
         let mut label = |r: &mut Reader<'_>| -> Result<()> {
             let i = r.u32()?;
@@ -466,15 +484,21 @@ impl Identifiers {
                     label(r)?;
                     continue;
                 }
+                if tag == 5 {
+                    if r.byte()? != 0 {
+                        r.byte()?;
+                    }
+                    continue;
+                }
                 let id = r.fixed()?;
                 match tag {
                     0 => continue,
                     1 => {
                         r.u32()?;
-                        self.0.push(id);
+                        self.ids.push(id);
                         continue;
                     }
-                    2 | 4 => self.0.push(id),
+                    2 | 4 => self.ids.push(id),
                     _ => return Err(Error::Encoding),
                 }
                 if tag == 4 {
@@ -493,7 +517,7 @@ impl Identifiers {
                         label(r)?;
                     }
                     for _ in 0..r.count(65536, 36)? {
-                        self.0.push(r.fixed()?);
+                        self.ids.push(r.fixed()?);
                         r.u32()?;
                     }
                 }

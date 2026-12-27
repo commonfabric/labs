@@ -30,6 +30,7 @@ commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-store = { path = "../store" }
 commonfabric-core-verify = { path = "../verify" }
 commonfabric-core-identity = { path = "../identity" }
+flate2 = "1.1"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 hmac = "0.12"

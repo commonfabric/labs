@@ -20,6 +20,7 @@ export {
   outcomeTarget,
   SETTLED,
 } from "./codec.ts";
+export { COMPRESSED, decompress } from "./compressed.ts";
 export type {
   ClientMessage,
   EventMessage,

@@ -24,6 +24,7 @@ use commonfabric_core_abi::session::{
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
+use commonfabric_core_protocol::compressed::FEATURE as COMPRESSED;
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -118,6 +119,7 @@ impl Requirements {
                     | "list-reason"
                     | PARTS
                     | RELEASE_SESSION
+                    | COMPRESSED
             )
         });
         if !unsupported.is_empty() {
@@ -503,6 +505,7 @@ impl Deployment {
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
+        let compressed = supports(COMPRESSED);
         let parts = supports(PARTS);
         let mut requirements = Requirements {
             understands: m.understands,
@@ -604,6 +607,7 @@ impl Deployment {
             first_drawing,
             list_reason,
             release_session,
+            compressed,
             parts,
             interaction,
             presence,
@@ -800,6 +804,7 @@ impl Deployment {
             first_drawing: false,
             list_reason: false,
             release_session: false,
+            compressed: false,
             parts: false,
             interaction,
             presence: None,
@@ -831,6 +836,8 @@ pub(crate) struct Lease {
     /// The page can show why a list has no rows.
     pub list_reason: bool,
     pub release_session: bool,
+    /// The client can receive a message whose long texts are compressed.
+    pub compressed: bool,
     pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,

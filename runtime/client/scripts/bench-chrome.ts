@@ -12,6 +12,7 @@ import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
+import { receivedMessage } from "../integration/received.ts";
 
 declare global {
   interface Document {
@@ -402,7 +403,7 @@ async function viewer(
       }
       incoming += payload.length;
       const seq = index++;
-      const msg = decodeServerMessage(new Uint8Array(payload));
+      const msg = decodeServerMessage(receivedMessage(payload));
       if (msg.kind === "refusal") fail(new Error(msg.reason));
       if (msg.kind !== "frame") return;
       for (const item of msg.outcomes) {

@@ -1,6 +1,9 @@
 /** Verifies the browser's session routing and connection lifetime. */
 
 import { expect } from "@std/expect";
+// deno-lint-ignore no-external-import -- Compresses as the native server does.
+import { deflateRawSync } from "node:zlib";
+
 import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
@@ -9,6 +12,7 @@ import {
   arrivedAt,
   rememberServerKey,
   SessionSockets,
+  socketFeatures,
   welcomeServerKey,
 } from "../../src/host/session-sockets.ts";
 import {
@@ -18,6 +22,7 @@ import {
 import { PresenceBridge } from "../../src/presence/bridge.ts";
 import {
   type Bytes,
+  COMPRESSED,
   coseSign1,
   decodeClientMessage,
   decodeControl,
@@ -96,6 +101,15 @@ function peer(url: string) {
       deliver(encodeControl({ kind: "closing", reason: "restart", session }));
     },
   };
+}
+
+/** Wraps a message as the server does, stating `size` bytes. */
+function compress(message: Bytes, size = message.length): Bytes {
+  const writer = new FrameWriter();
+  writer.messageKind(COMPRESSED);
+  writer.u32(size);
+  writer.blob(new Uint8Array(deflateRawSync(message)));
+  return writer.finishMessage([]);
 }
 
 /** Creates a deployment and a driver that answers each challenge. */
@@ -203,6 +217,16 @@ describe("rememberServerKey()", () => {
     const third = open().channel;
 
     expect(welcomeServerKey(third, later)).toBeUndefined();
+  });
+});
+
+describe("socketFeatures()", () => {
+  it("adds compression to a session of a shared connection", () => {
+    expect(socketFeatures(fixture().open().channel)).toEqual(["compressed"]);
+  });
+
+  it("adds nothing to a plain socket", () => {
+    expect(socketFeatures(new EventTarget() as WebSocket)).toEqual([]);
   });
 });
 
@@ -351,6 +375,74 @@ describe("SessionSockets", () => {
     });
 
     describe("open()", () => {
+      const renewed = (session: number, expires: bigint) =>
+        encodeControl({
+          kind: "renewed",
+          expires,
+          renewalNonce: nonce,
+          session,
+        });
+
+      /** Opens a session and returns what it receives after its welcome. */
+      function started() {
+        const { open, peers } = fixture();
+        const { channel, received } = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        received.length = 0;
+        const closed = new Promise<void>((resolve) => {
+          channel.addEventListener("close", () => resolve());
+        });
+        return { channel, closed, received, remote };
+      }
+
+      it("delivers a compressed message in its place among the others", async () => {
+        const { closed, received, remote } = started();
+        const messages = [1n, 2n, 3n, 4n].map((at) => renewed(0, at));
+        remote.deliver(messages[0]);
+        remote.deliver(compress(messages[1]));
+        remote.deliver(messages[2]);
+        remote.deliver(compress(messages[3]));
+        expect(received).toEqual([messages[0]]);
+        // The messages that arrived are delivered before the end.
+        remote.socket.close();
+        await closed;
+        expect(received).toEqual(messages);
+      });
+
+      it("delivers nothing that waits when the session's connection stops", async () => {
+        const { channel, received, remote } = started();
+        remote.deliver(compress(renewed(0, 1n)));
+        channel.close();
+        remote.acknowledge(0);
+        remote.socket.close();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(received.filter((bytes) => bytes[5] !== 17)).toEqual([]);
+      });
+
+      const message = renewed(0, 1n);
+      const nested = compress(message);
+      const truncated = compress(message).slice();
+      truncated[14] ^= 0xff;
+      for (
+        const [name, bytes] of [
+          ["holds more bytes than it states", compress(message, 4)],
+          ["holds fewer bytes than it states", compress(message, 4000)],
+          ["states more bytes than a message may have", compress(message, 1e9)],
+          ["holds another compressed message", compress(nested)],
+          ["has a length that does not match", truncated],
+        ] as const
+      ) {
+        it("closes the connection on an envelope that " + name, async () => {
+          const { closed, received, remote } = started();
+          remote.deliver(bytes);
+          remote.deliver(renewed(0, 2n));
+          await closed;
+          expect(received).toEqual([]);
+          expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+        });
+      }
+
       it("waits for the login release before using its connection for a device", () => {
         const { open, peers } = fixture();
         const { channel } = open(true);

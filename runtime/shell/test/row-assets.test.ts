@@ -36,6 +36,7 @@ import {
 } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
+import { receivedMessage } from "../../client/integration/received.ts";
 
 const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
@@ -1323,8 +1324,8 @@ function spaceReceipt(
       }
     });
     socket.on("framereceived", ({ payload }) => {
-      if (!target || typeof payload === "string" || payload[5] !== 5) return;
-      const reply = decodeServerMessage(new Uint8Array(payload));
+      if (!target || typeof payload === "string") return;
+      const reply = decodeServerMessage(receivedMessage(payload));
       if (reply.kind !== "frame") return;
       const outcome = reply.outcomes.find((o) =>
         o.clientEventId === target?.id
@@ -1898,7 +1899,8 @@ it("starts the worker before the first screen and waits to run the pattern", () 
       socket.connectToServer().onMessage((payload) => {
         if (
           !released &&
-          (queued.length || typeof payload !== "string" && payload[5] === 4)
+          (queued.length ||
+            typeof payload !== "string" && receivedMessage(payload)[5] === 4)
         ) {
           queued.push(() => socket.send(payload));
           held.resolve();
@@ -1980,7 +1982,9 @@ describe("row-assets", () => {
             peer.send(bytes);
           });
           peer.onMessage((bytes) => {
-            if (typeof bytes !== "string") messages.push("<" + bytes[5]);
+            if (typeof bytes !== "string") {
+              messages.push("<" + receivedMessage(bytes)[5]);
+            }
             socket.send(bytes);
           });
           recovered.resolve();
@@ -2072,7 +2076,10 @@ describe("row-assets", () => {
         let pending = true;
         const tags: number[] = [];
         socket.on("framereceived", ({ payload }) => {
-          if (pending && typeof payload !== "string" && payload[5] === 4) {
+          if (
+            pending && typeof payload !== "string" &&
+            receivedMessage(payload)[5] === 4
+          ) {
             beforeFirst.push(tags);
             pending = false;
           }
@@ -2220,10 +2227,9 @@ describe("row-assets", () => {
         });
         server.onMessage((payload) => {
           if (
-            record && submissions === 1 && typeof payload !== "string" &&
-            payload[5] === 5
+            record && submissions === 1 && typeof payload !== "string"
           ) {
-            const frame = decodeServerMessage(new Uint8Array(payload));
+            const frame = decodeServerMessage(receivedMessage(payload));
             if (
               frame.kind === "frame" &&
               frame.outcomes.some((reply) =>
@@ -2624,7 +2630,7 @@ describe("row-assets", () => {
             const server = socket.connectToServer();
             server.onMessage(async (bytes) => {
               if (hold && typeof bytes !== "string") {
-                const message = decodeServerMessage(new Uint8Array(bytes));
+                const message = decodeServerMessage(receivedMessage(bytes));
                 if (message.kind === "frame" && message.outcomes.length) {
                   receipt.resolve();
                   await release.promise;
@@ -2763,8 +2769,8 @@ it("shares Home's engine with two inline counters and retires only the removed v
       server.onMessage((payload) => {
         if (holdLeft) queued.push(() => socket.send(payload));
         else socket.send(payload);
-        if (typeof payload === "string" || payload[5] !== 5) return;
-        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (typeof payload === "string") return;
+        const frame = decodeServerMessage(receivedMessage(payload));
         if (frame.kind !== "frame") return;
         for (const reply of frame.outcomes) {
           const space = events.get(reply.clientEventId);
