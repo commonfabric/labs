@@ -9,6 +9,7 @@ import {
   type Welcome,
 } from "../protocol/session.ts";
 import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
+import { signingQueue } from "./signing-queue.ts";
 
 /**
  * The deployment's key that a connection's first `welcome` carried, once a
@@ -112,13 +113,17 @@ export class SessionSockets {
     return channel;
   }
 
-  /** Ends every session, including pending handshakes. */
+  /**
+   * Ends every session, including pending handshakes. A connection first sends
+   * the messages its sessions are still signing: a page that is being left
+   * sends its last ones and calls this in the same step.
+   */
   close() {
     this.#closed = true;
     this.#takePrepared();
     for (const channel of this.#waiting) channel.finish();
     this.#waiting.clear();
-    for (const wire of this.#wires) wire.stop();
+    for (const wire of this.#wires) wire.drain();
   }
 
   /** Hands over the prepared session, if one waits, and ends its limit. */
@@ -347,6 +352,7 @@ class Wire {
   #proof = false;
   #next = 0;
   #max = 1;
+  #draining = false;
   #stopped = false;
   #share = true;
 
@@ -360,7 +366,7 @@ class Wire {
     socket.binaryType = "arraybuffer";
     socket.addEventListener("close", () => this.stop(true));
     socket.addEventListener("message", ({ data }) => {
-      if (this.#stopped) return;
+      if (this.#stopped || this.#draining) return;
       try {
         if (!(data instanceof ArrayBuffer)) {
           throw new TypeError("Expected binary reply");
@@ -458,6 +464,19 @@ class Wire {
     } else {
       this.#socket.send(encodeRelease(channel.slot));
     }
+  }
+
+  /**
+   * Stops at once, or after the messages its sessions are still signing. Its
+   * sessions receive nothing more, so no reply makes them sign another.
+   */
+  drain() {
+    this.#draining = true;
+    const signing = [...this.#sessions.values()].flatMap((channel) =>
+      signingQueue(channel)?.pending ?? []
+    );
+    if (signing.length) Promise.all(signing).then(() => this.stop());
+    else this.stop();
   }
 
   /** Closes all remaining sessions and removes the transport from the pool. */

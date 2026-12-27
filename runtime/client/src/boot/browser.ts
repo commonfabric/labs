@@ -115,7 +115,11 @@ function show(id?: bigint) {
 
 /** Captures labels before focus changes, including gestures queued behind a delivery. */
 class BrowserHost extends RowClientHost {
-  override submit(gesture: RenderEvent) {
+  override submit(
+    gesture: RenderEvent,
+    evidence?: Uint8Array<ArrayBuffer>,
+    current?: () => boolean,
+  ) {
     if (root.inert) return;
     const element = document.activeElement;
     actions.push(
@@ -124,7 +128,16 @@ class BrowserHost extends RowClientHost {
         gesture.eventType + " " + gesture.bindingIndex,
     );
     submission ??= Promise.withResolvers<void>();
-    super.submit(gesture);
+    super.submit(
+      gesture,
+      evidence,
+      current && (() => {
+        const shown = current();
+        // The host drops this gesture, so the worker gives no answer to it.
+        if (!shown) finishGesture();
+        return shown;
+      }),
+    );
   }
 }
 
@@ -197,7 +210,12 @@ export const host = createHost({
         if (result.subId !== subscription) {
           throw new Error("Retired event binding");
         }
-        events.track(result.event, actions[0]);
+        events.track(
+          result.event,
+          actions[0],
+          undefined,
+          result.independentOf,
+        );
       }
       finishGesture();
       return result;

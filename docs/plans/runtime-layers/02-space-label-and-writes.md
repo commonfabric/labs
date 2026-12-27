@@ -7,13 +7,17 @@ shown to them. This carries out statements 1 to 4 of the guide.
 
 **Assumes:**
 
-- Somebody who joins a space later may find out that something from another
-  space, which they may not read, was written there ([Target](#target)). Not
-  confirmed by the owner. If not, only a declared limit lets such a write fit.
+- Decided by the owner: somebody who joins a space later may find out that
+  something from another space, which they may not read, was written there, and
+  not what ([Target](#target)).
 - A field that declares no readers stores a private value, and the value keeps
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
   readers of the field (statement 2). If not, its label has to change.
+- Decided by the owner: a value whose readers are declared keeps only these when
+  it leaves the space, and does not get `Space(here)`. So Dan still reads a copy
+  of a private note after leaving the space that it came from
+  ([plan 16](16-groups.md), decision 15).
 - Decided by the owner, for 3b: an answer about membership from another server
   holds for one day.
 
@@ -61,8 +65,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   `Space(S)`. `Unknown` names a space to ask about. If everyone may read S,
   every principal, and a request with none, is `Reader` of S. When that role is
   removed, copies elsewhere close too.
-- `cfc::resolve` gives a place without a declaration the label `Space(here)`.
-  Declared readers apply in addition, as now. A declared empty list means
+- `cfc::resolve` gives a place without a declaration the label `Space(here)`. A
+  place that declares its readers gets only these. Whether the reader has a role
+  in the space is checked for the session, beside the label
+  ([plan 16](16-groups.md#who-gets-an-answer)). A declared empty list means
   everyone.
 - **The short form at rest is the declaration.** A stored class says what the
   value adds to the label of its place; `declare` adds the rest at a read. A
@@ -91,6 +97,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   learns that something from a space that they may not read was written there,
   and never what. An author who wants to hide this too declares the orders as a
   limit of the list. Then Carl reads "Not shown to you" with and without orders.
+  Of these three declarations an author can write only `AllowListingSkip` today.
+  The compiler accepts a release only to the readers of the space that the
+  policy is in (`compiler/src/types/exchange.rs`), and no space as a limit in
+  `Confidential`. The other two need a form in the language.
 
 ## Changes
 
@@ -164,12 +174,13 @@ and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. Remove the role leases, which nothing uses: only
-`bind_remote_membership` adds one, and nothing calls it. That is `RoleLease`,
-`RoleCache`, `RoleCheck`, `Fence`, `bind_remote_membership`, and their test in
-`d51_cross_server.rs`. Between servers all stays as today: the list of people,
-and 15 seconds for exports (`LEASE`, `consumer/images.rs`). _Tests:_
-`server/tests/live_multi_space.rs`: joining, leaving. +250 −650. Depends on 2.
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Remove the
+role leases, which nothing uses: only `bind_remote_membership` adds one, and
+nothing calls it. That is `RoleLease`, `RoleCache`, `RoleCheck`, `Fence`,
+`bind_remote_membership`, and their test in `d51_cross_server.rs`. Between
+servers all stays as today: the list of people, and 15 seconds for exports
+(`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
+joining, leaving. +250 −650. Depends on 2.
 
 **3b. Membership on another server** comes with plan 9, change 6, and after 4.
 Add one question and one notice to the viewer's stream
@@ -184,15 +195,19 @@ a server that is away for less and for more than a day (test clock), a restart.
 +400 −150.
 
 **4. Values leave with the clause.** Every caller of `members_label` uses
-`Space(S)`, except toward another server (3b). The `audience` of `Exports` and
-`Foreign` goes. In `event/calls.rs`, `holds` and the comparison for `returned`
-go, and `added` is the one clause until plan 3 supplies the labels of arguments.
-_Tests:_ in `live_multi_space.rs`, with the place as a parameter: Ana copies a
-value of Family to a shared page. Cem joins Family and reads the copy; Dana
-leaves and does not. Copied back, the value is ordinary. The same with Ana's
-agent, and with a Family that everyone may read until that role is removed
-(`Request::public`). _Person:_ the first sentence of this plan. +250 −350.
-Depends on 3a.
+`Space(S)` for a value from a place without a declaration, and adds nothing to
+one whose readers are declared, except toward another server (3b). The
+`audience` of `Exports` and `Foreign` goes. In `event/calls.rs`, `holds` and the
+comparison for `returned` go. `added` is the one clause `Space(S)`, also for an
+argument whose readers are declared, until change 6 of plan 3 uses the labels of
+the arguments. _Tests:_ in `live_multi_space.rs`, with the place as a parameter:
+Ana copies a value of Family to a shared page. Cem joins Family and reads the
+copy; Dana leaves and does not. A page in Dana's Home that shows a note of
+Family which only Dana may read, and stores a copy of it without a call, still
+has the copy after that, and no longer the note. Copied back, the value is
+ordinary. The same with Ana's agent, and with a Family that everyone may read
+until that role is removed (`Request::public`). _Person:_ the first sentence of
+this plan. +250 −350. Depends on 3a.
 
 **5a. The store takes a copy of any size.** `commit_batch`
 (`server/src/directory/application/event.rs`) has no byte bound of its own, but
@@ -276,10 +291,21 @@ query that does not read the price stays on the index
 (`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. In a shared field
 whose readers name the acting person, a private note of Ana's decides that
 something is written: refused if the field has Ben's value or none, and stored
-if it has Ana's. With `PerUser` it is stored in each case. An event whose text
+if it has Ana's. With `PerUser` it is stored in each case. A value without a
+name, from before change 1 of plan 13, counts as one that every reader of the
+space could read: refused in a shared space, and stored in a Home, which only
+its owner reads (`toggleTask` of Home on an old row). An event whose text
 only Ana may read replaces Ben's value there: stored, and until this change
 refused. In `live_multi_space.rs`, the rule that follows the orders, before and
-after Carl joins the list. _Person:_ the private price. +500 −250. Depends on 2,
+after Carl joins the list.
+
+_Before building it:_ find out who can read the spaces with private lists that
+are not a Home, such as those of the two inbox patterns of CFS. If somebody
+besides the owner can, a press that changes a row from before change 1 of plan
+13 would be refused there. Tell the owner of the project first, together with a
+way to give those rows the name of whoever they belong to.
+
+_Person:_ the private price. +500 −250. Depends on 2,
 3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
 plan 3, change 5: until then a button stores a private value that it passes on
 without its limits. Change 3 of plan 4 follows.
@@ -287,8 +313,10 @@ without its limits. Change 3 of plan 4 follows.
 ## Later
 
 When a real pattern meets the refusal of `x = condition ? next : x` under a
-private `condition`: let a conditional expression whose arms only compute a
-value add the label of the condition to its result, and not to the branch label.
+private `condition`, and at the latest with change 10 of plan 13, whose notice
+names this form: let a conditional expression add the label of the condition to
+its result, and not to the branch label. This holds if each arm only passes on a
+constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 

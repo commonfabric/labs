@@ -93,7 +93,10 @@ pub enum Refusal {
 pub struct Delivery<'a> {
     pub expected: &'a Review,
     pub rendered_at_ms: u64,
-    pub validity_ms: u64,
+
+    /// Until when the action can commit (CLIENT-68).
+    pub valid_until_ms: u64,
+
     pub acts_for: bool,
 }
 
@@ -105,14 +108,11 @@ impl Delivery<'_> {
         current: &[Binding<'_>],
         hash: Hash,
     ) -> Result<(), Refusal> {
-        if self.acts_for || self.expected != review {
+        if self.acts_for || self.expected != review || now_ms < self.rendered_at_ms {
             return Err(Refusal::Invalid);
         }
-        if now_ms
-            .checked_sub(self.rendered_at_ms)
-            .ok_or(Refusal::Invalid)?
-            > self.validity_ms
-        {
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/177
+        if now_ms > self.valid_until_ms {
             return Err(Refusal::StaleRender);
         }
         if snapshot_digest(current, hash) != Some(review.snapshot_digest)

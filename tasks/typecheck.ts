@@ -367,6 +367,10 @@ function isManifest(file: string): boolean {
  * names in `compilerOptions.types` reaches the manifest one step further
  * out. The root manifest and the lock file decide that for every module.
  *
+ * With `readers`, a changed path also reaches the modules of the graph that it
+ * returns for that path, one step further out. A type check has no use for
+ * them, since what a module opens as it runs alters no type.
+ *
  * The returned function answers from the imports as they stand in the
  * tree; the graph is read, once, the first time it is asked about a change
  * that touches something.
@@ -374,6 +378,7 @@ function isManifest(file: string): boolean {
 export async function changeReach(
   root: string,
   roots: () => readonly string[],
+  readers?: (file: string, modules: Iterable<string>) => readonly string[],
 ): Promise<
   (changed: ReadonlySet<string>) => Map<string, number> | "everything"
 > {
@@ -390,7 +395,11 @@ export async function changeReach(
   }
 
   let read:
-    | { importers: Map<string, string[]>; inScope: Map<string, string[]> }
+    | {
+      importers: Map<string, string[]>;
+      inScope: Map<string, string[]>;
+      modules: Set<string>;
+    }
     | undefined;
   const graph = () => {
     if (read !== undefined) return read;
@@ -407,14 +416,14 @@ export async function changeReach(
       if (held === undefined) inScope.set(scope, [file]);
       else held.push(file);
     }
-    read = { importers, inScope };
+    read = { importers, inScope, modules };
     return read;
   };
 
   return (changed) => {
     const hops = new Map<string, number>();
     if (changed.size === 0) return hops;
-    const { importers, inScope } = graph();
+    const { importers, inScope, modules } = graph();
     let frontier = [...changed];
     for (let distance = 0; frontier.length > 0; distance++) {
       const next: string[] = [];
@@ -430,6 +439,8 @@ export async function changeReach(
         const naming = ambient.get(at);
         if (naming !== undefined) next.push(naming);
         for (const importer of importers.get(at) ?? []) next.push(importer);
+        if (distance > 0) continue;
+        for (const reader of readers?.(at, modules) ?? []) next.push(reader);
       }
       frontier = next;
     }

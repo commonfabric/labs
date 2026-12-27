@@ -125,6 +125,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.value_shape(f, ty, "".into(), true)?
         };
+        p.public_only.insert(p.values.len() as u32);
         let hole = Some(p.hole(
             v,
             SinkClass::ComponentProperty {
