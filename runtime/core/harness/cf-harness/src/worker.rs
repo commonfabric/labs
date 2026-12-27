@@ -762,13 +762,13 @@ impl Worker {
             if unbounded(row, governed) && !can_write(&row.response.0, &label.0) {
                 label = confine(&label, &row.response);
             }
-            // The writer of a quoted request stated its parts, and the label is
-            // that of the whole field. So none of them is a command.
-            let quoted = row.task.as_ref().is_some_and(|task| task.quoted);
-            let evidence = match quoted {
-                true => None,
-                false => command(&label, subject, prompt),
-            };
+            // Only the connector's parts attest which press began this run.
+            // A plain queue carries the stored label of the whole field.
+            let evidence = row
+                .task
+                .as_ref()
+                .filter(|task| !task.quoted)
+                .and_then(|_| command(&label, subject, prompt));
             if let Some(evidence) = &evidence {
                 parts.push(context(origin(&evidence.influence.0.surface)));
             }
@@ -2228,6 +2228,13 @@ mod stock_tests {
             granted(&worker, &private).commands.0[&press.surface],
             ["Ada"]
         );
+
+        // A plain queue can still hold the words and label of an earlier press.
+        request.task = None;
+        (request.prompt, request.label) = pressed("Order rye", "first");
+        let plain = Worker::parts(&request, "Ada", &Label::default());
+        assert!(plain.iter().all(|part| part.evidence.is_none()));
+        assert!(granted(&worker, &plain).commands.0.is_empty());
     }
 
     #[test]

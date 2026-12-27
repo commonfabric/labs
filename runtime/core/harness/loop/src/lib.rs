@@ -55,7 +55,7 @@ pub use gateway::{
     ModelResponse, ModelSupport, NativeTool, OfferedTool, Parts, Purpose, RequestedCall,
 };
 pub use handles::without_addresses;
-pub use labels::{include_inputs, same_prompt};
+pub use labels::{include_inputs, ingest, same_prompt};
 pub use provider::{
     Call, Fault, Files, Observation, Observations, Opening, Progress, Provider, Providers,
     Reference,

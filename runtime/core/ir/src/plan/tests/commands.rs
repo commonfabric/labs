@@ -93,7 +93,10 @@ fn words_of(name: Option<&str>, children: Vec<TemplateNode>) -> Option<String> {
 fn the_words_of_a_control_are_all_that_it_shows() {
     let shown = |children| words_of(None, children);
     let some = |words: &str| Some(words.to_owned());
-    assert_eq!(shown(vec![text(" Order bread ")]), some("Order bread"));
+    for words in [" Order bread ", "\u{0085}Order", "\u{0085}"] {
+        assert_eq!(shown(vec![text(words)]), some(words));
+    }
+    assert_eq!(shown(vec![text("\u{feff}")]), some("Order"));
     let nested = vec![
         text("Order "),
         element(attributes(&[]), vec![hole(1), text(" bread")]),

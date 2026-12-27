@@ -271,6 +271,19 @@ fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
 
+/// The interface whose stored row an input refers to. A wish, a presence value
+/// and an input that allows `null` hold the record itself.
+pub(super) fn referenced_row(f: &Field) -> Option<&Key> {
+    let ty = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    match ty {
+        Ty::Row(key, _) if wish(f).is_none() && !attribute_present(f) => Some(key),
+        _ => None,
+    }
+}
+
 // An optional writable input still binds its backing column. Only the
 // column can be absent. Its value is not another writable reference.
 fn writable_input(ty: &Ty) -> Option<&Ty> {
@@ -306,11 +319,29 @@ fn scope(f: &Field) -> std::result::Result<Scope, String> {
     Ok(scope.unwrap_or(Scope::PerSpace))
 }
 
+/// Adds the interfaces of all records in the type of a value.
+fn named_records(ty: &Ty, found: &mut Set<Key>) {
+    match ty {
+        Ty::Row(key, fields) => {
+            if found.insert(key.clone()) {
+                fields.values().for_each(|f| named_records(&f.ty, found));
+            }
+        }
+        Ty::Record(fields) => fields.values().for_each(|f| named_records(&f.ty, found)),
+        Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => named_records(t, found),
+        Ty::Tuple(ts) | Ty::Union(ts) => ts.iter().for_each(|t| named_records(t, found)),
+        _ => {}
+    }
+}
+
+/// Lists the rows that the pattern `root` stores or takes from its callers.
+/// `given` names the inputs that some caller in the program gives.
 pub(super) fn inventory(
     owners: &Owners,
     root: &str,
     state: &Fields,
     d: &mut Declarations,
+    given: &Set<String>,
     needs_owner: bool,
 ) -> std::result::Result<Vec<Row>, String> {
     let mut rows = Map::new();
@@ -478,19 +509,13 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| wish(field).is_none() && !attribute_present(field))
-        .filter_map(|field| {
-            let ty = match &field.ty {
-                Ty::Optional(t) => t.as_ref(),
-                t => t,
-            };
-            if let Ty::Row(key, _) = ty {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
+        .filter_map(referenced_row)
+        .cloned()
         .collect::<Set<_>>();
+    let mut taken = Set::new();
+    for (_, field) in state.iter().filter(|(name, _)| given.contains(*name)) {
+        named_records(&field.ty, &mut taken);
+    }
 
     let mut pending = rows
         .keys()
@@ -516,7 +541,12 @@ pub(super) fn inventory(
                 nested.push(owner);
                 continue;
             }
-            if !standalone.contains(key) {
+            // An input that a caller gives takes the caller's value, and that
+            // is a record where no caller has rows of this type. An input that
+            // no caller gives, as in the installed pattern, has a row here.
+            // An interface has one form in a pattern, so a record of it inside
+            // another given input counts too.
+            if !standalone.contains(key) || taken.contains(key) {
                 continue;
             }
             known.insert(key.clone());
@@ -694,6 +724,17 @@ impl Field {
         }
         Ok(DeclaredLabel::from_policy(&policy, runtime))
     }
+}
+
+/// Whether the field requires a claim that belongs to one value, such as its
+/// author. Only a certificate passes from several values to a computed one.
+pub(super) fn requires_own_claim(field: &Field) -> bool {
+    let claims = match attribute(field, "RequiresIntegrity") {
+        Some(Ty::Tuple(claims)) => claims.as_slice(),
+        Some(claim) => std::slice::from_ref(claim),
+        None => &[],
+    };
+    claims.iter().any(|claim| certification(claim).is_none())
 }
 
 /// String IDs and the structured PolicyCertified form denote the same witness.
@@ -1257,18 +1298,29 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
-                let mut cases = Map::new();
-                for (i, item) in items.iter().enumerate() {
-                    cases.insert(i as u32, self.scalar(item)?);
+                let mut cases = Vec::new();
+                for item in items.iter() {
+                    // The functions of `dates.ts` use the plain types.
+                    cases.push((item.undated(), self.scalar(item)?));
                 }
-                let definition = TypeDef::Union { cases };
-                // The functions of `dates.ts` use the plain types.
-                let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if *variants == items {
+                    if variants.len() == cases.len()
+                        && cases.iter().all(|(item, _)| variants.contains(item))
+                    {
                         return Ok(*id);
                     }
                 }
+                // The type of a call's result can list the cases of the handler's
+                // result in another order. Both have to number them alike.
+                let items: Vec<_> = cases.iter().map(|(item, _)| item.clone()).collect();
+                if let Some(order) = self.variants.values().find_map(|v| same_tags(&items, v)) {
+                    let mut order = order.into_iter();
+                    cases.sort_by_cached_key(|_| order.next());
+                }
+                let (items, types): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+                let definition = TypeDef::Union {
+                    cases: (0..).zip(types).collect(),
+                };
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
                 self.variants.insert(id, items);
@@ -1949,6 +2001,29 @@ impl Lower<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Finds the place of each record in `variants`, if both lists name the same
+/// records with the same tags.
+fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
+    if items.len() != variants.len() {
+        return None;
+    }
+    items.first()?.fields()?.keys().find_map(|key| {
+        let place = |item: &Ty| {
+            let fields = item.fields()?;
+            let Ty::Literal(tag) = &fields.get(key)?.ty else {
+                return None;
+            };
+            Ty::tagged_case(items, key, tag)?;
+            let place = Ty::tagged_case(variants, key, tag)?;
+            fields
+                .keys()
+                .eq(variants[place].fields()?.keys())
+                .then_some(place)
+        };
+        items.iter().map(place).collect()
+    })
 }
 
 #[cfg(test)]

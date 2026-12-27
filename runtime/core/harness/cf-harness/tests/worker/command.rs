@@ -7,7 +7,7 @@ use super::{
     stock::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
     },
-    stock::{fields, instantiate, work_for},
+    stock::{fields, instantiate, scoped_for, work_for},
     support::{LIMIT, World, calls, held, says},
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
@@ -333,9 +333,20 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
     let outcome = bench.press(1, &[], None).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
-    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
     // Each request takes several durable writes in the queue and in the Home.
-    let commands = timeout(4 * LIMIT, async {
+    // The delegation must cover connecting and the entire wait for all rows.
+    let wait = 4 * LIMIT;
+    let mut worker = scoped_for(
+        bench.dir.path(),
+        bench.serving.addr,
+        2,
+        1,
+        Some(&[]),
+        Scope::ALL,
+        LIMIT + wait,
+    )
+    .await;
+    let commands = timeout(wait, async {
         loop {
             let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
             let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
@@ -552,6 +563,10 @@ async fn a_text_from_another_space_is_no_command_after_a_later_event() {
 #[ignore = "a commit runs no rule of another instance that reads the changed one"]
 async fn a_press_alone_gives_the_run_of_another_instance_a_command() {
     take_a_wish_from(10, true).await;
+}
+
+#[tokio::test]
+async fn a_press_alone_gives_the_run_in_another_space_a_command() {
     take_a_wish_from(11, true).await;
 }
 

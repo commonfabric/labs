@@ -249,7 +249,9 @@ impl ReviewedSite<'_> {
             match node {
                 TemplateNode::Text { value } => {
                     let part = String::from_utf16_lossy(&value.to_utf16());
-                    worded |= !part.trim().is_empty();
+                    worded |= part
+                        .chars()
+                        .any(|c| !commonfabric_core_oplib::text::is_whitespace(c as u32));
                     text.push_str(&part);
                 }
                 TemplateNode::Hole { hole } => match disclosed(*hole) {
@@ -280,7 +282,7 @@ impl ReviewedSite<'_> {
         if !worded {
             return self.contract(constants).map(|contract| contract.action);
         }
-        whole.then(|| text.trim().to_owned())
+        whole.then_some(text)
     }
 
     /// Resolves the declaration on the control and its surface. The signed

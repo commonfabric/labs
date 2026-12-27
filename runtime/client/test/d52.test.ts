@@ -950,6 +950,49 @@ describe("D52 session-bound interactions", () => {
     transport.close();
   });
 
+  it("asks for a later attempt, on the same connection, while a space cannot be opened", async () => {
+    const peer = sharedSocket();
+    const { transport, sent, event, closed } = peer;
+    const delays: unknown[] = [];
+    const failures: Error[] = [];
+    transport.listen({
+      connected() {},
+      receive() {},
+      fail: (error) => failures.push(error),
+      busy: (request, retryAfterMs) =>
+        delays.push([request.clientEventId, retryAfterMs]),
+    });
+    const lookup = () => {
+      const request = decodeResolution(sent.at(-1)!);
+      if (request.kind !== "resolve") throw new Error("Missing lookup");
+      return request.requestId;
+    };
+    const first = decodeClientMessage(event);
+    if (first.kind !== "event") throw new Error("Missing event");
+    const second = { ...first, clientEventId: bytes(32, 2).toHex() };
+    transport.send(event);
+    transport.send(encodeMessage(second));
+    peer.deliver(encodeResolution({
+      kind: "resolved",
+      seq: 1n,
+      requestId: lookup(),
+      result: { kind: "unavailable", retryAfterMs: 250 },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(delays).toEqual([
+      [first.clientEventId, 250],
+      [second.clientEventId, 250],
+    ]);
+    expect([closed(), failures, sent.length]).toEqual([false, [], 1]);
+
+    transport.send(event);
+    expect(sent).toHaveLength(2);
+    resolved(peer, lookup());
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(decodeSigned(sent[2]).kind).toBe("event");
+    transport.close();
+  });
+
   it("closes the invitation handshake with its represented socket", async () => {
     const peer = sharedSocket(true);
     const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;

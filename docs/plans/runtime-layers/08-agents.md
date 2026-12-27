@@ -317,7 +317,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `evidence`, and from change 2 of plan 7 on, Home asks; "Mail Bob my note",
    typed, sends the private note with change 9 and is refused with `label`
    before it. _A person notices:_ pressing "Ask" gets the work done, with no
-   setup. +100 −450. Depends on change 3 of plan 3.
+   setup. +100 −450.
 7. **One gate.** `may_leave` replaces both tests in `loop/src/calls.rs` and the
    one for the model in `run.rs`. Remove `SinkVerdict`, `labels::batch`,
    `write_label` and `write_reason`, with their replay in

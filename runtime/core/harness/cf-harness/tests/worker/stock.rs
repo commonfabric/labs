@@ -72,6 +72,18 @@ pub(super) async fn scoped(
     readers: Option<&[u8]>,
     grant: Scope,
 ) -> Client {
+    scoped_for(dir, addr, signer, issuer, readers, grant, 2 * LIMIT).await
+}
+
+pub(super) async fn scoped_for(
+    dir: &Path,
+    addr: SocketAddr,
+    signer: u8,
+    issuer: u8,
+    readers: Option<&[u8]>,
+    grant: Scope,
+    lifetime: std::time::Duration,
+) -> Client {
     let start = commonfabric_core_client::now() - 1000;
     let (chain, scope) = if issuer == signer {
         // A person's own session states limits only if the test names some.
@@ -84,7 +96,7 @@ pub(super) async fn scoped(
             Kind::ActsFor,
             grant.clone(),
             start,
-            Some(start + 120_000),
+            Some(start + lifetime.as_millis() as u64),
         )
         .unwrap();
         let reads = readers.map(|readers| {
