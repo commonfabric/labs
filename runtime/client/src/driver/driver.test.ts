@@ -15,7 +15,11 @@ import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import { decodeOutcomeQuery } from "../protocol/codec.ts";
 import { encodePresence } from "../protocol/presence.ts";
-import { bindSigningSocket, WebSocketRowTransport } from "../host/transport.ts";
+import {
+  bindSigningSocket,
+  holdsWrites,
+  WebSocketRowTransport,
+} from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -300,7 +304,11 @@ describe("EngineSession", () => {
             .toBeUndefined();
         }
         expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
-        const first = engine!.takeFirst(ui, () => {})!;
+        // The opening view carries its changes, which a page draws at once.
+        const first = engine!.takeFirst(
+          { ...ui, includeChanges: true },
+          () => {},
+        )!;
         expect((await first.screen).requestId).toBe(first.view.nextRequest());
         expect(sent).toHaveLength(0);
         expect(engine!.nextRequest()).toBe(4);
@@ -587,6 +595,45 @@ describe("EngineSession", () => {
     transport.close();
     await first.home.close();
     await next.home.close();
+  });
+
+  it("holds an event until it knows the key of the event's space", async () => {
+    const { home, engine, sent, deliver, socket, targetKey } = directoryPair(
+      true,
+    );
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, engine!.mount());
+    transport.listen({
+      connected() {},
+      receive() {},
+      fail(error) {
+        throw error;
+      },
+    });
+    const space = parseDid(targetKey.did)!.toHex();
+    const event = home.event(1, empty, undefined, {
+      instance: sub.instance,
+      planHash: plan,
+    });
+    expect(transport.send(encodeMessage({ ...event, space }))).toBe(true);
+    expect(transport.send(encodeMessage({
+      ...event,
+      space,
+      clientEventId: "ab".repeat(32),
+    }))).toBe(true);
+    // Only the question for the key has left the page.
+    expect([sent.length, holdsWrites(socket)]).toEqual([1, true]);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: decodeResolution(sent[0]).requestId,
+      seq: 1n,
+      spaceKey: targetKey.publicKey,
+      result: { kind: "notFound" },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect([sent.length, holdsWrites(socket)]).toEqual([3, false]);
+    transport.close();
+    await home.close();
   });
 
   it("names the limit that an opening view reached", async () => {

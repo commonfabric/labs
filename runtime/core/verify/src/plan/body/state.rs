@@ -100,7 +100,9 @@ impl InstructionCheck<'_, '_, '_> {
                     matches!(rel.source, RelationSource::Stored),
                     InvalidRelationShape,
                 )?;
-                self.typed(*record, rel.row_type)?;
+                // The record can leave out fields that have a default.
+                let value = self.slot(*record).ok_or(UndefinedValue(*record))?;
+                require(value.ty == rel.row_type, OperandType)?;
                 self.result(&TypeDef::Reference {
                     kind: RefKind::RowRef {
                         row_type: rel.row_type,

@@ -4,7 +4,9 @@ use super::{
     exchange,
     socket::{Socket, key},
 };
-use commonfabric_core_abi::session::{ClientKind, Control, CoreSupport, FIRST_VIEW, Open};
+use commonfabric_core_abi::session::{
+    ClientKind, Control, CoreSupport, FIRST_DRAWING, FIRST_VIEW, Open,
+};
 use commonfabric_core_identity::session_anchor;
 use commonfabric_core_protocol::{
     interaction::Session,
@@ -29,6 +31,19 @@ pub(super) async fn open(
     signer: u8,
     addresses: &[&[u8]],
 ) -> (Socket, Control) {
+    let features = [FIRST_VIEW, FIRST_DRAWING];
+    open_with(addr, instance, kind, signer, addresses, &features).await
+}
+
+/// Opens an engine that lists these features when it names an address.
+pub(super) async fn open_with(
+    addr: SocketAddr,
+    instance: [u8; 32],
+    kind: ClientKind,
+    signer: u8,
+    addresses: &[&[u8]],
+    features: &[&str],
+) -> (Socket, Control) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
         .headers_mut()
@@ -48,7 +63,8 @@ pub(super) async fn open(
     let mut requires = vec!["base".into()];
     let client_nonce = [1; 16];
     if !addresses.is_empty() {
-        understands.extend([FIRST_VIEW.into(), "d52".into()]);
+        understands.extend(features.iter().map(|name| name.to_string()));
+        understands.push("d52".into());
         requires.push("d52-compact".into());
     }
     let open = Control::Open(Open {

@@ -25,7 +25,13 @@ export type {
   TemplateKey,
   TemplateNode,
 } from "./ir.ts";
-export { changedReview, Renderer, type RendererOptions } from "./renderer.ts";
+export {
+  changedReview,
+  isUnseenReview,
+  Renderer,
+  type RendererOptions,
+  type UnseenReview,
+} from "./renderer.ts";
 export {
   type ComponentBinding,
   type ComponentBindingRegistry,
