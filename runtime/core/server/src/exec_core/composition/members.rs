@@ -299,6 +299,23 @@ pub(crate) fn projected_member(
     })
 }
 
+/// A page can be retained only when no query sources remain.
+pub(crate) fn remove_windows(
+    world: &mut World,
+    key: (Id, InterfaceId),
+    fields: impl IntoIterator<Item = ExportFieldId>,
+) {
+    let Some(sources) = world.member_queries.get_mut(&key) else {
+        return;
+    };
+    for field in fields {
+        sources.remove(&Member::Window(field));
+    }
+    if sources.is_empty() {
+        world.member_queries.remove(&key);
+    }
+}
+
 /// Records a member that its provider failed to compute. The reader learns
 /// only that the member is unavailable.
 fn report_export(decl: &Declaration, view: ViewId, limit: bool) {
@@ -597,13 +614,11 @@ impl Frame {
         }
         // A selected export can have a window from an earlier projection.
         // Only a window that fits the current provider may supply a later read.
-        if let Some(sources) = world.member_queries.get_mut(&(handle, interface)) {
-            for (slot, _, _) in &projected {
-                if let Some(field) = slot.2 {
-                    sources.remove(&Member::Window(field));
-                }
-            }
-        }
+        remove_windows(
+            world,
+            (handle, interface),
+            projected.iter().filter_map(|(slot, _, _)| slot.2),
+        );
         for slot in windows {
             world.member_values.remove(&slot);
             world.member_unavailable.remove(&slot);
@@ -1553,4 +1568,23 @@ fn a_reader_learns_whether_a_value_failed_under_the_label_of_the_value() {
         assert_eq!(*status.value, Value::Bool(expected));
         assert_eq!(&status.label, label);
     }
+}
+
+#[test]
+fn dropping_the_last_window_leaves_a_page_without_query_sources() {
+    let mut world = World::default();
+    let key = (Id::from_bytes([3; 32]), InterfaceId(1));
+    let first = ExportFieldId(0);
+    let second = ExportFieldId(1);
+    let sources = world.member_queries.entry(key).or_default();
+    let hidden = Datum::new(Value::Bool(true), LabelDictionary::default().public());
+    for field in [first, second] {
+        sources.insert(Member::Window(field), Err(hidden.clone()));
+    }
+    remove_windows(&mut world, key, [first]);
+    let remaining = &world.member_queries[&key];
+    assert!(!remaining.contains_key(&Member::Window(first)));
+    assert!(remaining.contains_key(&Member::Window(second)));
+    remove_windows(&mut world, key, [second]);
+    assert!(world.member_queries.is_empty());
 }
