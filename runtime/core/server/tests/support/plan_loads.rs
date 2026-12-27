@@ -56,7 +56,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 /// The counters belong to the process, so each test counts in a process that
 /// runs nothing else.
-fn alone() -> bool {
+pub(super) fn alone() -> bool {
     const CHILD: &str = "CF_PLAN_LOADS_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;

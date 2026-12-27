@@ -439,6 +439,7 @@ fn restore_text(
                         let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
                         dictionary.intern(shape.clone()).map_err(|_| invalid())
                     },
+                    true,
                 )?;
             }
             Ok(())
@@ -1949,7 +1950,6 @@ impl Runner<'_> {
                 payload_bytes: bytes,
                 request_label: class(&label)?,
                 branch_label: class(&branch)?,
-                grant: effects::grant(sink_id, principal),
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
@@ -2135,7 +2135,6 @@ impl Runner<'_> {
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
-            subject: effects::did,
         }
         .submit(
             &mut sequencer,
@@ -2307,7 +2306,10 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             (reference::Destination::Membership(items), write.clone()),
             (reference::Destination::Field(items, titles), write),
@@ -2505,7 +2507,10 @@ export const add = test("create a card", t => {
         inputs: snap.world.inputs.clone(),
         ..Default::default()
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             reference::Destination::Membership(cards),
             reference::Destination::Field(cards, card),

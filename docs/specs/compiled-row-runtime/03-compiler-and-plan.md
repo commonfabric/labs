@@ -225,6 +225,8 @@ with it.
   an event adds (DATA-17), so a list can have a `push` in both branches of an
   `if`. Another `push` changes neither the entry in the lock nor a row that
   exists.
+  All places in a handler that create one pattern, bind its inputs or read its
+  result are one site in the same way, named by the handler and the pattern.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
@@ -281,7 +283,7 @@ struct Plan {
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
-| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
+| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query. A value library that a handler uses in several places has bindings here only if all of them pass the same ones. An instance that a handler creates or binds has none here, because the operation in the handler holds them | Instance creation, the executor |
 | Policies | The portable policy representation of every declaration | The kernel |
 | Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
 | Interface | What the plan exports and what it costs | Binding, installation, the gates |
@@ -518,11 +520,21 @@ an `Apply`.
   Otherwise it declares both: the class of the longer key holds the
   labels of fields the shorter one does not compare, and a reader of the
   shorter key would be refused, or would miss, a row it may find
-  (LABEL-37). The plan's interface lists each index
-  with the expression that asked for it, and the results script reports
-  the bytes it adds for each row (STORE-33). A filter that compares no
+  (LABEL-37). The plan's interface lists the reads that deployed verifiers
+  accept in `index_reads`. For compound filters, optional fields, boolean
+  tests and projections of a filter without a window, the server finds an
+  ordered index in the relation by its key. These reads do not appear in
+  the CLI listing. The results script reports the bytes an index adds for
+  each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
   here. They are the cases of VIEW-17 and VIEW-19.
+
+  A filter compares a field for equality when it tests a boolean field or its
+  negation, and when it compares an optional field with `undefined`, because
+  the rows without a value have a range of their own (CORE-91). Tests joined
+  with `&&`, and filters that follow each other, give one key with up to four
+  distinct fields. A condition that reads no row leaves the key unchanged.
+  The core runs the whole filter on the rows of the range.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can

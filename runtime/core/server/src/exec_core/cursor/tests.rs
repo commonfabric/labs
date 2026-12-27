@@ -15,7 +15,7 @@ fn lock() -> String {
 }
 
 fn verb(plan: &ExecutablePlan) -> Option<Named> {
-    handler(plan, HANDLER, Default::default())
+    handler(plan, HANDLER, Default::default(), false)
 }
 
 #[test]
@@ -125,23 +125,9 @@ fn an_import_preserves_the_consumers_declared_read_set() {
     );
 }
 
-#[test]
-fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+/// A plan whose rows refer to an instance.
+fn referring_plan() -> ExecutablePlan {
     let mut plan = importing_plan();
-    let read = |plan: &ExecutablePlan, configured| {
-        scanned(
-            plan,
-            Some(lock().as_bytes()),
-            Default::default(),
-            Default::default(),
-            configured,
-            true,
-            &Default::default(),
-        )
-        .unwrap()
-        .relations
-    };
-    assert!(!read(&plan, false).contains(&REL));
     let value = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Reference {
         kind: RefKind::Instance {
@@ -158,8 +144,38 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
         .unwrap()
         .ty
         .ty = optional;
+    plan
+}
+
+#[test]
+fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+    let read = |plan: &ExecutablePlan, configured: bool| {
+        loaded(
+            plan,
+            Some(lock().as_bytes()),
+            Named::rows(Default::default()),
+            configured.then_some(&[][..]),
+        )
+        .unwrap()
+        .scanned
+    };
+    assert!(!read(&importing_plan(), false).contains(&REL));
+    let plan = referring_plan();
     assert!(read(&plan, false).contains(&REL));
     assert!(!read(&plan, true).contains(&REL));
+}
+
+#[test]
+fn a_handler_needs_rows_with_instances_only_for_its_argument() {
+    let plan = referring_plan();
+    let scans = |names| {
+        let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
+        load.scan(REL, false)
+    };
+    let event = |unresolved| handler(&plan, HANDLER, Default::default(), unresolved).unwrap();
+    assert!(!scans(event(false)));
+    assert!(scans(event(true)));
+    assert!(scans(Named::rows(Default::default())));
 }
 
 #[test]
@@ -346,7 +362,7 @@ export const Feed = pattern((s: PatternState<State>) => ({tell: tell(s), said: s
     );
     let items = RelationId(lock.relations.active["entry#Feed.items"]);
     let tell = HandlerId(lock.handlers.active["entry#tell"]);
-    let named = handler(&plan, tell, Default::default()).unwrap();
+    let named = handler(&plan, tell, Default::default(), false).unwrap();
     let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
     assert!(load.scan(items, false));
 }
@@ -355,7 +371,7 @@ export const Feed = pattern((s: PatternState<State>) => ({tell: tell(s), said: s
 fn an_argument_target_is_read_beside_an_append() {
     let mut plan = fixture();
     plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
-    let names = handler(&plan, HANDLER, [[7; 32]].into()).unwrap();
+    let names = handler(&plan, HANDLER, [[7; 32]].into(), false).unwrap();
     let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
     assert!(!load.scan(REL, false));
     assert!(load.appends.contains(&REL));
@@ -398,14 +414,18 @@ export const Feed = pattern((s: PatternState<State>) => ({title: s.selected?.abo
             rows.push(referring(notes, "about", 2, target));
         }
         let complete = load
-            .include_references(&mut rows, |relation, id| {
-                if relation == notes && *id == [2; 32] {
-                    assert!(!present);
-                    return Ok(Some(referring(notes, "about", 2, target).row));
-                }
-                Ok((relation == items && *id == [target; 32])
-                    .then(|| empty(*id, [1; 32], 0, &[]).into()))
-            })
+            .include_references(
+                &mut rows,
+                |_| Ok(Vec::new()),
+                |relation, id| {
+                    if relation == notes && *id == [2; 32] {
+                        assert!(!present);
+                        return Ok(Some(referring(notes, "about", 2, target).row));
+                    }
+                    Ok((relation == items && *id == [target; 32])
+                        .then(|| empty(*id, [1; 32], 0, &[]).into()))
+                },
+            )
             .unwrap();
         assert!(complete);
         assert_eq!(rows.len(), 3);
@@ -431,18 +451,22 @@ fn a_reference_cycle_ends_and_a_long_chain_asks_for_a_scan() {
         bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
         bytes
     };
-    let names = handler(&plan, HANDLER, [id(0)].into()).unwrap();
+    let names = handler(&plan, HANDLER, [id(0)].into(), false).unwrap();
     let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
     for length in [2, SUPPORT_LOOKUPS + 1] {
         let mut reads = 0;
         let complete = load
-            .include_references(&mut vec![], |_, key| {
-                assert_eq!(key, &id(reads));
-                reads += 1;
-                let mut row = empty(*key, [1; 32], 0, &[]);
-                row.fields.insert(0, Value::Ref(id(reads % length)));
-                Ok(Some(row.into()))
-            })
+            .include_references(
+                &mut vec![],
+                |_| Ok(Vec::new()),
+                |_, key| {
+                    assert_eq!(key, &id(reads));
+                    reads += 1;
+                    let mut row = empty(*key, [1; 32], 0, &[]);
+                    row.fields.insert(0, Value::Ref(id(reads % length)));
+                    Ok(Some(row.into()))
+                },
+            )
             .unwrap();
         assert_eq!(complete, length <= SUPPORT_LOOKUPS);
         assert_eq!(reads, length.min(SUPPORT_LOOKUPS));
@@ -455,7 +479,9 @@ fn window() -> SortedWindow {
         relation: REL,
         index: Index::Declared(1),
         rows: Some(1),
-        equality: None,
+        tests: vec![],
+        unconditional: 0,
+        conditional: false,
         sorted: true,
     }
 }
@@ -473,6 +499,8 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         references: Default::default(),
         arguments: Default::default(),
         evaluates: true,
+        composes: true,
+        text_edits: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -496,6 +524,8 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         references: Default::default(),
         arguments: Default::default(),
         evaluates: true,
+        composes: true,
+        text_edits: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -668,7 +698,7 @@ fn a_missing_view_has_no_relation_summary() {
 
 #[test]
 fn a_missing_handler_has_no_effect_summary() {
-    assert!(handler(&fixture(), HandlerId(42), Default::default()).is_none());
+    assert!(handler(&fixture(), HandlerId(42), Default::default(), false).is_none());
 }
 
 #[test]
@@ -789,7 +819,8 @@ fn reader_page(
 ) -> Option<Vec<Row>> {
     let window = SortedWindow {
         rows: Some(count),
-        equality: Some((KEY, Bound::Value(Value::number(1.)))),
+        tests: vec![(KEY, Bound::Value(Value::number(1.)))],
+        unconditional: 1,
         ..window()
     };
     reader
@@ -1076,6 +1107,110 @@ fn compile(source: &str) -> (ExecutablePlan, PlanLock) {
     (plan, compiled.updated_lock)
 }
 
+/// The two fields together select one row per hundred, including both
+/// representations of zero. A write moves one more row into that range.
+#[test]
+fn a_compound_filter_decodes_only_its_matches() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Item = {room:number,open:boolean};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
+    positive:s.items.filter(r=>r.room===0&&r.open),
+    negative:s.items.filter(r=>r.room===-0&&r.open),
+    nan:s.items.filter(r=>r.room===NaN&&r.open),
+}));"#,
+    );
+    let relation = RelationId(lock.relations.active["entry#Feed.items"]);
+    let fields = &lock.fields[&relation.0].active;
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut classes = LabelStore::open(&store).unwrap();
+    classes
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
+        .unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], classes.position());
+    let viewer = Viewer {
+        store: &classes,
+        clearance: &clearance,
+        has_read_grant: false,
+        grant: None,
+        admits: &|_| true,
+        delegated: &|_| false,
+    };
+    let indexes = store.indexes(key).unwrap();
+    let owner = [1; 32];
+    let row = |n: u64, opened| {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        let mut row = empty(id, owner, 0, &indexes);
+        row.occurrence = Some(n.to_be_bytes().to_vec());
+        let room = if !n.is_multiple_of(10) {
+            1.
+        } else if n.is_multiple_of(200) {
+            -0.
+        } else {
+            0.
+        };
+        row.fields.insert(fields["room"], Value::number(room));
+        row.fields.insert(fields["open"], Value::Bool(opened));
+        row
+    };
+    let mut start = 0;
+    for size in [100u64, 10_000] {
+        for first in (start..size).step_by(256) {
+            store
+                .write(|w| {
+                    for n in first..size.min(first + 256) {
+                        w.upsert(key, &row(n, n % 100 < 10))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        start = size;
+        for opened in [false, true] {
+            store.write(|w| w.upsert(key, &row(10, opened))).unwrap();
+            let (all, scan) = store.read_counted(|s| s.scan_relation(key)).unwrap();
+            let matches = all.iter().filter(|r| {
+                matches!(r.fields[&fields["room"]], Value::Number(bits) if f64::from_bits(bits) == 0.)
+                    && r.fields[&fields["open"]] == Value::Bool(true)
+            }).map(|r| r.id).collect::<BTreeSet<_>>();
+            assert_eq!(scan.rows_decoded, size);
+            assert_eq!(matches.len() as u64, size / 100 + u64::from(opened));
+            for name in ["positive", "negative", "nan"] {
+                let root = ViewId(lock.views.active[&format!("entry#Feed.{name}")]);
+                let named = view(&plan, root, &[], None, &projected_windows(&plan)).unwrap();
+                let window = &named.windows[&relation];
+                let prefix = prefix(&plan, window, &Default::default(), &[], &viewer);
+                if name == "nan" {
+                    assert!(prefix.is_none());
+                    continue;
+                }
+                let prefix = prefix.unwrap();
+                let (rows, seek) = store
+                    .read_counted(|s| window_rows(s, &viewer, key, window, 0, &owner, &prefix))
+                    .unwrap();
+                let rows = rows
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(rows, matches);
+                assert_eq!(seek.rows_decoded, matches.len() as u64);
+                eprintln!(
+                    "{size} {name} opened={opened} decoded {} -> {}",
+                    scan.rows_decoded, seek.rows_decoded
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn scalar_bindings_load_separately_from_a_sorted_list() {
     let (plan, lock) = compile(
@@ -1285,10 +1420,14 @@ fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId,
     let follow = |store: &Store, rows: &mut Vec<ConfirmedRow>| {
         let (complete, work) = store
             .read_counted(|s| {
-                load.include_references(rows, |relation, id| {
-                    assert_eq!(relation, items);
-                    Ok(s.get(key, id)?.map(Into::into))
-                })
+                load.include_references(
+                    rows,
+                    |_| Ok(Vec::new()),
+                    |relation, id| {
+                        assert_eq!(relation, items);
+                        Ok(s.get(key, id)?.map(Into::into))
+                    },
+                )
             })
             .unwrap();
         assert!(complete);

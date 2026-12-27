@@ -793,7 +793,7 @@ fn mount(
         instance,
         plan: hash,
         view,
-        changes: views::diff(&Default::default(), &image),
+        changes: views::diff(&Default::default(), &image).into(),
     })?;
     if verified.views[&view].template.is_none() || !has_slots(&verified) {
         return Some(());
@@ -804,7 +804,7 @@ fn mount(
     if !addresses.is_empty() {
         views::release_parts(&mut image, &addresses);
         let mount = &mut source.places().mounts[ordinal as usize - 1];
-        mount.changes = views::diff(&Default::default(), &image);
+        mount.changes = views::diff(&Default::default(), &image).into();
     }
     Some(())
 }
@@ -838,8 +838,9 @@ fn read_lookups(
                 let optional = matches!(ty, TypeDef::Optional { .. });
                 let value = values
                     .entry((input, optional))
-                    .or_insert_with(|| eval.looked_up(input, optional, labels));
-                parameters.push((key, value.clone()));
+                    .or_insert_with(|| eval.looked_up(input, optional, labels).ok());
+                // Without the value, the query of the part reads it and is refused.
+                parameters.extend(value.clone().map(|value| (key, value)));
             }
         }
     }

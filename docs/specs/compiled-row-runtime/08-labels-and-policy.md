@@ -261,9 +261,14 @@ Checks run in four places:
   that flowed into the field, by the specification's transition rules, in
   the kernel. It is never set from the acting principal alone.
 - **LABEL-72.** One function computes the label of a read from the
-  components of the row header, and every path that reads a row uses it: a
-  lookup by reference, a scan, a window, a binding, a mirror, and a rule. A
-  declared label that is tightened applies to rows already stored.
+  components of the row header and the declarations of the installed plan,
+  and every path that reads a row uses it: a lookup by reference, a scan, a
+  window, a search, a binding, an export, a branch, a mirror, a rule, and a
+  read from another space. So a declared label that is tightened applies to
+  rows already stored, and the update that tightens it writes nothing into
+  them. In a declaration, the current principal is whoever reads. A rule
+  that names it therefore closes a row only if a value of the row brought a
+  label.
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
@@ -704,7 +709,10 @@ timing the engine reports, and an audit record.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
-  observations.
+  observations. For each collection the viewer reads, the states agree
+  on whether anything is withheld. A strict refusal or a collection's
+  declared `skip` can reveal that fact (REPLICA-10). Which rows, how many
+  and what they contain remain hidden.
 
 ### Projections
 
@@ -795,8 +803,9 @@ timing the engine reports, and an audit record.
 - **LABEL-85.** A withheld contributor refuses a strict read also when the
   viewer may not know that it exists (LABEL-39). The refusal tells the
   viewer that something is withheld and no more, which §8.17.2 accepts. A
-  filter that a request supplies cannot change whether a row the viewer may
-  not know of causes a refusal.
+  collection that declares `skip` can still be listed. A filter that a
+  request supplies cannot change whether a row the viewer may not know of
+  causes a refusal.
 
 ### Writes through a reference
 
@@ -1128,9 +1137,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   well. A caller at a lower class sees the same result whether or not a
   claim at a higher class was consumed.
 - **T-LABEL-24. Every path.** One row is read by reference, by a scan, in a
-  window, through a binding, and by a rule, and each gives the same
-  decision for the same viewer. After its declared label is tightened, each
-  gives the tightened decision. One write is attempted as a handler's
+  window, in a search, through a binding, on a branch, by a rule, and from
+  another space, and each gives the same decision for the same viewer. After
+  its declared label is tightened, each gives the tightened decision, and
+  the row's stored labels are the same as before. One write is attempted as a handler's
   write, a statement, a rule's write, and a migration, and each passes the
   same admission.
 - **T-LABEL-25. Sequences.** In paired worlds that differ only in
@@ -1434,7 +1444,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The acting principal of an upgrade under a follow | The owner who recorded the follow, with the publisher and the release in the event's record (LABEL-99, [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)). §4.9.1 requires one authenticated acting principal, and the principal here is authenticated by a record of an earlier gesture and not by a session, which is what is filed. |
 | A follow whose issuer is no longer an owner | It goes on, and its issuer stays the acting principal of the upgrades it admits. Any owner withdraws or replaces it (FOLLOW-12). |
 | What a release under a follow may add | It is installed whole: every sink, verb that admits senders, reference written through, and rule it declares is in force at the cutover, as after an owner's own upgrade. The follow is the owner's consent, and the difference is recorded and shown (FOLLOW-32, FOLLOW-33). A lineage that arrives by a pattern reference follows the publisher its home names where an owner recorded a standing follow (FOLLOW-55). |
-| A statement that passes grants to a pattern that replaces another | A deprecation may hold a replacement map (FOLLOW-56). The map of the publisher a space follows takes effect as a release does, and it passes sink bindings, verbs in a delegation's scope, and statements by hash to the paired identifiers. No instance and no row moves (FOLLOW-57, FOLLOW-58). The part on statements by hash is LABEL-97 and stays behind its setting. |
+| A statement that passes grants to a pattern that replaces another | A deprecation may hold a replacement map (FOLLOW-56). The map of the publisher a space follows takes effect as a release does, and it passes verbs in a delegation's scope and statements by hash to the paired identifiers. No instance and no row moves (FOLLOW-57, FOLLOW-58). The part on statements by hash is LABEL-97 and stays behind its setting. |
 | Who records a follow | Any session of an owner, with no evidence of a gesture: an agent's session whose scope holds the verb, and the command line, included (FOLLOW-10). Tying an agent's follow to what the person asked for, by the intent refinement of §6.4, is the direction and is not specified. |
 | The installer of a rule that a release adds | The follow stands in the place of whoever installed it at the check of VIEW-67, and the owner who withdraws the follow becomes its installer (FOLLOW-34). |
 | The setting `successor_trust` | It is removed when LABEL-97 is ruled, and the rule then holds in every deployment. Until then it stays, and is off unless set. |
@@ -1493,6 +1503,7 @@ proposed.
 | An outcome delivered after the sender's access changed | CALL-21 checks delivery at each sending against the sender's access at that time. The specification does not say whether a result's label is fixed at commit or evaluated again at delivery. |
 | Who may read an instance's interface | [READ-6](19-interface-and-reads.md#describing) gives the names and types an instance exports to whoever may receive its plan and may read its existence. LABEL-100 proposes the existence label for this observation (T-LABEL-35). The specification leaves the label of interface metadata open. |
 | The server's listings as row-set reads | [READ-15 and READ-16](19-interface-and-reads.md#what-reading-reveals) apply §8.17 to every view that lists things, and return no count, cursor, or order that depends on unreadable rows. That the rule covers the server's own listings, and what the mark "more rows follow" may reveal, has to be confirmed. |
+| A role whose list not everyone may read | Only the helpers may read the list `helpers` for a surprise party. A page has notes with `UserRole<"helpers">`. The server refuses to create the instance with this private list (`invalid`). The server cannot resolve a role from a private binding. A label that enumerates the helpers can disclose their names to anyone who can observe its metadata. §4.6.4.1 requires protection of those observations. Can a label refer to the list while each person learns only whether they belong? The kernel has a fact for membership in a space (LABEL-110, §4.9.3), but none for membership in a list. No clause requires refusing the whole instance. This remains open as SIDE-271. |
 | A name readable by every reader of a space | [ADDR-17](18-addresses.md#resolution) makes a bound name, and the identifier it is bound to, readable by every reader. A name says that an entity exists, so binding one releases that fact. |
 | One result for everything not found | [ADDR-15](18-addresses.md#resolution) and [SPACE-23](21-spaces-and-membership.md#the-end-of-a-space) give a deleted space the result a missing one gets, for every principal. §8.2.7 requires one normalized outcome and does not say that a former member is included. |
 | A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |

@@ -1,5 +1,7 @@
 //! Windowed, labeled view outputs kept separately from the handler image.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::{
     Reference, RowKey,
@@ -127,7 +129,9 @@ pub struct Mount {
     pub instance: Id,
     pub plan: PlanHash,
     pub view: ViewId,
-    pub changes: Changes,
+    /// A message that names a part as unchanged keeps this allocation, and a
+    /// paint skips a part that still has it.
+    pub changes: Arc<Changes>,
 }
 
 /// The slot of a member that the server could not draw, or of a sub-pattern that
@@ -859,8 +863,7 @@ pub fn pack_reference(
     support_row(evaluator, display, key, labels, Some(selected))
 }
 
-// Application references can follow only shared rows. Member views and
-// direct exports select columns in the session's own partition.
+// The row belongs to everybody or to this session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -869,9 +872,7 @@ pub(super) fn support_row(
     selected: Option<&PlanKeys<FieldUse>>,
 ) -> Result<Row, Refusal> {
     let plan = evaluator.plan();
-    if !evaluator.in_scope(key)
-        || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
-    {
+    if !evaluator.in_scope(key) {
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];

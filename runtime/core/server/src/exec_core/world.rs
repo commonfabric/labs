@@ -491,6 +491,7 @@ impl<'a> Hydration<'a, '_> {
         pending: usize,
     ) -> HostResult<ProjectionScan<'a>> {
         let loaded = loaded_relations(plan, root);
+        let loaded = required_relations(plan, &loaded, &self.demand.optional);
         let mut projection = Projection {
             session: columns::session_local(plan).then_some(self.query.actor.id),
             loaded,
@@ -594,12 +595,30 @@ thread_local! {
     pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The rows of a loaded relation that one reader may see.
+type Range<'r> = (RelationId, &'r image::RelationImage, Vec<image::Slot>);
+
 fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<RelationId> {
     plan.relations
         .keys()
         .copied()
         .filter(|&r| root.relation(key(plan, r)).is_some())
         .collect()
+}
+
+/// A list that the view can defer may still supply the target of a reference
+/// in another loaded row. The image can gain relations after the page opens.
+fn required_relations(
+    plan: &ExecutablePlan,
+    loaded: &BTreeSet<RelationId>,
+    optional: &BTreeSet<RelationId>,
+) -> BTreeSet<RelationId> {
+    let mut required = loaded - optional;
+    if required.len() != loaded.len() {
+        demand::include_targets(plan, &mut required);
+        required.retain(|r| loaded.contains(r));
+    }
+    required
 }
 
 pub(super) fn rows(
@@ -771,6 +790,10 @@ impl Projected<'_> {
         // All headers must be registered before any references are decoded.
         // On failure the guard must discard even the successful updates.
         let mut projection = self.projection.take().expect("live projection");
+        let (shared, relations): (BTreeSet<_>, BTreeSet<_>) = relations
+            .into_iter()
+            .partition(|&r| query.root.relation(key(plan, r)).is_some());
+        let ranges = projection.share(plan, &reader, query.root, &shared)?;
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
             for &r in &relations {
@@ -806,6 +829,7 @@ impl Projected<'_> {
             return Err(error);
         }
         result?;
+        projection.decode(plan, policy, query.labels, ranges)?;
         projection.activated.extend(relations);
         if projection.world.rows.len() > PageRows::LIMIT {
             projection.pages = PageRows::default();
@@ -1041,6 +1065,23 @@ impl Worlds {
         root: &image::Root,
         overlay: Option<&OverlayView>,
     ) -> HostResult<Projected<'a>> {
+        let all = BTreeSet::new();
+        self.project_without(&all, verified, viewer, policy, labels, root, overlay)
+    }
+
+    /// The rows of all relations in `root`, except that the `optional` ones can
+    /// be missing. The caller looks at `loaded` and `activated` for those.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_without<'a, 'r, 'store: 'r>(
+        &'a mut self,
+        optional: &BTreeSet<RelationId>,
+        verified: &commonfabric_core_exec::VerifiedPlan<'a>,
+        viewer: impl Into<columns::Viewer<'r, 'store>>,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        root: &image::Root,
+        overlay: Option<&OverlayView>,
+    ) -> HostResult<Projected<'a>> {
         let plan = verified.executable();
         let loaded = loaded_relations(plan, root);
         let viewer = viewer.into();
@@ -1057,6 +1098,11 @@ impl Worlds {
             .remove(&(cache_key, session))
             .unwrap_or_default();
         let entry = &mut *projection;
+        // A list from the store is the same in the root, which has its changes.
+        let moved = entry.activated.extract_if(.., |r| loaded.contains(r));
+        entry.loaded.extend(moved);
+        let required = required_relations(plan, &loaded, optional);
+        let missing = &required - &entry.loaded;
         let head = (root.positions().generation, root.positions().batch);
         let position = entry.position;
         let mut changed_input = false;
@@ -1065,9 +1111,19 @@ impl Worlds {
         entry.inputs.time = policy.time;
         entry.inputs.position.grants = policy.position.grants;
         let mut rebuild = entry.head != head
-            || entry.loaded != loaded
+            || !entry.loaded.is_subset(&loaded)
+            // `load` binds the inputs, fills in rows that are not stored and
+            // restores the fields of a session. A row of the running event can be
+            // the target of a missing row.
+            || !missing.is_empty()
+                && (!self.touched.is_empty()
+                    || reader.selection.directory.is_none()
+                    || !plan.interface.field_scopes.is_empty()
+                    || policy.inputs.values().any(|f| missing.contains(&f.relation)))
             || entry.dirty.iter().any(|(k, _)| {
-                !entry.activated.contains(&k.relation) && entry.inspected.contains_key(&k.relation)
+                !entry.activated.contains(&k.relation)
+                    && !entry.loaded.contains(&k.relation)
+                    && entry.inspected.contains_key(&k.relation)
             })
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
@@ -1101,7 +1157,8 @@ impl Worlds {
         }
         let mut changed = Vec::new();
         for &(k, id) in &entry.dirty {
-            let shared = loaded.contains(&k.relation);
+            let shared =
+                required.contains(&k.relation) || (!rebuild && entry.loaded.contains(&k.relation));
             if !shared && (rebuild || !entry.activated.contains(&k.relation)) {
                 continue;
             }
@@ -1164,12 +1221,12 @@ impl Worlds {
             }
         }
         if rebuild {
-            // The new copy has only the shared relations.
-            changed.retain(|row| loaded.contains(&row.relation));
+            // The new copy has only the shared relations that the caller needs.
+            changed.retain(|row| required.contains(&row.relation));
             *entry = Projection {
                 plan: Some(verified.hash()),
                 session,
-                loaded,
+                loaded: required,
                 head,
                 dirty: std::mem::take(&mut entry.dirty),
                 ..Default::default()
@@ -1204,8 +1261,10 @@ impl Worlds {
                 changed.truncate(count);
             }
             viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
+            let ranges = entry.share(plan, reader, root, &missing)?;
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
+            entry.decode(plan, policy, labels, ranges)?;
             if let Some(directory) = directory {
                 directory.apply_references(
                     plan,
@@ -1272,6 +1331,57 @@ impl Projection {
         for row in rows {
             if self.references.insert(row.row.id, row.relation).is_some() {
                 return Err("Duplicate row identity".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the visible rows of `relations`, so that rows can refer to them
+    /// before `decode` reads their fields. The caller adds the changed rows.
+    fn share<'r>(
+        &mut self,
+        plan: &ExecutablePlan,
+        reader: &Reader,
+        root: &'r image::Root,
+        relations: &BTreeSet<RelationId>,
+    ) -> HostResult<Vec<Range<'r>>> {
+        let mut ranges = vec![];
+        for &relation in relations {
+            let source = root
+                .relation(key(plan, relation))
+                .ok_or("Missing loaded relation")?;
+            let mut slots = vec![];
+            for slot in source.slots() {
+                let row = source.row_header(slot).ok_or("Missing live row")?;
+                let key = (key(plan, relation), row.id);
+                if reader.visible(plan, relation, &row) && !self.dirty.contains(&key) {
+                    if self.references.insert(row.id, relation).is_some() {
+                        return Err("Duplicate row identity".into());
+                    }
+                    slots.push(slot);
+                }
+            }
+            self.loaded.insert(relation);
+            ranges.push((relation, source, slots));
+        }
+        Ok(ranges)
+    }
+
+    fn decode(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        ranges: Vec<Range>,
+    ) -> HostResult<()> {
+        const BATCH: usize = 256;
+        for (relation, source, slots) in ranges {
+            for chunk in slots.chunks(BATCH) {
+                let rows = chunk.iter().map(|&slot| {
+                    let row = source.unindexed_row(slot).ok_or("Missing live row")?;
+                    Ok(ConfirmedRow { relation, row })
+                });
+                self.update(plan, policy, labels, rows.collect::<HostResult<_>>()?, true)?;
             }
         }
         Ok(())
@@ -2013,11 +2123,25 @@ mod tests {
                     )
                     .map(|p| p.world.rows.len())
             };
+            // The loaded link still needs its target when the page defers the list.
+            let deferred = Worlds::default()
+                .project_without(
+                    &[fixture::REL].into(),
+                    &plan,
+                    PrincipalId([9; 32]),
+                    &policy,
+                    &labels,
+                    image.sequenced(),
+                    None,
+                )
+                .map(|p| p.world.rows.len());
             let cold = read(&mut Worlds::default());
             if batch == 1 {
                 assert_eq!(cold?, 2);
+                assert_eq!(deferred?, 2);
                 assert_eq!(read(&mut cache)?, 2);
             } else {
+                assert!(deferred.is_err());
                 assert!(cold.is_err());
                 assert!(read(&mut cache).is_err());
             }

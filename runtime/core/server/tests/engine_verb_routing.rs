@@ -2619,7 +2619,7 @@ const close = "#,
     let post = click(&author, hash, &lock, "post", 1);
     let posted = settle(&mut author, &post).await;
     assert!(
-        matches!(&posted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        matches!(&posted, Outcome::Refused { reason } if reason.class() == ReasonClass::Unsupported(Unsupported::Service)),
         "{posted:?}"
     );
     let close = click(&other, hash, &lock, "close", 2);

@@ -1,7 +1,7 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
+use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish, wish::Root as _};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
@@ -532,10 +532,12 @@ impl WishInputs {
                 {
                     // A handler does not run on an offer below its floor.
                     let optional = selected.is_some() && eval.optional_wish(input);
-                    let value = eval.as_view().looked_up(input, optional, labels);
+                    let value = checked(eval.as_view().looked_up(input, optional, labels))?;
                     values.insert(input, value);
-                    if eval.optional_wish(input) && eval.withheld_wish(input, labels) {
-                        withheld.push(input);
+                    if eval.optional_wish(input)
+                        && let Some(label) = eval.withheld_wish(input, labels)
+                    {
+                        withheld.push((input, label));
                     }
                 }
             }
@@ -552,11 +554,11 @@ impl WishInputs {
                 }
             }
         }
-        for input in withheld {
-            world.wishes.withhold(plan.hash(), input);
+        for (input, label) in withheld {
             if selected.is_none() {
-                values.insert(input, Datum::new(Value::Undefined, labels.public()));
+                values.insert(input, Datum::new(Value::Undefined, label.clone()));
             }
+            world.wishes.withhold(plan.hash(), input, label);
         }
         Ok(values)
     }
@@ -610,8 +612,16 @@ fn class_counts(
     plan: &ExecutablePlan,
     relations: &BTreeSet<RelationId>,
 ) -> HostResult<BTreeMap<u32, usize>> {
-    if let (Some(SnapshotRows::Resident { root, classes, .. }), Some(changed)) =
-        (prior.map(|s| &s.rows), changed)
+    if let (
+        Some(SnapshotRows::Resident {
+            root,
+            classes,
+            relations: counted,
+            ..
+        }),
+        Some(changed),
+    ) = (prior.map(|s| &s.rows), changed)
+        && counted == relations
     {
         let mut counts = classes.clone();
         for &(k, id) in changed {
@@ -619,12 +629,11 @@ fn class_counts(
                 continue;
             }
             let row = |root: &image::Root| {
-                let source = root.relation(k)?;
-                source
-                    .unindexed_row(source.slot(&id)?)
-                    .filter(|r| reader.visible(plan, k.relation, r))
+                let source = root.relation(k).ok_or("Unloaded relation")?;
+                let row = source.slot(&id).and_then(|slot| source.unindexed_row(slot));
+                HostResult::Ok(row.filter(|r| reader.visible(plan, k.relation, r)))
             };
-            if let Some(old) = row(root) {
+            if let Some(old) = row(root)? {
                 for id in row_classes(&old) {
                     let count = counts.get_mut(&id).ok_or("Missing class count")?;
                     *count -= 1;
@@ -633,7 +642,7 @@ fn class_counts(
                     }
                 }
             }
-            if let Some(new) = row(image) {
+            if let Some(new) = row(image)? {
                 for id in row_classes(&new) {
                     *counts.entry(id).or_default() += 1;
                 }
@@ -1012,6 +1021,13 @@ impl Snapshot {
         }))
     }
 
+    fn directory(&self) -> Option<(&install::DirectoryInputs, PrincipalId)> {
+        let SnapshotRows::Resident { reader, .. } = &self.rows else {
+            return None;
+        };
+        Some((reader.selection.directory.as_ref()?, reader.principal))
+    }
+
     // An ambient input can change between publications. The most recent
     // boundary advances when any one of the export's time buckets advances.
     fn clock(&self, name: &Text, now: u64) -> u64 {
@@ -1031,6 +1047,10 @@ impl Snapshot {
                 ViewInput::NextExpiry { .. } => now,
                 _ => input.period().map_or(0, |period| now - now % period),
             })
+            .chain(
+                self.directory()
+                    .map(|(directory, _)| directory.reference_clock(now)),
+            )
             .max()
             .unwrap_or_default()
     }
@@ -1044,7 +1064,11 @@ impl Snapshot {
             .outputs
             .iter()
             .find(|(_, o)| &o.name.current == name);
-        ProviderExpiry::views(plan, export.map(|(id, _)| id), now)
+        let mut expiry = ProviderExpiry::views(plan, export.map(|(id, _)| id), now);
+        if let Some((directory, _)) = self.directory() {
+            expiry.include(directory.reference_expiry(now));
+        }
+        expiry
     }
 
     pub(crate) fn exports(&self, name: &Text) -> bool {
@@ -1068,49 +1092,7 @@ impl wish::Root for Snapshot {
         &self.identity
     }
     fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
-        let mut classes = BTreeMap::from([(0, labels.public())]);
-        for (&id, label) in &self.classes {
-            classes.insert(
-                id,
-                labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
-            );
-        }
-        let mut policy = self.policy.clone();
-        policy.time = time;
-        let rows = match &self.rows {
-            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
-            SnapshotRows::Resident {
-                root,
-                reader,
-                relations,
-                defaults,
-                ..
-            } => {
-                let mut rows = world::rows(
-                    root,
-                    &self.plan(),
-                    reader.clone(),
-                    relations.iter().copied(),
-                )
-                .map_err(|_| Refusal::Refused)?;
-                rows.extend(defaults.iter().cloned());
-                if let Some(directory) = &reader.selection.directory {
-                    directory
-                        .bind(&self.plan(), &policy, &mut rows)
-                        .map_err(|_| Refusal::Refused)?;
-                }
-                rows
-            }
-        };
-        let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-        {
-            directory
-                .apply_references(&self.plan(), reader.principal, &mut world, labels)
-                .map_err(|_| Refusal::Refused)?;
-        }
-        Ok(world)
+        self.read_for(time, labels, |_| true)
     }
 
     fn handle(&self, reader: [u8; 32], id: Id) -> Id {
@@ -1131,6 +1113,101 @@ impl wish::Root for Snapshot {
         } else {
             id
         }
+    }
+}
+
+impl Snapshot {
+    fn read_for(
+        &self,
+        time: u64,
+        labels: &mut LabelDictionary,
+        admits: impl Fn(&FactoredLabel) -> bool,
+    ) -> Result<World, Refusal> {
+        let plan = self.plan();
+        let inputs = self
+            .directory()
+            .map(|(directory, reader)| {
+                directory
+                    .for_wishes(&plan, reader, time, &admits)
+                    .map(|selected| (selected, reader))
+            })
+            .transpose()
+            .map_err(|_| Refusal::Refused)?;
+        let mut classes = BTreeMap::from([(0, labels.public())]);
+        for (&id, label) in &self.classes {
+            let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
+            if !admits(&shape) {
+                shape = crate::directory::application::nobody()
+                    .try_into()
+                    .map_err(|_| Refusal::Refused)?;
+            }
+            classes.insert(id, labels.intern(shape).map_err(|_| Refusal::Refused)?);
+        }
+        let mut policy = self.policy.clone();
+        policy.time = time;
+        let rows = match &self.rows {
+            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
+            SnapshotRows::Resident {
+                root,
+                reader,
+                relations,
+                defaults,
+                ..
+            } => {
+                let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
+                    .map_err(|_| Refusal::Refused)?;
+                rows.extend(defaults.iter().cloned());
+                if let Some((directory, _)) = &inputs {
+                    directory
+                        .bind(&plan, &policy, &mut rows)
+                        .map_err(|_| Refusal::Refused)?;
+                }
+                rows
+            }
+        };
+        let mut world = client::materialize(&policy, &plan, rows, labels, &classes)?;
+        if let Some((directory, reader)) = &inputs {
+            directory
+                .apply_references(&plan, *reader, &mut world, labels)
+                .map_err(|_| Refusal::Refused)?;
+        }
+        Ok(world)
+    }
+}
+
+/// Sessions of one person share the rows of a root. A read grant can allow a
+/// different set of labels on each session, even when both can read the space.
+struct SessionRoot {
+    root: Arc<Snapshot>,
+    auth: Verified,
+    direct: Option<PrincipalId>,
+    reader: Option<PrincipalId>,
+}
+
+impl wish::Root for SessionRoot {
+    fn plan(&self) -> VerifiedPlan<'_> {
+        self.root.plan()
+    }
+    fn identity(&self) -> &SpaceIdentity {
+        self.root.identity()
+    }
+    fn refused(&self, name: &Text) -> bool {
+        self.root.refused(name)
+    }
+    fn handle(&self, reader: [u8; 32], id: Id) -> Id {
+        self.root.handle(reader, id)
+    }
+
+    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        let admits = local_admission(
+            &self.auth,
+            self.direct,
+            self.reader,
+            self.root.policy.position,
+            time,
+        );
+        self.root
+            .read_for(time, labels, |shape| admits(shape).unwrap_or(false))
     }
 }
 
@@ -1173,7 +1250,11 @@ impl Roots {
         let auth = self.sessions.get(&actor.id);
         let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && self.reader(actor).is_some();
-        SpaceAccess::new(role(actor.principal, &self.roles), for_person)
+        let access = SpaceAccess::new(role(actor.principal, &self.roles), for_person)?;
+        Some(match auth {
+            Some(auth) => access.with_role(Some(auth.cap())),
+            None => access,
+        })
     }
 
     /// The labels that the session may read here: as itself, or as the person
@@ -1298,6 +1379,14 @@ impl Roots {
         auth.is_some_and(|auth| auth.has_read_grant())
     }
 
+    fn direct_reader(&self, actor: ActingSession, auth: &Verified) -> Option<PrincipalId> {
+        (auth.covers(&self.space)
+            && auth.cap().can_read()
+            && auth.admits_space(&self.roles)
+            && role(actor.principal, &self.roles).is_some_and(Role::can_read))
+        .then_some(actor.principal)
+    }
+
     pub(super) fn check_shapes<'a>(
         &self,
         actor: ActingSession,
@@ -1309,11 +1398,7 @@ impl Roots {
         };
         check_local_shapes(
             auth,
-            (auth.covers(&self.space)
-                && auth.cap().can_read()
-                && auth.admits_space(&self.roles)
-                && role(actor.principal, &self.roles).is_some_and(Role::can_read))
-            .then_some(actor.principal),
+            self.direct_reader(actor, auth),
             self.reader(actor),
             labels,
             crate::lifecycle::now() / 1000,
@@ -1360,7 +1445,16 @@ impl Roots {
     ) -> WishInputs {
         world.wishes.reset(self.space);
         if let Some(root) = self.local.get(&actor.principal.0) {
-            world.wishes.designate(self.space, root.clone());
+            let source: Arc<dyn wish::Root> = match self.sessions.get(&actor.id) {
+                Some(auth) if auth.has_read_grant() || auth.bounded() => Arc::new(SessionRoot {
+                    root: root.clone(),
+                    auth: auth.clone(),
+                    direct: self.direct_reader(actor, auth),
+                    reader: self.reader(actor),
+                }),
+                _ => root.clone(),
+            };
+            world.wishes.designate(self.space, source);
         } else {
             world.wishes.no_root(self.space);
         }
@@ -1524,20 +1618,6 @@ impl BrowserBindings {
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
     }
 
-    /// Loads a producer's export inputs when its first artifact arrives.
-    pub(super) fn prepare_exports(&self, store: &Store, image: &mut MemoryImage) -> HostResult<()> {
-        let Some(root) = self.published_root(store)? else {
-            return Ok(());
-        };
-        let plan = self
-            .assets
-            .root(root.plan)
-            .ok_or("Unknown root")?
-            .installed
-            .verified();
-        self.promote_exports(store, image, &plan, *root.id.as_bytes())
-    }
-
     pub(super) fn promote_exports(
         &self,
         store: &Store,
@@ -1568,11 +1648,16 @@ impl BrowserBindings {
         )
     }
 
+    /// Offers what the root of the space exports at this commit. The rows that
+    /// the exports read can be missing in the image, for example if the instance
+    /// has just become the root, or if a page looks something up in the space for
+    /// the first time. They are loaded here, so `image` has to be at the position
+    /// of `store`.
     pub(super) fn publish_roots(
         &mut self,
         store: &Store,
         labels: &LabelStore,
-        image: &image::Root,
+        image: &mut MemoryImage,
         changed: Option<&[commonfabric_core_store::sequencer::RowKey]>,
     ) -> HostResult<()> {
         if !self.root_required() {
@@ -1636,6 +1721,19 @@ impl BrowserBindings {
                 .map(|f| f.relation),
         );
         demand::include_targets(plan, &mut relations);
+        if relations
+            .iter()
+            .any(|&r| image.sequenced().relation(key(plan, r)).is_none())
+        {
+            world::promote(
+                &self.publication.dependencies,
+                image,
+                store,
+                plan,
+                relations.clone(),
+            )?;
+        }
+        let image = image.sequenced();
         let root = Arc::new(image.clone());
         let home = home.then_some(self.roots.space);
         let externals = snapshot_externals_from_image(store, plan, image, home)?;
@@ -1645,7 +1743,7 @@ impl BrowserBindings {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
             }
-            let Some(policy) = self.reader_policy(
+            let Some(policy) = self.input_policy(
                 *instance.id.as_bytes(),
                 plan,
                 labels,
@@ -1654,6 +1752,7 @@ impl BrowserBindings {
                     principal,
                 },
                 0,
+                true,
             )?
             else {
                 continue;
@@ -1758,7 +1857,8 @@ pub(crate) fn check_local_labels(
     )
 }
 
-fn check_local_shapes<'a>(
+/// The same for labels that need no class.
+pub(crate) fn check_local_shapes<'a>(
     auth: &Verified,
     direct: Option<PrincipalId>,
     reader: Option<PrincipalId>,
@@ -1773,19 +1873,41 @@ fn check_local_shapes<'a>(
     if shapes.peek().is_none() {
         return Ok(());
     }
-    let direct = direct.map(|p| crate::describe::clearance_at(p, labels, time));
-    let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
+    let admits = local_admission(auth, direct, reader, labels.position(), time);
     for shape in shapes {
-        let shape = shape.ok_or("Missing label class")?;
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
-        if !own && !via_person {
+        if !admits(shape.ok_or("Missing label class")?)? {
             return Err("Read outside delegation scope".into());
         }
     }
     Ok(())
+}
+
+/// Check each route separately. A fact from the grant cannot satisfy the
+/// session's own clearance, or make the grant wider than its stated bound.
+fn local_admission(
+    auth: &Verified,
+    direct: Option<PrincipalId>,
+    reader: Option<PrincipalId>,
+    position: commonfabric_core_kernel::MemoPosition,
+    time: u64,
+) -> impl Fn(&FactoredLabel) -> HostResult<bool> + '_ {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let clearance = |p| {
+        Clearance::new(
+            &make_principal(time, &[Atom::User(subject(p))]),
+            &[],
+            position,
+        )
+    };
+    let direct = direct.map(clearance);
+    let delegated = reader.map(clearance);
+    move |shape| {
+        let label = portable_shape(shape)?;
+        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
+        let via_person =
+            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
+        Ok(own || via_person)
+    }
 }
 
 #[test]

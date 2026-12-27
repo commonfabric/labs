@@ -321,23 +321,25 @@ impl Row {
     /// Estimates decoded field storage and the identity and order entries
     /// of a cached row. Shared payloads are charged to each occurrence.
     fn estimated_bytes(&self) -> usize {
-        fn bytes(value: &Datum) -> usize {
-            let extra = match &*value.value {
-                super::Value::Text(t)
-                | super::Value::Principal(t)
-                | super::Value::Trusted(_, t) => t.index_key().len(),
-                super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
-                super::Value::Blob(b) => 104 + b.media_type.len(),
-                super::Value::Vector { components, .. } => components.len() * 4,
-                _ => 0,
-            };
-            std::mem::size_of::<Datum>()
-                + std::mem::size_of::<super::Value>()
-                + extra
-                + value.children().map(bytes).sum::<usize>()
-        }
-        256 + self.fields.values().map(bytes).sum::<usize>()
+        256 + self.fields.values().map(datum_bytes).sum::<usize>()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn datum_bytes(value: &Datum) -> usize {
+    let extra = match &*value.value {
+        super::Value::Text(t) | super::Value::Principal(t) | super::Value::Trusted(_, t) => {
+            t.index_key().len()
+        }
+        super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
+        super::Value::Blob(b) => 104 + b.media_type.len(),
+        super::Value::Vector { components, .. } => components.len() * 4,
+        _ => 0,
+    };
+    std::mem::size_of::<Datum>()
+        + std::mem::size_of::<super::Value>()
+        + extra
+        + value.children().map(datum_bytes).sum::<usize>()
 }
 
 impl World {
@@ -355,11 +357,13 @@ impl World {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
-    /// Estimated size of the decoded rows, text history and indexes after evaluation.
+    /// Estimated size of the decoded rows, text history, indexes after evaluation,
+    /// and values of other instances.
     pub fn projection_bytes(&mut self) -> usize {
         use super::collaborative::{Address, TextState};
 
         self.rows.decoded_bytes()
+            + self.member_values.values().map(datum_bytes).sum::<usize>()
             + self.text.len() * size_of::<(Address, TextState)>()
             + self.text.values().map(TextState::heap_bytes).sum::<usize>()
             + self.positions.len() * size_of::<(Address, Address)>()
