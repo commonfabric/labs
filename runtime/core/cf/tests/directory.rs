@@ -338,6 +338,19 @@ fn home_root_isolated() {
     install_home("isolated");
 }
 
+fn write_home_update(directory: &Path) {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    for (file, source) in &HOME_ROOT.request.modules {
+        let path = directory.join(file);
+        if file == "cards.tsx" {
+            fs::write(path, source.replace("14px", "15px")).unwrap();
+        } else {
+            fs::write(path, source).unwrap();
+        }
+    }
+}
+
 fn install_home(mode: &str) {
     let s = Server::with_mode(9, json!({}), mode);
     let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns");
@@ -422,16 +435,7 @@ fn install_home(mode: &str) {
 
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
-        let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts", "inbox.ts"] {
-            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
-        }
-        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
-        fs::write(
-            s.dir.path().join("cards.tsx"),
-            cards.replace("14px", "15px"),
-        )
-        .unwrap();
+        write_home_update(s.dir.path());
         let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
         let id = branch["branch"].to_string();
         let next = s.ok(&[
@@ -4105,6 +4109,18 @@ export const Room = pattern((s:PatternState<State>)=>({
 
 #[test]
 fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    takes_a_time("number");
+}
+
+/// The server then says that the author's own event wrote the time. The text
+/// from before has none, so nobody has to say who wrote it.
+#[test]
+fn an_entity_in_use_takes_an_optional_field_that_only_its_author_writes() {
+    takes_a_time("AuthoredByCurrentUser<WriteAuthorizedBy<number,typeof post>>");
+}
+
+/// Texts in a room that is in use get the time at which they were posted.
+fn takes_a_time(time: &str) {
     let s = Server::start();
     let (space, app, saved) = install_newest(&s, ROOM);
     let send = |verb: &str, arguments: Value| {
@@ -4115,7 +4131,14 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     send("post", json!({"text":"First","time":1}));
 
     let next = ROOM
-        .replace("{ text:string }", "{ text:string; posted?:number }")
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type WriteAuthorizedBy,",
+        )
+        .replace(
+            "{ text:string }",
+            &format!("{{ text:string; posted?:{time} }}"),
+        )
         .replace("push({text})", "push({text,posted:time})")
         .replace(
             "  said:",
@@ -4144,6 +4167,70 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     );
     let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
     assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
+/// A row from before takes a value in the new field, but only from the person
+/// whose authorship the field requires.
+#[test]
+fn an_old_row_takes_the_new_field_from_its_author_and_from_nobody_else() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let stamp = |person: u8, time: u32, code: i32| {
+        let arguments = json!({"text":"First","time":time}).to_string();
+        s.run(person, &["call", &format!("{app}/stamp"), &arguments], code)
+    };
+    let times = || {
+        let read = column(&s.ok(&["read", &format!("{app}/times")]));
+        read.iter().map(Value::as_f64).collect::<Vec<_>>()
+    };
+    let first = json!({"text":"First","time":1}).to_string();
+    s.ok(&["call", &format!("{app}/post"), &first]);
+    s.ok(&["grant", &space, &did(2), "writer", "--confirm-stdin"]);
+
+    let field = format!(
+        r#"{{ text:string; posted?:AuthoredByCurrentUser<RequiresIntegrity<WriteAuthorizedBy<number,typeof stamp>,readonly [{{kind:"authored-by";subject:"{}"}}]>> }}"#,
+        did(1)
+    );
+    let next = ROOM
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type RequiresIntegrity,type WriteAuthorizedBy,",
+        )
+        .replace("{ text:string }", &field)
+        .replace(
+            "const repeat = ",
+            r#"const stamp = handler<{text:string;time:number},State>(({text,time},s)=>{
+  const body = s.bodies.find((body)=>body.text === text);
+  if (body === undefined) throw new Error("No text.");
+  body.posted = time;
+});
+const repeat = "#,
+        )
+        .replace(
+            "  said:",
+            "  stamp:stamp(s),\n  times:s.bodies.map((body)=>body.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    let said = || column(&s.ok(&["read", &format!("{app}/said")]));
+    assert_eq!(said(), [json!("First")]);
+    assert_eq!(stamp(2, 5, 25)["class"], "policy");
+    assert_eq!(stamp(1, 6, 0)["status"], "committed");
+    assert_eq!(times(), [Some(6.0)]);
+    // The value that is there does not open the field to somebody else.
+    assert_eq!(stamp(2, 7, 25)["class"], "policy");
+    assert_eq!(times(), [Some(6.0)]);
+    assert_eq!(said(), [json!("First")]);
 }
 
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -4625,10 +4712,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
         // The log is written in frames of a page and its 24-byte header, and
-        // each commit writes the 32-byte record of how far the log is synced.
-        // The first commit after a checkpoint emptied the log also writes
+        // each transaction writes the 32-byte record of how far the log is
+        // synced. The first one after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
+        let records = 32 * count("transactions");
+        let header = u64::from(count("bytes_written") % (4096 + 24) == records + 32);
         (
             count("rows_read"),
             count("pages_read"),
@@ -5283,10 +5371,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
     );
-    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
-        let text = fs::read_to_string(directory.join(file)).unwrap();
-        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
-    }
+    write_home_update(s.dir.path());
     // The deployment installed the bundled source in its catalog at startup.
     let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
     assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);

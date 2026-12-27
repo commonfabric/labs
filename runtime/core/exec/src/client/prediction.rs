@@ -275,10 +275,9 @@ pub(super) fn lacks_row(run: &crate::runtime::Run) -> bool {
     matches!(&run.result, Err(fault) if fault.fault == RunFault::MissingRow)
 }
 
-/// The message of a handler that refused its gesture with a `throw` or a
-/// refused library call, which the server reports in the same way. The person
-/// may read it only if they may read what made the handler fail.
-pub(super) fn thrown(
+/// Reports a handler's message or the limit it reached when the person
+/// may read what made the handler fail.
+pub(super) fn refusal(
     run: &crate::runtime::Run,
     session: &Session,
     display: &Clearance,
@@ -287,16 +286,23 @@ pub(super) fn thrown(
     let Err(fault) = &run.result else {
         return Err(Refusal::Refused);
     };
-    let RunFault::FailedAssertion(text) = &fault.fault else {
-        return Err(Refusal::Refused);
-    };
-    for label in [&run.branch_label, &fault.label] {
+    let work = run.bound.map(|_| &run.fuel_label);
+    for label in [&run.branch_label, &fault.label].into_iter().chain(work) {
         for clearance in [session.clearance(), display] {
             if labels.can_access_id(clearance, label) != Ok(true) {
                 return Err(crate::cfc::Cause::Clearance.refused());
             }
         }
     }
+    if let Some((bound, value)) = run.bound {
+        let message = format!("The handler reached the {} limit ({value}).", bound.name());
+        return Ok(Change::Threw {
+            text: message.as_str().into(),
+        });
+    }
+    let RunFault::FailedAssertion(text) = &fault.fault else {
+        return Err(Refusal::Refused);
+    };
     Ok(Change::Threw { text: text.clone() })
 }
 
@@ -489,9 +495,13 @@ impl Pending {
         // Replay the session inputs the server received, even after another edit.
         // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);
-        let Ok(mut run) =
-            evaluator.run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET)
-        else {
+        let Ok(mut run) = evaluator.run_handler(
+            handler,
+            self.args.clone(),
+            self.ordinal,
+            labels,
+            HANDLER_BASE_FUEL,
+        ) else {
             failed.insert(self.id.clone());
             return None;
         };

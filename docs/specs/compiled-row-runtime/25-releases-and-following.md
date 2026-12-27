@@ -560,7 +560,9 @@ statement.
   ones and the follow's installed number, in the monotone plane, is the
   later one ([SERVER-48](11-server-host.md)). The server then installs
   again, in order, each release up to the installed number, whatever the
-  mode: the record of the owner's `apply` was kept as well.
+  mode: the record of the owner's `apply` was kept as well. Where a record
+  names a plan that the server had compiled from the release before (LIFE-90),
+  the server installs that plan first. It keeps such plans for this.
 - **FOLLOW-47.** An owner who finds a release harmful has these, in order
   of reach. A hold delays every release. The mode `review` installs none
   without an owner. `unfollow` stops every later one. To run earlier

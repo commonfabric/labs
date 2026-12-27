@@ -123,6 +123,34 @@ async fn an_output_reads_alike_in_every_place() {
     places(BOARD, &outputs, &steps).await;
 }
 
+/// The page already refers to the board when the owner closes its total.
+/// The agent has the writer's access, before and after the save (LABEL-72).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stricter_label_closes_a_stored_value_in_every_place() {
+    let private = BOARD
+        .replace(
+            "total: Default<number, 0>",
+            "total: Confidential<Default<number, 0>, Own>",
+        )
+        .replace("total: number;", "total: Confidential<number, Own>;");
+    let hidden = |person| {
+        read(person, "total", json!(null))
+            .missing(UnavailableReason::Refused)
+            .until(Refused(ReasonClass::NotFound), "1.5")
+    };
+    let steps = [
+        far_call(call(Owner, "add", json!({"by": 7}))),
+        read(Reader, "total", json!(7)),
+        read(Agent, "total", json!(7)),
+        save(private),
+        read(Owner, "total", json!(7)),
+        hidden(Reader),
+        hidden(Writer),
+        hidden(Agent),
+    ];
+    places(BOARD, &[("total", "number")], &steps).await;
+}
+
 /// The rule reads the pattern and stores each new total. It runs as the person
 /// who created its instance.
 ///

@@ -4,9 +4,11 @@
 /** FabriChat room manager, conversation and thread drawer. */
 
 import {
-  type BlobRef,
   handler,
+  isReady,
+  isUnavailable,
   myRole,
+  once,
   pattern,
   type PatternState,
   type Principal,
@@ -15,20 +17,32 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { FilePreview } from "../fabrifile/main.tsx";
-import { removeMember, revokeAccess } from "./membership.ts";
+import {
+  attach,
+  createNote,
+  drop,
+  recordPins,
+  requireCard,
+  share,
+  togglePiece,
+  unshare,
+} from "./catalog.tsx";
+import { groupInvitation, removeMember, revokeAccess } from "./membership.ts";
 
 import {
   bubble,
+  cancelAction,
   type Card,
   type Change,
   type Chat,
   type Conversation,
+  focusThread as openThread,
   joinAsViewer,
   memberName,
   type Message,
   MessageRow,
   obliterate,
-  type PendingFile,
+  pieceTitle,
   Preview,
   quotedText,
   react,
@@ -36,6 +50,7 @@ import {
   retitleThread,
   saveEdit,
   select,
+  selection,
   sentAt,
   submit,
   viewDisplayName,
@@ -45,10 +60,7 @@ const granted = handler<
   RequiresOwner<{ role: string; subject: Principal }>,
   Pick<Conversation, "invitations" | "direct">
 >((event, s) => {
-  if (s.direct === "direct") {
-    throw new Error("Direct chats have two participants.");
-  }
-  const old = s.invitations.find((r) => r.subject === event.subject);
+  const old = groupInvitation(s, event.subject);
   if (old !== undefined) old.role = event.role;
   else s.invitations.push({ role: event.role, subject: event.subject });
 });
@@ -73,24 +85,6 @@ const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
   },
 );
 
-const attach = handler<
-  { files: { file: BlobRef; name: string }[] },
-  Pick<Chat, "uploads">
->(({ files }, s) => {
-  if (files.length + s.uploads.length > 1) {
-    throw new Error("Choose one file per message.");
-  }
-  for (const entry of files) {
-    s.uploads.push({ name: entry.name, file: entry.file });
-  }
-});
-
-const drop = handler<{ entry: PendingFile }, Pick<Chat, "uploads">>(
-  ({ entry }, s) => {
-    if (s.uploads.includes(entry)) s.uploads.remove(entry);
-  },
-);
-
 /** Expands the current session’s timeline up to one hundred messages. */
 export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   ({ count }, s) => {
@@ -103,48 +97,14 @@ const cancel = handler<
   Pick<Chat, "quote" | "editing" | "revision" | "pending">
 >(
   (_, s) => {
-    s.quote = undefined;
-    s.editing = undefined;
-    s.revision = undefined;
-    s.pending = undefined;
+    cancelAction(s);
   },
 );
-/** Removes a pending attachment from the composer. */
-export const detach = handler<void, Pick<Chat, "picked">>((_, s) => {
-  s.picked = undefined;
-});
 const focus = handler<
   { target: Message; close: boolean },
   Pick<Chat, "current" | "messages" | "thread">
 >(({ target, close }, s) => {
-  if (close) {
-    s.thread = undefined;
-    return;
-  }
-  if (
-    !s.messages.includes(target) || target.root !== undefined ||
-    target.room !== s.current
-  ) {
-    throw new Error("Invalid root.");
-  }
-  s.thread = target;
-});
-
-const togglePiece = handler<
-  { message: Message },
-  Pick<Chat, "messages" | "current">
->(({ message }, s) => {
-  const card = message.card;
-  if (
-    !s.messages.includes(message) || message.room !== s.current ||
-    message.status !== "live" || card === undefined || card.room !== s.current
-  ) {
-    throw new Error("Attachment unavailable.");
-  }
-  const item = card.item;
-  if (item === undefined) throw new Error("No attachment provider.");
-  item.toggle();
-  card.pinChanges = card.pinChanges + 1;
+  openThread(s, target, close);
 });
 
 /** Picks a card from the current room. */
@@ -152,10 +112,13 @@ export const choose = handler<
   { card: Card },
   Pick<Chat, "current" | "cards" | "picked">
 >(({ card }, s) => {
-  if (!s.cards.includes(card) || card.room !== s.current) {
-    throw new Error("Attachment unavailable.");
-  }
+  requireCard(s, card);
   s.picked = card;
+});
+
+/** Removes a pending attachment from the composer. */
+export const detach = handler<void, Pick<Chat, "picked">>((_, s) => {
+  s.picked = undefined;
 });
 
 /** Replaces the main draft for this session. */
@@ -218,17 +181,25 @@ export const FabriChat = pattern(
     const role = myRole();
     const title = s.title === "" ? s.firstTitle : s.title;
     const owner = role === "owner";
+    const writer = owner || role === "writer";
     const discard = drop(s);
     const visible = main.slice(-s.count);
     const root = s.thread;
     const thread = all.filter((m) => m === root);
     const quote = s.quote;
     const quoted = quote === undefined ? "" : quotedText(quote);
-    const picked = s.picked;
+    const picked = selection(s.picked);
 
     const more = earlier(s);
     const pick = choose(s);
     const pin = togglePiece(s);
+    const record = recordPins(s);
+    const library = s.library;
+    const add = share(s);
+    const withdraw = unshare(s);
+    const cards = s.cards.filter((card) =>
+      card.room === s.current && card.kind !== "removed"
+    );
     const focusThread = focus(s);
     const act = select(s);
     const toggle = react(s);
@@ -264,6 +235,23 @@ export const FabriChat = pattern(
       obliterate: remove,
       submit: post,
       attach: attach(s),
+      share: add,
+      unshare: withdraw,
+      cards,
+      recordPins: record,
+      // A forwarded call is the only change of its event. Copy the count
+      // once the note has committed, even if several presses arrived together.
+      pendingPins: s.cards.map((card) => {
+        const count = card.kind === "piece" ? card.note?.pinChanges : undefined;
+        return once(
+          record,
+          !isUnavailable(count) && count !== undefined &&
+            count > card.pinChanges
+            ? { card }
+            : undefined,
+          count ?? 0,
+        ).pending;
+      }),
       uploads: s.uploads.map((u) => ({ name: u.name, file: u.file })),
       messages: s.messages,
       quoted,
@@ -293,7 +281,7 @@ export const FabriChat = pattern(
                 )}
               </p>
             ))}
-            {!unavailable && (owner || role === "writer") &&
+            {!unavailable && writer &&
               !participants.some((p) => p.actor === viewer) && (
               <button type="button" onClick={join}>Join participants</button>
             )}
@@ -302,12 +290,40 @@ export const FabriChat = pattern(
               ? <cf-space-act act="delete" verb="deleted" />
               : <cf-space-act act="leave" verb="left" />}
             <h4>Shared pieces</h4>
-            {s.attachments.map((item) => (
-              <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
-                {item}
-                {item.title}
+            {cards.length === 0 && <small>No pieces shared yet.</small>}
+            {cards.map((card) => (
+              <div>
+                <Preview card={card} />
+                <button
+                  type="button"
+                  style={actionStyle}
+                  disabled={!writer}
+                  onClick={() => withdraw({ card })}
+                >
+                  Remove · {pieceTitle(card)}
+                </button>
               </div>
             ))}
+            <details>
+              <summary>Share a piece</summary>
+              <small>Choose a saved piece in Home or create a note here.</small>
+              {isReady(s.library) && library !== undefined &&
+                !isUnavailable(library.title) && (
+                <button
+                  type="button"
+                  disabled={!writer}
+                  onClick={() => add({ item: library })}
+                >
+                  Share · {library.title}
+                </button>
+              )}
+              <cf-input
+                disabled={!writer}
+                aria-label="New shared note"
+                placeholder="New note · press Enter"
+                oncf-submit={createNote(s)}
+              />
+            </details>
             <h4>Your profile</h4>
             <cf-principal value={viewer} />
             <p>
@@ -347,6 +363,7 @@ export const FabriChat = pattern(
                 ))}
                 {visible.map((m) => {
                   const sent = sentAt(m);
+                  const item = m.card?.item;
                   return (
                     <div>
                       <MessageRow content={bubble(m, viewer)} />
@@ -355,17 +372,21 @@ export const FabriChat = pattern(
                       )}
                       {m.status === "live" && m.card !== undefined && (
                         <div style="margin-left:48px;margin-top:8px">
-                          {m.card.item !== undefined && (
-                            <span>
-                              {m.card.item}
-                              <button
-                                type="button"
-                                onClick={() => pin({ message: m })}
-                              >
-                                Toggle pin · {m.card.title}
-                              </button>
-                              <small>Pin changes · {m.card.pinChanges}</small>
-                            </span>
+                          {item !== undefined && !isUnavailable(item.title) && (
+                            <button
+                              type="button"
+                              onClick={() => item.toggle()}
+                            >
+                              Toggle pin · {pieceTitle(m.card)}
+                            </button>
+                          )}
+                          {m.card.note !== undefined && (
+                            <button
+                              type="button"
+                              onClick={() => pin({ message: m })}
+                            >
+                              Toggle pin · {pieceTitle(m.card)}
+                            </button>
                           )}
                           <Preview card={m.card} />
                         </div>
@@ -601,15 +622,18 @@ export const FabriChat = pattern(
                     {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
                     <details style="flex-grow:1">
                       <summary>＋ Attach a piece</summary>
-                      {s.cards.map(
+                      {cards.length === 0 && (
+                        <small>Share a piece in the sidebar first.</small>
+                      )}
+                      {cards.map(
                         (card) => (
                           <button
                             type="button"
                             style={actionStyle}
-                            disabled={card.room !== current}
+                            disabled={!writer}
                             onClick={() => pick({ card })}
                           >
-                            {card.title}
+                            {pieceTitle(card)}
                           </button>
                         ),
                       )}
@@ -618,9 +642,10 @@ export const FabriChat = pattern(
                       <button
                         type="button"
                         style={actionStyle}
+                        disabled={!writer}
                         onClick={detach(s)}
                       >
-                        {picked.title} ×
+                        {pieceTitle(picked)} ×
                       </button>
                     )}
                     <button
@@ -748,9 +773,6 @@ export const FabriChat = pattern(
                           )}
                           {m.status === "live" && m.card !== undefined && (
                             <div style="margin-left:48px;margin-top:8px">
-                              {m.card.item !== undefined && (
-                                <span>{m.card.item}</span>
-                              )}
                               <Preview card={m.card} />
                             </div>
                           )}
