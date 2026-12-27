@@ -67,6 +67,11 @@ pub struct CreationPolicy {
     /// Replaces the network of this machine in a test of downloads (EFFECT-76).
     #[serde(skip)]
     pub network: Option<Arc<dyn commonfabric_core_fetch::Network>>,
+    /// Record an `AuthoredFor` claim on what a
+    /// delegate writes into a field that declares authorship.
+    #[serde(default)]
+    pub record_delegate_authors: bool,
+
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -108,11 +113,6 @@ pub struct CreationPolicy {
     /// Require deployment approval for verified template bindings (CLIENT-70).
     #[serde(default)]
     pub require_plan_endorsement: bool,
-
-    /// Record an `AuthoredFor` claim on what a
-    /// delegate writes into a field that declares authorship.
-    #[serde(default)]
-    pub record_delegate_authors: bool,
 
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]

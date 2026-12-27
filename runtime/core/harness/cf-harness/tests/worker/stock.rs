@@ -569,14 +569,14 @@ export const Work=pattern((s:PatternState<State>)=>{
         &key(4),
         &commonfabric_core_server::directory::system::HOME_ROOT.plan,
     );
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        record_delegate_authors: scenario == Scenario::Recorded,
+        ..Default::default()
+    };
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
         &[]
-    };
-    let mut policy = commonfabric_core_server::directory::CreationPolicy {
-        record_delegate_authors: scenario == Scenario::Recorded,
-        ..Default::default()
     };
     let verb = plan
         .interface
@@ -585,9 +585,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         .find(|(_, v)| String::from_utf16(&v.name.current.to_utf16()).unwrap() == "blocked")
         .unwrap()
         .0;
-    policy
-        .reviewed_actions
-        .push(commonfabric_core_server::directory::Surface {
+    let policy = commonfabric_core_server::directory::CreationPolicy {
+        reviewed_actions: vec![commonfabric_core_server::directory::Surface {
             plan: hex::encode(executable_hash(&plan).unwrap().0),
             kind: commonfabric_core_server::directory::SurfaceKind::Verb,
             verb: verb.0,
@@ -595,7 +594,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             action: "confirm".into(),
             purpose: "Publish".into(),
             inputs: Default::default(),
-        });
+        }],
+        ..policy
+    };
     let Deployment { addr, stop, task } = serve_work(dir, instance, readers, policy).await;
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
