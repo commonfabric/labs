@@ -227,12 +227,14 @@ fn c1_interactions() {
                     let delivery = Delivery {
                         expected: r,
                         rendered_at_ms: 100,
-                        validity_ms: 10,
+                        valid_until_ms: 110,
                         acts_for: false,
                     };
                     let check = |review, now, b: &Binding<'_>| {
                         delivery.check(review, now, std::slice::from_ref(b), sha256)
                     };
+                    assert_eq!(check(r, 99, &b), Err(Refusal::Invalid));
+                    assert_eq!(check(r, 100, &b), Ok(()));
                     assert_eq!(check(r, 110, &b), Ok(()));
                     assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
                     let mut changed = r.clone();

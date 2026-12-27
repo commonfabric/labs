@@ -121,6 +121,34 @@ async fn an_output_reads_alike_in_every_place() {
     places(BOARD, &outputs, &steps).await;
 }
 
+/// The page already refers to the board when the owner closes its total.
+/// The agent has the writer's access, before and after the save (LABEL-72).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stricter_label_closes_a_stored_value_in_every_place() {
+    let private = BOARD
+        .replace(
+            "total: Default<number, 0>",
+            "total: Confidential<Default<number, 0>, Own>",
+        )
+        .replace("total: number;", "total: Confidential<number, Own>;");
+    let hidden = |person| {
+        read(person, "total", json!(null))
+            .missing(UnavailableReason::Refused)
+            .until(Refused(ReasonClass::NotFound), "1.5")
+    };
+    let steps = [
+        far_call(call(Owner, "add", json!({"by": 7}))),
+        read(Reader, "total", json!(7)),
+        read(Agent, "total", json!(7)),
+        save(private),
+        read(Owner, "total", json!(7)),
+        hidden(Reader),
+        hidden(Writer),
+        hidden(Agent),
+    ];
+    places(BOARD, &[("total", "number")], &steps).await;
+}
+
 /// The rule reads the pattern and stores each new total. It runs as the person
 /// who created its instance.
 ///
@@ -142,4 +170,33 @@ async fn a_rule_runs_alike_in_every_place() {
         gaps(wakes(Writer, "add", by(3), "total", json!(5)).while_open()),
     ];
     places(BOARD, &[("total", "number")], &steps).await;
+}
+
+/// The selected note can be outside the visible window. An agent acting for
+/// the writer reads the same note as the other members of the space.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selection_outside_the_window_reads_alike_in_every_place() {
+    let pattern = r#"
+import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Note {at: number; title: string}
+interface State {notes: Default<Note[], []>; selected?: Note}
+const fill = handler<void, State>((_, s) => {
+  s.notes.push({at: 1, title: "first"});
+  s.notes.push({at: 2, title: "last"});
+  s.selected = s.notes.find(n => n.at === 1);
+});
+export const Board = pattern((s: PatternState<State>) => ({
+  fill: fill(s),
+  title: s.selected?.title ?? "none",
+  [UI]: <main><i>{s.selected?.title}</i>
+    {s.notes.toSorted((a,b) => b.at-a.at).slice(0,1).map(n => <p>{n.title}</p>)}
+  </main>,
+}));
+"#;
+    let steps = [
+        far_call(call(Writer, "fill", json!({}))),
+        read(Reader, "title", json!("first")),
+        read(Agent, "title", json!("first")),
+    ];
+    places(pattern, &[("title", "string")], &steps).await;
 }

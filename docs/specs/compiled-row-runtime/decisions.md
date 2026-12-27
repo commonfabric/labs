@@ -73,6 +73,7 @@ These decisions govern the modules listed here.
 | What a person removes leaves the space's file after 30 days, and the backups follow after a time of their own | The owner, 2026-12-25 | STORE-64, SERVER-46, EFFECT-60. A deployment may state another window. A lifetime that a pattern declares, and how a store stays verifiable after a deletion, are open questions of module 06 |
 | Work that a person's own device left waiting goes ahead after the device is removed | The owner, 2026-12-25 | IDENT-20 |
 | One event may make several instances, up to a stated bound | The owner, 2026-12-25 | LANG-88 |
+| An agent's request for a picture at a web address is treated as its request for text. What an agent has read is to mark what it writes, later and for both | The owner, 2026-12-25 | EFFECT-76, AGENT-56 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions

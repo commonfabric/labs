@@ -213,6 +213,10 @@ impl SourcePlan for commonfabric_core_verify::InstalledPlan {
     }
 }
 
+/// Where the queries of one instance are answered, or why this reader gets no answer,
+/// as in [`World::member_unavailable`].
+pub type QuerySources = PlanTable<Member, Result<Rc<QuerySource>, Datum>>;
+
 /// The provider's rows, identities and policy snapshot have the lifetime
 /// of this reader's projection. A new projection replaces the whole source.
 pub struct QuerySource {
