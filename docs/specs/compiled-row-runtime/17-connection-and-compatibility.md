@@ -518,9 +518,10 @@ struct Welcome {
     the rest of what [CLIENT-7](09-client-and-rendering.md#the-browser-host)
     names. When the client stops, and before it loads its page again, it
     writes them to storage that it reads when it starts. Where it cannot, it
-    tells the person which actions were not confirmed. For a page that the
-    person closes or loads again,
-    [CLIENT-136](09-client-and-rendering.md#the-protocol) applies.
+    tells the person which actions were not confirmed. When the person closes
+    the page or loads it again,
+    [CLIENT-136](09-client-and-rendering.md#the-protocol) says what happens
+    to the events that are not in that storage.
 
   A `closing` ends only the session it names.
 - **CONN-28.** An answer to one request that the client does not know ends
@@ -543,12 +544,13 @@ struct Welcome {
   A session that did not list the feature of a new answer (CONN-6) gets the
   general one.
 
-A part of CONN-27 is built. A page of the browser shell that shows a pattern
-connects again by itself after a lost connection, `restart` and `expired`. It
-keeps its views and their events while it does, and goes on after
+A part of CONN-27 is built. A page of the browser shell that opens or shows a
+pattern connects again by itself after a lost connection, `restart` and
+`expired`. It keeps its views and their events while it does, and goes on after
 `unavailable`. Its own wait has the bounds above, but it makes the first
-attempt at once and adds no random time. The rest of CONN-27, and CONN-28, are
-not built.
+attempt at once and adds no random time. Before it loads a newer build, it
+writes its events to storage, or tells the person which were not confirmed. The
+rest of CONN-27, and CONN-28, are not built.
 
 ### Builds and assets
 
