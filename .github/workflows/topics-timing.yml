@@ -2,8 +2,7 @@ name: Topics page timing
 
 # Times the Topics page of main against the baseline commit named in
 # runtime/client/bench/topics-timing-baseline.json, both on one machine, and
-# writes the comparison to the run's summary. With --report-only a slowdown is
-# reported and the run passes. Without it, a slowdown is measured again, the
+# writes the comparison to the run's summary. A slowdown is measured again, the
 # commit that caused it is searched for, and the run fails. The Pull Request
 # Comments workflow then comments on the pull request that caused it.
 on:
@@ -69,7 +68,7 @@ jobs:
         env:
           PASSED: ${{ steps.passed.outputs.sha }}
         run: >
-          deno task bench-topics-guard --report-only
+          deno task bench-topics-guard
           --output "$RUNNER_TEMP/topics-timing.json"
           --finding "$RUNNER_TEMP/finding.json" --passed="$PASSED"
 
