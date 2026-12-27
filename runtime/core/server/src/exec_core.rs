@@ -745,6 +745,18 @@ impl BrowserBindings {
         actor: ActingSession,
         time: i64,
     ) -> HostResult<Option<BrowserPolicy>> {
+        self.input_policy(instance, plan, labels, actor, time, false)
+    }
+
+    fn input_policy(
+        &self,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+        root_read: bool,
+    ) -> HostResult<Option<BrowserPolicy>> {
         let state = self
             .installations
             .get(&instance)
@@ -755,7 +767,7 @@ impl BrowserBindings {
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             let admits = self.roots.admits(actor, labels, policy.time);
-            if !directory.readable(&subject(actor.principal), admits, labels, policy.time) {
+            if !directory.readable(&name, admits, labels, policy.time, root_read) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -2327,6 +2339,12 @@ impl BrowserBindings {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
+                        #[cfg(feature = "measure")]
+                        crate::directory::measurement::record(
+                            crate::directory::measurement::Observation::QueuedProjection(
+                                peer.actor.principal.0,
+                            ),
+                        );
                         read.project(&verified, demand, worlds)
                     };
                     let (mut current, applied, mounts) = match projected {
@@ -4176,6 +4194,11 @@ impl ExecSpaceCore {
             }
         }
         Some(reads)
+    }
+
+    /// Whether this queue already has the plan as an independent root.
+    pub(crate) fn can_publish_root(&self, hash: PlanHash) -> bool {
+        self.assets.root(hash).is_some()
     }
 
     /// Returns an installed plan for the exact bytes read under this writer turn.

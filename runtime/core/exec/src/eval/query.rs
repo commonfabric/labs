@@ -880,6 +880,17 @@ impl Read<'_, '_> {
         }
         let index = Index::Declared(declared.index.0);
         let now = e.session.event_time();
+        // Only the storage result is reusable. The checks above run again
+        // with the hydrated world and the query's actual arguments.
+        if let Some(saved) = mount.prefix.and_then(|p| p.get())
+            && saved.index == index
+            && saved.now == now
+            && saved.count == end as usize
+            && saved.prefix == prefix
+            && saved.sorted == read.sort.is_some()
+        {
+            return Some(saved.ids.clone());
+        }
         let classes = mount.classes(index, now)?;
         if classes != [0] {
             return None;
@@ -908,7 +919,20 @@ impl Read<'_, '_> {
             seek.count = 1;
             rows = seek.public_ids(mount)?;
         }
-        Some(rows.into_iter().map(Id::from_bytes).collect())
+        let ids: Vec<_> = rows.into_iter().map(Id::from_bytes).collect();
+        if let Some(saved) = mount.prefix
+            && saved.get().is_none()
+        {
+            let _ = saved.set(super::indexed::PublicPrefix {
+                index,
+                now,
+                count: end as usize,
+                prefix,
+                sorted: read.sort.is_some(),
+                ids: ids.clone(),
+            });
+        }
+        Some(ids)
     }
 
     /// Look up all targets of the bound value, then every source referencing
@@ -3424,9 +3448,9 @@ impl Evaluator<'_> {
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-            ParameterSource::Input { input } if self.goes_without(input) => {
-                Some(Datum::new(Value::Undefined, labels.public()))
-            }
+            ParameterSource::Input { input } if self.goes_without(input).is_some() => self
+                .goes_without(input)
+                .map(|label| Datum::new(Value::Undefined, label.clone())),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
                 if !self.world.inputs.contains_key(&input)
@@ -3440,7 +3464,7 @@ impl Evaluator<'_> {
                     self.plan.types[parameter.ty.0 as usize],
                     TypeDef::Optional { .. }
                 );
-                Some(self.looked_up(input, optional, labels))
+                Some(self.looked_up(input, optional, labels)?)
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)

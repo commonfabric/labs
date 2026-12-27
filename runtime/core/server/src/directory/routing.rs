@@ -442,6 +442,12 @@ impl Peer {
             && self.verified.live(crate::lifecycle::now()).is_ok()
     }
 
+    /// Checks whether the session is still open without consulting the
+    /// revocation provider. Use [`Self::active`] to check authority.
+    pub(super) fn registered(&self) -> bool {
+        self.registry.registered(&self.token)
+    }
+
     /// Registry lookup rechecks session expiry and the liveness of every
     /// grant and delegation, including revocations while staging an update.
     pub(super) fn active(&self) -> bool {
@@ -3497,8 +3503,7 @@ impl Shared {
                         // Only schedules a delivery, which checks authority
                         // itself. The provider can block, and runtime workers
                         // can wait for this lock through the registry's.
-                        p.registry.registered(&p.token)
-                            && p.subs.lock().unwrap().values().any(|v| v == space)
+                        p.registered() && p.subs.lock().unwrap().values().any(|v| v == space)
                     })
                 });
                 targets.extend(entries.keys().map(|(space, _)| *space));
@@ -4568,8 +4573,7 @@ impl Shared {
             session.upgrade().is_some_and(|peer| {
                 // Sending checks the authority itself. The provider can block, and
                 // this lock is that of all spaces.
-                peer.registry.registered(&peer.token)
-                    && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
+                peer.registered() && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
             })
         })
     }
@@ -4901,7 +4905,14 @@ impl Shared {
                     commonfabric_core_ir::identity::Id::from_bytes(target),
                 )?
             {
-                if let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
+                let mut frames = BTreeMap::new();
+                let mut ended = super::engine::BrowserEnds::default();
+                let stage = StageGuard::begin(id, peer, live);
+                slot.update(|live| {
+                    live.root_designated(&self.policy, peer, &mut frames, &mut ended)
+                })?;
+                if let Err(refusal) = finish_permit(permit) {
+                    drop(stage);
                     return peer.refuse_permit(&request, refusal);
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
@@ -4911,7 +4922,15 @@ impl Shared {
                         allocations: vec![],
                     },
                 };
-                live.publish(peer, Some(reply), true, None, Publication::Merge)?;
+                live.release_frames(
+                    Some((peer.as_ref(), reply)),
+                    frames,
+                    true,
+                    None,
+                    Publication::Merge,
+                )?;
+                stage.flush();
+                ended.release(live);
             } else {
                 peer.refuse(&request);
             }
@@ -11266,6 +11285,72 @@ export const Work = pattern((s: PatternState<State>) => {
             stage.flush();
         }
         assert_eq!(engine_out.try_recv()?.0, vec![0xE2]);
+        Ok(())
+    }
+
+    /// When the queue lacks the designated plan, the replacement reads the
+    /// new image under the permit. The clients learn of their lost mounts only
+    /// after confirmation. On refusal they must reconnect.
+    #[test]
+    fn a_retired_queue_keeps_its_mounts_until_the_permit_finishes() -> HostResult<()> {
+        for confirmed in [true, false] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_author, mut owner, mut replies) = connect(&host);
+            let (_viewer, mut viewer, mut frames) = connect_as(&host, AuthorityCase::Direct, 4);
+            for peer in [&mut owner, &mut viewer] {
+                Arc::get_mut(peer).unwrap().engine = true;
+            }
+            let dir = tempfile::tempdir()?;
+            let directory = super::super::Directory::open(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            let (space, _) = create_space(&directory, &owner)?;
+            let shared = &directory.shared;
+            let mut turn = shared.available(space).unwrap();
+            turn.slot.wake(shared, space)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            grant_role(live, &owner, 2, &viewer, Role::Writer)?;
+            let (instance, _, export, _) = install_setter(live, &owner, MOUNTED_EDITOR)?;
+            let plan = live.instance_plan(&viewer, instance, None).unwrap();
+            let view = crate::http::root_view(&plan.plan).unwrap().0;
+            subscribe_preview(shared, &mut turn, &owner, &mut replies, instance, view, 1)?;
+            subscribe_preview(shared, &mut turn, &viewer, &mut frames, instance, view, 2)?;
+            // This read uses the directory on the same socket as the mount.
+            subscribe_preview(shared, &mut turn, &viewer, &mut frames, instance, export, 3)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.subscribers[&viewer.id].demands.contains_key(&3));
+            let stage = StageGuard::begin(space, &owner, live);
+            let mut ended = super::super::engine::BrowserEnds::default();
+            let mut deliveries = BTreeMap::new();
+            // No root is available to this queue, as for a library alone.
+            turn.slot.update(|live| {
+                live.root_designated(&shared.policy, &owner, &mut deliveries, &mut ended)
+            })?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.engine.is_none());
+            assert!(owner.subs.lock().unwrap().contains_key(&1));
+            assert!(viewer.subs.lock().unwrap().contains_key(&2));
+            assert!(frames.try_recv().is_err() && replies.try_recv().is_err());
+            if confirmed {
+                stage.flush();
+                ended.release(live);
+                assert!(!owner.subs.lock().unwrap().contains_key(&1));
+                assert!(!viewer.subs.lock().unwrap().contains_key(&2));
+                assert!(viewer.subs.lock().unwrap().contains_key(&3));
+                assert!(live.subscribers[&viewer.id].demands.contains_key(&3));
+                assert!(replies.try_recv().is_ok() && frames.try_recv().is_ok());
+            } else {
+                drop(stage);
+                drop(ended);
+                assert!(frames.try_recv().is_err() && replies.try_recv().is_err());
+            }
+            assert_eq!(owner.closed.is_cancelled(), !confirmed);
+            assert_eq!(viewer.closed.is_cancelled(), !confirmed);
+        }
         Ok(())
     }
 

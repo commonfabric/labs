@@ -1284,13 +1284,15 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
-An optional wish reads as `undefined` only if the home or the space offers
-nothing under that name. A required wish refuses the whole page then. If there
-is an offer of another type, or one that this person may not read, either wish
-is unavailable. An expression that uses it then shows nothing, and the rest of
-the page stays. That also holds for a comparison with `undefined`. To show
-something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the `filter` of a list uses the wish and
+An optional wish reads as `undefined` if the home or the space offers nothing
+under that name. A required wish refuses the whole page then. In a view or
+query, an optional wish also reads as `undefined` if the offer lacks the
+integrity the wish requires. If the offer has another type or this person may
+not read it, either wish is unavailable. An expression that uses it then shows
+nothing, and the rest of the page stays. That also holds for a comparison with
+`undefined`. To show something else, ask `isUnavailable` first. To offer to
+make a missing profile, check for `undefined` on a wish with no integrity
+requirement. If the `filter` of a list uses the wish and
 no callback of that list asks `isUnavailable`, the page shows "This list is not
 available." instead. Ask in the callback, as in
 `filter((row) => !isUnavailable(s.profile) && …)`, or show the list only where
@@ -1327,7 +1329,12 @@ read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has
 no profile. A handler is refused with a message that names the wish if it uses a
 required wish without a value, or if the offer has another type. A handler that
-does not use the wish runs, even if its state type lists it.
+does not use the wish runs, even if its state type lists it. If something that
+only some people may read decided that the caller gets no offer, the handler
+can store that it found none only where every reader may also read what
+decided it. The same limits apply to the answer a rule gets from
+`isUnavailable`. A handler that uses an offer below the required integrity
+is refused even if the wish is optional.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

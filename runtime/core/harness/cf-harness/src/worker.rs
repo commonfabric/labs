@@ -2273,6 +2273,15 @@ mod stock_tests {
     fn prompt_parts_require_the_issuer_and_their_own_labels() {
         let mut field = fixture();
         assert!(request(&field, "Ben", "worker", true).is_none());
+        let Some(Value::Record(row)) = &field.value else {
+            panic!()
+        };
+        let prompt = 1 + row.range(..8).count();
+        let parts = 1 + row.range(..9).count();
+        field.labels.swap(prompt, parts);
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        field.labels.swap(prompt, parts);
+        assert!(request(&field, "Ada", "worker", true).is_some());
         field.labels.pop();
         assert!(request(&field, "Ada", "worker", true).is_none());
         for (id, value) in [
