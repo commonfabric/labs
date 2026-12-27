@@ -281,11 +281,11 @@ each version twice. It compares each version's lowest time and lowest byte count
 the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. Opening and reloading the board have
 a wider byte limit, because more than half of their bytes are the compiled app,
-which grows with its features. The workflow only reports. Without
-`--report-only`, the task repeats a comparison in which an action exceeds either
-limit, and fails when the same action exceeds the same limit again. A run that
-is cut off before the repeat ends does not succeed, but it leaves no finding, even
-when the first comparison exceeded a limit.
+which grows with its features. The task repeats a comparison in which an action
+exceeds either limit, and fails when the same action exceeds the same limit
+again. With `--report-only` it only prints the comparison. A run that is cut off
+before the repeat ends does not succeed, but it leaves no finding, even when the
+first comparison exceeded a limit.
 
 It then searches for the cause. It builds and times versions between the baseline
 and `main`, starting at the last version that passed, and halves the range each
