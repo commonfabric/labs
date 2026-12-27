@@ -1283,12 +1283,12 @@ that the row exists.
 An optional wish reads as `undefined` if the home or the space offers nothing
 under that name. A required wish refuses the whole page then. In a view or
 query, an optional wish also reads as `undefined` if the offer lacks the
-integrity the wish requires. If there
-is an offer of another type, or one that this person may not read, either wish
-is unavailable. An expression that uses it then shows nothing, and the rest of
-the page stays. That also holds for a comparison with `undefined`. To show
-something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the `filter` of a list uses the wish and
+integrity the wish requires. If the offer has another type or this person may
+not read it, either wish is unavailable. An expression that uses it then shows
+nothing, and the rest of the page stays. That also holds for a comparison with
+`undefined`. To show something else, ask `isUnavailable` first. To offer to
+make a missing profile, check for `undefined` on a wish with no integrity
+requirement. If the `filter` of a list uses the wish and
 no callback of that list asks `isUnavailable`, the page shows "This list is not
 available." instead. Ask in the callback, as in
 `filter((row) => !isUnavailable(s.profile) && …)`, or show the list only where

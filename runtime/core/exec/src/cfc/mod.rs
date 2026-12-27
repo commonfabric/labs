@@ -277,6 +277,7 @@ pub(crate) fn admits(
             for child in part.children() {
                 if !labels.untraced(|labels| readable(child, clearance, labels))? {
                     refused.push(child);
+                    break;
                 }
             }
         }
@@ -897,7 +898,9 @@ mod tests {
         let text = |label: &TimedLabel| Datum::new(Value::Text("text".into()), label.clone());
         for fields in [[&bob, &alice], [&alice, &bob]] {
             let record = Value::Record(crate::table((0..).zip(fields.map(text)).collect()));
-            let list = Value::Array(vec![Datum::new(record, both.clone()), text(&bob)]);
+            // A second refusal under Bob's label does not decide the answer.
+            let sibling = Datum::new(Value::Array(vec![text(&alice)]), bob.clone());
+            let list = Value::Array(vec![Datum::new(record, both.clone()), sibling]);
             let value = Datum::new(list, labels.public());
             let (admitted, trace) = labels.traced(|labels| admits(&value, &clearance, labels));
             assert_eq!(admitted, Ok(false));
