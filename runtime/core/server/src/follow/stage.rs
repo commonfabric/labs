@@ -905,16 +905,27 @@ fn look(
     if !installed {
         dest.advance_image(dir)?;
     }
-    let Ok(live) = dest.live() else { return Ok(()) };
-    let prior = live.stages.remove(&f.follow_id);
-    let changed = prior != view;
-    if let Some(v) = view {
-        live.stages.insert(f.follow_id, v);
+    let Destination::Automatic {
+        turn: Some(turn), ..
+    } = &mut dest
+    else {
+        return Ok(());
+    };
+    if turn.slot.live.is_none() {
+        return Ok(());
     }
-    if changed || installed {
-        live.publication_changed(installed)?;
-    }
-    compare::start(dir, live);
+    turn.slot.update(|mut live| {
+        let prior = live.stages.remove(&f.follow_id);
+        let changed = prior != view;
+        if let Some(v) = view {
+            live.stages.insert(f.follow_id, v);
+        }
+        if changed || installed {
+            live.publication_changed(installed)?;
+        }
+        compare::start(dir, &mut live);
+        Ok(live)
+    })?;
     if installed {
         dir.invalidate_home(id);
         // The next refresh looks for a release that follows this one, also

@@ -3,7 +3,7 @@
  * closes, so that the person can copy it.
  */
 export function unsavedNotices(root: HTMLElement) {
-  const alerts: HTMLElement[] = [];
+  let alerts: HTMLElement[] = [];
   let closed = false;
   return {
     show(notice: HTMLElement) {
@@ -16,7 +16,9 @@ export function unsavedNotices(root: HTMLElement) {
     },
     /** A fresh subscription to the same address keeps the notices. */
     replaceView(...view: HTMLElement[]) {
-      if (!closed) root.replaceChildren(...alerts, ...view);
+      if (closed) return;
+      alerts = alerts.filter((alert) => alert.parentNode === root);
+      root.replaceChildren(...alerts, ...view);
     },
     close() {
       closed = true;

@@ -1561,16 +1561,16 @@ is visible and again after it leaves.
 A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
 `<cf-code-editor $value={note.body} />`. When the server offers
-`editor-occurrence`, a person can type in it there, and the text is saved in
-that instance. Without that offer, open the instance's own page to edit the
-text. The editor on the page that shows the instance is read-only.
+`editor-occurrence`, a person can edit text in the shown instance's own view,
+including its conditions and lists. The instance saves the text. Without that
+offer, the shown editor is read-only. Open the instance's own page if its
+main template has an editor for the field.
 
-The same rules apply to an editor in a condition or in a list of that view.
-An editor in a pattern that the view applies can be read-only,
-and then it says why. Put such an editor into the view itself, or show an
-instance that has it.
+An editor in a pattern that the view applies stays read-only. The server
+cannot yet open that text by its path. Put the editor in the view itself,
+or show an instance that has it.
 
-One browser tab can have 1,024 editors of one space open. An editor past that
+One session can have 1,024 editors open in each space. An editor past that
 number shows the text that was there when it opened, does not show later
 changes, is read-only, and says why. For a page that shows more notes than that,
 show the text of each note as plain text and link to the note's own page.
