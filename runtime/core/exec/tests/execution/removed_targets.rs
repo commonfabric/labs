@@ -565,3 +565,49 @@ fn a_field_reference_waits_for_a_missing_part_of_the_image() {
     world.tombstones.insert(task, links.labels.public());
     assert_eq!(read(&world, &mut links.labels), Ok(None));
 }
+
+#[test]
+fn an_available_row_of_the_tab_loses_its_optional_reference() {
+    use commonfabric_core_exec::Reference::Row;
+    let mut plan = fixture();
+    let mut link = field(REF);
+    link.optional = true;
+    let row = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, link)].into(),
+        },
+    );
+    let available = plan_type(&mut plan, TypeDef::Available { value: row });
+    let mut column = field(available);
+    column.optional = true;
+    assert_eq!(
+        optional_field_targets(&plan, &column).collect::<Vec<_>>(),
+        [REL]
+    );
+
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let target = Datum::new(Value::Reference(Row(key(&identity, 1))), labels.public());
+    let row = Datum::new(Value::Record([(KEY.0, target)].into()), labels.public());
+    let value = Datum::new(Value::Some(row), labels.public());
+    assert!(valid_input(&plan, &column, &value));
+    let settled = SessionValue::new(
+        &world(&labels),
+        &plan,
+        &column,
+        value,
+        viewer.clearance(),
+        &|_| true,
+        &mut labels,
+    )
+    .unwrap();
+    let Value::Some(row) = &*settled.datum.value else {
+        panic!("the row is available")
+    };
+    let Value::Record(fields) = &*row.value else {
+        panic!("expected a row")
+    };
+    assert_eq!(*fields[&KEY.0].value, Value::Undefined);
+}

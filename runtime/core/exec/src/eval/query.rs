@@ -2488,14 +2488,16 @@ impl Read<'_, '_> {
         let relation = relation.unwrap_or(key.relation);
         let label = cfc::membership_bound(world, relation, self.labels)?;
         self.observe(&label)?;
-        if !self.evaluator.in_scope(key) {
+        // A point read of one collection cannot match a row of another,
+        // even when the collections have the same row type (LABEL-80).
+        if relation != key.relation || !self.evaluator.in_scope(key) {
             return Ok(None);
         }
         if let Some(tombstone) = world.tombstones.get(key) {
             self.observe(tombstone)?;
             return Ok(None);
         }
-        let Some(row) = world.rows.get(key).filter(|_| relation == key.relation) else {
+        let Some(row) = world.rows.get(key) else {
             return Ok(None);
         };
         let reader = self.evaluator.session.clearance();

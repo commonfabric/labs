@@ -1416,7 +1416,12 @@ fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> Vec<TypeId> 
                     | RefKind::Writable { row_type, .. },
             } if optional => found.push(*row_type),
             TypeDef::Optional { value } => pending.push((*value, true)),
-            TypeDef::Array { element } => pending.push((*element, false)),
+            TypeDef::Array { element } | TypeDef::Available { value: element } => {
+                pending.push((*element, false));
+            }
+            TypeDef::Row { fields } => {
+                pending.extend(fields.values().map(|field| (field.ty, field.optional)));
+            }
             TypeDef::Record { fields } => {
                 pending.extend(fields.values().map(|field| (field.ty, field.optional)));
             }
@@ -1507,8 +1512,7 @@ impl References<'_> {
 
     fn settle(&mut self, ty: &FieldType, value: &mut Datum) -> Result<(), Refusal> {
         // An optional column can have a presence wrapper of its own.
-        if ty.optional
-            && !matches!(self.plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+        if crate::eval::types::content(self.plan, ty, value).is_some()
             && let Value::Some(inner) = Rc::make_mut(&mut value.value)
         {
             self.visit(ty.ty, true, inner)?;
@@ -1546,6 +1550,14 @@ impl References<'_> {
             (TypeDef::Optional { value: ty }, Value::Some(inner)) => {
                 self.visit(*ty, true, inner)?;
                 self.unwrap(value)?;
+            }
+            (TypeDef::Available { value: ty }, Value::Some(inner)) => {
+                self.visit(*ty, false, inner)?;
+            }
+            (TypeDef::Row { fields }, Value::Record(values)) => {
+                for (id, value) in values.iter_mut() {
+                    self.settle(&fields[&FieldId(*id)], value)?;
+                }
             }
             (TypeDef::Array { element }, Value::Array(items)) => {
                 for item in items {

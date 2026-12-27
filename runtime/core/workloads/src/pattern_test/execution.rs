@@ -768,13 +768,19 @@ impl Runner<'_> {
             .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         let at: (&ExecutablePlan, _) = (&plan, &policy);
-        for (key, SessionRow { row, order, .. }) in
-            instance.sessions.get(&actor).into_iter().flatten()
-        {
+        // A tab can select a row in its own list. Load the whole list before
+        // deciding whether the selected row is gone.
+        let saved = instance.sessions.get(&actor).into_iter().flatten();
+        for (key, SessionRow { row, order, .. }) in saved.clone() {
             world.rows.insert(key.clone(), row.clone());
             world
                 .partitions
                 .insert(key.clone(), partition_id.to_le_bytes().to_vec());
+            if let Some(order) = order {
+                world.row_order.insert(key.clone(), order.clone());
+            }
+        }
+        for (key, SessionRow { row, .. }) in saved {
             for (&field, value) in &row.fields {
                 let relation = key.relation;
                 let ty = &plan.relations[&relation].fields[&field].ty;
@@ -783,9 +789,6 @@ impl Runner<'_> {
                 client::SessionValue::new(&world, &plan, ty, value, reader, &|_| true, labels)
                     .and_then(|value| value.store(&mut world, at, key, field))
                     .map_err(debug)?;
-            }
-            if let Some(order) = order {
-                world.row_order.insert(key.clone(), order.clone());
             }
         }
         let mut snapshot = Snapshot {
