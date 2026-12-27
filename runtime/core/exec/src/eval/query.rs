@@ -360,6 +360,9 @@ struct Read<'a, 'b> {
     writes: KnownWrites,
     /// What decided that the last function gave its values.
     reached: Option<TimedLabel>,
+    /// Labels every answer that a step has had for a row so far, also where the
+    /// answer leaves the row out.
+    answers: TimedLabel,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -370,6 +373,7 @@ struct Mark {
     counts: EvalCounters,
     fuel: u64,
     row_bytes: usize,
+    answers: TimedLabel,
 }
 
 struct Unavailable {
@@ -388,6 +392,7 @@ impl<'a, 'b> Read<'a, 'b> {
         budget: u64,
         counts: &'b mut EvalCounters,
     ) -> Self {
+        let answers = labels.public();
         Self {
             evaluator,
             labels,
@@ -410,6 +415,7 @@ impl<'a, 'b> Read<'a, 'b> {
             positions: Default::default(),
             writes: Default::default(),
             reached: None,
+            answers,
         }
     }
 }
@@ -482,6 +488,7 @@ impl Read<'_, '_> {
             counts: self.counts.clone(),
             fuel: self.fuel.remaining(),
             row_bytes: self.row_bytes,
+            answers: self.answers.clone(),
         }
     }
 
@@ -494,6 +501,7 @@ impl Read<'_, '_> {
         *self.counts = mark.counts;
         self.fuel = Fuel::new(mark.fuel);
         self.row_bytes = mark.row_bytes;
+        self.answers = mark.answers;
     }
 
     /// Adds a label to the current row, or to every later row outside a row.
@@ -1281,6 +1289,7 @@ impl Read<'_, '_> {
             } else {
                 Vec::new()
             };
+            self.reasons(&node.operator, &mut rows)?;
             // A nested query can have read rows on their own. An applied function
             // has decided about that already.
             let applied = matches!(
@@ -1927,34 +1936,72 @@ impl Read<'_, '_> {
         );
         for row in input {
             let start = output.len();
-            let shared = self.shared.clone();
-            // The row is here because of what its label covers, even if the
-            // function does not read it.
-            self.depend(&row.record.label)?;
-            self.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
+            self.for_answer(row, first, |read| {
+                read.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
+                for shown in &mut output[start..] {
+                    shown.depend(read.labels, &read.shared)?;
+                    let mut existence = cfc::join(read.labels, &before, row.existence())?;
+                    if !shows {
+                        existence = cfc::join(read.labels, &existence, &shown.record.label)?;
+                    } else if let Some(reached) = &read.reached {
+                        existence = cfc::join(read.labels, &existence, reached)?;
+                    }
+                    shown.existence = Some(existence);
+                }
+                Ok(())
+            })?;
             // Only the row changes after the first call. Checking a large
             // array again would cost its length for every row.
             if checked.len() != args.len() {
                 checked = (0..args.len()).collect();
             }
-            for shown in &mut output[start..] {
-                shown.depend(self.labels, &self.shared)?;
-                // Without a value there is no row to show (VIEW-79).
-                if shows && !shown.record.failed() {
-                    let mut existence = cfc::join(self.labels, &before, row.existence())?;
-                    if let Some(reached) = &self.reached {
-                        existence = cfc::join(self.labels, &existence, reached)?;
-                    }
-                    shown.existence = Some(existence);
-                }
-            }
-            if !first {
-                self.shared = shared;
-            } else if !output.is_empty() {
+            if first && !output.is_empty() {
                 break;
             }
         }
         Ok(output)
+    }
+
+    /// Has a step answer for one row. Later rows depend on the answer only if the
+    /// step looks for the `first` match.
+    fn for_answer<T>(
+        &mut self,
+        row: &OutputRow,
+        first: bool,
+        answer: impl FnOnce(&mut Self) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let shared = self.shared.clone();
+        // The row is here because of what its label covers, even if the
+        // function does not read it.
+        self.depend(&row.record.label)?;
+        let result = answer(self)?;
+        self.answers = cfc::join(self.labels, &self.answers, &self.shared)?;
+        if !first {
+            self.shared = shared;
+        }
+        Ok(result)
+    }
+
+    /// Gives the rows of a step their reason, however the step found them. One that
+    /// can leave a row out, or fail and leave no row at all, leaves each row because
+    /// of all its answers (LABEL-119).
+    fn reasons(&mut self, operator: &Operator, rows: &mut [OutputRow]) -> Result<(), Refusal> {
+        let public = self.labels.public();
+        let answers = std::mem::replace(&mut self.answers, public);
+        if matches!(
+            operator,
+            Operator::Filter { .. }
+                | Operator::Map {
+                    sub_key: Some(_),
+                    ..
+                }
+                | Operator::Project { filter: true, .. }
+        ) {
+            for row in rows {
+                row.existence = Some(cfc::join(self.labels, &answers, row.existence())?);
+            }
+        }
+        Ok(())
     }
 
     /// Appends the rows that `operator` makes from one input row.
@@ -2095,7 +2142,7 @@ impl Read<'_, '_> {
         // Such a function decides what its rows show, and not that they are
         // there. A page is the one row of such a function.
         let body = &self.evaluator.plan().functions[function.0 as usize].body;
-        if body.returns_new_array() && !rows.iter().any(|row| row.record.failed()) {
+        if body.returns_new_array() {
             let existence = match &self.reached {
                 Some(reached) => cfc::join(self.labels, &before, reached)?,
                 None => before,
@@ -3690,6 +3737,34 @@ impl Evaluator<'_> {
         self.window_from_rows(query, window, caller, output, labels, fuel, counters)
     }
 
+    /// Gives the rows from which a request takes some by their place the label of the
+    /// whole list, which decides their places. A page has one row in every case.
+    pub fn numbered(
+        &self,
+        query: QueryId,
+        rows: &mut [OutputRow],
+        list: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
+        let plan = self.plan();
+        let query = &plan.queries[&query];
+        if let Operator::Apply { function, .. } | Operator::ApplyWithArguments { function, .. } =
+            &query.nodes[query.output.node.0 as usize].operator
+        {
+            let body = &plan.functions[function.0 as usize].body;
+            let last = body.instructions.last().map(|last| &last.operation);
+            if body.returns_new_array()
+                && matches!(last, Some(Operation::ArrayNew { elements }) if elements.len() == 1)
+            {
+                return Ok(());
+            }
+        }
+        for row in rows {
+            row.existence = Some(cfc::join(labels, list, row.existence())?);
+        }
+        Ok(())
+    }
+
     /// Applies the window to unwindowed rows when there is no explicit delivery.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn window_from_rows(
@@ -3709,14 +3784,21 @@ impl Evaluator<'_> {
         let rows = read.window(&output.rows, window, &params, None);
         read.label_failure()?;
         let mut rows = rows?;
-        // Which rows are inside the window depends on all of them.
-        let mut existence = read.shared.clone();
-        for row in &output.rows {
-            existence = cfc::join(read.labels, &existence, row.existence())?;
-        }
+        // The plan says whether the window can leave out a row. Whether it did
+        // would show how many rows there are.
+        let whole = matches!(window.anchor, WindowAnchor::Slice)
+            && window.offset.is_none()
+            && matches!(&window.count, QueryArgument::Constant { id }
+                if matches!(&self.plan().constants[id.0 as usize],
+                    Constant::Value { value: Literal::Unit, .. }));
+        let decided = if whole {
+            &read.shared
+        } else {
+            &read.observation
+        };
         for row in &mut rows {
+            row.existence = Some(cfc::join(read.labels, decided, row.existence())?);
             row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
-            row.existence = Some(existence.clone());
         }
         Ok(QueryOutput {
             rows,

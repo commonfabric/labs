@@ -949,7 +949,7 @@ impl Runner<'_> {
                 match counters.listed(output, readers, &mut self.labels)? {
                     Ok(output) => output,
                     Err(failure) => {
-                        let failed = views::Output::failed(&failure, &self.labels)?;
+                        let failed = views::Output::failed(&plan, id, &failure, &mut self.labels)?;
                         image.insert((id, slot), failed);
                         return Ok(Err(failure));
                     }

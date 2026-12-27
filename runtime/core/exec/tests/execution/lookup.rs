@@ -1,5 +1,9 @@
 use super::*;
-use commonfabric_core_exec::{Reference, availability::Outcome, eval::DerivationCounters};
+use commonfabric_core_exec::{
+    Reference,
+    availability::Outcome,
+    eval::{DerivationCounters, OutputRow},
+};
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::TimedLabel;
 
@@ -371,7 +375,8 @@ fn data(labels: &LabelDictionary, n: u64) -> World {
     w
 }
 
-type ResultRows = Outcome<(TimedLabel, Vec<(Id, Datum)>)>;
+/// The label of the list, and each row with the label of why it is there.
+type ResultRows = Outcome<(TimedLabel, Vec<(Id, Datum, TimedLabel)>)>;
 
 fn run(
     e: &Evaluator<'_>,
@@ -393,10 +398,8 @@ fn run(
     let result = e
         .available_query(DETAIL, &args, labels, budget, &mut counts)
         .map(|out| {
-            (
-                out.existence,
-                out.rows.into_iter().map(|r| (r.id, r.record)).collect(),
-            )
+            let row = |r: OutputRow| (r.id, r.record.clone(), r.existence().clone());
+            (out.existence, out.rows.into_iter().map(row).collect())
         });
     let refusal = if result.is_err() {
         e.query(DETAIL, &args, labels, budget, &mut EvalCounters::default())
@@ -488,6 +491,129 @@ fn equivalent_filters_preserve_observations_and_order() {
                 assert!(counts.rows_scanned <= rows.len() as u64 + 4, "{counts:?}");
             }
         }
+    }
+}
+
+/// Each row has a label of its own kind, and the reason for a row that is left has the
+/// labels of the answers: of all rows, or up to the first match.
+#[test]
+fn the_reason_for_a_row_has_the_labels_of_the_answers_that_a_filter_gave() {
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let kinds = ["a", "b", "c"].map(|user| {
+        let readers = ["reader", user].map(|name| Atom::User(name.into()));
+        let label = Label {
+            confidentiality: vec![readers.into()],
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    });
+    let mut world = data(&labels, 43);
+    for i in 0..43 {
+        // Row 4 is the only one of the last kind.
+        let kind = if i == 4 { 2 } else { i as usize % 2 };
+        let row = world.rows.get_mut(&key(&identity, i)).unwrap();
+        row.fields.get_mut(&KEY).unwrap().label = kinds[kind].clone();
+    }
+    for form in [
+        Form::Direct,
+        Form::Reversed,
+        Form::Linked,
+        Form::Optional,
+        Form::First,
+        Form::Constant,
+    ] {
+        let plan = plan(form);
+        for (needle, first) in [(0, 1), (3, 2), (4, 3), (42, 3)] {
+            let (result, counts) = compare(&plan, &world, &mut labels, needle, 100_000);
+            let rows = result.unwrap().1;
+            assert_eq!(rows.len(), 1, "{form:?} {needle}");
+            assert!(counts.rows_scanned < 43, "{form:?} {needle}");
+            let answers = if matches!(form, Form::First) {
+                first
+            } else {
+                3
+            };
+            let expected = kinds[..answers].iter().fold(public.clone(), |all, kind| {
+                labels.join_ids(&all, kind).unwrap()
+            });
+            assert_eq!(rows[0].2, expected, "{form:?} {needle}");
+        }
+        let (result, _) = compare(&plan, &world, &mut labels, 99, 100_000);
+        let constant = matches!(form, Form::Constant);
+        assert_eq!(result.unwrap().1.len(), usize::from(constant));
+    }
+}
+
+/// A `map` that gives several rows for one gives no list if it fails for one row. So
+/// each row that it makes is there because of all its answers. The compiler does not
+/// make this step.
+#[test]
+fn a_row_that_a_map_makes_with_others_is_there_because_of_all_answers() {
+    let mut plan = fixture();
+    let list = plan_type(&mut plan, TypeDef::Array { element: INT });
+    let mut body = PureBody::new(vec![ROW]);
+    let row = ValueId(0);
+    let value = body.add(INT, Operation::RowGet { row, field: KEY });
+    let array = body.add(list, Operation::ArrayNew { elements: vec![] });
+    let push = Operation::ArrayPush { array, value };
+    body.add(INT, push);
+    let function = body.finish(&mut plan, list, array);
+    let reads = &mut plan.functions[function.0 as usize].effects.reads;
+    reads.relations.insert(REL);
+    let read = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    reads.fields.insert(read);
+    let key = PureBody::new(vec![INT]).finish(&mut plan, INT, ValueId(0));
+    let site = SiteId([7; 32]);
+    let mut query = point_query();
+    query.parameters.clear();
+    query.nodes = vec![
+        QueryNode {
+            row_type: ROW,
+            operator: Operator::Scan { relation: REL },
+        },
+        QueryNode {
+            row_type: INT,
+            operator: Operator::Map {
+                from: edge(0, ROW),
+                function,
+                sub_key: Some(SubKey { key, site }),
+            },
+        },
+    ];
+    query.identity = ElementIdentity::SubKey {
+        from: NodeId(0),
+        key,
+        site,
+    };
+    query.output = edge(1, INT);
+    plan.queries.insert(DETAIL, query);
+
+    let mut labels = LabelDictionary::new();
+    let mut world = data(&labels, 3);
+    let reader = Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        ..Default::default()
+    };
+    let private = labels.intern(reader).unwrap();
+    let hidden = self::key(&SpaceIdentity::new(&[11; 32]), 2);
+    let row = world.rows.get_mut(&hidden).unwrap();
+    row.fields.get_mut(&KEY).unwrap().label = private.clone();
+    let (rows, _) = compare(&plan, &world, &mut labels, 0, 100_000);
+    let rows = rows.unwrap().1;
+    assert_eq!(rows.len(), 3);
+    for (id, record, reason) in rows {
+        let public = labels.public();
+        let own = if *record.value == Value::Int(2) {
+            &private
+        } else {
+            &public
+        };
+        assert_eq!((&record.label, &reason), (own, &private), "{id:?}");
     }
 }
 

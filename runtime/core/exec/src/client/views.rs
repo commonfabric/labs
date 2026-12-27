@@ -28,7 +28,13 @@ pub struct Output {
 
 impl Output {
     /// The output of a list whose place shows a reason.
-    pub fn failed(failure: &Unavailable, labels: &LabelDictionary) -> Result<Self, Refusal> {
+    pub fn failed(
+        plan: &ExecutablePlan,
+        view: ViewId,
+        failure: &Unavailable,
+        labels: &mut LabelDictionary,
+    ) -> Result<Self, Refusal> {
+        check_without_rows(places(plan, view).1, &failure.label, labels)?;
         Ok(Self {
             existence: portable(labels, &failure.label)?,
             reason: Some((&failure.reason).into()),
@@ -662,6 +668,23 @@ fn places(plan: &ExecutablePlan, view: ViewId) -> (PlanSet<FieldId>, Option<Temp
     (brings, bare.map(|(&id, _)| id))
 }
 
+/// Refuses a list that is empty or failed where it would be refused with a row in
+/// it. Otherwise the page would open or not by a private fact. This is for a plan
+/// from before, whose rows have an element without a condition of its own.
+fn check_without_rows(
+    bare: Option<TemplateId>,
+    list: &commonfabric_core_kernel::TimedLabel,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let public = labels.public();
+    match bare {
+        Some(template) if labels.can_write_ids(list, &public) != Ok(true) => {
+            Err(crate::cfc::Cause::PlaceCheck { template }.refused())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn pack_output(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -732,6 +755,9 @@ fn pack_output(
     // Only the server knows why a row is there. The browser gets it with the
     // columns that bring an element which hands out that its row is there.
     let (brings, bare) = places(plan, id);
+    if output.rows.is_empty() {
+        check_without_rows(bare, &output.existence, labels)?;
+    }
     let public = labels.public();
     let rows: Vec<Row> = output
         .rows

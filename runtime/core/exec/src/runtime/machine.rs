@@ -590,6 +590,8 @@ pub(crate) fn execute(
             let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
             vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
             let reason = failure.reason().ok_or(crate::Refusal::Refused)?;
+            // With another value the function could have gone on.
+            vm.reached = Some(label.clone());
             Ok(Datum::new(Value::Reason(reason), label))
         }
         Err(Failure(cause)) => {

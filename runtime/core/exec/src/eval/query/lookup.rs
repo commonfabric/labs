@@ -660,18 +660,16 @@ impl Read<'_, '_> {
         first: bool,
         row: &mut OutputRow,
     ) -> Result<bool, Refusal> {
-        let shared = self.shared.clone();
-        self.depend(&row.record.label)?;
-        let kept = if project {
-            self.project_row(function, args, &[], true, row, Default::default())?
-                .is_some()
-        } else {
-            self.predicate(function, row)?
-        };
-        row.depend(self.labels, &self.shared)?;
-        if !first {
-            self.shared = shared;
-        }
+        let (kept, label) = self.for_answer(row, first, |read| {
+            let kept = if project {
+                read.project_row(function, args, &[], true, row, Default::default())?
+                    .is_some()
+            } else {
+                read.predicate(function, row)?
+            };
+            Ok((kept, read.shared.clone()))
+        })?;
+        row.depend(self.labels, &label)?;
         Ok(kept)
     }
 }

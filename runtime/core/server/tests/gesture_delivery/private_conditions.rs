@@ -583,13 +583,16 @@ async fn a_guest_or_a_map_does_not_stand_in_a_row_that_a_private_value_brings() 
             app.shutdown().await;
         }
         // An element without a place of its own takes its row with it, and a row
-        // is a part of the page.
+        // is a part of the page. The answer is the same for a list without rows and
+        // for one that fails.
         for rows in [
             r#"members().filter((one) => s.note !== "")"#,
+            r#"members().filter((one) => one.role !== "owner" || s.note === "other")"#,
+            r#"members().filter((one) => one.role !== "owner" || strict(s.note) !== "")"#,
             "members().slice(0, s.note.length)",
         ] {
             let body = format!("{element}{{{rows}.map((row) => <p>{ADA}</p>)}}");
-            for (note, opens) in [("", true), ("secret", false)] {
+            for note in ["", "secret", "other"] {
                 let mut modules = modules("PerUser", "CurrentPrincipal", &body);
                 let source = modules.get_mut("main.tsx").unwrap();
                 *source = source.replace(
@@ -597,8 +600,11 @@ async fn a_guest_or_a_map_does_not_stand_in_a_row_that_a_private_value_brings() 
                     &format!(r#"Default<string, "{note}">"#),
                 );
                 let plan = with_elements_in_place(compile_modules(modules));
+                let app = Harness::unopened(plan.clone(), 1).await;
+                assert!(app.refusal(1).await.is_none(), "{body} {note}");
+                app.shutdown().await;
                 let app = Harness::unopened(with_buttons_replaced(plan), 1).await;
-                assert_eq!(app.refusal(1).await.is_none(), opens, "{body} {note}");
+                assert!(app.refusal(1).await.is_some(), "{body} {note}");
                 app.shutdown().await;
             }
         }
@@ -677,8 +683,7 @@ async fn an_element_in_a_list_inside_a_row_needs_a_public_reason_for_that_row() 
     }
 }
 
-/// The tab itself computes the rows that a value of the tab brings, and gives the
-/// same answer.
+/// A value that belongs to the tab can bring a row, too, and gives the same answer.
 #[tokio::test]
 async fn a_tab_leaves_out_an_element_in_a_row_that_its_own_private_value_brings() {
     for (test, there) in [
@@ -773,6 +778,129 @@ async fn an_element_is_there_or_missing_for_every_private_value() {
                 app.shutdown().await;
             }
         }
+    }
+}
+
+/// A filter answers for one row without the private text and for another one with it.
+/// The row that is there in every case has the element or not in every case, too,
+/// also if the filter fails and the list is gone. The rows of a plain `map` stand each
+/// for themselves.
+#[tokio::test]
+async fn a_row_does_not_show_what_a_filter_said_about_another_one() {
+    let some = r#"boxes.some((box) => box.text === "other")"#;
+    let ends = r#"boxes.some((box) => strict(box.text) !== "word")"#;
+    let filter = |test: &str| format!(r#"s.items.filter((item) => item.name !== "" || {test})"#);
+    let order = ".toSorted((a, b) => (a.name < b.name ? -1 : 1))";
+    let forms = [
+        (filter(some), 0),
+        (filter(ends), 0),
+        (filter(some) + ".map((item) => item.name)", 0),
+        (filter(ends) + r#".filter((item) => item.name !== "z")"#, 0),
+        (filter(some) + order, 0),
+        (filter(some) + ".slice(0, 1)", 0),
+        (filter(ends) + order + ".slice(0, 5)", 0),
+        (filter("s.title === \"\""), 1),
+        (
+            r#"s.items.map((item) => item.name !== "" ? "y" : boxes.map((box) => strict(box.text)).join())"#.into(),
+            1,
+        ),
+    ];
+    let public = r#"s.items.push({ name: "Ada", hint: "secret" });"#;
+    for (at, (rows, there)) in forms.iter().enumerate() {
+        let body = format!(
+            r#"const boxes = s.notes.map((note) => ({{ text: note.text, one: 1 }}));@@<b>open</b>{{{rows}.map((item) => <p>x<Plain /><cf-map zoom={{3}} /></p>)}}"#
+        );
+        // The first two forms also with a note that belongs to the tab.
+        for scope in &["PerUser", "PerSession"][..if at < 2 { 2 } else { 1 }] {
+            for note in ["fine", "other"] {
+                let mut modules = modules(scope, "CurrentPrincipal", &body);
+                let source = modules.get_mut("main.tsx").unwrap();
+                let hidden = format!(r#"{public} s.items.push({{ name: "", hint: "secret" }});"#);
+                *source = source
+                    .replace(public, &hidden)
+                    .replace(r#"text: "private""#, &format!(r#"text: "{note}""#));
+                let mut app = Harness::install(compile_modules(modules), &[1]).await;
+                for button in ["Add", "Write"] {
+                    let result = app.fire(0, click(button)).await;
+                    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+                    let view = app.view(0);
+                    assert_eq!(texts(view, "b"), ["open"], "{note} {button} {body}");
+                    let seen = [handed(view), view.all("cf-map").count()];
+                    assert_eq!(seen, [*there; 2], "{scope} {note} {button} {body}");
+                }
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
+/// The server finds the rows of these filters by an index, but not if a private field
+/// lets another row in. It sends the reason for each row with the row. The tab leaves
+/// out the guest or the map by that reason, whatever the private field is, and shows
+/// it if the filter does not read that field.
+#[tokio::test]
+async fn a_row_that_an_index_finds_does_not_show_what_the_filter_said_about_another_one() {
+    for (test, own) in [("item.rank === 2 || item.done", 0), ("item.rank === 2", 1)] {
+        for (element, done) in [(PLAIN, false), (PLAIN, true), ("<cf-map zoom={3} />", true)] {
+            let body = format!(
+                "{element}{{s.items.filter((item) => {test}).map((item) => <p>{ADA}</p>)}}"
+            );
+            let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            let hidden = "interface Item { name: string; hint: ";
+            let (start, rest) = source.split_once(hidden).unwrap();
+            let (hint, rest) = rest.split_once(" }\n").unwrap();
+            let flag = hint.replace("<string,", "<boolean,");
+            *source = format!("{start}{hidden}{hint}; rank: number; done: {flag} }}\n{rest}")
+                .replace(
+                    r#"s.items.push({ name: "Ada", hint: "secret" });"#,
+                    &format!(
+                        r#"s.items.push({{ name: "Bob", hint: "secret", rank: 1, done: {done} }}); s.items.push({{ name: "Ada", hint: "secret", rank: 2, done: false }});"#
+                    ),
+                );
+            let plan = with_buttons_replaced(compile_modules(modules));
+            let mut app = Harness::install(plan, &[1]).await;
+            let result = app.fire(0, click("Add")).await;
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            let view = app.view(0);
+            let rows = if done && own == 0 { 2 } else { 1 };
+            assert_eq!(view.all("p").count(), rows, "{body}");
+            let there = handed(view) + view.all("cf-map").count();
+            assert_eq!(there, 1 + own, "{done} {body}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// A request for a list alone chooses its rows by their number. Then each of them is
+/// there because of the whole list. The page takes all rows, each for its own reason.
+#[tokio::test]
+async fn a_request_that_counts_rows_needs_that_everyone_may_know_the_list() {
+    for (text, public) in [("s.note", false), ("s.title", true)] {
+        let body = format!("{{members().map((one) => <p>{{{text}}}<Plain /></p>)}}");
+        let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+        let plan = with_elements_in_place(plan);
+        let decoded = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
+        let app = Harness::unopened(plan, 1).await;
+        assert!(app.refusal(1).await.is_none(), "{body}");
+        let lists = decoded.templates.values().filter_map(|t| match &t.root {
+            commonfabric_core_ir::plan::TemplateNode::List { view, .. } => Some(view.0),
+            commonfabric_core_ir::plan::TemplateNode::Element { children, .. } => {
+                children.iter().find_map(|node| match node {
+                    commonfabric_core_ir::plan::TemplateNode::List { view, .. } => Some(view.0),
+                    _ => None,
+                })
+            }
+            _ => None,
+        });
+        let lists: Vec<_> = lists.collect();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            app.refusal_of(1, lists[0]).await.is_none(),
+            public,
+            "{body}"
+        );
+        app.shutdown().await;
     }
 }
 

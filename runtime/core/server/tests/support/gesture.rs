@@ -1019,6 +1019,11 @@ impl Harness {
 
     /// Why the server refuses the page to a new session of this signer, if it does.
     pub async fn refusal(&self, signer: u8) -> Option<Refusal> {
+        self.refusal_of(signer, self.root).await
+    }
+
+    /// The same for one view of the page.
+    pub async fn refusal_of(&self, signer: u8, view: u32) -> Option<Refusal> {
         let mut socket = authenticate(self.addr, SPACE, signer).await;
         let prefix = format!("/spaces/{}", hex(&[SPACE; 32]));
         let instance = bootstrap(self.addr, &prefix, Some(self.hash)).await;
@@ -1027,7 +1032,7 @@ impl Harness {
             request_id: 1,
             space: installed::id(SPACE).to_vec(),
             instance: instance.to_vec(),
-            view: self.root,
+            view,
             parameters: vec![],
             window: ViewWindow {
                 cursor: vec![],

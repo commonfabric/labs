@@ -1205,8 +1205,8 @@ the server and in the browser.
     no label binds. So they also hand out whether and when they are drawn.
     Everyone may have to know what decided that: the conditions around the
     element, a choice of the handler of an element around it, and why its row
-    is in the list, as well as each row around that list. What else the rows
-    have does not count. The compiler refuses
+    is in the list ([LABEL-119](08-labels-and-policy.md)), as well as each row
+    around that list. What else the rows have does not count. The compiler refuses
     the pattern where the declarations already say that nobody would get the
     element. A component that the verifier's lists do not name counts as one
     that hands out in this way.
@@ -1222,7 +1222,8 @@ the server and in the browser.
     own, and also a list with a guest or a map in its rows. In a plan without
     them, the page leaves out what the nearest condition around the element
     shows. The view is refused if there is none, or if the element is in a list
-    below that condition and may not show why its row is there.
+    below that condition and may not show why its row is there. A list that is
+    empty or has failed gets the same answer by the label of the whole list.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

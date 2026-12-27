@@ -126,12 +126,8 @@ impl Lower<'_, '_> {
         self.graph.budget.charge(&arm.file, size)?;
         let slots = (0..arm.block.parameters.len() as u32).map(ValueId);
         compact_block(&self.plan.functions, &mut arm.block, slots)?;
-        if arm
-            .block
-            .instructions
-            .iter()
-            .any(|ins| ins.result.is_none())
-        {
+        let ends = matches!(arm.block.exit, Exit::Fault { .. } | Exit::InvalidValue);
+        if ends || arm.block.instructions.iter().any(|i| i.result.is_none()) {
             return Ok(true);
         }
         let parts = Parts::of(&mut arm.block)?;

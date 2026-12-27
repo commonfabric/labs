@@ -199,6 +199,15 @@ fn a_row_says_what_decided_that_it_is_there() {
         ("check(t.text);".into(), false),
         (format!("check({all});"), false),
         (r#"if (t.text === "a") throw new Error("a");"#.into(), false),
+        // It fails for a public reason after it has read the private text.
+        (
+            r#"const word = kind(t.text); if (t.rank > 0) throw new Error("b");"#.into(),
+            true,
+        ),
+        (
+            format!(r#"const word = kind({all}); if (t.rank > 0) throw new Error("b");"#),
+            true,
+        ),
     ] {
         let item = format!("{statement} return <div><i>{{t.text}}</i></div>;");
         // The label is the same if the private text ends the row.
@@ -207,7 +216,12 @@ fn a_row_says_what_decided_that_it_is_there() {
             let row = tasks.view().unwrap().rows.remove(0);
             let everyone = *row.existence() == tasks.labels.public();
             assert_eq!(everyone, public, "{item} {text}");
-            assert_ne!(row.record.label, tasks.labels.public(), "{item} {text}");
+            let failed = row.record.reason().is_some();
+            if statement.contains("t.rank >") {
+                assert!(failed, "{item} {text}");
+            } else {
+                assert_ne!(row.record.label, tasks.labels.public(), "{item} {text}");
+            }
         }
     }
 }

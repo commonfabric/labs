@@ -745,7 +745,7 @@ pub(super) fn project_view(
         match counters.listed(output, readers, labels)? {
             Ok(output) => output,
             Err(failure) => {
-                let packed = views::Output::failed(&failure, labels)?;
+                let packed = views::Output::failed(plan, id, &failure, labels)?;
                 return Ok((Err(failure), packed));
             }
         }
@@ -753,6 +753,7 @@ pub(super) fn project_view(
         output?
     };
     if nested.is_none() {
+        eval.numbered(query, &mut output.rows, &output.existence, labels)?;
         if let Some(after) = request.window.after {
             let at = output
                 .rows

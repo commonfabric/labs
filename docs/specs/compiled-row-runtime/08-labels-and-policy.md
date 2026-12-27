@@ -761,6 +761,21 @@ timing the engine reports, and an audit record.
   a row that fails does not hold back the requests of the others. Whether an
   event is sent depends on the whole key, so the event and the answer of a call
   of `once` or `agent` also have the label of each value in the key.
+
+  Why a row is in its list has a label of its own, the _reason_ for the row. Only
+  an element that hands out that it is there asks for it (CLIENT-62). The values
+  in the row do not have it.
+
+  - A `map` with one row for each row, and a lookup, keep a reason for each row.
+  - A filter, a `find` and a `map` that gives several rows for one leave no row if
+    they fail for one. So each row that they leave is there because of all answers
+    that the step gave, and its reason has the labels of all of them, also of those
+    for rows that it left out. A `find` gives answers up to its match. For these
+    steps the reason does not depend on what an answer was: yes, no or a failed
+    value. It is the same if an index finds the rows.
+  - A window that can leave out rows, by its plan or by a request, chooses them by
+    their place. The reason for each row then has the label of the whole list and
+    of the window's own count and start, also if the window leaves out none.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.

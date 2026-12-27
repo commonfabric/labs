@@ -868,7 +868,7 @@ fn window(
         let out = counters.listed(out, [eval.session.clearance(), display], labels)?;
         let packed = match &out {
             Ok(rows) => views::pack_window(eval, display, id, rows, labels)?,
-            Err(failure) => views::Output::failed(failure, labels)?,
+            Err(failure) => views::Output::failed(plan, id, failure, labels)?,
         };
         image.insert((id, slot), packed);
         Ok(out.map(|out| out.rows))

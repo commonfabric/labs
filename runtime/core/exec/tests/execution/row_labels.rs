@@ -2,7 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference,
-    eval::{DerivationCounters, QueryOutput},
+    eval::{DerivationCounters, OutputRow, QueryOutput},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
@@ -17,6 +17,23 @@ pub(super) fn row_id(id: u16) -> Id {
     let mut bytes = [0; 32];
     bytes[..2].copy_from_slice(&id.to_be_bytes());
     Id::from_bytes(bytes)
+}
+
+/// What chooses the rows of a list: nothing, a window with a start or with a private
+/// count, or a request that names their place.
+#[derive(Clone, Copy)]
+enum Chosen {
+    All,
+    Start,
+    PrivateCount(f64),
+    Request,
+}
+
+fn list_of(node: &mut TemplateNode) -> Option<(&mut ViewId, &mut Window)> {
+    match node {
+        TemplateNode::List { view, window, .. } => Some((view, window)),
+        _ => None,
+    }
 }
 
 /// The first list of a pattern, evaluated for the user `alice`.
@@ -221,8 +238,11 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         evaluator.derivations = Some(&measured);
         let plain = run(&evaluator);
         let parts = |output: &QueryOutput| {
-            let rows = output.rows.iter().map(|row| (row.id, row.record.clone()));
-            (output.existence.clone(), rows.collect::<Vec<_>>())
+            let row = |row: &OutputRow| (row.id, row.record.clone(), row.existence().clone());
+            (
+                output.existence.clone(),
+                output.rows.iter().map(row).collect::<Vec<_>>(),
+            )
         };
         assert_eq!(direct.as_ref().map(parts), plain.as_ref().map(parts));
         let expected = oracle_query(&evaluator, query, &[], &mut self.labels).result;
@@ -249,10 +269,99 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         direct
     }
 
+    /// What it costs to read the list once more.
+    fn counts(&mut self) -> EvalCounters {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let query = self.query();
+        // A change is new to the index.
+        let world = self.world.clone();
+        let mut counts = EvalCounters::default();
+        Evaluator::new(&verified, &world, &alice, &identity, &bindings, &authority)
+            .query(query, &[], &mut self.labels, 1_000_000, &mut counts)
+            .unwrap();
+        counts
+    }
+
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
     pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
         self.measured_view().0
+    }
+
+    /// The rows of the list of a page that are there for a public reason, with one
+    /// way to choose some of the rows.
+    fn public_rows(&mut self, chosen: Chosen) -> Vec<Id> {
+        let mut templates = self.plan.templates.values_mut();
+        let (view, window) = templates
+            .find_map(|template| match &mut template.root {
+                TemplateNode::Element { children, .. } => children.iter_mut().find_map(list_of),
+                node => list_of(node),
+            })
+            .unwrap();
+        let mut caller = vec![];
+        let parameter = ParameterId(77);
+        match chosen {
+            Chosen::Start => window.offset = Some(window.count.clone()),
+            Chosen::PrivateCount(count) => {
+                window.count = QueryArgument::Parameter { id: parameter };
+                let label = self.labels.intern(private()).unwrap();
+                caller.push(Datum::new(Value::Number(Number::new(count)), label));
+            }
+            Chosen::All | Chosen::Request => {}
+        }
+        let (view, window) = (*view, window.clone());
+        drop(templates);
+        let query = self.plan.views[&view].query;
+        if !caller.is_empty() {
+            let mut types = self.plan.types.iter();
+            let ty = types.position(|ty| matches!(ty, TypeDef::Number)).unwrap();
+            let count = Parameter {
+                id: parameter,
+                ty: TypeId(ty as u32),
+                source: ParameterSource::Caller,
+            };
+            let query = self.plan.queries.get_mut(&query).unwrap();
+            query.parameters = vec![count];
+        }
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let mut counts = EvalCounters::default();
+        let labels = &mut self.labels;
+        let Ok(output) = evaluator.available_query(query, &caller, labels, 1_000_000, &mut counts)
+        else {
+            return vec![];
+        };
+        let output = evaluator.template_window(
+            query,
+            &window,
+            &caller,
+            &output,
+            labels,
+            1_000_000,
+            &mut counts,
+        );
+        let mut output = output.unwrap();
+        let public = labels.public();
+        if matches!(chosen, Chosen::Request) {
+            let list = &output.existence;
+            let done = evaluator.numbered(query, &mut output.rows, list, labels);
+            done.unwrap();
+        }
+        let rows = output.rows.iter().filter(|row| *row.existence() == public);
+        rows.map(|row| row.id).collect()
     }
 
     /// Reads the view, and says how much fuel that used.
@@ -431,6 +540,153 @@ pub(super) fn with_secret(list: &str, secret: &str) -> Tasks {
     tasks.insert(3, PUBLIC, "c", Some(2));
     tasks.insert(4, PUBLIC, "b", Some(1));
     tasks
+}
+
+/// Every step and every two steps, for two private texts: the rows of a page's list
+/// that are there for a public reason are the same ones. A list that fails has none.
+/// Some functions read the text for some of the rows only, and some fail for it.
+#[test]
+fn no_row_is_there_for_a_public_reason_that_depends_on_a_private_text() {
+    let fails = r#"`x`.repeat(t.text === "a" ? -1 : 1)"#;
+    let steps = [
+        ".map((t) => ({ text: t.text, rank: t.rank }))".into(),
+        r#".map((t) => ({ text: t.rank > 1 ? "b" : t.text, rank: t.rank }))"#.into(),
+        format!(".map((t) => ({{ text: {fails}, rank: t.rank }}))"),
+        format!(r#".map((t) => ({{ text: t.rank > 1 ? "b" : {fails}, rank: t.rank }}))"#),
+        r#".map((t) => { if (t.rank === 1 && t.text === "a") throw new Error("a"); return { text: "c", rank: t.rank }; })"#.into(),
+        r#".filter((t) => t.rank > 1)"#.into(),
+        r#".filter((t) => t.text !== "a")"#.into(),
+        r#".filter((t) => t.rank > 1 || t.text !== "a")"#.into(),
+        r#".filter((t) => t.rank === 1 && t.text !== "a")"#.into(),
+        format!(r#".filter((t) => t.rank > 1 || {fails} === "x")"#),
+        r#".filter((t) => { if (t.rank === 1 && t.text === "a") throw new Error("a"); return true; })"#.into(),
+        r#".toSorted((a, b) => (a.text < b.text ? -1 : 1))"#.into(),
+        ".toSorted((a, b) => b.rank - a.rank)".into(),
+    ];
+    let (mut public, mut refused) = (0, 0);
+    for first in &steps {
+        for second in std::iter::once(&String::new()).chain(&steps) {
+            let list = format!(
+                "{{ [UI]: <main>{{s.tasks{first}{second}.map((t) => <p>{{t.rank}}</p>)}}</main> }}"
+            );
+            // A filter with statements takes only the rows of a collection.
+            let Ok(plan) = try_compile_pattern(&Tasks::source("", &list)) else {
+                refused += 1;
+                continue;
+            };
+            let [a, z] = ["a", "z"].map(|text| {
+                let mut tasks = Tasks::with_plan((*plan).clone());
+                for id in 1..=4 {
+                    tasks.insert(id, private(), text, None);
+                }
+                tasks.public_rows(Chosen::All)
+            });
+            public += a.len();
+            assert_eq!(a, z, "{first}{second}");
+        }
+    }
+    assert!(public > 100 && refused < 30, "{public} {refused}");
+}
+
+/// The index of a filter runs its function only for some rows. The reason for each row
+/// still covers the answers for all of them, as without the index: also for rows that
+/// it only counts, that it takes as the example of others, and that it tries in vain.
+#[test]
+fn an_index_leaves_no_answer_out_of_the_reason_for_a_row() {
+    let filter = |test: &str| format!("{{ list: s.tasks.filter((t) => {test}) }}");
+    for (list, kept, all) in [
+        (filter("t.rank === 1 || t.state"), Some(1), true),
+        (filter("t.rank === 3 || t.state"), Some(3), true),
+        (filter("t.rank === 5 || t.state"), Some(5), true),
+        (filter("t.state || t.rank === 3"), Some(3), true),
+        (filter("t.rank === 3 ? true : t.state"), Some(3), true),
+        // Only the answer for one row is private, or no row is there for sure.
+        (filter("t.rank === 9 || t.state"), None, true),
+        // Every row is a match of the first part, and the second one rejects some.
+        (
+            filter("t.kind === 1 && (t.rank === 5 || t.state)"),
+            Some(5),
+            true,
+        ),
+        (filter("t.rank === 3 && t.state"), None, false),
+        (filter("t.rank === 5 && t.state"), None, false),
+        (filter("t.rank === 9 && t.state"), None, false),
+    ] {
+        let mut tasks = Tasks::with_state("boolean; kind: number", &list);
+        let relation = tasks.relation();
+        let names = &tasks.lock.fields[&relation.0].active;
+        let [state, kind] = ["state", "kind"].map(|name| FieldId(names[name]));
+        // Rows 1, 2 and 4 have the same labels, and row 5 is public.
+        let users = ["b", "b", "c", "b", ""].map(|user| match user {
+            "" => tasks.labels.public(),
+            user => {
+                let readers = ["alice", user].map(|name| Atom::User(name.into()));
+                let label = Label {
+                    confidentiality: vec![readers.into()],
+                    integrity: vec![],
+                };
+                tasks.labels.intern(label).unwrap()
+            }
+        });
+        let everything = users.iter().fold(tasks.labels.public(), |all, label| {
+            tasks.labels.join_ids(&all, label).unwrap()
+        });
+        let mut used = 0;
+        for states in 0..32 {
+            for (at, label) in users.iter().enumerate() {
+                let id = at as u16 + 1;
+                tasks.insert(id, PUBLIC, "a", None);
+                let key = RowKey {
+                    relation,
+                    id: row_id(id),
+                };
+                let answer = Datum::new(Value::Bool(states >> at & 1 == 1), label.clone());
+                let one = Datum::new(Value::Number(Number::new(1.)), tasks.labels.public());
+                let row = tasks.world.rows.get_mut(&key).unwrap();
+                row.fields.extend([(state, answer), (kind, one)]);
+            }
+            // This compares the rows and their reasons with the plain way.
+            let rows = tasks.list().unwrap().rows;
+            used += usize::from(tasks.counts().index_rows > 0);
+            if let Some(kept) = kept {
+                assert!(rows.iter().any(|row| row.id == row_id(kept)), "{list}");
+            }
+            for row in rows.iter().filter(|_| all) {
+                let reason = row.existence();
+                let joined = tasks.labels.join_ids(reason, &everything).unwrap();
+                // Row 3 may be there without an answer about its own state.
+                let own = tasks.labels.join_ids(&users[0], reason).unwrap();
+                assert_eq!(own, *reason, "{list} {states}");
+                if kept != Some(3) {
+                    assert_eq!(joined, *reason, "{list} {states}");
+                }
+            }
+        }
+        assert!(used > 0, "{list}");
+    }
+}
+
+/// A window that can leave out rows, in the plan or in a request, gives each of them
+/// the label of the whole list, also if it leaves out none.
+#[test]
+fn a_window_that_can_cut_covers_the_whole_list() {
+    let list = "{ [UI]: <main>{s.tasks.map((t) => <p>{t.text}</p>)}</main> }";
+    for (cuts, rows) in [(Chosen::All, 2), (Chosen::Start, 0), (Chosen::Request, 0)] {
+        let mut tasks = Tasks::new(list);
+        tasks.insert(1, PUBLIC, "b", None);
+        assert_eq!(tasks.public_rows(cuts).len(), 1);
+        tasks.insert(2, private(), "a", None);
+        assert_eq!(tasks.public_rows(cuts).len(), rows);
+    }
+    // How many rows there are may not show a private count.
+    for count in [0., 1., 2., 9.] {
+        let mut tasks = Tasks::new("{ [UI]: <main>{s.tasks.map((t) => <p>{t.rank}</p>)}</main> }");
+        for id in 1..=3 {
+            tasks.insert(id, PUBLIC, "a", None);
+        }
+        assert_eq!(tasks.public_rows(Chosen::All).len(), 3);
+        assert!(tasks.public_rows(Chosen::PrivateCount(count)).is_empty());
+    }
 }
 
 #[test]
@@ -667,8 +923,8 @@ fn a_fault_of_a_view_stays_in_its_row_and_under_the_label_of_the_row() {
     assert_eq!(shown[0], shown[1]);
 }
 
-/// The first row is here for its rank. The private text decides about the others,
-/// which no function gives a label after the filter.
+/// The first row is here for its rank, and the private text decides about the others.
+/// Its value stays public. The reason for a row covers all answers (LABEL-119).
 #[test]
 fn a_row_of_a_view_has_the_label_of_the_answer_of_a_filter() {
     let list =
@@ -678,9 +934,8 @@ fn a_row_of_a_view_has_the_label_of_the_answer_of_a_filter() {
     let rows = tasks.view().unwrap().rows;
     assert_eq!(rows.len(), 4);
     for (index, row) in rows.iter().enumerate() {
-        for label in [row.existence(), &row.record.label] {
-            assert_eq!(*label == public, index == 0, "{index}");
-        }
+        assert_eq!(row.record.label == public, index == 0, "{index}");
+        assert_ne!(*row.existence(), public, "{index}");
     }
 }
 
