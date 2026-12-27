@@ -429,6 +429,66 @@ async fn a_part_keeps_the_tabs_edits_beside_a_write_to_an_omitted_field() {
     app.shutdown().await;
 }
 
+/// A local press can copy a choice that the first press has not settled yet.
+#[tokio::test]
+async fn a_tab_copies_a_new_row_only_when_the_server_created_the_same_one() {
+    let source = CHOICES
+        .replace(
+            "ADD",
+            r#"s.lines.push({ text: s.open ? "mine" : "late" }); s.chosen = s.lines.at(-1);"#,
+        )
+        .replace(
+            "const strike =",
+            r#"const copy = handler<void, Pick<State, "chosen" | "picked" | "mode">>((_, s) => {
+          const line = s.chosen;
+          if (line !== undefined) { s.picked = line; s.mode = "copied"; }
+        });
+        const strike ="#,
+        )
+        .replace(
+            "<button onClick={strike(s)}>",
+            "<button onClick={copy(s)}>Copy</button><button onClick={strike(s)}>",
+        );
+    let separate = source.replace(
+        r#"s.lines.push({ text: s.open ? "mine" : "late" });"#,
+        r#"if (s.open) s.lines.push({ text: "mine" }); else s.lines.push({ text: "late" });"#,
+    );
+    for (source, list, expected) in [
+        (&source, List::Kept, "mine chosen picked"),
+        (&source, List::Closed, "late"),
+        (&separate, List::Closed, "late"),
+    ] {
+        let mut app = Harness::install(compile(source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let copied = app.submit(1, click("Copy"));
+        // Displaying the mode can require a view refresh. The copy itself
+        // must have happened in this tab before any reply.
+        let refresh = commonfabric_core_exec::client::views::REFRESH.0;
+        assert!(
+            copied.event.as_ref().is_none_or(|e| e.handler == refresh),
+            "{:?}",
+            copied.event
+        );
+        assert_eq!(app.view(1).one("em").text, "copied");
+        app.settle(copied).await;
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+            app.shows(1, "closed").await;
+        }
+        app.lose_reply(&added).await;
+        app.settle(added).await;
+        assert_eq!(app.view(1).one("em").text, "copied");
+        let strike = app.fire(1, click("Strike")).await;
+        assert!(
+            matches!(strike.outcome, Some(Outcome::Committed { .. })),
+            "{list:?}: {:?}",
+            strike.outcome
+        );
+        assert_eq!(texts(app.view(0), "p"), [expected], "{list:?}");
+        app.shutdown().await;
+    }
+}
+
 /// The second press waits for the answer that the connection lost.
 #[tokio::test]
 async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {

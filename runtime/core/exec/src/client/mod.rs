@@ -389,9 +389,9 @@ struct Pending {
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
 
-    /// Whether two runs in this browser created different rows. The run on the
-    /// server can then be like either of them.
-    varied: bool,
+    /// When runs in this browser differed, the rows a later edit could have
+    /// taken from any earlier run, including a row the last run did not make.
+    varied: Option<PlanSet<Id>>,
 
     /// What the event can read and change, if its plan states it.
     footprint: Option<Footprint>,
@@ -1091,7 +1091,7 @@ impl BrowserCore {
                         .map_or(&self.pending[index].edits, |run| &run.changes);
                     let event = &self.pending[index];
                     let plan = self.plans[&event.plan].verified();
-                    let same = !event.varied
+                    let same = event.varied.is_none()
                         && matching::same_places(plan.executable(), edits, allocations, &mapped);
                     for (&id, made) in allocations {
                         if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
@@ -1191,39 +1191,29 @@ impl BrowserCore {
                         overlay.doubt(&entry);
                     }
                 }
+                let verified = plans[&entry.plan].verified();
+                let plan = verified.executable();
+                let public = self.labels.public();
+                let mut lost = entry.varied.take().unwrap_or_default();
                 if differing.contains(&entry.id) {
-                    let plan = plans[&entry.plan].verified();
-                    let public = self.labels.public();
-                    matching::forget_rows(plan.executable(), &mut entry.edits, &public);
+                    lost.extend(matching::created_ids(plan, &entry.edits));
+                    matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
                 }
-                for (&old, &new) in &rekeys {
-                    for edit in &mut entry.edits {
-                        match &mut edit.change {
-                            RowChange::Set(key, _, value) => {
-                                if key.id == old {
-                                    key.id = new;
-                                }
-                                rewrite_reference(value, old, new);
-                            }
-                            RowChange::Create(_, row) => {
-                                for value in row.fields.values_mut() {
-                                    rewrite_reference(value, old, new);
-                                }
-                            }
-                            RowChange::MoveAfter(key, anchor) => {
-                                if key.id == old {
-                                    key.id = new;
-                                }
-                                if anchor.id == old {
-                                    anchor.id = new;
-                                }
-                            }
-                            RowChange::Remove(key) if key.id == old => key.id = new,
-                            _ => {}
+                // An immediate tab gesture can copy a provisional choice before
+                // this answer arrives. It has no pending event of its own.
+                if !lost.is_empty() || !rekeys.is_empty() {
+                    for local in &mut self.session_local {
+                        if local.ordinal > entry.ordinal
+                            && local.space == entry.space
+                            && local.plan == entry.plan
+                            && local.instance == entry.instance
+                        {
+                            matching::forget_rows(plan, &mut local.edits, &mut lost, &public);
+                            rekey_edits(&mut local.edits, &rekeys);
                         }
                     }
                 }
-                let verified = plans[&entry.plan].verified();
+                rekey_edits(&mut entry.edits, &rekeys);
                 let snapshot = &self.snapshots[&entry.subscription];
                 let mut edits = entry.edits;
                 edits.retain(|edit| {
@@ -2027,7 +2017,7 @@ impl BrowserCore {
                     edits,
                     dependencies: dependencies.clone(),
                     causes: causes.clone(),
-                    varied: false,
+                    varied: None,
                 });
             }
             Some(Event {
@@ -3308,6 +3298,36 @@ fn prediction_identity(session: &[u8]) -> SpaceIdentity {
 
 fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
+}
+
+fn rekey_edits(edits: &mut [Staged], rekeys: &PlanMap<Id, Id>) {
+    for (&old, &new) in rekeys {
+        for edit in &mut *edits {
+            match &mut edit.change {
+                RowChange::Set(key, _, value) => {
+                    if key.id == old {
+                        key.id = new;
+                    }
+                    rewrite_reference(value, old, new);
+                }
+                RowChange::Create(_, row) => {
+                    for value in row.fields.values_mut() {
+                        rewrite_reference(value, old, new);
+                    }
+                }
+                RowChange::MoveAfter(key, anchor) => {
+                    if key.id == old {
+                        key.id = new;
+                    }
+                    if anchor.id == old {
+                        anchor.id = new;
+                    }
+                }
+                RowChange::Remove(key) if key.id == old => key.id = new,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn rewrite_reference(

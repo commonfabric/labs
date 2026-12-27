@@ -33,6 +33,11 @@ fn created<'a>(plan: &ExecutablePlan, edits: &'a [Staged]) -> Created<'a> {
     rows
 }
 
+/// Identifiers that a later tab edit could have taken from this run.
+pub(super) fn created_ids(plan: &ExecutablePlan, edits: &[Staged]) -> PlanSet<Id> {
+    created(plan, edits).keys().map(|key| key.id).collect()
+}
+
 /// Whether the run created rows in the store.
 pub(super) fn creates(plan: &ExecutablePlan, edits: &[Staged]) -> bool {
     !created(plan, edits).is_empty()
@@ -75,6 +80,16 @@ pub(super) fn same_places(
 /// same labels in another way.
 fn same(ours: &Datum, theirs: &Datum) -> bool {
     let shape = match (&*ours.value, &*theirs.value) {
+        (
+            Value::Reference(Reference::Pattern {
+                use_id: a,
+                bindings: ours,
+            }),
+            Value::Reference(Reference::Pattern {
+                use_id: b,
+                bindings: theirs,
+            }),
+        ) => a == b && ours.keys().eq(theirs.keys()),
         (Value::Record(ours), Value::Record(theirs)) => ours.keys().eq(theirs.keys()),
         (Value::Object(ours), Value::Object(theirs)) => ours
             .iter()
@@ -100,8 +115,12 @@ fn same(ours: &Datum, theirs: &Datum) -> bool {
 /// known to be that. An entry of a list goes, a field becomes absent or gets
 /// its default, and any other field keeps the value from before the event. The
 /// remaining writes stay.
-pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public: &TimedLabel) {
-    let mut lost: PlanSet<Id> = created(plan, edits).keys().map(|key| key.id).collect();
+pub(super) fn forget_rows(
+    plan: &ExecutablePlan,
+    edits: &mut Vec<Staged>,
+    lost: &mut PlanSet<Id>,
+    public: &TimedLabel,
+) {
     if lost.is_empty() {
         return;
     }
@@ -119,11 +138,11 @@ pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public
             match &edit.change {
                 RowChange::Create(key, row) => {
                     for (field, value) in &row.fields {
-                        kept.insert((key.clone(), *field), empties(value, &lost));
+                        kept.insert((key.clone(), *field), empties(value, lost));
                     }
                 }
                 RowChange::Set(key, field, value) => {
-                    kept.insert((key.clone(), *field), empties(value, &lost));
+                    kept.insert((key.clone(), *field), empties(value, lost));
                 }
                 _ => {}
             }
@@ -142,7 +161,7 @@ pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public
     }
     edits.retain_mut(|edit| {
         if !edit.is_session(plan) {
-            return !matches!(&edit.change, RowChange::Set(_, _, value) if names(value, &lost));
+            return !matches!(&edit.change, RowChange::Set(_, _, value) if names(value, lost));
         }
         match &mut edit.change {
             RowChange::Create(key, row) => {
@@ -151,9 +170,9 @@ pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public
                 }
                 let relation = &plan.relations[&key.relation];
                 for (id, value) in row.fields.iter_mut() {
-                    if names(value, &lost)
+                    if names(value, lost)
                         && let Some(left) =
-                            without_rows(plan, &relation.fields[id], value, &lost, public)
+                            without_rows(plan, &relation.fields[id], value, lost, public)
                     {
                         *value = left;
                     }
@@ -168,11 +187,11 @@ pub(super) fn forget_rows(plan: &ExecutablePlan, edits: &mut Vec<Staged>, public
                 if lost.contains(&key.id) || kept.contains_key(&(key.clone(), *field)) {
                     return false;
                 }
-                if !names(value, &lost) {
+                if !names(value, lost) {
                     return true;
                 }
                 let field = &plan.relations[&key.relation].fields[&*field];
-                let left = without_rows(plan, field, value, &lost, public);
+                let left = without_rows(plan, field, value, lost, public);
                 let stays = left.is_some();
                 if let Some(left) = left {
                     *value = left;
