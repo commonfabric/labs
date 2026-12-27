@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_protocol::{
     describe::{DESCRIBED, Described},
     outcome_query::{SETTLED, Settled},
-    protocol::{ClientMessage, FrameMessage, UnsubscribeMessage},
+    protocol::{ClientMessage, FrameMessage, SUBSCRIBE, UnsubscribeMessage},
     resolve::{RESOLVED, ResolvedMessage},
     space::{CREATED, Created, NONCE, Nonce},
     wire::Reader,
@@ -20,9 +20,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// ends a session whose mailbox is full, and that holds 32 messages. The rest
 /// is left for messages without a reply, such as renewals and unsubscribes.
 pub(super) const MAX_UNANSWERED: usize = 16;
-
-/// The kind of a message that opens a view.
-const SUBSCRIBE: u8 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Key {
@@ -264,7 +261,7 @@ impl Client {
         bytes: Vec<u8>,
         follow: bool,
     ) -> Result<Inbox> {
-        let opens_view = bytes.get(5) == Some(&SUBSCRIBE);
+        let opens_view = session::kind(&bytes) == Some(SUBSCRIBE);
         let command = self.command(bytes)?;
         // This fails once the session has closed, which is reported below.
         let unanswered = self.routes.unanswered.clone().acquire_owned().await.ok();
