@@ -612,7 +612,14 @@ test("a lane's step is bounded above what a lane is packed to finish inside", as
 
 test("Pull Request Comments follows CI and the nightly comparisons by name", async () => {
   const names = [];
-  for (const file of ["deno.yml", "topics-timing.yml", "server-timing.yml"]) {
+  for (
+    const file of [
+      "deno.yml",
+      "topics-timing.yml",
+      "server-timing.yml",
+      "pattern-timing.yml",
+    ]
+  ) {
     names.push((await parsedWorkflow(file)).name);
   }
   const comment = await parsedWorkflow("pull-request-comments.yml");
