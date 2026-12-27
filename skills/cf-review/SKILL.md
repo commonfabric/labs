@@ -199,8 +199,9 @@ repairs the cause.
 
 A new refusal names the CFC section that requires it or the resource it protects
 and the numerical limit. Without either justification it is Blocking. A changed
-rule needs a test with two people. The act works for one, and the other cannot
-see the value.
+rule needs a test with two people. Show that the permitted act works for one and
+that the other cannot read the protected value, make the restricted write or
+perform the restricted act, as the rule requires.
 
 ### 5. Changeset hygiene
 
