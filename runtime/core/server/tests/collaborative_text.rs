@@ -38,7 +38,7 @@ async fn next(s: &mut Socket) -> Update {
             .into_data();
         if let Some(mut deliveries) = Delivery::decode(&bytes) {
             assert_eq!(deliveries.len(), 1);
-            return deliveries.remove(0).update;
+            return std::sync::Arc::unwrap_or_clone(deliveries.remove(0).update);
         }
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
             panic!("Unexpected message")
@@ -389,7 +389,7 @@ async fn exercise_editors(source: &str) {
             };
             for Delivery { editor, update } in deliveries {
                 let mount = editor.at.unwrap().mount;
-                assert!(match update {
+                assert!(match update.as_ref() {
                     Update::Snapshot { version: 2, .. } => texts.insert(mount),
                     Update::Presence { admitted: true, .. } => rooms.insert(mount),
                     other => panic!("{other:?}"),

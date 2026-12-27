@@ -1357,14 +1357,17 @@ impl Read<'_> {
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private
             // copies only. Keep presence, labels and computed fields intact.
+            // A shared editor receives the versioned stream separately.
+            let mut shared = BTreeMap::new();
+            for (template, hole, _) in plan.shared_editors() {
+                let template = &plan.templates[&template];
+                shared
+                    .entry(template.view)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(template.holes[&hole].field);
+            }
             for ((id, _), output) in &mut result {
-                // A shared editor receives the versioned stream separately.
-                for (template, hole, _) in plan.shared_editors() {
-                    let template = &plan.templates[&template];
-                    if template.view != *id {
-                        continue;
-                    }
-                    let column = template.holes[&hole].field;
+                for column in shared.get(id).into_iter().flatten() {
                     for row in &mut output.rows {
                         if let Some(copy) = row.fields.get_mut(&column.0)
                             && copy.value.is_some()

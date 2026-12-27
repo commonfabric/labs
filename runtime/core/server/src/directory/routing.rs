@@ -12470,7 +12470,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         )?;
         let answer = one(Delivery::decode(&inbox.try_recv()?.0).unwrap());
         assert_eq!(answer.editor, *editor);
-        Ok(answer.update)
+        Ok(Arc::unwrap_or_clone(answer.update))
     }
 
     /// Asks for the text and the room of an editor and types at the start of
@@ -12679,7 +12679,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 for delivery in message {
                     assert_eq!(delivery.update, message[0].update);
                 }
-                assert!(matches!(message[0].update, Update::Edit { .. }));
+                assert!(matches!(*message[0].update, Update::Edit { .. }));
             }
             Ok(())
         })
@@ -12858,7 +12858,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 let mut edits = vec![];
                 while let Ok(packet) = inbox.try_recv() {
                     let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
-                    edits.extend(deliveries.map(|d| (d.editor, d.update)));
+                    edits.extend(deliveries.map(|d| (d.editor, Arc::unwrap_or_clone(d.update))));
                 }
                 let edit = |event| Update::Edit {
                     version,
@@ -12963,7 +12963,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 let mut updates = vec![];
                 while let Ok(packet) = inbox.try_recv() {
                     let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
-                    updates.extend(deliveries.map(|d| (d.editor, d.update)));
+                    updates.extend(deliveries.map(|d| (d.editor, Arc::unwrap_or_clone(d.update))));
                 }
                 let change = commonfabric_core_ir::collaborative::Change {
                     from: 0,
@@ -13023,7 +13023,9 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                         let mut updates = vec![];
                         while let Ok(packet) = others.try_recv() {
                             let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
-                            updates.extend(deliveries.map(|d| (d.editor, d.update)));
+                            updates.extend(
+                                deliveries.map(|d| (d.editor, Arc::unwrap_or_clone(d.update))),
+                            );
                         }
                         updates
                     };
@@ -13118,7 +13120,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 let mut carets = vec![];
                 while let Ok(packet) = inbox.try_recv() {
                     for delivery in Delivery::decode(&packet.0).into_iter().flatten() {
-                        if let Update::Presence { records, .. } = delivery.update {
+                        if let Update::Presence { records, .. } = delivery.update.as_ref() {
                             carets.push(records.len());
                         }
                     }
@@ -13138,6 +13140,16 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
 
     #[test]
     fn a_page_that_closes_takes_its_caret_from_the_other_pages() -> HostResult<()> {
+        last_caret(true)
+    }
+
+    #[test]
+    fn a_publication_that_ends_an_editor_removes_its_caret_before_the_next_event() -> HostResult<()>
+    {
+        last_caret(false)
+    }
+
+    fn last_caret(unsubscribe: bool) -> HostResult<()> {
         let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
         with_editor_page(
             &source,
@@ -13158,12 +13170,19 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                     name: vec![],
                 });
                 ask_editor(shared, turn, owner, inbox, editor, caret)?;
-                // Nothing else happens in the space after the page has closed.
-                close_view(shared, turn, owner, inbox, 1)?;
+                // Neither case gets another event to send the empty selection.
+                if unsubscribe {
+                    close_view(shared, turn, owner, inbox, 1)?;
+                } else {
+                    turn.slot.update(|mut live| {
+                        assert!(live.forget_editors(owner, 1));
+                        Ok(live)
+                    })?;
+                }
                 let mut carets = vec![];
                 while let Ok(packet) = others.try_recv() {
                     for delivery in Delivery::decode(&packet.0).into_iter().flatten() {
-                        if let Update::Presence { records, .. } = delivery.update {
+                        if let Update::Presence { records, .. } = delivery.update.as_ref() {
                             carets.push(records.len());
                         }
                     }
@@ -13960,7 +13979,9 @@ export const Page = pattern((s: PatternState<PageState>) => ({
                 Default::default(),
                 &mut false,
             )?;
-            Ok(one(Delivery::decode(&output.try_recv()?.0).unwrap()).update)
+            Ok(Arc::unwrap_or_clone(
+                one(Delivery::decode(&output.try_recv()?.0).unwrap()).update,
+            ))
         };
         assert_eq!(
             request(editor.clone(), Action::Snapshot)?,
@@ -14021,7 +14042,10 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             while let Ok(packet) = output.try_recv() {
                 if let Some(deliveries) = Delivery::decode(&packet.0) {
                     assert!(valid);
-                    assert!(edit.replace(one(deliveries).update).is_none());
+                    assert!(
+                        edit.replace(Arc::unwrap_or_clone(one(deliveries).update))
+                            .is_none()
+                    );
                 } else {
                     let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
                     for o in frame.outcomes {

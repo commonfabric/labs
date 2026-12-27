@@ -1794,9 +1794,6 @@ impl Live {
                 ),
             )?;
         }
-        if self.owes_carets() {
-            return self.send_carets();
-        }
         Ok(self)
     }
 

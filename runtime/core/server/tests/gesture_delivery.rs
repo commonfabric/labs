@@ -3461,7 +3461,7 @@ async fn exercise_generation(source: &str) {
                 .unwrap();
             let bytes = browser.next().await.unwrap().unwrap().into_data();
             assert_eq!(
-                Delivery::decode(&bytes).unwrap()[0].update,
+                *Delivery::decode(&bytes).unwrap()[0].update,
                 Update::Snapshot {
                     version: 0,
                     value: "abc".encode_utf16().collect(),

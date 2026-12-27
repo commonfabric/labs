@@ -1549,6 +1549,7 @@ export class RowClientHost {
         }
       }
     };
+    this.#options.entryCounter.count("submit");
     const reply = core.submit(request, 0, "mapping");
     if (reply instanceof Promise) this.#track(reply.then(receive));
     else receive(reply);

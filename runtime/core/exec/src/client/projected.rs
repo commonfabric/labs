@@ -798,6 +798,15 @@ impl Windows {
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
+            let mut path = Vec::new();
+            if let TemplateNode::Application { .. } = site {
+                path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
+                path.push(Step {
+                    template: m.template,
+                    row: m.row,
+                    slot: m.slot,
+                });
+            }
             // A new arm of a region has no element for the old drawing.
             let old_entry = (!replaced(&regions, &parent_slot.instance))
                 .then(|| {
@@ -814,7 +823,11 @@ impl Windows {
             {
                 let entry = old.swap_remove(pos);
                 rendered[index] = Some(self.entries.len());
-                self.entries.push(Entry { verbs, ..entry });
+                self.entries.push(Entry {
+                    verbs,
+                    path,
+                    ..entry
+                });
                 continue;
             }
             let mut image = views::Image::new();
@@ -893,15 +906,6 @@ impl Windows {
                         key: key.clone(),
                     },
                     other => Command::Render(other),
-                });
-            }
-            let mut path = Vec::new();
-            if let TemplateNode::Application { .. } = site {
-                path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
-                path.push(Step {
-                    template: m.template,
-                    row: m.row,
-                    slot: m.slot,
                 });
             }
             rendered[index] = Some(self.entries.len());

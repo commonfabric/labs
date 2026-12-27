@@ -32,6 +32,7 @@ import {
   editorField,
   editorFields,
   encodeTextEdit,
+  maxEditors,
 } from "./collaborative.ts";
 import { readCoseRecord } from "@commonfabric/identity/cose";
 import {
@@ -537,6 +538,13 @@ describe("codec", () => {
       .toEqual(["limit", "changed", "unsupported", "unavailable"]);
     // The reason follows the header, the sequence, the length and two kinds.
     const later = frames[0]!;
+    for (const count of [0, maxEditors + 1]) {
+      const bytes = later.slice();
+      new DataView(bytes.buffer).setUint32(10 + 8 + 4 + 3, count, true);
+      expect(() => decodeMessage(bytes)).toThrow();
+    }
+    later[10 + 8 + 4 + 2] = 0;
+    expect(() => decodeMessage(later)).toThrow();
     later[10 + 8 + 4 + 2] = 99;
     expect(decodeMessage(later)).toEqual({
       kind: "editors",
@@ -546,6 +554,22 @@ describe("codec", () => {
         editors: [{ ...editor, at }],
       }],
     });
+  });
+
+  it("bounds the number of groups and editors in a delivery", () => {
+    const update = { kind: "snapshot", version: 1n, text: "Milk" } as const;
+    const encode = (count: number, groups = 1) => {
+      const editors = Array(count).fill({ ...editor, at });
+      return encodeMessage({
+        kind: "editors",
+        seq: 1n,
+        updates: Array(groups).fill({ update, editors }),
+      });
+    };
+    expect(() => encode(0)).toThrow();
+    expect(() => encode(maxEditors + 1)).toThrow();
+    expect(() => encode(1, 65_537)).toThrow();
+    expect(decodeMessage(encode(maxEditors)).kind).toBe("editors");
   });
 
   it("names the instance and the template of an editor in a request", () => {
