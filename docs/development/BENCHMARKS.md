@@ -281,11 +281,11 @@ each version twice. It compares each version's lowest time and lowest byte count
 the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. Opening and reloading the board have
 a wider byte limit, because more than half of their bytes are the compiled app,
-which grows with its features. The workflow only reports. Without
-`--report-only`, the task repeats a comparison in which an action exceeds either
-limit, and fails when the same action exceeds the same limit again. A run that
-is cut off before the repeat ends does not succeed, but it leaves no finding, even
-when the first comparison exceeded a limit.
+which grows with its features. The task repeats a comparison in which an action
+exceeds either limit, and fails when the same action exceeds the same limit
+again. With `--report-only` it only prints the comparison. A run that is cut off
+before the repeat ends does not succeed, but it leaves no finding, even when the
+first comparison exceeded a limit.
 
 It then searches for the cause. It builds and times versions between the baseline
 and `main`, starting at the last version that passed, and halves the range each
@@ -304,6 +304,7 @@ for the server's operations, and `deno task bench-server-guard` runs it locally.
 Both checks share `runtime/client/scripts/bench-guard.ts`, so the repeat, the
 search for the cause and `--finding` work alike. These parts differ:
 
+- The workflow passes `--report-only`, so a slowdown does not fail it.
 - It compares the Topics engine timings that the dashboard charts, and
   operations of the `gate-a` program. Operations that take about a microsecond,
   the one that applies a single handler, and adding a favorite to a Home are left
@@ -334,7 +335,7 @@ compiling, checking and installing a small and a large pattern, the steps that
 `deno task bench-patterns` times. `deno task bench-patterns-guard` runs it
 locally. It orders the runs, repeats a failure and searches for the cause as the
 comparison of the server does. `runtime/client/bench/pattern-timing-baseline.json`
-names its baseline commit and its limit.
+names its baseline commit and its limit. Its workflow passes `--report-only` too.
 
 Both versions use the patterns of the baseline, so a pattern that grows does not
 count as a slower compiler. The `bench-patterns.ts` of this checkout times both.
@@ -349,6 +350,37 @@ the last runs that used the old baseline, and then move the baseline in the file
 When `main` can use the patterns of no commit, nothing is compared. The run then
 fails, also with `--report-only`, so that missing timings are noticed. A
 replaced baseline does not fail a run.
+
+## When the nightly comparison comments on a pull request
+
+A nightly comparison that fails because of a slowdown lists the slow actions in
+its run's summary, with the commits that can be the cause. When the search ended
+at one commit, the Pull Request Comments workflow also comments on the pull
+request that merged as that commit. When several commits are left, or the commit
+has no pull request, it comments nowhere. `tasks/benchmark-comment.ts` writes both
+texts. A comparison that runs with `--report-only` searches for no cause, so it
+gets neither text.
+
+The comment names the version that the run compared with. For the patterns, that is
+not the version in the file when the run had to replace it.
+
+A pull request gets one comment for each benchmark. A later run that finds the
+same cause edits the comment, and GitHub notifies nobody of an edit. The comment
+stays when the slowdown is repaired.
+
+If your pull request got such a comment, do one of these:
+
+- **Repair the slowdown** in a new pull request. `deno task bench-topics-guard`,
+  `deno task bench-server-guard` or `deno task bench-patterns-guard` runs the same
+  comparison locally. The nightly run passes again when the action is within its
+  limit.
+- **Accept the cost.** Move the accepted version forward to a commit that contains
+  your change, in `topics-timing-baseline.json`, `server-timing-baseline.json` or
+  `pattern-timing-baseline.json` in `runtime/client/bench/`. State the timings
+  before and after in the pull request.
+- **Say that it is not the cause**, in a reply. The search names the first version
+  over the limit, and the limit is measured from the accepted version. Smaller
+  slowdowns that merged earlier can therefore be part of the change.
 
 ## Constraints on bench files
 
