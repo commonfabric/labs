@@ -29,3 +29,24 @@ impl CommandCapture {
         self.subject == subject && self.value_digest == value_digest
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_matches_only_the_person_and_text_of_the_press() {
+        let capture = CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "did:ada".into(),
+            surface: r#"["Bakery","Order","1f","2e",0]"#.into(),
+            event_id: "press".into(),
+            value_digest: [1; 32],
+        };
+        assert!(capture.commands("did:ada", [1; 32]));
+        assert!(!capture.commands("did:ben", [1; 32]));
+        let mut other = capture.value_digest;
+        other[31] = 2;
+        assert!(!capture.commands("did:ada", other));
+    }
+}

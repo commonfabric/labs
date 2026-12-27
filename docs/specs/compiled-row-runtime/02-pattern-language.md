@@ -464,8 +464,9 @@ states that the verb admits a principal whose role is `sender`, and
   least one text field. Every other `T` is a compile error, because a stored
   value has one label for everything in it (LABEL-90). Where a part of a prompt
   is a field that a reviewed control writes without this declaration, the
-  compiler gives a notice. It also gives one for a control with this declaration
-  that has no text which could be the command (LABEL-129).
+  compiler gives a notice. For a declared control without a typed payload, the
+  compiler also gives a notice if the control's full text cannot be a command.
+  A value listed in `discloses` can still be a command on its own (LABEL-129).
   A named review needs a single target. Use `TrustedActionWrite` to
   pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one

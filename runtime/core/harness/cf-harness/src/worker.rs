@@ -2237,6 +2237,63 @@ mod stock_tests {
         assert!(granted(&worker, &plain).commands.0.is_empty());
     }
 
+    /// A queue can store the text of a press without recording which press
+    /// started this request. Parsing such a row must keep it a plain request.
+    #[test]
+    fn a_stored_press_without_prompt_parts_gives_no_command() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        for id in [3, 6, 7, 9, 10, 14, 16] {
+            field.labels.remove(1 + row.range(..id).count());
+            row.remove(&id);
+        }
+        let capture = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "Ada".into(),
+            surface: json!(["Bakery", "Order", "1f", "2e", 0]).to_string(),
+            event_id: "press".into(),
+            value_digest: Digest::of(b"do").to_bytes(),
+        };
+        field.labels[1 + row.range(..8).count()].integrity =
+            vec![IntegrityAtom::PromptSlotBound(capture.into())];
+        let plain = request(&field, "Ada", "worker", true).unwrap();
+        assert!(plain.task.is_none());
+        assert!(command(&plain.label, "Ada", &plain.prompt).is_some());
+        let parts = Worker::parts(&plain, "Ada", &Label::default());
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].evidence.is_none());
+        assert!(granted(&Grant::default(), &parts).commands.0.is_empty());
+    }
+
+    /// A different requester or a row with misplaced labels cannot supply
+    /// the evidence for a run.
+    #[test]
+    fn prompt_parts_require_the_issuer_and_their_own_labels() {
+        let mut field = fixture();
+        assert!(request(&field, "Ben", "worker", true).is_none());
+        field.labels.pop();
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        for (id, value) in [
+            (1, Value::Text("history".into())),
+            (4, Value::Text("until".into())),
+            (5, Value::Text("milestone".into())),
+            (9, Value::Number(0.)),
+        ] {
+            let mut field = fixture();
+            let Some(Value::Record(row)) = &mut field.value else {
+                panic!()
+            };
+            if row.insert(id, value).is_none() {
+                field
+                    .labels
+                    .insert(1 + row.range(..id).count(), Default::default());
+            }
+            assert!(request(&field, "Ada", "worker", true).is_none(), "{id}");
+        }
+    }
+
     #[test]
     fn uncertified_prompt_and_options_never_reach_a_run() {
         let mut field = fixture();
