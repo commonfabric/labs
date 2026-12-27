@@ -431,20 +431,31 @@ fn a_returned_change_depends_on_what_decided_it() {
     }
 }
 
-/// The answer of a verb comes from one place. A function has no such limit.
+/// A `return` of a change gives no value, so it cannot stand beside a `return`
+/// with one. The error says how to return the value.
 #[test]
-fn a_handler_that_gives_a_value_returns_once() {
+fn a_change_is_not_returned_beside_a_value() {
     for body in [
-        "if (s.gate)\nreturn 3;\nreturn 4;",
-        "if (s.gate)\nreturn;\nreturn s.visible;",
+        "if (s.gate) return s.visible = 3;\nreturn 4;",
+        "if (s.gate) return 4;\nreturn s.visible = 3;",
     ] {
         let d = refused(&handler(body), "PLAN-61");
-        assert_eq!(d.line, 6, "{body} {d:?}");
-        assert!(d.message.contains("move the statements"), "{body} {d:?}");
+        assert!(
+            d.message.contains("in a statement after the change"),
+            "{body} {d:?}"
+        );
     }
+    let change = "const change = (s: PatternState<State>) => s.visible = 3;";
     let work = "function work(s: PatternState<State>): number | undefined { if (s.gate) return; s.visible = 1; return s.visible; }";
+    accepted(&handler_with(
+        change,
+        "if (s.gate) return change(s);\nreturn 4;",
+    ));
     accepted(&handler_with(work, "return work(s);"));
     accepted(&handler("if (s.gate) return;\ns.visible = 1;"));
+    accepted(&handler(
+        "if (s.gate) return s.visible = 3;\ns.visible = 1;",
+    ));
 }
 
 /// Each body runs for a row of the collection that it can remove.
@@ -471,6 +482,344 @@ fn a_case_carries_a_removal_only_to_the_code_that_follows_it() {
     ] {
         let d = refused(&removal(drop, body), "LANG-44");
         assert_eq!(d.line, 9, "{body} {d:?}");
+    }
+}
+
+/// What the only handler of a pattern returns, and whether it can be missing.
+#[track_caller]
+fn result(request: &CompileRequest) -> (TypeDef, bool) {
+    let (_, plan) = accepted(request);
+    let handler = plan.handlers.values().next().unwrap();
+    match &plan.types[handler.result.0 as usize] {
+        TypeDef::Optional { value } => (plan.types[value.0 as usize].clone(), true),
+        ty => (ty.clone(), false),
+    }
+}
+
+#[test]
+fn the_type_of_a_result_covers_each_end_of_a_handler() {
+    for (body, expected) in [
+        ("return s.out;", (TypeDef::String, false)),
+        (
+            "if (s.gate) throw new Error('no'); return s.out;",
+            (TypeDef::String, false),
+        ),
+        (
+            "if (s.gate) return 'a'; return s.out;",
+            (TypeDef::String, false),
+        ),
+        (
+            "if (s.gate) return 'a'; else return s.out;",
+            (TypeDef::String, false),
+        ),
+        ("if (s.gate) return; return s.out;", (TypeDef::String, true)),
+        (
+            "if (s.gate) return undefined; return s.out;",
+            (TypeDef::String, true),
+        ),
+        ("if (s.gate) return s.out; return;", (TypeDef::String, true)),
+        ("if (s.gate) return s.out;", (TypeDef::String, true)),
+        (
+            "for (const x of ['a']) if (x === s.out) return x;",
+            (TypeDef::String, true),
+        ),
+        // One value that is returned before the end.
+        (
+            "while (true) { if (s.gate) return s.out; s.visible += 1; }",
+            (TypeDef::String, false),
+        ),
+        (
+            "for (const x of ['a']) if (x === s.out) return x; throw new Error('no');",
+            (TypeDef::String, false),
+        ),
+        (
+            "if (s.gate) return s.out; else throw new Error('no');",
+            (TypeDef::String, false),
+        ),
+        (
+            "switch (s.out) { case 'a': return s.out; default: throw new Error('no'); }",
+            (TypeDef::String, false),
+        ),
+        // No value at all.
+        ("if (s.gate) return; s.visible = 1;", (TypeDef::Unit, false)),
+        ("return;", (TypeDef::Unit, false)),
+        ("return undefined;", (TypeDef::Unit, false)),
+        ("{ return undefined; }", (TypeDef::Unit, false)),
+        (
+            "if (s.gate) return undefined; s.visible = 1;",
+            (TypeDef::Unit, false),
+        ),
+        (
+            "if (s.gate) { s.visible = 1; return undefined; } else return;",
+            (TypeDef::Unit, false),
+        ),
+        (
+            "for (const x of ['a']) if (x === s.out) return;",
+            (TypeDef::Unit, false),
+        ),
+    ] {
+        assert_eq!(result(&handler(body)), expected, "{body}");
+    }
+    for body in [
+        "if (s.gate) return 1; return s.out;",
+        "if (s.gate) return { kind: 'a', n: 1 } as const; return { kind: 'b', text: s.out } as const;",
+        "if (s.gate) return { n: 1, kind: 'a' } as const; return { text: s.out, kind: 'b' } as const;",
+    ] {
+        let (ty, missing) = result(&handler(body));
+        assert!(
+            matches!(ty, TypeDef::Union { .. }) && !missing,
+            "{body} {ty:?}"
+        );
+    }
+}
+
+/// A result can have the type `1` for a field that the state declares as a number.
+/// That changes the order in which the checker lists the records of the union.
+#[test]
+fn a_result_numbers_its_records_as_the_state_does() {
+    for (a, b) in [("number", "string"), ("string", "number")] {
+        let value = |ty| if ty == "number" { "1" } else { "'x'" };
+        let source = format!(
+            "import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type Step = {{ by: {a}; kind: 'a' }} | {{ by: {b}; kind: 'b'; more: string }};
+type State = {{ steps: Default<{{ step: Step }}[], []>; gate: Default<boolean, false> }};
+const add = handler<void, State>((_, s) => {{
+  const more = {{ more: 'm' }};
+  s.steps.push({{ step: {{ ...more, by: {}, kind: 'b' }} }});
+  if (s.gate) return {{ by: {}, kind: 'a' }} as const;
+  return {{ by: {}, kind: 'b', more: 'm' }} as const;
+}});
+export default pattern((s: PatternState<State>) => ({{ add: add(s), steps: s.steps.length }}));",
+            value(b),
+            value(a),
+            value(b),
+        );
+        let (_, plan) = accepted(&request(&source));
+        verify_plan(&plan).unwrap();
+        // The place of the record with three fields.
+        let longer = |ty: &TypeDef| {
+            let TypeDef::Union { cases } = ty else {
+                return None;
+            };
+            let mut cases = cases.iter();
+            cases.find_map(|(tag, case)| match &plan.types[case.0 as usize] {
+                TypeDef::Record { fields } if fields.len() == 3 => Some(*tag),
+                _ => None,
+            })
+        };
+        let places: Vec<_> = plan.types.iter().filter_map(longer).collect();
+        assert!(places.len() > 1, "{places:?}");
+        assert!(places.iter().all(|tag| *tag == places[0]), "{places:?}");
+    }
+}
+
+#[test]
+fn a_handler_can_open_a_row_from_several_places() {
+    const LAST: &str = "return open(room);";
+    let opens = |body: &str| {
+        assert!(LINKS.contains(LAST));
+        request(&LINKS.replace(LAST, body))
+    };
+    for body in [
+        "if (s.rooms.length > 9) return; return open(room);",
+        "if (s.rooms.length < 9) return open(room);",
+        "const first = s.rooms.at(0); if (first !== undefined && s.title === '') return open(first); return open(room);",
+        "for (const other of s.rooms) { if (other.title === s.title) return open(other); } return open(room);",
+        "switch (s.title) { case '': return; default: return open(room); }",
+        "if (s.title === '') return undefined; return open(room);",
+        "for (const other of s.rooms) if (other.title === s.title) return open(other); throw new Error('none');",
+    ] {
+        let (_, plan) = accepted(&opens(body));
+        let verb = plan.interface.verbs.values().next().unwrap();
+        assert!(
+            plan.interface.opened_handlers.contains(&verb.handler),
+            "{body}"
+        );
+        verify_plan(&plan).unwrap();
+    }
+    // The message has the line of a value that does not fit.
+    let line = LINKS[..LINKS.find(LAST).unwrap()].lines().count();
+    for (body, place) in [
+        (
+            "if (s.title === '')\nreturn room;\nreturn open(room);",
+            line + 1,
+        ),
+        (
+            "if (s.title === '')\nreturn 'none';\nreturn open(room);",
+            line + 2,
+        ),
+    ] {
+        let found = refused(&opens(body), "Type error");
+        assert!(
+            found.message.contains("has to be a call of `open`"),
+            "{found:?}"
+        );
+        assert_eq!(found.line, place, "{found:?}");
+    }
+    // A result refers to the rows of one list.
+    let lists = LINKS.replace(
+        "title:string;bookmark",
+        "old:Default<Room[],[]>;title:string;bookmark",
+    );
+    let body = "const first = s.old.at(0); if (first !== undefined) return open(first);\n";
+    let found = refused(
+        &request(&lists.replace(LAST, &format!("{body}{LAST}"))),
+        "Type error",
+    );
+    assert!(found.message.contains("rows of one list"), "{found:?}");
+    assert_eq!(found.line, line + 1, "{found:?}");
+}
+
+/// The result of the handler that the verb `name` runs, and whether it can be
+/// missing.
+#[track_caller]
+fn opened(plan: &ExecutablePlan, name: &str) -> (TypeDef, bool) {
+    let verb = plan.interface.verbs.values();
+    let verb = verb.into_iter().find(|v| v.name.current == name.into());
+    let handler = verb.unwrap().handler;
+    assert!(plan.interface.opened_handlers.contains(&handler));
+    match &plan.types[plan.handlers[&handler].result.0 as usize] {
+        TypeDef::Optional { value } => (plan.types[value.0 as usize].clone(), true),
+        ty => (ty.clone(), false),
+    }
+}
+
+/// A person who presses waits for a row that can be missing only if an end of the
+/// handler opens nothing.
+#[test]
+fn a_handler_opens_a_row_that_is_missing_only_if_an_end_has_none() {
+    const LAST: &str = "return open(room);";
+    let one = opened(&accepted(&request(LINKS)).1, "add");
+    assert!(!one.1, "{one:?}");
+    for (body, missing) in [
+        (
+            "if (s.title === '') return open(room); return open(room);",
+            false,
+        ),
+        (
+            "if (s.title === '') return open(room); throw new Error('none');",
+            false,
+        ),
+        ("if (s.title === '') return open(room); return;", true),
+        ("if (s.title === '') return; return open(room);", true),
+        (
+            "while (true) { if (s.title === '') return open(room); s.title = ''; }",
+            false,
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&LINKS.replace(LAST, body)));
+        assert_eq!(opened(&plan, "add"), (one.0.clone(), missing), "{body}");
+    }
+}
+
+/// Other code of the pattern can have a row that can be missing, too. It is not a
+/// result of the handler that opens one.
+#[test]
+fn only_the_ends_of_a_handler_have_the_type_that_it_opens() {
+    const HANDLER: &str = "const add=";
+    const LAST: &str = "return open(room);";
+    let helpers = "
+function find(s: PatternState<State>, title: string): Room | undefined {
+    if (title === '') return undefined;
+    return s.rooms.find(room => room.title === title);
+}
+function shown(room: Room): Room { return room; }
+";
+    let build = |before: &str, body: &str, exports: &str| {
+        // A helper can return a row whose type is an interface.
+        let source = LINKS
+            .replace("type Room={title:string};", "interface Room {title:string}")
+            .replace(HANDLER, &format!("{helpers}{before}{HANDLER}"))
+            .replace(LAST, body)
+            .replace("add:add(s),", &format!("add:add(s),{exports}"));
+        accepted(&request(&source)).1
+    };
+    // The helper runs before and after an `open`.
+    for body in [
+        "const other = find(s, s.title); if (other !== undefined) return open(other); return open(room);",
+        "if (s.title === '') return open(room); const other = find(s, 'a'); if (other !== undefined) return open(other); return;",
+        "if (s.title === '') return open(room); return open(shown(room));",
+        // A variable that holds a row or nothing.
+        "if (s.title === '') return open(room); let next: Room | undefined = undefined; for (const other of s.rooms) if (other.title === 'a') next = other; if (next !== undefined) return open(next); return;",
+        "let next: Room | undefined = s.rooms.at(0); for (const other of s.rooms) { if (other.title === 'a') return open(other); next = other; } if (next === undefined) return; return open(next);",
+        "if (s.title === '') return open(room); const next = s.title === 'a' ? s.rooms.at(0) : undefined; if (next === undefined) return; return open(next);",
+    ] {
+        let plan = build("", body, "");
+        verify_plan(&plan).unwrap();
+        opened(&plan, "add");
+    }
+    // Another handler returns a row that it does not open.
+    let body = "if (s.title === '') return; return open(room);";
+    let other = "const first=handler<void,State>((_,s)=>{ if (s.title === '') return; return s.rooms.at(0)?.title; });\n";
+    let plan = build(other, body, "first:first(s),");
+    verify_plan(&plan).unwrap();
+    assert!(opened(&plan, "add").1);
+    let first = plan.interface.verbs.values();
+    let first = first.into_iter().find(|v| v.name.current == "first".into());
+    let first = first.unwrap().handler;
+    assert!(!plan.interface.opened_handlers.contains(&first));
+    let TypeDef::Optional { value } = plan.types[plan.handlers[&first].result.0 as usize] else {
+        panic!("{:?}", plan.handlers[&first].result);
+    };
+    assert_eq!(plan.types[value.0 as usize], TypeDef::String);
+    // Two handlers open a row, each in several places.
+    let next = "const next=handler<void,State>((_,s)=>{ const room = s.rooms.at(0); if (room === undefined) return; return open(room); });\n";
+    let plan = build(next, body, "next:next(s),");
+    verify_plan(&plan).unwrap();
+    assert_eq!(opened(&plan, "add"), opened(&plan, "next"));
+}
+
+/// The last statement of a handler can return what a helper returns, although
+/// that is nothing.
+#[test]
+fn a_handler_can_return_the_call_of_a_function_without_a_result() {
+    let helper = "function drop(s: PatternState<Pick<State, 'items'>>, item: Item): void { s.items.remove(item); }";
+    for body in [
+        "return drop(s, it);",
+        "{ return drop(s, it); }",
+        "if (s.log.length > 9) return drop(s, it); s.log.push({ text: 'more' });",
+        "if (s.log.length > 9) return drop(s, it); return;",
+    ] {
+        let (_, plan) = accepted(&removal(helper, body));
+        assert!(
+            plan.handlers
+                .values()
+                .all(|h| plan.types[h.result.0 as usize] == TypeDef::Unit),
+            "{body}"
+        );
+    }
+}
+
+/// Such a call stands for `undefined` beside a `return` with a value or an `open`.
+#[test]
+fn a_call_without_a_result_is_an_end_without_a_value() {
+    let helper = "function drop(s: PatternState<Pick<State, 'items'>>, item: Item): void { s.items.remove(item); }";
+    for body in [
+        "if (s.log.length > 9) return drop(s, it); return name;",
+        "if (s.log.length > 9) return name; return drop(s, it);",
+    ] {
+        let request = removal(helper, body);
+        assert_eq!(result(&request), (TypeDef::String, true), "{body}");
+        let (_, plan) = accepted(&request);
+        let mut removals = 0;
+        for function in &plan.functions {
+            function.body.operations(&mut |op| {
+                removals += usize::from(matches!(op, Operation::RowRemove { .. }));
+            });
+        }
+        assert_eq!(removals, 1, "{body}");
+    }
+    let clear = "function clear(s: PatternState<State>): void { s.title = ''; }\nconst add=";
+    for body in [
+        "if (s.title === '') return clear(s); return open(room);",
+        "if (s.title === '') return open(room); return clear(s);",
+    ] {
+        let source = LINKS
+            .replace("const add=", clear)
+            .replace("return open(room);", body);
+        let (_, plan) = accepted(&request(&source));
+        verify_plan(&plan).unwrap();
+        assert!(opened(&plan, "add").1, "{body}");
     }
 }
 

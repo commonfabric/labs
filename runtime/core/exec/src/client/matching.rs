@@ -63,15 +63,11 @@ pub(super) fn same_places(
     minted: &PlanMap<(SiteId, u64), Id>,
 ) -> bool {
     let left = created(plan, edits);
-    left.iter()
-        .filter(|(_, fields)| fields.is_some())
-        .all(|(key, _)| {
+    // A receipt also names a row that the handler removed again.
+    left.len() == minted.len()
+        && left.keys().all(|key| {
             made.get(&key.id)
                 .is_some_and(|made| minted.contains_key(&(made.site, made.ordinal)))
-        })
-        && minted.keys().all(|(site, ordinal)| {
-            made.values()
-                .any(|made| made.site == *site && made.ordinal == *ordinal)
         })
 }
 
@@ -86,7 +82,10 @@ fn same(ours: &Datum, theirs: &Datum) -> bool {
             .eq(theirs.iter().map(|(name, _)| name)),
         (Value::Union { tag: ours, .. }, Value::Union { tag: theirs, .. }) => ours == theirs,
         (Value::Some(_), Value::Some(_)) => true,
-        (Value::Array(ours), Value::Array(theirs)) => ours.len() == theirs.len(),
+        (Value::Array(ours), Value::Array(theirs)) | (Value::Set(ours), Value::Set(theirs)) => {
+            ours.len() == theirs.len()
+        }
+        (Value::Map(ours), Value::Map(theirs)) => ours.len() == theirs.len(),
         (ours, theirs) => return ours == theirs,
     };
     shape

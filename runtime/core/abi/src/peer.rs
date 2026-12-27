@@ -47,6 +47,9 @@ pub const MAX_ARGUMENT_BYTES: usize = 65_536;
 /// The first tag a reader may carry without understanding it.
 pub const FIRST_ADVISORY_TAG: u8 = 128;
 
+/// The advisory field of a [`Watch`] with its open levels.
+const OPEN_LEVELS: u8 = FIRST_ADVISORY_TAG;
+
 const MAX_FIELDS: usize = 256;
 const MAX_AUTHORITY_BYTES: usize = 1024;
 
@@ -152,6 +155,9 @@ pub struct Watch {
     /// an image also depends on the viewer and on deeper sources.
     pub last_cut: Option<Cut>,
     pub arguments: Option<QueryArguments>,
+    /// How many levels the derivation has open above the instance (XSPACE-59).
+    /// A source that does not know this field counts the spaces it crossed.
+    pub open_levels: Option<u8>,
 }
 
 /// A message from the consumer to the source.
@@ -207,7 +213,7 @@ pub struct Image {
     pub pending: BTreeMap<String, Pending>,
     /// The deeper sources read, by space.
     pub sources: BTreeMap<[u8; 32], SourceCut>,
-    /// How many edges the longest derivation follows below the source.
+    /// The most instances that the derivation has open below the watched one.
     pub height: u8,
 }
 
@@ -680,6 +686,9 @@ impl Message for Request {
                     arguments.check()?;
                     out.bytes(&arguments.hash)?;
                     out.bytes(&arguments.encoded)
+                })?;
+                out.put_some(OPEN_LEVELS, watch.open_levels.as_ref(), |out, levels| {
+                    out.byte(*levels)
                 })
             }
             Self::Renew { seq } => out.put(1, |out| out.u64(*seq)),
@@ -731,6 +740,7 @@ impl Message for Request {
                     arguments.check()?;
                     Ok(arguments)
                 })?,
+                open_levels: fields.maybe(OPEN_LEVELS, Reader::byte)?,
             }),
             RENEW => Self::Renew {
                 seq: fields.take(1, number)?,

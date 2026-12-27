@@ -180,6 +180,16 @@ impl super::Reader {
     }
 }
 
+/// The entry numbers (SEARCH-46) of a relation's rows that a build has yet to
+/// read: those after `after`, up to `last`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextNumbers {
+    pub after: i64,
+    pub last: i64,
+    /// Whether one batch can hold all numbers of the relation.
+    pub few: bool,
+}
+
 impl Snapshot<'_> {
     /// The generation and the number of the last batch in the log.
     pub fn log_head(&self) -> Result<(u64, u64)> {
@@ -238,24 +248,84 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
-    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+    /// The entry numbers (SEARCH-46) of a relation's rows.
+    pub fn text_numbering(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
+        let range = self.db.query(
+            "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
+            [relation.relation.0],
+            |raw| {
+                let range = raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?);
+                Ok((range, raw.get::<_, i64>(2)?))
+            },
+        )?;
+        let (range, count) = range.into_iter().next().unwrap_or_default();
+        Ok(range.map(|(first, last)| TextNumbers {
+            after: first - 1,
+            last,
+            few: count <= Self::NUMBERS,
+        }))
+    }
+
+    /// How many entry numbers a batch reads.
+    const NUMBERS: i64 = 1024;
+
+    /// Reads a bounded batch of the rows with these entry numbers, in the order of
+    /// the numbers, with the last number that it looked at. Returns `None` if no
+    /// number is left. An index appends entries in this order, which can
+    /// differ from identifier order.
+    pub fn text_backfill(
+        &self,
+        relation: RelationKey,
+        numbers: TextNumbers,
+    ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        // The numbers of all relations are one sequence. A long list reads those
+        // between its first and its last one and passes over the others. The few
+        // numbers of a short list can lie far apart, so it looks up its own.
+        // Vector indexes share this sequence and can use shorter keys. Count
+        // every number toward the bound, but only look up possible row IDs.
+        let sql = if numbers.few {
+            "SELECT n, CASE WHEN length(id) = 32 THEN id END FROM search_rows
+             WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
+        } else {
+            "SELECT n, CASE WHEN relation = ?1 AND length(id) = 32 THEN id END
+             FROM search_rows WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+        };
+        let numbers = self.db.query(
+            sql,
+            params![
+                relation.relation.0,
+                numbers.after,
+                numbers.last,
+                Self::NUMBERS
+            ],
+            |raw| Ok((raw.get::<_, i64>(0)?, raw.get::<_, Option<[u8; 32]>>(1)?)),
+        )?;
+        let Some(&(mut through, ..)) = numbers.last() else {
+            return Ok(None);
+        };
         let sql = format!(
-            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
+            "SELECT {} FROM {table} WHERE id = ?",
             schema.value_columns().join(", ")
         );
         let mut rows = Vec::new();
         let mut bytes = 0;
-        self.db.scan(&sql, [after], |raw| {
-            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
-            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
-            rows.push(row);
+        for (number, id) in numbers {
+            let Some(id) = id else { continue };
+            self.db.scan(&sql, [id], |raw| {
+                let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+                bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
+                rows.push(row);
+                Ok(true)
+            })?;
             // Finish the crossing row so even one oversized document advances the cursor.
-            Ok(bytes < 8 * 1024 * 1024)
-        })?;
-        Ok(rows)
+            if bytes >= 8 * 1024 * 1024 {
+                through = number;
+                break;
+            }
+        }
+        Ok(Some((through, rows)))
     }
 
     /// Seeks a live prefix of a fixed-width index without reading row payloads.
@@ -2118,7 +2188,18 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         db.batch(&schema.create_table(&table))?;
+        db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
         for id in 1..=12u8 {
+            // Another relation interleaves its numbers. Vector indexes
+            // contribute short keys under both relation numbers.
+            let number = 100 - 2 * i64::from(id);
+            let key = [id; 32];
+            let other = if id <= 5 { &key[..8] } else { &key[..] };
+            let relation = if id == 5 { 1 } else { 2 };
+            db.execute(
+                "INSERT INTO search_rows VALUES (?,1,?), (?,?,?)",
+                params![number, key, number + 1, relation, other],
+            )?;
             db.execute(
                 &format!(
                     "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
@@ -2138,12 +2219,29 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let page = snapshot.text_backfill(relation, &[])?;
-        assert_eq!(page.len(), 8);
-        assert_eq!(db.take_work().rows_read, 8);
-        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
-        assert_eq!(rest.len(), 4);
-        assert_eq!(rest[0].id, [9; 32]);
+        let range = snapshot.text_numbering(relation)?.expect("numbers");
+        assert_eq!((range.after, range.last, range.few), (75, 98, true));
+        // A long list looks at the numbers from 76 to 98, a short one at its own.
+        // Neither reads a row that follows the bound.
+        for (few, looked) in [(false, 23), (true, 13)] {
+            let batch = |after| {
+                let numbers = TextNumbers {
+                    after,
+                    few,
+                    ..range
+                };
+                snapshot.text_backfill(relation, numbers)
+            };
+            db.take_work();
+            let (through, page) = batch(range.after)?.expect("a batch");
+            assert_eq!((through, page.len()), (90, 8));
+            assert_eq!(page[0].id, [12; 32]);
+            assert_eq!(db.take_work().rows_read, looked + 8);
+            let (through, rest) = batch(through)?.expect("a batch");
+            assert_eq!((through, rest.len()), (98, 4));
+            assert_eq!(rest[0].id, [4; 32]);
+            assert!(batch(through)?.is_none());
+        }
         Ok(())
     }
 

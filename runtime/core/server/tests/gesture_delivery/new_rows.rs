@@ -198,7 +198,7 @@ interface State {
   chosen?: PerSession<Line>;
   picked: PerSession<Default<Line | null, null>>;
   draft: PerSession<Default<string, "typed">>;
-  mode?: PerSession<string>;
+  mode: PerSession<Default<string, "view">>;
 }
 const close = handler<void, State>((_, s) => { s.open = false; });
 const rename = handler<void, State>((_, s) => { for (const line of s.lines) line.text = line.text + "!"; });
@@ -209,21 +209,40 @@ const strike = handler<void, State>((_, s) => {
   if (chosen !== undefined) chosen.text = chosen.text + " chosen";
   if (picked !== null) picked.text = picked.text + " picked";
 });
-const Bar = pattern((s: PatternState<{ press: Verb<{}> }>) => ({
-  [UI]: <nav><button onClick={() => s.press({})}>Child</button></nav>,
-}));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button><button onClick={close(s)}>Close</button>
     <button onClick={rename(s)}>Rename</button><button onClick={first(s)}>First</button>
-    <button onClick={strike(s)}>Strike</button><Bar press={add(s)} />
+    <button onClick={strike(s)}>Strike</button>
     <i>{s.open ? "open" : "closed"}</i>{s.lines.map((line) => <p>{line.text}</p>)}
-    <b>{s.chosen?.text ?? "none"}</b><em>{s.mode ?? "view"}</em><strong>{s.draft}</strong>
+    <b>{s.chosen?.text ?? "none"}</b><em>{s.mode}</em><strong>{s.draft}</strong>
   </main>,
 }));"#;
 
 fn choices(add: &str) -> CompiledPlan {
     compile(&CHOICES.replace("ADD", add))
+}
+
+/// A projected part receives the state the page shows and sends it with
+/// the press. The page has no stored copy of `open` to read on replay.
+fn child_choices(add: &str) -> CompiledPlan {
+    let bar = r#"
+const Bar = pattern((s: PatternState<{ open: boolean; press: Verb<{ open: boolean }> }>) => ({
+  [UI]: <nav><button onClick={() => s.press({ open: s.open })}>Child</button></nav>,
+}));
+export default pattern"#;
+    let source = CHOICES
+        .replace("export default pattern", bar)
+        .replace(
+            "handler<{}, State>((_, s,",
+            "handler<{ open: boolean }, State>(({ open }, s,",
+        )
+        .replace(
+            "<button onClick={add(s)}>Add</button>",
+            "<Bar open={s.open} press={add(s)} />",
+        )
+        .replace("ADD", add);
+    compile(&source)
 }
 
 /// Chooses the last row in an optional field and in one that can be null.
@@ -274,12 +293,16 @@ async fn a_tab_forgets_a_new_row_that_it_cannot_find_again() {
         for (button, other, held) in [
             ("Add", None, true),
             ("Add", close, false),
-            // The page runs a press within an embedded pattern once, as the
-            // server did before the other person closed the list.
+            // The part sent the value of `open` shown at the press.
             ("Child", None, true),
             ("Child", close, true),
         ] {
-            let after = held_after(choices(&add), button, earlier, other).await;
+            let plan = if button == "Child" {
+                child_choices(&add.replace("s.open", "open"))
+            } else {
+                choices(&add)
+            };
+            let after = held_after(plan, button, earlier, other).await;
             let marks = if held { " chosen picked" } else { "" };
             if after != format!("edit \"\": {before}other, mine{marks}") {
                 wrong.push(format!("{earlier} {button} {other:?}: {after}"));
@@ -317,7 +340,8 @@ async fn a_tab_holds_no_new_row_after_two_different_runs() {
     let arms =
         r#"if (s.open) s.lines.push({ text: "mine" }); else s.lines.push({ text: "late" });"#;
     let mut wrong = vec![];
-    for (add, expected) in [(one, "late"), (two, "mine"), (arms, "late")] {
+    let none = r#"if (!s.open) s.lines.push({ text: "late" });"#;
+    for (add, expected) in [(one, "late"), (two, "mine"), (arms, "late"), (none, "late")] {
         let mut app = Harness::install(choices(&format!("{add} {HOLD}")), &[1, 2]).await;
         let added = app.submit(1, click("Add"));
         app.fire(0, click("Close")).await;
@@ -378,14 +402,31 @@ async fn an_entry_of_a_tabs_list_names_no_row_that_the_tab_did_not_choose() {
 #[tokio::test]
 async fn a_tab_keeps_the_new_row_that_an_ordinary_press_chose() {
     let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
-    for button in ["Add", "Child"] {
-        let mut app = Harness::install(choices(&add), &[1, 2]).await;
+    for (button, plan) in [("Add", choices(&add)), ("Child", child_choices(&add))] {
+        let mut app = Harness::install(plan, &[1, 2]).await;
         app.fire(1, click(button)).await;
         app.fire(1, click("Strike")).await;
         let lines = texts(app.view(0), "p");
         assert_eq!(lines, ["mine chosen picked"], "{button}");
         app.shutdown().await;
     }
+}
+
+/// The part writes a field that the page does not hold. The committed
+/// press still changes the tab when the handler reads no stored value.
+#[tokio::test]
+async fn a_part_keeps_the_tabs_edits_beside_a_write_to_an_omitted_field() {
+    let plan = child_choices(r#"s.open = false; s.mode = "edit"; s.draft = "";"#);
+    let mut app = Harness::install(plan, &[1, 2]).await;
+    let press = app.submit(1, click("Child"));
+    app.lose_reply(&press).await;
+    let answer = app.settle(press).await;
+    assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("i").text, "closed");
+    assert_eq!(app.view(1).one("em").text, "edit");
+    assert_eq!(app.view(1).one("strong").text, "");
+    assert_eq!(app.view(0).one("em").text, "view");
+    app.shutdown().await;
 }
 
 /// The second press waits for the answer that the connection lost.
