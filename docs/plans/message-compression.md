@@ -81,6 +81,25 @@ for 15 Mbit/s, not measured.
 | This design | 313,978 | 167 ms |
 | The whole message compressed together | 183,018 | 98 ms |
 
+## Measured gain
+
+The Topics benchmark on the generated board of 4,800 Topics, in Chrome, with a
+28 ms round trip and 15 Mbit/s. The server build was the same with and without
+compression, and only the browser's feature list differed. Each cell gives the
+lowest and highest median of three runs with five samples each.
+
+| Action | Without | With | Bytes without | Bytes with |
+| --- | --- | --- | --- | --- |
+| Open a large Topic, first time | 617–683 ms | 393–460 ms | 837,000 | 319,000 |
+| Open it again | 561–593 ms | 310–385 ms | 822,000 | 305,000 |
+| Open the next Topic | 282–314 ms | 194–234 ms | 363,000 | 147,000 |
+| Follow a backlink to a large Topic | 569–649 ms | 317–402 ms | 819,000 | 301,000 |
+
+The first load of the board sends about 82,000 bytes in both cases. In 40 first
+loads that alternated between the two settings, its median was 1,363 ms without
+compression and 1,386 ms with it. These loads vary much: the 95% interval of the
+difference is −378 to 302 ms.
+
 ## Alternatives
 
 - **The compression extension of WebSocket.** Once it is agreed, the browser may
