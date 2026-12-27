@@ -116,14 +116,18 @@ struct Card {
 
 impl Card {
     fn new() -> Self {
-        let (mut first, compiled) = session_draft::draft(CARDS, |_| {});
+        Self::show(CARDS, "Milk")
+    }
+
+    fn show(source: &str, initial: &str) -> Self {
+        let (mut first, compiled) = session_draft::draft(source, |_| {});
         let lock = &compiled.updated_lock;
         let relation = lock.relations.active["entry#ListView.cards"];
         let text = lock.fields[&relation].active["text"];
         let mut row = confirmed(1, 1);
         row.relation = RelationId(relation);
         row.row.occurrence = Some(1u64.to_be_bytes().to_vec());
-        row.row.fields = [(text, Stored::text(&"Milk".into()))].into();
+        row.row.fields = [(text, Stored::text(&initial.into()))].into();
         row.row.field_labels.insert(text, 1);
         first.rows.push(row.clone());
         let label = Label {
@@ -141,7 +145,7 @@ impl Card {
                 instance: InstanceRef::Explicit(id),
                 hole,
                 value,
-            } if *value.value == Value::Text("Milk".into()) => Some((*id, *hole)),
+            } if *value.value == Value::Text(initial.into()) => Some((*id, *hole)),
             _ => None,
         });
         let (instance, hole) = shown.next().unwrap();
@@ -192,7 +196,14 @@ impl Card {
 
 #[test]
 fn a_text_has_the_limits_of_every_text_that_its_field_was_given() {
-    let mut card = Card::new();
+    check_history(Card::new(), "Milk", "Milk and eggs", "");
+    for kind in ["unknown", "range"] {
+        let source = CARDS.replace("<input value=", &format!(r#"<input type="{kind}" value="#));
+        check_history(Card::show(&source, "10"), "10", "20", "30");
+    }
+}
+
+fn check_history(mut card: Card, original: &str, change: &str, public: &str) {
     let limits = vec![only(&["ben", "reader"])];
     let copied = Stated {
         limits: limits.clone(),
@@ -203,19 +214,19 @@ fn a_text_has_the_limits_of_every_text_that_its_field_was_given() {
         limits,
         ..Default::default()
     };
-    assert_eq!(card.enters("Milk"), copied);
-    assert_eq!(card.enters("Milk and eggs"), edited);
+    assert_eq!(card.enters(original), copied);
+    assert_eq!(card.enters(change), edited);
 
     // Everybody may read the next text, but the person has read the first one.
     let mut row = card.row.clone();
     row.row.version = 2;
-    row.row.fields = [(card.text, Stored::text(&"".into()))].into();
+    row.row.fields = [(card.text, Stored::text(&public.into()))].into();
     row.row.field_labels.clear();
     let mut frame = delta(2, vec![RowEdit::Put(Box::new(row))]);
     frame.deltas[0].policy = None;
     card.core.frame(frame).unwrap();
     card.core.tick(3.).unwrap();
-    assert_eq!(card.enters("Milk"), edited);
+    assert_eq!(card.enters(original), edited);
 }
 
 /// The label names Ben as the author, so the button sends his text, although
@@ -344,6 +355,7 @@ export const ListView = pattern((s: PatternState<State>) => ({
     [UI]: <div>
         <input type="text" onChange={save(s)} />
         <input type="range" onChange={save(s)} />
+        <input type="unknown" onChange={save(s)} />
     </div>
 }));
 "#;
@@ -355,6 +367,7 @@ export const ListView = pattern((s: PatternState<State>) => ({
     };
     assert!(page.event(0, "change", Some("10")).unwrap().typed);
     assert!(!page.event(1, "change", Some("10")).unwrap().typed);
+    assert!(page.event(2, "change", Some("10")).unwrap().typed);
 }
 
 #[test]

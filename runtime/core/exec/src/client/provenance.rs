@@ -235,6 +235,8 @@ pub(super) struct Pressed {
 struct TextField {
     /// The names under which its events send the text.
     payloads: &'static [&'static [u8]],
+    /// The control accepts text that the person types.
+    accepts_text: bool,
     /// The pattern supplied a nonempty constant instead of a hole.
     prefilled: bool,
     /// The values supplied through a hole.
@@ -270,31 +272,19 @@ impl BrowserCore {
         element.visit(&template.root);
         let text = element.tag.and_then(|(tag, value)| {
             let payloads = text_payloads(&tag)?;
-            // Keep the history of values across changes of type. Only a text
-            // control at the time of the event can state that a person typed.
-            if tag.index_key() == b"input"
-                && let Some(kind) = element.input_type
-            {
-                let kind = match kind {
-                    Attribute::Constant { value } => {
-                        let Constant::Value {
-                            value: Literal::String { value },
-                            ..
-                        } = plan.constants.get(value.0 as usize)?
-                        else {
-                            return None;
-                        };
-                        value
-                    }
-                    _ => shown_text(mount.shown(kind.hole()?)?)?,
-                };
-                if !matches!(
-                    kind.index_key().to_ascii_lowercase().as_slice(),
-                    b"" | b"text" | b"search" | b"email" | b"url" | b"tel" | b"password"
-                ) {
-                    return None;
-                }
-            }
+            // Even a control that cannot claim a typed value keeps the limits
+            // of everything that the page has shown in it.
+            let kind = element.input_type.as_ref().and_then(|kind| match kind {
+                Attribute::Constant { value } => match plan.constants.get(value.0 as usize)? {
+                    Constant::Value {
+                        value: Literal::String { value },
+                        ..
+                    } => Some(value),
+                    _ => None,
+                },
+                _ => shown_text(mount.shown(kind.hole()?)?),
+            });
+            let accepts_text = tag.index_key() != b"input" || kind.is_none_or(text_input);
             let hole = value.as_ref().and_then(Attribute::hole);
             let prefilled = matches!(value, Some(Attribute::Constant { value })
                 if matches!(plan.constants.get(value.0 as usize),
@@ -302,6 +292,7 @@ impl BrowserCore {
                         if !value.index_key().is_empty()));
             Some(TextField {
                 payloads,
+                accepts_text,
                 prefilled,
                 given: hole.and_then(|hole| mount.given(hole)).cloned(),
                 column: hole.map(|hole| template.holes[&hole].field),
@@ -395,7 +386,11 @@ impl BrowserCore {
                     },
                     (Some(pressed), payload) => match (pressed.text_field(name), payload) {
                         (Some(field), Some(GesturePayload::Literal(text))) => {
-                            sources.text(field, text)
+                            let mut stated = sources.text(field, text);
+                            if !field.accepts_text {
+                                stated.limit(&sources.limited(&pressed.element).limits);
+                            }
+                            stated
                         }
                         _ => sources.limited(&pressed.element),
                     },
@@ -460,7 +455,8 @@ impl Sources<'_> {
 
     /// Whether the person entered every part of what is now in a text field.
     fn entered(&self, field: &TextField) -> bool {
-        !field.prefilled
+        field.accepts_text
+            && !field.prefilled
             && field.given.as_ref().is_none_or(|given| {
                 let mut labels = given.labels.iter();
                 given.entered && !labels.any(|(label, text)| *text && self.others(label))
@@ -496,6 +492,30 @@ impl Sources<'_> {
         stated.from = from.filter(|_| !stated.typed);
         stated
     }
+}
+
+/// Missing and invalid HTML input types default to text. The other states
+/// can send a value without the person typing it.
+fn text_input(kind: &Text) -> bool {
+    !matches!(
+        kind.index_key().to_ascii_lowercase().as_slice(),
+        b"hidden"
+            | b"date"
+            | b"month"
+            | b"week"
+            | b"time"
+            | b"datetime-local"
+            | b"number"
+            | b"range"
+            | b"color"
+            | b"checkbox"
+            | b"radio"
+            | b"file"
+            | b"submit"
+            | b"image"
+            | b"reset"
+            | b"button"
+    )
 }
 
 fn shown_text(mut value: &Datum) -> Option<&Text> {
