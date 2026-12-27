@@ -143,6 +143,7 @@ pub struct Service<'a> {
 #[derive(Default)]
 pub struct Registry {
     pub(crate) answers: answers::Answers,
+    migrated: BTreeSet<([u8; 32], SinkId)>,
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
@@ -280,6 +281,13 @@ pub(crate) fn note(line: String) {
 }
 
 impl Registry {
+    /// Records which stored answers a page can use and which sinks have
+    /// a named service for every binding.
+    pub(crate) fn set_answers(&mut self, answers: answers::Answers) {
+        self.migrated = answers.migrated(|id| self.specs.get(&id).is_some_and(|s| s.repeatable));
+        self.answers = answers;
+    }
+
     /// Adds a service under the `name` that effects state.
     pub fn register(
         &mut self,
@@ -670,6 +678,7 @@ impl OutboxDispatcher {
     /// (EFFECT-83).
     pub fn drive(
         &mut self,
+        space: [u8; 32],
         registry: &Registry,
         now: i64,
         wake: &Waker,
@@ -718,7 +727,12 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
-                    None => self.without_service(&request, now)?,
+                    None => {
+                        let migrated = request.repeatable
+                            && request.binding.owning_row.is_some()
+                            && registry.migrated.contains(&(space, sink));
+                        self.without_service(&request, now, migrated)?
+                    }
                 },
                 None => true,
             };
@@ -729,9 +743,11 @@ impl OutboxDispatcher {
 
     /// Leaves a request whose service is gone until it expires, because the
     /// operator can bring the service back. Returns whether the request ended.
-    fn without_service(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+    fn without_service(&mut self, request: &Request, now: i64, migrated: bool) -> HostResult<bool> {
         if now < request.expires_at_ms && !request.canceled {
-            note("Stored requests wait for a service that this server no longer has".into());
+            if !migrated {
+                note("Stored requests wait for a service that this server no longer has".into());
+            }
             return Ok(false);
         }
         // The page of a request that was never sent asks again. Nothing here

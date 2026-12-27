@@ -28,7 +28,10 @@ use commonfabric_core_store::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::mpsc;
 
@@ -711,9 +714,18 @@ struct Destinations {
     space: SpaceId,
     directory: Weak<Shared>,
     peer: Weak<Peer>,
+    /// Set only by an external read that lost its recipient. Closing a
+    /// socket after both reads finished leaves the comparison valid.
+    departed: AtomicBool,
 }
 
 impl Destinations {
+    fn record_departure(&self, peer: &Peer) {
+        if peer.closed.is_cancelled() {
+            self.departed.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Reads another space of this host. `None` if it is busy or closed.
     fn with_target<T>(
         &self,
@@ -735,6 +747,10 @@ impl Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn departed(&self) -> bool {
+        self.departed.load(Ordering::Relaxed)
+    }
+
     fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
         Some(self.columns.clone())
     }
@@ -868,9 +884,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     {
         let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
+            self.departed.store(true, Ordering::Relaxed);
             return refused;
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
+            self.record_departure(&peer);
             return refused;
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -941,7 +959,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 match image.project(&peer, reader, world, session, edge, labels) {
                     Some(Ok(())) => Ok((target, current)),
                     Some(Err(error)) => Err(failure(&*error)),
-                    None => Err(UnavailableReason::Refused),
+                    None => {
+                        self.record_departure(&peer);
+                        Err(UnavailableReason::Refused)
+                    }
                 },
             );
         }
@@ -977,6 +998,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             labels,
             &trail,
         );
+        if result.is_none() {
+            self.record_departure(&peer);
+        }
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
@@ -1525,6 +1549,7 @@ impl Live {
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
                 Arc::new(Destinations {
+                    departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
@@ -3340,7 +3365,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
             let long = std::time::Duration::from_secs(60);
             let waker = std::task::Waker::noop();
-            dispatcher.drive(&Default::default(), 0, waker, long)?;
+            dispatcher.drive(id, &Default::default(), 0, waker, long)?;
             let mut store = dispatcher.into_store();
             assert_eq!(store.read(pending_internal)?.len(), responses);
             for _ in 0..requests {
@@ -4172,6 +4197,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let sources = (source()?, source()?);
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
+                    departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: reads.clone(),
                     space: [8; 32],
