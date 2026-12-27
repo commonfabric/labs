@@ -14,11 +14,8 @@ labels. After an agent had read something private they ask for one press too,
 and the ruling of 2026-12-24 lets the agent state a release instead (plan 8,
 change 9).
 
-**Assumes:**
-
-- Anyone with a link may join once, until the link expires (SHARE-4). If not,
-  change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
-
+The shell requests one use of a link. The server checks the invitation's
+remaining uses and expiration on redemption (SHARE-4).
 
 ## Today
 
@@ -37,8 +34,8 @@ Paths are in `runtime/core/` unless they start with another directory.
 | `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
 | No setting for delegate authorship | `application/event.rs` | An authored field names the principal and delegate in `AuthoredFor` | Use the same evidence for shared text | 3 |
 | `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
-| `invitation_by_secret` (off) | `exec/src/space_instance/invitations.rs`, `store/src/invitations/mod.rs` | Off: a link for anybody is refused, although the Members dialog offers it | On, once and until it expires | 5 |
-| `sender_role` (off) | A flag in about 35 calls of `SpaceInstance::open` and `create` | Off: a member entry `sender` counts as none | On; an owner gives the entry | 5, until plan 10 removes the role |
+| `invitation_by_secret` | `directory/create.rs` | The server logs and ignores the key. An owner can issue a link | Remove the key after rollout | 5 |
+| `sender_role` | `directory/create.rs` | The server logs and ignores the key. An owner can grant the role | Remove the key after rollout | 5, until plan 10 removes the role |
 
 A configuration with an unknown key stops the server from starting
 (`deny_unknown_fields`). `commonfabric/infra` (commit `13b53399`) sets only the
@@ -150,7 +147,7 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    keys. (c) When (b) is applied on every host, the fields and the flag of
    `SpaceInstance::open` go, the error for an unknown key says "remove this
    key", and (a) is the oldest build to go back to.
-   `check_sender_write_owner_readable` goes with (a). _Tests:_
+   A sender may write a row that no owner may read. _Tests:_
    `store/tests/invitations.rs`, `space_admin_wire.rs`: a link lets one person
    in; the second person and an expired link are refused; a person with only an
    entry `sender` sends to a verb that admits senders and nowhere else, and
