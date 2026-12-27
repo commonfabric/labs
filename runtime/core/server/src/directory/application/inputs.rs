@@ -643,7 +643,7 @@ fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
     policy_parameters(plan.policies.values())
 }
 
-fn policy_parameters<'a>(
+pub(super) fn policy_parameters<'a>(
     policies: impl Iterator<Item = &'a PolicyDef>,
 ) -> impl Iterator<Item = &'a AtomParameter> {
     policies
@@ -684,7 +684,7 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
-fn resolve_roles<'a>(
+pub(super) fn resolve_roles<'a>(
     parameters: impl Iterator<Item = &'a AtomParameter>,
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,

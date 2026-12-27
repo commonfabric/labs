@@ -44,7 +44,7 @@ pub use labels::{FieldDefault, missing_defaults};
 /// with the installed plan and the migration of the rows. A follow tries a
 /// refused release again where an earlier version refused it (FOLLOW-24). Raise
 /// it in a change that can accept a release which was refused before.
-pub const COMPARISON: u32 = 1;
+pub const COMPARISON: u32 = 2;
 
 fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
     if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
