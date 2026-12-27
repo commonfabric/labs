@@ -1,0 +1,1 @@
+{"date": "2026-12-27", "from": {"k": "unit", "s": "core", "n": "runtime/core/exec/tests/dialogs_agents.rs::proposal_needs_evidence_for_that_call_and_carries_person_integrity"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/exec/tests/dialogs_agents.rs::only_the_dialog_principals_press_approves_the_call_and_its_limits_stay"}}
