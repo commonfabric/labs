@@ -1005,6 +1005,42 @@ pub fn plain_columns(
     true
 }
 
+/// One instance's index in a single snapshot. Hydration and evaluation can
+/// share the public prefix only while both read this same collection.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct InstanceIndex<'a> {
+    snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+    relation: RelationKey,
+    owner: [u8; 32],
+    prefix: std::cell::OnceCell<PublicPrefix>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> InstanceIndex<'a> {
+    pub fn new(
+        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+        relation: RelationKey,
+        owner: [u8; 32],
+    ) -> Self {
+        Self {
+            snapshot,
+            relation,
+            owner,
+            prefix: Default::default(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct PublicPrefix {
+    pub index: Index,
+    pub now: i64,
+    pub count: usize,
+    pub prefix: Vec<Option<Value>>,
+    pub sorted: bool,
+    pub ids: Vec<commonfabric_core_ir::identity::Id>,
+}
+
 /// A directory instance may narrow the mounted scan, but must never pass a
 /// shared relation to whole-relation shortcuts such as grouped counts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1016,6 +1052,7 @@ pub(crate) struct Mount<'a> {
     // A page cannot fall back to an in-memory scan. Charge for the full
     // source even when only its selected candidates are resident.
     pub(super) page_bound: Option<usize>,
+    pub(super) prefix: Option<&'a std::cell::OnceCell<PublicPrefix>>,
     pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, [u8; 32])>,
 }
 
@@ -1070,20 +1107,19 @@ impl Evaluator<'_> {
     pub fn with_instance_prefix<'a>(
         &'a self,
         query: QueryId,
-        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
-        relation: RelationKey,
+        index: &'a InstanceIndex<'a>,
         classes: &'a BTreeMap<u32, TimedLabel>,
-        owner: [u8; 32],
     ) -> Evaluator<'a> {
         Evaluator {
             instance_scoped: true,
             mounted: Some(Mount {
                 query,
                 access: Access {
-                    source: Source::Sqlite(snapshot, relation),
+                    source: Source::Sqlite(index.snapshot, index.relation),
                     classes,
                 },
-                owner: Some(owner),
+                prefix: Some(&index.prefix),
+                owner: Some(index.owner),
                 page_bound: None,
                 target: None,
             }),
@@ -1118,6 +1154,7 @@ impl Evaluator<'_> {
                     source: Source::Sqlite(snapshot, key),
                     classes,
                 },
+                prefix: None,
                 owner: Some(owner(lookup.relation)?),
                 page_bound: None,
                 target: Some((lookup, owner(lookup.target)?)),
@@ -1162,6 +1199,7 @@ impl Evaluator<'_> {
                     query: id,
                     access,
                     owner: None,
+                    prefix: None,
                     page_bound: None,
                     target: None,
                 }),

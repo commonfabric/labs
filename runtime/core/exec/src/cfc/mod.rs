@@ -259,6 +259,32 @@ pub fn readable(
     Ok(true)
 }
 
+/// Checks a value like [`readable`] and uses only the labels that decide the answer.
+/// If a part is refused, these are its label and the labels of what holds it. The
+/// parts beside it decide nothing.
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) fn admits(
+    datum: &Datum,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, KernelFault> {
+    if labels.untraced(|labels| readable(datum, clearance, labels))? {
+        return Ok(true);
+    }
+    let mut refused = vec![datum];
+    while let Some(part) = refused.pop() {
+        if labels.can_access_id(clearance, &part.label)? {
+            for child in part.children() {
+                if !labels.untraced(|labels| readable(child, clearance, labels))? {
+                    refused.push(child);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Checks the event outcome and work label together before exposing any verdict.
 pub(crate) fn event_admitted(
     run: &Run,
@@ -416,12 +442,16 @@ pub(crate) fn project_label(
     declared: &TimedLabel,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if let Some(floor) = ty.requires_integrity
-        && !labels
-            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
+    if let Some(floor) = ty.requires_integrity {
+        let required = world.integrity.get(&floor).ok_or(Refusal::Refused)?;
+        // A guard can read the reason even when this check stops the projection.
+        labels.note(stored);
+        if !labels
+            .satisfies_integrity_id(required, stored)
             .map_err(|_| Refusal::Refused)?
-    {
-        return Err(Cause::Integrity.refused());
+        {
+            return Err(Cause::Integrity.refused());
+        }
     }
     declare(labels, stored, declared)
 }
@@ -922,5 +952,36 @@ mod tests {
             Default::default(),
         );
         assert!(!labels.can_access_id(&viewer, &label).unwrap());
+    }
+
+    /// Bob may not read one part of a value. This depends on the labels of what holds
+    /// that part, and not on those of the parts beside it, in whatever order they are.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_part_counts_with_what_holds_it() {
+        let mut labels = LabelDictionary::new();
+        let mut readers = |names: &[&str]| {
+            let clause = names.iter().map(|&name| Atom::User(name.into())).collect();
+            labels.intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![clause],
+                ..Default::default()
+            })
+        };
+        let bob = readers(&["Bob"]).unwrap();
+        let alice = readers(&["Alice"]).unwrap();
+        let both = readers(&["Alice", "Bob"]).unwrap();
+        let facts = [Atom::User("Bob".into())];
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let text = |label: &TimedLabel| Datum::new(Value::Text("text".into()), label.clone());
+        for fields in [[&bob, &alice], [&alice, &bob]] {
+            let record = Value::Record(crate::table((0..).zip(fields.map(text)).collect()));
+            // A second refusal under Bob's label does not decide the answer.
+            let sibling = Datum::new(Value::Array(vec![text(&alice)]), bob.clone());
+            let list = Value::Array(vec![Datum::new(record, both.clone()), sibling]);
+            let value = Datum::new(list, labels.public());
+            let (admitted, trace) = labels.traced(|labels| admits(&value, &clearance, labels));
+            assert_eq!(admitted, Ok(false));
+            assert_eq!(labels.met(&trace, &clearance).unwrap(), both);
+        }
     }
 }

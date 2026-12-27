@@ -559,6 +559,7 @@ impl Subscription {
                     named,
                     &windows,
                     Some(super::Capture::Window(publication.take())),
+                    true,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -606,7 +607,13 @@ impl Subscription {
         let fan_out = fanout.is_some();
         let evaluate = || {
             let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
-            let compare = || self.window.evaluate(plan, names, compute);
+            let compare = || {
+                self.window.evaluate(plan, names, compute, |asked| {
+                    // A tab can close during a refresh. A later read of an
+                    // instance then lacks the session of the first read.
+                    live.application.comparable(asked) && peer.registered()
+                })
+            };
             if pin {
                 commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
                     .ok()

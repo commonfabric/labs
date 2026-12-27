@@ -1011,8 +1011,14 @@ impl Harness {
 
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
-        let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
-        carries(&ServerMessage::First(first), text)
+        carries(&ServerMessage::First(self.first(signer).await), text)
+    }
+
+    /// The page as the server sends it to a new session of `signer`.
+    #[allow(dead_code)]
+    pub async fn first(&self, signer: u8) -> FirstMessage {
+        let page = connect_view(self.addr, SPACE, self.hash, signer, false, self.root);
+        page.await.1
     }
 
     /// Waits until the server ends a page's connection. Before that, the page

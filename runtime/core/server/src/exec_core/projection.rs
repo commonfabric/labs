@@ -328,12 +328,15 @@ impl Read<'_> {
         Ok(false)
     }
 
-    /// The batch of the last change to `relation`. A commit without a list of
-    /// its rows makes the space load its image again, which counts as a change
-    /// to each relation.
+    /// The last change to rows in this reader's collection. Loading a new
+    /// image counts as a change to every collection.
     pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
-        let changed = self.revisions.get(&key(plan, relation)).copied();
-        changed.unwrap_or(0).max(self.host.loaded)
+        let selection = &self.host.installations[&self.policy.instance].selection;
+        let scope = plan.relations[&relation].scope;
+        let key = key(plan, relation);
+        self.revisions
+            .selected(key, selection, scope, self.actor.principal)
+            .max(self.host.loaded)
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
@@ -1022,6 +1025,7 @@ impl Read<'_> {
                         .collect::<BTreeSet<_>>();
                     let mut evaluate = || {
                         let scoped;
+                        let index;
                         let mut reader = &evaluator;
                         let source = q.nodes.first().and_then(|n| match n.operator {
                             Operator::Scan { relation }
@@ -1042,12 +1046,15 @@ impl Read<'_> {
                             scoped = if plan.interface.index_reads.contains_key(&view.query)
                                 && has_indexes(relation)
                             {
-                                evaluator.with_instance_prefix(
-                                    view.query,
+                                index = indexed::InstanceIndex::new(
                                     snapshot,
                                     key(plan, relation),
-                                    &projection.classes,
                                     directory.collection_instance(relation),
+                                );
+                                evaluator.with_instance_prefix(
+                                    view.query,
+                                    &index,
+                                    &projection.classes,
                                 )
                             } else {
                                 evaluator.with_instance_lookup(
