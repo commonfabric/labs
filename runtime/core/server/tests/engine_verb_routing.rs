@@ -937,8 +937,11 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         let space = installed::id(7).to_vec();
         let (tab, first) =
             socket::subscription(reader, space, instance.to_vec(), false, view).await;
-        assert!(contains(&first.rows, &format!("{rows} rows")));
-        tabs.push(tab);
+        let mut core = Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let painted = socket::paint(&mut core, &first);
+        assert!(contains(&painted, &format!("{rows} rows")));
+        tabs.push((tab, core));
     }
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
@@ -947,13 +950,15 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         (11, "add", more.as_str()),
         (12, "change", "Row changed changed"),
     ] {
-        let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+        let mut press = socket::browser_event(&tabs[0].0, 7, hash, &[id; 32]);
         press.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         press.arguments.clear();
-        send(&mut tabs[0], &press).await;
-        for (page, tab) in tabs.iter_mut().enumerate() {
+        send(&mut tabs[0].0, &press).await;
+        for (page, (tab, core)) in tabs.iter_mut().enumerate() {
             let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
-            assert!(contains(&frame.deltas[0].delta, shown), "{name}: {frame:?}");
+            let message = ServerMessage::Frame(frame).encode().unwrap();
+            let painted = socket::paint(core, &message);
+            assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
     drop(tabs);

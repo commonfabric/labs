@@ -4743,6 +4743,48 @@ fn refusing_a_scalar_source_cancels_follow_up_gestures() {
     );
 }
 
+/// The editor and the count belong to the same instance. Losing the target
+/// of the edit also cancels the predicted creation that the count shows.
+#[test]
+fn an_expired_target_withdraws_the_whole_prediction_between_frames() {
+    let mut plan = mixed_editor();
+    plan.relations.get_mut(&RelationId(1)).unwrap().scope = Scope::PerSpace;
+    scan_template(&mut plan, RelationId(1), TypeId(9)).prediction = Prediction::Predict {
+        holes: [HoleId(0)].into(),
+    };
+    let mut count = fixture().views.remove(&VIEW).unwrap();
+    count.template = Some(TemplateId(1));
+    plan.views.insert(ViewId(1), count);
+    let mut template = fixture().templates.remove(&TemplateId(0)).unwrap();
+    template.view = ViewId(1);
+    let TemplateNode::Element { events, .. } = &mut template.root else {
+        unreachable!()
+    };
+    events.clear();
+    plan.templates.insert(TemplateId(1), template);
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 2)];
+    let mut support = linked(2, 2);
+    support.row.expiry = Some(1);
+    let mut core = BrowserCore::default();
+    core.first_with_support(first, vec![support], vec![])
+        .unwrap();
+    let mut second = baseline(&plan);
+    second.sequence = 2;
+    second.request_id = 2;
+    second.subscription.id = 2;
+    second.subscription.view = ViewId(1);
+    second.rows = vec![confirmed(3, 1)];
+    core.first(second).unwrap();
+    let initial = core.tick(0.).unwrap();
+    let count = hole(&initial, 1);
+    let press = core.submit(click(hole(&initial, 7)), 1000.).unwrap();
+    assert_eq!(hole(&press.render, 2), count);
+    assert!(core.tick(1999.).unwrap().changes.is_empty());
+    assert_eq!(hole(&core.tick(2000.).unwrap(), 1), count);
+    assert!(core.tick(3000.).unwrap().changes.is_empty());
+}
+
 #[test]
 fn a_missing_support_row_sends_the_event_without_partial_prediction() {
     let plan = mixed_editor();

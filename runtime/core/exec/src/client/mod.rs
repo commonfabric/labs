@@ -2531,6 +2531,14 @@ impl BrowserCore {
     fn rebase(&mut self) {
         #[cfg(test)]
         self.reconcile_local_models();
+        self.replay_pending(0, &mut Pending::record);
+    }
+
+    fn replay_pending(
+        &mut self,
+        now: i64,
+        record: &mut dyn FnMut(&mut Pending, Option<crate::runtime::Run>),
+    ) {
         let Some(browser) = self.session.clone() else {
             return;
         };
@@ -2543,8 +2551,9 @@ impl BrowserCore {
         for id in owners {
             let request = self.snapshots[&id].request.clone();
             let installed = self.plans[&request.plan].clone();
-            let state = self.delivery_policy(id).and_then(|policy| {
-                let (session, _) = policy.session(&browser, 0, &self.labels)?;
+            let state = self.delivery_policy(id).and_then(|mut policy| {
+                policy.time = policy.time.max(now as u64);
+                let (session, _) = policy.session(&browser, now, &self.labels)?;
                 let world = self.world(&request, &policy)?;
                 Ok((session, world))
             });
@@ -2556,10 +2565,10 @@ impl BrowserCore {
                     identity: &identity,
                     session: &session,
                 }
-                .record(&mut pending, &mut world, &mut self.labels);
+                .record(&mut pending, &mut world, &mut self.labels, record);
             } else {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
-                    event.record(None);
+                    record(event, None);
                 }
             }
         }
@@ -2577,6 +2586,20 @@ impl BrowserCore {
         let Some(browser) = self.session.clone() else {
             return Ok(());
         };
+        // A frame records the edits at delivery time. A row or label can
+        // expire before the next frame. Replay at paint time then, without
+        // changing the allocations that settlement still needs.
+        let mut replayed = PlanMap::new();
+        if !self.pending.is_empty()
+            && self
+                .snapshots
+                .values()
+                .any(|s| s.deadlines.crossed(s.policy.time as i64, now))
+        {
+            self.replay_pending(now, &mut |event, run| {
+                replayed.insert(event.ordinal, run.map_or_else(Vec::new, |r| r.changes));
+            });
+        }
         let identity = prediction_identity(&self.first_session);
         let requests = match only {
             Some(id) => vec![self.snapshots[&id].request.clone()],
@@ -2666,10 +2689,9 @@ impl BrowserCore {
             self.counters.limit = None;
             let edits = prediction::visible_edits(
                 &verified,
-                &request.space,
-                &request.instance,
-                request.plan,
+                &request,
                 &self.pending,
+                &replayed,
                 &self.session_local,
                 &mut self.labels,
             )?;
@@ -2826,7 +2848,13 @@ impl Replay<'_> {
     }
 
     /// Only the owning subscription records edits, including failed replays.
-    fn record(&self, events: &mut [Pending], world: &mut World, labels: &mut LabelDictionary) {
+    fn record(
+        &self,
+        events: &mut [Pending],
+        world: &mut World,
+        labels: &mut LabelDictionary,
+        record: &mut dyn FnMut(&mut Pending, Option<crate::runtime::Run>),
+    ) {
         let mut failed = PlanSet::new();
         for event in events
             .iter_mut()
@@ -2834,7 +2862,7 @@ impl Replay<'_> {
         {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
-                event.record(run);
+                record(event, run);
             }
         }
     }
@@ -2855,11 +2883,15 @@ impl Deadlines {
         let Some(painted_at) = self.painted_at else {
             return true;
         };
+        self.crossed(painted_at, now)
+    }
+
+    fn crossed(&self, from: i64, now: i64) -> bool {
         self.rows
             .iter()
             .map(|(_, end)| end)
             .chain(&self.labels)
-            .any(|&end| painted_at <= end && end < now)
+            .any(|&end| from <= end && end < now)
     }
 
     /// The first second after `time` at which a row or a label has expired, or

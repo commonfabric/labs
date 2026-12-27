@@ -21,7 +21,6 @@ pub fn predictable(
         || plan.interface.owner_handlers.contains(&id)
         || plan.interface.event_floors.contains_key(&id)
         || plan.interface.member_requirements.contains_key(&id)
-        || plan.field_actions(id).next().is_some()
         || handler.state.values().any(|input| {
             plan.inputs
                 .get(input)

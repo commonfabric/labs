@@ -1447,6 +1447,10 @@ export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI
 <Controls lamp={s.lamp} add={add(s)}/>
 </div>}));"#;
     assert_eq!(notices(source), [at(7), at(8)]);
+    // The same handler, passed to a child and bound directly, now reads
+    // the whole list. Both buttons wait for the server.
+    let counted = source.replace("s.items.push", "if(s.items.length===0)s.items.push");
+    assert_eq!(notices(&counted), [at(6), at(7), at(8), at(11)]);
 }
 
 #[test]

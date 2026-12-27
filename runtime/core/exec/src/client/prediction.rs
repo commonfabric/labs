@@ -685,19 +685,16 @@ impl Pending {
 /// takes precedence even if the earlier event has yet to settle.
 pub(super) fn visible_edits(
     plan: &ExecutablePlan,
-    space: &[u8],
-    instance: &[u8],
-    hash: PlanHash,
+    request: &BrowserSubscription,
     pending: &[Pending],
+    replayed: &PlanMap<u64, Vec<Staged>>,
     local: &[SessionOverlay],
     labels: &mut LabelDictionary,
 ) -> Result<Vec<Staged>, Refusal> {
     let mut edits = Vec::new();
-    for event in pending
-        .iter()
-        .filter(|event| event.space == space && event.instance == instance && event.plan == hash)
-    {
-        for edit in &event.edits {
+    for event in pending.iter().filter(|event| same_target(request, event)) {
+        let current = replayed.get(&event.ordinal).unwrap_or(&event.edits);
+        for edit in current {
             let presence = matches!(&edit.change, RowChange::Set(key, field, _)
                 if plan.relations[&key.relation].fields[field].storage == StorageClass::Presence);
             if !(event.predict || presence) || event.superseded(edit, local) {

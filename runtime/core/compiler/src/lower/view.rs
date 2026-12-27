@@ -590,9 +590,9 @@ impl<'a> Lower<'a, '_> {
                 let (_, names) = self.verb_row(&payload)?;
                 let arguments =
                     self.verb_arguments(f, p, &names, &fields, invocation.map(|v| &**v))?;
-                // Only the mount knows the parent handler. It can opt in
-                // after checking the verb against the parent's own plan.
-                if event.index_key() == b"cf-files" {
+                // The browser resolves the handler at the mount. The notice
+                // belongs to this press, including when several mounts use it.
+                if event.index_key() == b"cf-files" || self.local_verbs.get(&input) != Some(&true) {
                     self.unpredicted(f, e.span());
                 }
                 return Ok(EventBinding {

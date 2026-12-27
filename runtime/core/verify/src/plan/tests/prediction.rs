@@ -79,6 +79,10 @@ fn a_write_through_an_input_must_fit_every_relation_of_its_row_type() {
         assert!(!admits(&plan));
         let relation = plan.relations.get_mut(&other).unwrap();
         relation.fields.get_mut(&FIELD).unwrap().floor = None;
+        relation.fields.get_mut(&FIELD).unwrap().write_ceiling = Some(POLICY);
+        assert!(!admits(&plan));
+        let relation = plan.relations.get_mut(&other).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().write_ceiling = None;
         relation.policies.write_ceiling = Some(POLICY);
         assert!(!admits(&plan));
         plan.relations
