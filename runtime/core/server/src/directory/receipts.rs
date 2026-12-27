@@ -152,15 +152,19 @@ impl super::Directory {
         self.woken(pool, turn).await
     }
 
-    /// `turn` with its space open.
+    /// `turn` with its space open, unless the space cannot open now.
     async fn woken(&self, pool: &crate::http::LookupPool, mut turn: Turn) -> HostResult<Turn> {
         let space = turn.id;
         if turn.slot.live.is_none() && !turn.slot.fenced() {
             let shared = self.shared.clone();
             turn = pool
-                .lookup(move || -> HostResult<_> {
-                    turn.slot.wake(&shared, space)?;
-                    Ok(turn)
+                .lookup(move || match turn.slot.wake(&shared, space) {
+                    Err(error)
+                        if !turn.slot.fenced() && !super::routing::retryable_wake(&*error) =>
+                    {
+                        Err(error)
+                    }
+                    _ => Ok(turn),
                 })
                 .await??;
         }

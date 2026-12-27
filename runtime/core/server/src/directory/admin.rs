@@ -513,14 +513,17 @@ impl Live {
                         Replay::Save(save) => {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }
-                        Replay::Event(store, e) => self.application.replay(
-                            &self.notes,
-                            store,
-                            peer,
-                            e,
-                            id,
-                            self.generation,
-                        ),
+                        Replay::Event(store, e) => {
+                            let policy = &directory.policy;
+                            self.application.replay(
+                                &self.notes,
+                                store,
+                                peer,
+                                e,
+                                (id, self.generation),
+                                policy,
+                            )
+                        }
                     },
                 );
                 // Each replayed release commits independently of later steps.

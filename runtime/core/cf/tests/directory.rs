@@ -338,6 +338,19 @@ fn home_root_isolated() {
     install_home("isolated");
 }
 
+fn write_home_update(directory: &Path) {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    for (file, source) in &HOME_ROOT.request.modules {
+        let path = directory.join(file);
+        if file == "cards.tsx" {
+            fs::write(path, source.replace("14px", "15px")).unwrap();
+        } else {
+            fs::write(path, source).unwrap();
+        }
+    }
+}
+
 fn install_home(mode: &str) {
     let s = Server::with_mode(9, json!({}), mode);
     let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns");
@@ -422,16 +435,7 @@ fn install_home(mode: &str) {
 
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
-        let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts", "inbox.ts"] {
-            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
-        }
-        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
-        fs::write(
-            s.dir.path().join("cards.tsx"),
-            cards.replace("14px", "15px"),
-        )
-        .unwrap();
+        write_home_update(s.dir.path());
         let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
         let id = branch["branch"].to_string();
         let next = s.ok(&[
@@ -3815,6 +3819,11 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     append_item(&s, &app, "one");
     let count = format!("{}/count", relay.through(&s, &app));
     let space = relay.through(&s, &space);
+    // An entry that cannot be read concerns its own event alone.
+    let damaged = "61".repeat(32);
+    let journal = s.dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(journal.join(format!("{damaged}.entry")), "").unwrap();
     let mut session = Session::start(&s, &relay.origin, &["--recover"]);
     assert_eq!(
         session.receive(),
@@ -3853,6 +3862,17 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     let first = &line["reply"];
     assert_eq!(first["status"], "first", "{first}");
 
+    // Asking whom the session acts as leaves the follow alone. A new
+    // connection interrupts it.
+    let kept = session.ask(json!({"id":5,"op":"connect","keep":true}));
+    assert_eq!(kept, connected);
+    session.send(json!({"id":6,"op":"connect"}));
+    let mut lines = [session.receive(), session.receive(), session.receive()];
+    lines.sort_by_key(|line| line["id"].as_u64());
+    assert_eq!(lines[0]["reply"]["status"], "interrupted", "{lines:?}");
+    assert_eq!(lines[1]["reply"]["edits"], first["edits"], "{lines:?}");
+    assert_eq!(lines[2]["reply"], connected, "{lines:?}");
+
     // The connection comes back at once.
     relay.cut();
     let line = session.receive();
@@ -3867,16 +3887,99 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     relay.cut();
     let line = session.receive();
     assert_eq!(line["reply"]["status"], "interrupted", "{line}");
-    let read = session.fail(json!({"id":5,"op":"read","address":count}));
+    let read = session.fail(json!({"id":7,"op":"read","address":count}));
     assert_eq!(read["status"], "unreachable", "{read}");
     relay.admit(true);
-    session.send(json!({"id":6,"op":"read","address":count}));
+    session.send(json!({"id":9,"op":"read","address":count}));
     let mut lines = [session.receive(), session.receive()];
     lines.sort_by_key(|line| line["id"].as_u64());
-    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(6)));
+    assert_eq!((&lines[0]["id"], &lines[1]["id"]), (&json!(4), &json!(9)));
     for line in &lines {
         assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     }
+    session.close();
+}
+
+#[test]
+fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, NEWEST);
+    let newest = format!("{app}/newest");
+    let mut session = Session::start(&s, &s.origin, &["--recover"]);
+    assert_eq!(session.receive()["reply"]["status"], "ready");
+    session.send(json!({"id":1,"op":"follow","address":newest,"compact":true}));
+    let first = session.receive();
+    assert_eq!(first["reply"]["status"], "first", "{first}");
+    assert_eq!(first["reply"]["plan_hash"], saved["plan_hash"], "{first}");
+
+    let mut lock = saved["lock"].as_str().unwrap().to_owned();
+    let mut upgrade = |revision: &str, more: &str| {
+        fs::write(s.dir.path().join("lock"), &lock).unwrap();
+        let next = NEWEST.replace(
+            "  count:s.items.length,",
+            &format!("  count:s.items.length,\n{more}"),
+        );
+        assert_ne!(next, NEWEST);
+        fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+        let saved = s.ok(&[
+            "save",
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            revision,
+        ]);
+        lock = saved["lock"].as_str().unwrap().to_owned();
+        let again = session.receive();
+        assert_eq!(again["id"], 1);
+        assert_eq!(again["reply"]["status"], "first", "{again}");
+        assert_eq!(again["reply"]["plan_hash"], saved["plan_hash"], "{again}");
+    };
+    upgrade("1", "  twice:s.items.length * 2,");
+    upgrade(
+        "2",
+        "  twice:s.items.length * 2,\n  thrice:s.items.length * 3,",
+    );
+
+    s.ok(&["remove", &space, &app]);
+    let ended = session.receive();
+    assert_eq!(ended["failed"], true, "{ended}");
+    assert_eq!(ended["reply"]["status"], "not-found", "{ended}");
+    assert_eq!(ended["reply"]["connected"], true, "{ended}");
+    session.close();
+}
+
+/// A server allows one session 64 subscriptions by default.
+#[test]
+fn a_session_follows_more_views_than_one_server_session_allows() {
+    const FOLLOWS: u64 = 100;
+    let s = Server::start();
+    let (space, saved) = release_fixture(&s);
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = format!("{app}/count");
+    let mut session = Session::start(&s, &s.origin, &[]);
+    for id in 1..=FOLLOWS {
+        session.send(json!({"id":id,"op":"follow","address":count}));
+    }
+    for _ in 1..=FOLLOWS {
+        let line = session.receive();
+        assert_eq!(line["reply"]["status"], "first", "{line}");
+    }
+    session.ask(json!({"id":FOLLOWS + 1,"op":"read","address":count}));
+    append_item(&s, &app, "one");
+    let changed: std::collections::BTreeSet<_> = (1..=FOLLOWS)
+        .map(|_| {
+            let line = session.receive();
+            assert_eq!(line["reply"]["status"], "delta", "{line}");
+            line["id"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(changed.len() as u64, FOLLOWS);
     session.close();
 }
 
@@ -4193,6 +4296,18 @@ export const Room = pattern((s:PatternState<State>)=>({
 
 #[test]
 fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    takes_a_time("number");
+}
+
+/// The server then says that the author's own event wrote the time. The text
+/// from before has none, so nobody has to say who wrote it.
+#[test]
+fn an_entity_in_use_takes_an_optional_field_that_only_its_author_writes() {
+    takes_a_time("AuthoredByCurrentUser<WriteAuthorizedBy<number,typeof post>>");
+}
+
+/// Texts in a room that is in use get the time at which they were posted.
+fn takes_a_time(time: &str) {
     let s = Server::start();
     let (space, app, saved) = install_newest(&s, ROOM);
     let send = |verb: &str, arguments: Value| {
@@ -4203,7 +4318,14 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     send("post", json!({"text":"First","time":1}));
 
     let next = ROOM
-        .replace("{ text:string }", "{ text:string; posted?:number }")
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type WriteAuthorizedBy,",
+        )
+        .replace(
+            "{ text:string }",
+            &format!("{{ text:string; posted?:{time} }}"),
+        )
         .replace("push({text})", "push({text,posted:time})")
         .replace(
             "  said:",
@@ -4232,6 +4354,70 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     );
     let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
     assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
+/// A row from before takes a value in the new field, but only from the person
+/// whose authorship the field requires.
+#[test]
+fn an_old_row_takes_the_new_field_from_its_author_and_from_nobody_else() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let stamp = |person: u8, time: u32, code: i32| {
+        let arguments = json!({"text":"First","time":time}).to_string();
+        s.run(person, &["call", &format!("{app}/stamp"), &arguments], code)
+    };
+    let times = || {
+        let read = column(&s.ok(&["read", &format!("{app}/times")]));
+        read.iter().map(Value::as_f64).collect::<Vec<_>>()
+    };
+    let first = json!({"text":"First","time":1}).to_string();
+    s.ok(&["call", &format!("{app}/post"), &first]);
+    s.ok(&["grant", &space, &did(2), "writer", "--confirm-stdin"]);
+
+    let field = format!(
+        r#"{{ text:string; posted?:AuthoredByCurrentUser<RequiresIntegrity<WriteAuthorizedBy<number,typeof stamp>,readonly [{{kind:"authored-by";subject:"{}"}}]>> }}"#,
+        did(1)
+    );
+    let next = ROOM
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type RequiresIntegrity,type WriteAuthorizedBy,",
+        )
+        .replace("{ text:string }", &field)
+        .replace(
+            "const repeat = ",
+            r#"const stamp = handler<{text:string;time:number},State>(({text,time},s)=>{
+  const body = s.bodies.find((body)=>body.text === text);
+  if (body === undefined) throw new Error("No text.");
+  body.posted = time;
+});
+const repeat = "#,
+        )
+        .replace(
+            "  said:",
+            "  stamp:stamp(s),\n  times:s.bodies.map((body)=>body.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    let said = || column(&s.ok(&["read", &format!("{app}/said")]));
+    assert_eq!(said(), [json!("First")]);
+    assert_eq!(stamp(2, 5, 25)["class"], "policy");
+    assert_eq!(stamp(1, 6, 0)["status"], "committed");
+    assert_eq!(times(), [Some(6.0)]);
+    // The value that is there does not open the field to somebody else.
+    assert_eq!(stamp(2, 7, 25)["class"], "policy");
+    assert_eq!(times(), [Some(6.0)]);
+    assert_eq!(said(), [json!("First")]);
 }
 
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -4713,10 +4899,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
         // The log is written in frames of a page and its 24-byte header, and
-        // each commit writes the 32-byte record of how far the log is synced.
-        // The first commit after a checkpoint emptied the log also writes
+        // each transaction writes the 32-byte record of how far the log is
+        // synced. The first one after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
+        let records = 32 * count("transactions");
+        let header = u64::from(count("bytes_written") % (4096 + 24) == records + 32);
         (
             count("rows_read"),
             count("pages_read"),
@@ -5371,10 +5558,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
     );
-    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
-        let text = fs::read_to_string(directory.join(file)).unwrap();
-        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
-    }
+    write_home_update(s.dir.path());
     // The deployment installed the bundled source in its catalog at startup.
     let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
     assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
@@ -5565,9 +5749,10 @@ fn a_server_starts_where_the_updates_of_its_own_patterns_are_refused() {
     for n in 0..2 {
         let s = Server::launch(dir, 9);
         let refused = json!({"Home":"compile", "Proposals":"compile"});
+        let spaces = json!({"waiting":0, "damaged":0});
         assert_eq!(
             s.health(),
-            json!({"status":"ready", "refused_updates":refused})
+            json!({"status":"ready", "spaces":spaces, "refused_updates":refused})
         );
         let local = |a: &Value| {
             let origin = s.origin.replace("ws://", "cf://");
