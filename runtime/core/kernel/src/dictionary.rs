@@ -1060,7 +1060,7 @@ mod tests {
     #[test]
     fn a_trace_keeps_a_clause_that_a_stricter_one_absorbs() {
         let person = |name: &str| Atom::User(name.into());
-        let mut labels = LabelDictionary::new();
+        let mut labels = LabelDictionary::default();
         let both = labels.intern(readers(&[person("a"), person("b")])).unwrap();
         let first = labels.intern(readers(&[person("a")])).unwrap();
         let own = labels.intern(readers(&[person("b")])).unwrap();
@@ -1079,9 +1079,8 @@ mod tests {
             assert_eq!(labels.met(&trace, &second).unwrap(), both);
             assert!(labels.absorbs(&first, &both));
             let (_, trace) = labels.traced(|labels| {
-                if !labels.absorbs(&first, &both) {
-                    labels.join_ids(&first, &both).unwrap();
-                }
+                assert!(!labels.absorbs(&first, &both));
+                labels.join_ids(&first, &both).unwrap();
             });
             assert_eq!(labels.met(&trace, &second).unwrap(), both);
         }
