@@ -1,9 +1,10 @@
 /**
  * Checks category boundaries and compiles entries and scenarios with Rust.
  * The compiler checks flows and verifies every plan with its imports
- * before publishing the manifest.
+ * before publishing the manifest. `--out DIR` keeps the compiled plans.
  */
 
+import { parseArgs } from "@std/cli/parse-args";
 import { exists } from "@std/fs/exists";
 import { join, resolve } from "@std/path";
 import * as posix from "@std/path/posix";
@@ -166,22 +167,30 @@ export async function rowEntries(
   return { entries, tests };
 }
 
-/** Compiles every entry and scenario, and returns the entries. */
-export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
+/**
+ * Compiles every entry and scenario, and returns the entries. `keep` is a
+ * directory for the compiled plans, with one directory for each entry. Without
+ * it, they are deleted.
+ */
+export async function checkRowPatterns(
+  root = REPO_ROOT,
+  keep?: string,
+): Promise<string[]> {
   const { entries, tests } = await rowEntries(root);
   const compiler = await compilerPath();
   const temp = await Deno.makeTempDir({ prefix: "row-patterns-" });
+  const plans = keep ?? temp;
   try {
     for (const { file, args, lock } of entries) {
-      const out = join(temp, file);
+      const out = join(plans, file);
       const check = lock === undefined ? [] : ["--check-lock", lock];
       await compile(compiler, file, [...args, "--out-dir", out, ...check]);
       const manifest: { links: unknown[] } = JSON.parse(
         await Deno.readTextFile(join(out, "manifest.json")),
       );
-      const plans = manifest.links.length + 1;
+      const count = manifest.links.length + 1;
       console.log(
-        `Verified ${file} (${plans} ${plans === 1 ? "plan" : "plans"})`,
+        `Verified ${file} (${count} ${count === 1 ? "plan" : "plans"})`,
       );
     }
     if (tests.length) {
@@ -194,7 +203,20 @@ export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
   }
 }
 
+/** Where to keep the plans, if the caller asks to keep them. */
+export function planDirectory(args: string[]): string | undefined {
+  const { out, _ } = parseArgs(args, {
+    string: ["out"],
+    unknown(arg) {
+      throw new Error(`Unexpected argument ${arg}`);
+    },
+  });
+  if (_.length) throw new Error(`Unexpected argument ${_[0]}`);
+  if (out === "") throw new Error("--out needs a directory");
+  return out && resolve(out);
+}
+
 if (import.meta.main) {
-  const entries = await checkRowPatterns();
+  const entries = await checkRowPatterns(REPO_ROOT, planDirectory(Deno.args));
   console.log(`Checked ${entries.length} compiled-row entries.`);
 }

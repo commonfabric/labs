@@ -230,7 +230,27 @@ fn both_locks_must_cover_their_plans_and_preserve_retirements() {
     let mut b = a.clone();
     stored(&mut b, &[]);
     assert_eq!(compare(&a, &b, &base, &base), Err(InvalidLock));
-    assert!(LockSnapshot::new(LINEAGE, [BASE[0], BASE[0]], BTreeMap::new()).is_err());
+}
+
+#[test]
+fn a_lock_that_contradicts_itself_is_refused() {
+    let [relation, field] = BASE;
+    for entries in [
+        // One number twice, and one name for two numbers.
+        vec![relation, relation],
+        vec![relation, (3, LockScope::Relation, Some("r"))],
+        // A field of a relation that the lock lacks or that is retired.
+        vec![field],
+        vec![(1, LockScope::Relation, None), field],
+        // A site without its identity.
+        vec![(5, LockScope::Site, Some("site"))],
+    ] {
+        let lock = LockSnapshot::new(LINEAGE, entries, BTreeMap::new());
+        assert_eq!(lock.unwrap_err(), InvalidLock);
+    }
+    let sites = BTreeMap::from([(5, SiteId([5; 32]))]);
+    let lock = LockSnapshot::new(LINEAGE, BASE, sites);
+    assert_eq!(lock.unwrap_err(), InvalidLock);
 }
 
 #[test]
@@ -636,6 +656,26 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
             }
         }]
     );
+    // The same if only certain writers may give it a value: no old row has one.
+    b.policies.insert(P, policy(&["a"], evidence("a")));
+    let slot = b.relations.get_mut(&R).unwrap().fields.get_mut(&G).unwrap();
+    slot.floor = Some(P);
+    slot.ty.requires_integrity = Some(P);
+    let TypeDef::Row { fields } = &mut b.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.get_mut(&G).unwrap().requires_integrity = Some(P);
+    let absent = compare(&a, &b, &base, &next).unwrap();
+    assert_eq!(
+        absent.changes,
+        [SchemaChange {
+            target,
+            change: Change::AddedField {
+                default: None,
+                floor: Some(P)
+            }
+        }]
+    );
     stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
     b.constants.push(Constant::Value {
         ty: BOOL,
@@ -657,6 +697,61 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
     assert_eq!(
         report.changes[1].row_work(),
         RowWork::RequiresIntegrityVerification
+    );
+}
+
+/// A migration gives the old rows a value, and each value has to meet the floor.
+#[test]
+fn a_floor_on_a_new_field_that_a_migration_fills_needs_verification() {
+    let a = plan();
+    let mut b = plan();
+    stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
+    b.policies.insert(P, policy(&[], evidence("writer")));
+    b.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap()
+        .floor = Some(P);
+    let current = verify_plan(&a).unwrap();
+    let candidate = verify_plan(&b).unwrap();
+    let base = lock(&[]);
+    let next = lock(&[
+        (3, LockScope::Fields(R), Some("g")),
+        (4, LockScope::Policy, Some("floor")),
+    ]);
+    let mut module = plan();
+    constant(&mut module, vec![INT], BOOL, FunctionKind::Pure, param(0));
+    let source = FieldUse {
+        relation: R,
+        field: F,
+    };
+    let mut input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &base,
+            candidate: &next,
+        },
+    );
+    let target = FieldUse {
+        relation: R,
+        field: G,
+    };
+    input.migrations.insert(
+        target,
+        MigrationFunction {
+            module: &module,
+            function: FunctionId(0),
+            inputs: vec![source],
+        },
+    );
+    let target = Target::Field(R, G);
+    let changes = [Change::RaisedIntegrityFloor, Change::Transform];
+    assert_eq!(
+        verify_upgrade(&input).unwrap().changes,
+        changes.map(|change| SchemaChange { target, change })
     );
 }
 
@@ -716,7 +811,7 @@ fn label_53_checks_both_axes_even_under_unchanged_policy_ids() {
                 change: Change::TightenedConfidentiality
             }]
         );
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
         let report = compare(&b, &c, &lock, &lock).unwrap();
         assert_eq!(
             report.changes,
@@ -1388,6 +1483,58 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
 }
 
 #[test]
+fn a_point_read_keeps_the_identity_of_its_row_when_the_node_moves() {
+    let reference = QueryArgument::Parameter { id: ParameterId(0) };
+    for operator in [
+        Operator::PointRead {
+            relation: R,
+            reference: reference.clone(),
+        },
+        Operator::CollectionPointRead {
+            collection: CollectionSource::Relation { relation: R },
+            reference,
+        },
+    ] {
+        let mut p = plan();
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        });
+        let later = QueryId(9);
+        let mut nodes = vec![];
+        for id in [QUERY, later] {
+            let node = NodeId(nodes.len() as u32);
+            nodes.push(QueryNode {
+                row_type: ROW,
+                operator: operator.clone(),
+            });
+            p.queries.insert(
+                id,
+                QueryDef {
+                    parameters: vec![Parameter {
+                        id: ParameterId(0),
+                        ty: TypeId(3),
+                        source: ParameterSource::Caller,
+                    }],
+                    nodes: nodes.clone(),
+                    output: QueryEdge {
+                        node,
+                        row_type: ROW,
+                    },
+                    viewer_dependent: false,
+                    inputs: [ViewInput::Relation { relation: R }].into(),
+                    identity: ElementIdentity::Input { from: node },
+                    row_set_mode: RowSetMode::Strict,
+                    evaluation: Evaluation::Recompute,
+                    guards: vec![],
+                },
+            );
+        }
+        let verified = verify_plan(&p).unwrap();
+        assert!(query_fits(&verified, QUERY, &verified, later, &[F].into()));
+    }
+}
+
+#[test]
 fn a_split_populates_a_new_relation_only_through_checked_destination_mappings() {
     let a = plan();
     let mut b = plan();
@@ -1568,10 +1715,54 @@ fn undoing_what_the_compiler_tightened_is_no_loosening() {
         let narrow = labeled(target, policy(&["a"], evidence("a")));
         assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
 
-        // Existing rows need the tighter label even if no source changed.
+        // The tighter label holds for existing rows, although none is rewritten.
         let report = judge(&wide, &narrow, &narrow).unwrap();
         assert_eq!(report.by_runtime, report.changes);
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
+    }
+}
+
+/// Such a rule admits each person who reads a row that a space shares. Rows of
+/// one person have no other reader.
+#[test]
+fn a_new_rule_that_names_the_person_who_reads_is_reported_for_shared_rows() {
+    let whoever_reads = PolicyAtom {
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("a")
+    };
+    let open_to_reader = |old: &ExecutablePlan, new: &ExecutablePlan| {
+        let report = judge(old, new, new).unwrap();
+        assert_eq!(report.changes.len(), usize::from(old != new));
+        report.open_to_reader
+    };
+    for target in TARGETS {
+        let none = labeled(target, policy(&[], evidence("a")));
+        let named = labeled(target, policy(&["a"], evidence("a")));
+        let with_readers = |alternatives: Vec<PolicyAtom>| {
+            let mut plan = named.clone();
+            let rule = plan.policies.get_mut(&P).unwrap();
+            rule.confidentiality.clauses = [PolicyClause {
+                alternatives: alternatives.into_iter().collect(),
+            }]
+            .into_iter()
+            .collect();
+            plan
+        };
+        let open = with_readers(vec![whoever_reads.clone()]);
+        let wider = with_readers(vec![whoever_reads.clone(), atom("a")]);
+        assert_eq!(open_to_reader(&none, &wider), [target]);
+        assert_eq!(open_to_reader(&wider, &open), []);
+        assert_eq!(open_to_reader(&none, &open), [target]);
+        assert_eq!(open_to_reader(&none, &named), []);
+        assert_eq!(open_to_reader(&open, &open), []);
+        let personal = |plan: &ExecutablePlan| {
+            let mut plan = plan.clone();
+            plan.relations.get_mut(&R).unwrap().scope = Scope::PerUser;
+            plan
+        };
+        assert_eq!(open_to_reader(&personal(&none), &personal(&open)), []);
     }
 }
 

@@ -47,7 +47,7 @@ export const Home = pattern((s: PatternState<State>)=>({
 
 /// A board that draws each instance it lists, beside its own note. It can list
 /// a board.
-const DRAWING: &str = r#"
+pub(super) const DRAWING: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
     from "@commonfabric/pattern-language";
 type Entry = {profile: InstanceRef<{name: string}>};
@@ -92,14 +92,31 @@ export const Card = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// A card that reads the one it lists. A page counts the cards by the pluses.
+const LINK: &str = r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Card = {name: string; next: string; deep: string};
+type Entry = {profile: InstanceRef<Card>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: "Ada",
+    next: s.profiles.map(row=>isUnavailable(row.profile.name) ? "." : row.profile.name).at(0) ?? "none",
+    deep: "+"+(s.profiles.map(row=>isUnavailable(row.profile.deep) ? "." : row.profile.deep).at(0) ?? "end"),
+    names: s.profiles.map(row=>isUnavailable(row.profile.next) || isUnavailable(row.profile.deep)
+        ? "unavailable" : row.profile.next+" "+row.profile.deep)
+}));
+"#;
+
 /// An instance that exports no view.
-const BLANK: &str = r#"
+pub(super) const BLANK: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Blank = pattern((s: PatternState<{name: Default<string, "Bo">}>)=>({name: s.name}));
 "#;
 
 /// A profile with a view of its own.
-const DRAWN: &str = r#"
+pub(super) const DRAWN: &str = r#"
 import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=>({
     name: s.name, [UI]: <b>{s.name}</b>
@@ -123,21 +140,21 @@ export const Home = pattern((s: PatternState<State>)=>({
 "#;
 
 /// A profile that a home on the consumer can refer to.
-struct Pair {
+pub(super) struct Pair {
     cluster: Arc<Cluster>,
-    source: Host,
-    consumer: Host,
+    pub(super) source: Host,
+    pub(super) consumer: Host,
     view: Arc<RemoteExports>,
     /// The owner's session on the server that holds the profile.
     owner: Client,
-    profile: Installed,
-    home: Installed,
+    pub(super) profile: Installed,
+    pub(super) home: Installed,
     /// The home's plan and its hash.
-    plan: (ExecutablePlan, PlanHash),
+    pub(super) plan: (ExecutablePlan, PlanHash),
 }
 
 /// Reads the plan of an instance that exports `note`, with its hash.
-async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHash) {
+pub(super) async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHash) {
     let mut peer = host.open(OWNER, installed.space()).await;
     peer.watch(1, installed, ["note"]).await;
     let hash = peer.image().await.provider_plan_hash;
@@ -149,13 +166,19 @@ async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHas
 }
 
 impl Pair {
+    /// Makes an instance of `source` the home, in a new space on the consumer.
+    pub(super) async fn replace_home(&mut self, owner: &mut Client, n: u8, source: &str) {
+        self.home = self.consumer.install(owner, n, source).await;
+        self.plan = plan_of(&self.consumer, &self.home).await;
+    }
+
     /// Starts with the profile on the source.
     async fn start() -> Self {
         Self::start_with("source", HOME, PROFILE).await
     }
 
     /// Starts with the profile on the server that `holder` names.
-    async fn start_with(holder: &str, home: &str, profile: &str) -> Self {
+    pub(super) async fn start_with(holder: &str, home: &str, profile: &str) -> Self {
         let cluster = Arc::new(Cluster::default());
         let view = Arc::new(RemoteExports::new(
             Arc::new(Peers(cluster.clone())),
@@ -194,7 +217,7 @@ impl Pair {
     }
 
     /// A session of `viewer` that a router brings to the home's space.
-    async fn session(&self, viewer: u8) -> Session {
+    pub(super) async fn session(&self, viewer: u8) -> Session {
         self.session_of(viewer, &ClientKind::Row).await
     }
 
@@ -213,7 +236,7 @@ impl Pair {
     }
 
     /// Puts the profile on the owner's home.
-    async fn add(&self, session: &mut Session, n: u8) {
+    pub(super) async fn add(&self, session: &mut Session, n: u8) {
         let profile = vec![("profile", self.reference())];
         session.call("add", profile, n).await;
         session.committed().await;
@@ -229,7 +252,7 @@ impl Pair {
     /// Creates a space on the consumer whose root runs `source`. `home` makes
     /// it the home of `client`. Its events use the identifiers from `n` to
     /// `n + 3`.
-    async fn install_root(
+    pub(super) async fn install_root(
         &self,
         client: &mut Client,
         n: u8,
@@ -287,7 +310,7 @@ impl Pair {
 
     /// Opens the home's page as a browser does, and expects the views of
     /// `instances`, and no other, in its first screen.
-    async fn draws(&self, instances: &[&Address]) {
+    pub(super) async fn draws(&self, instances: &[&Address]) {
         let mut session = self.open_page().await;
         loop {
             let message = session.receive().await;
@@ -313,7 +336,7 @@ impl Pair {
     }
 
     /// Creates an instance of `source` in the home's space.
-    async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
+    pub(super) async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
         let made = self.consumer.instance(owner, &self.home.base, n, source);
         made.await.instance
     }
@@ -323,7 +346,7 @@ impl Pair {
         call(&mut self.owner, &rename, json!({}), n).await;
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         drop(self.owner);
         self.consumer.stop().await;
         self.source.stop().await;
@@ -622,6 +645,7 @@ async fn a_cycle_across_servers_is_refused_without_asking() {
         authority,
         exports: Arc::new(names(["name"])),
         path: path.into(),
+        open_levels: 1,
     };
     let spaces = |count| (0..count).map(|n| id(100 + n as u8)).collect::<Vec<_>>();
     let cycle = vec![pair.home.space(), space, id(100)];
@@ -641,6 +665,120 @@ async fn a_cycle_across_servers_is_refused_without_asking() {
     };
     timeout(LIMIT, answered).await.unwrap();
     assert_eq!(pair.cluster.opened().len(), 1);
+    pair.stop().await;
+}
+
+/// XSPACE-59. A chain on another server ends at the level at which it would end
+/// here. What the first card of the chain knows by itself stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_on_another_server_ends_at_the_same_level() {
+    let mut pair = Pair::start_with("source", LINK, LINK).await;
+    // The profile lists the first of fifteen more cards of its space.
+    let base = pair.profile.base.clone();
+    let saved = pair.source.save(&mut pair.owner, &base, 60, LINK).await;
+    let mut last = pair.profile.instance.clone();
+    for n in 0..15 {
+        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+        let reply = call(
+            &mut pair.owner,
+            &format!("{base}/instantiate"),
+            args,
+            70 + n,
+        )
+        .await;
+        let card = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        show(&mut pair.owner, &last, &card, 90 + n).await;
+        last = card;
+    }
+
+    // The home lists a card of its own space, and that one lists the profile.
+    let mut owner = pair.consumer.client(OWNER).await;
+    let lineage = hex::encode(pair.plan.0.header.lineage.0);
+    let args = json!({"lineage": lineage, "bindings": {}, "root": false});
+    let make = format!("{}/instantiate", pair.home.base);
+    let reply = call(&mut owner, &make, args, 44).await;
+    let card = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+    let home = std::mem::replace(&mut pair.home.instance, card.clone());
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.home.instance = home;
+    show(&mut owner, &pair.home.instance, &card, 50).await;
+
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    // The home is the first of seventeen levels.
+    let before = session.shows(&format!("Ada {}.", "+".repeat(16))).await;
+    assert!(
+        before
+            .iter()
+            .all(|text| text == "unavailable" || text.starts_with(". ")),
+        "{before:?}"
+    );
+    drop(owner);
+    pair.stop().await;
+}
+
+/// A card with its own text and the texts of the cards that it lists.
+const TREE: &str = r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{all: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "card">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), write: write(s), note: s.note, name: s.note,
+    all: s.note+s.profiles.map(row=>
+        "("+(isUnavailable(row.profile.all) ? "?" : row.profile.all)+")").join(""),
+    names: s.profiles.map(row=>isUnavailable(row.profile.all) ? "?" : row.profile.all)
+}));
+"#;
+
+/// XSPACE-59. A page reads one card of another server at four depths. The server asks
+/// for it once, and a change of the card reaches all four places together.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_that_is_read_at_several_depths_has_one_image() {
+    let mut pair = Pair::start_with("source", TREE, TREE).await;
+    let write = format!("{}/write", pair.profile.instance);
+    call(&mut pair.owner, &write, json!({"text": "Ada"}), 60).await;
+
+    // Each card of the home's space lists the next one and the card of the other server.
+    let mut owner = pair.consumer.client(OWNER).await;
+    let lineage = hex::encode(pair.plan.0.header.lineage.0);
+    let make = format!("{}/instantiate", pair.home.base);
+    let home = pair.home.instance.clone();
+    let mut last = home.clone();
+    for n in 0..3 {
+        let args = json!({"lineage": lineage, "bindings": {}, "root": false});
+        let reply = call(&mut owner, &make, args, 70 + n).await;
+        let card = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        show(&mut owner, &last, &card, 80 + n).await;
+        pair.home.instance = last;
+        let mut session = pair.session(OWNER).await;
+        pair.add(&mut session, 1 + n).await;
+        last = card;
+    }
+    pair.home.instance = last;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 4).await;
+    pair.home.instance = home;
+
+    let all = |name| format!("card(card(card({name}))({name}))({name})");
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    session.shows(&all("Ada")).await;
+    let watches = || {
+        let row = pair.profile.row();
+        let watched = pair.cluster.watched.lock().unwrap();
+        watched.iter().filter(|watch| watch.instance == row).count()
+    };
+    assert_eq!(watches(), 1);
+
+    call(&mut pair.owner, &write, json!({"text": "Grace"}), 61).await;
+    let before = session.shows(&all("Grace")).await;
+    assert!(before.iter().all(|text| text == "Grace"), "{before:?}");
+    assert_eq!(watches(), 1);
+    drop(owner);
     pair.stop().await;
 }
 
@@ -670,7 +808,7 @@ async fn a_directory_without_a_gate_refuses_to_read_other_servers() {
 }
 
 /// Lists `shown` on `board`, as client event `n`.
-async fn show(owner: &mut Client, board: &Address, shown: &Address, n: u8) {
+pub(super) async fn show(owner: &mut Client, board: &Address, shown: &Address, n: u8) {
     let args = json!({"profile": shown.to_string()});
     call(owner, &format!("{board}/add"), args, n).await;
 }

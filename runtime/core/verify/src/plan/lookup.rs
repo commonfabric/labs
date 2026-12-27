@@ -227,10 +227,20 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 from,
                 function,
                 sub_key: None,
-            } if rest[i + 1..]
-                .iter()
-                .all(|n| matches!(n.operator, Operator::Map { .. })) =>
-            {
+            } => {
+                // Only the terminal projection can follow the maps of a window.
+                let mut suffix = &rest[i + 1..];
+                if let [maps @ .., last] = suffix
+                    && matches!(last.operator, Operator::Project { filter: false, .. })
+                {
+                    suffix = maps;
+                }
+                if !suffix
+                    .iter()
+                    .all(|n| matches!(n.operator, Operator::Map { .. }))
+                {
+                    return None;
+                }
                 let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
                 if reads.relations.iter().any(|r| *r != relation)
                     || reads.fields.iter().any(|r| r.relation != relation)
