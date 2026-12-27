@@ -3401,6 +3401,7 @@ mod tests {
                 fuel_used: 5,
                 fuel_label: work.clone(),
                 bound: Some((Limit::Fuel, 5)),
+                reached: None,
             };
             let result = prediction::refusal(&run, &session, &display, &mut labels);
             if work == &own {
