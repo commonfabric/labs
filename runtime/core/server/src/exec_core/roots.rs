@@ -1214,15 +1214,25 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
-            return false;
+        self.visibility(actor, store, labels, instance)
+            .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        let Some(class) = store.read_accounted(|s| s.instance_label(instance)).ok()? else {
+            return Some(true);
         };
-        class.is_none_or(|class| {
-            labels
-                .label(class)
-                .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
-        })
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
+        Some(admits(label))
     }
 
     /// The person whom a policy names as the current one: the actor, or the person

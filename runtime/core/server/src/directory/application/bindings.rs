@@ -471,12 +471,13 @@ impl Live {
     /// As [`Self::part_watchers`], for an instance of this space.
     pub(in crate::directory) fn watchers(&self, peer: &Peer, id: Id) -> Option<Label> {
         peer.read_access(self).filter(|role| role.can_read())?;
-        self.visible_instance(peer, id, None)?;
+        let Ok(visible) = self.try_visible_instance(peer, id, None) else {
+            return Some(Label::default());
+        };
+        let (row, _) = visible?;
         let members = self.core.store().members();
-        self.inspect_plan(peer, *id.as_bytes(), |_, plan| {
-            embedded::watchers(plan, members)
-        })
-        .unwrap_or_else(|| Some(Label::default()))
+        self.inspect_row_plan(&row, |_, plan| embedded::watchers(plan, members))
+            .unwrap_or_else(|| Some(Label::default()))
     }
 
     pub(super) fn release_links(

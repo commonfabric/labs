@@ -1210,8 +1210,13 @@ impl Source for Windows<'_, '_> {
             Ok(Some(instance)) => instance,
             Err(_) => return unknown,
         };
-        if !read.roots.sees(read.actor, read.store, read.labels, id) {
-            return None;
+        match read
+            .roots
+            .visibility(read.actor, read.store, read.labels, id)
+        {
+            Some(true) => {}
+            Some(false) => return None,
+            None => return unknown,
         }
         // A handler can have made the instance from a pattern that its own
         // pattern links. Such a plan is not installed as a root.
