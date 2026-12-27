@@ -2619,8 +2619,7 @@ impl Execution<'_> {
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
             if let (Some(live), Some(peer)) = (self.live, peer)
-                && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
-                && (!configured || readable)
+                && peer.read_access(live).is_some_and(|role| role.can_read())
             {
                 for (&input, slot) in &plan.inputs {
                     let Some(wish) = &slot.wish else { continue };
@@ -2643,9 +2642,7 @@ impl Execution<'_> {
                         Offer::Missing(root) => root,
                         Offer::Other => continue,
                     };
-                    if readable {
-                        world.wishes.no_export(installed.hash, input);
-                    }
+                    world.wishes.no_export(installed.hash, input);
                     for (&q, query) in &plan.queries {
                         for param in &query.parameters {
                             if matches!(param.source,ParameterSource::Input{input:i} if i==input) {
