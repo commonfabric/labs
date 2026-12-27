@@ -232,13 +232,7 @@ impl<'a> Graph<'a, '_> {
         rule: &str,
         message: impl Into<String>,
     ) -> Diagnostic {
-        Diagnostic::at(
-            file,
-            self.sources[file].program.source_text,
-            span.start as usize,
-            rule,
-            message,
-        )
+        self.sources[file].error(file, span, rule, message)
     }
 
     pub fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
