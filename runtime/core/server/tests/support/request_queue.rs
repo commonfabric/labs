@@ -7,19 +7,15 @@ use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::directory::system::{Pattern, REQUESTS, REQUESTS_SOURCE};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     events::PrincipalId,
-    labels::{Grant, LabelStore},
 };
 
 use super::installed;
 
-pub const SINK: [u8; 32] = [8; 32];
-pub const GRANT: [u8; 32] = [9; 32];
-pub const SITE: SiteId = SiteId([10; 32]);
+const SINK: [u8; 32] = [8; 32];
 
 pub fn key(n: u8) -> SigningKey {
     SigningKey::from_seed(&[n; 32])
@@ -29,41 +25,22 @@ pub fn principal() -> PrincipalId {
     PrincipalId(key(1).did().to_bytes())
 }
 
-pub fn install_grant(store: &mut Store, grant: bool) {
-    LabelStore::open(store)
-        .unwrap()
-        .write(store, |tx| {
-            tx.intern_class(Label::default())?;
-            if grant {
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    resource: SINK,
-                    kind: "send".into(),
-                    grantee: Atom::User(key(1).did().to_string()),
-                    deadline: None,
-                })?;
-            }
-            Ok(())
-        })
-        .unwrap();
-}
-
 pub fn spec() -> SinkSpec {
     SinkSpec {
         sink_id: SINK,
         ceiling: vec![],
         integrity: vec![],
         response_confidentiality: vec![],
-        repeatable: true,
+        repeatable: false,
         idempotent: true,
         max_retries: 0,
         max_response_bytes: 4096,
+        recipient: Default::default(),
     }
 }
 
 pub fn install_queue(dir: &Path) -> [u8; 32] {
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
-    install_grant(&mut store, true);
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), REQUESTS_SOURCE.as_bytes().to_vec())].into(),

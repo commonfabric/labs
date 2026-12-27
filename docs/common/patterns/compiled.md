@@ -536,6 +536,10 @@ unavailable, while the provider's other members and a direct prefix slice
 stay readable. Publish a count or a query from a provider whose collection
 can grow past that.
 
+The provider decides the order of its list, and a new version of the provider
+can change that order. If you need a certain order, sort the list yourself.
+Sorting transfers the whole list, also if you then take only the first rows.
+
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
@@ -1182,10 +1186,44 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 `headers.get` takes a name from `responseHeaders`, written the same way, and
-gives `undefined` if the response has no such header. The server that runs the
-pattern has to allow each header for the destination. If it does not, `error` is
-`Destination`, nothing is sent, and the server prints the name of the header.
-Cookies and authentication headers never reach a pattern.
+gives `undefined` if the response has no such header. The service has to allow
+each header. If it does not, `error` is `Destination`, nothing is sent, and the
+server logs which service refused the request. Cookies and authentication
+headers never reach a pattern.
+
+A request goes to a _service_ that the operator of the server
+[configured](../../development/cf.md#configure-services) under a name. Web
+requests use the name `http`, and model calls use the name `model`. Choose
+another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
+same name works in every space of the server. If the server has no service with
+this name, or if a value in the request has declared readers, nothing is sent
+and `error` is set. A service whose answers or requests everybody can read, such
+as a public web API, takes requests only from a space that everybody may read.
+
+Each server offers its own models, and it chooses one for a call that names
+none. State `model` only if the pattern needs that model.
+
+`error` is one of these names:
+
+| `error` | What happened |
+| --- | --- |
+| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
+| `Denied` | A value in the request has declared readers |
+| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
+| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
+| `Budget` | The call site has used its requests of this second. The request is sent later |
+| `Unsent` | The rule could not store the request. A request of 1,000,000 bytes or more uses more than the rule’s fuel and always gets this error if no answer is stored. The server remembers up to 256 other failures per instance for one hour. Beyond that limit, a request can stay pending. The page tries again when its inputs change |
+| `Expired` | The server did not send the request in time |
+| `Timeout` | The service did not answer in time |
+| `Closed`, `Connector` | The service could not be reached, or it failed |
+| `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
+| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+
+Not every model can answer a `generateObject`. For example, on December 24,
+2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
+refused it for `claude-sonnet-5` (`Destination`), and returned plain text from
+`claude-opus-5` (`Decode`).
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.
@@ -1280,13 +1318,15 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
-An optional wish reads as `undefined` only if the home or the space offers
-nothing under that name. A required wish refuses the whole page then. If there
-is an offer of another type, or one that this person may not read, either wish
-is unavailable. An expression that uses it then shows nothing, and the rest of
-the page stays. That also holds for a comparison with `undefined`. To show
-something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the `filter` of a list uses the wish and
+An optional wish reads as `undefined` if the home or the space offers nothing
+under that name. A required wish refuses the whole page then. In a view or
+query, an optional wish also reads as `undefined` if the offer lacks the
+integrity the wish requires. If the offer has another type or this person may
+not read it, either wish is unavailable. An expression that uses it then shows
+nothing, and the rest of the page stays. That also holds for a comparison with
+`undefined`. To show something else, ask `isUnavailable` first. To offer to
+make a missing profile, check for `undefined` on a wish with no integrity
+requirement. If the `filter` of a list uses the wish and
 no callback of that list asks `isUnavailable`, the page shows "This list is not
 available." instead. Ask in the callback, as in
 `filter((row) => !isUnavailable(s.profile) && …)`, or show the list only where
@@ -1323,7 +1363,12 @@ read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has
 no profile. A handler is refused with a message that names the wish if it uses a
 required wish without a value, or if the offer has another type. A handler that
-does not use the wish runs, even if its state type lists it.
+does not use the wish runs, even if its state type lists it. If something that
+only some people may read decided that the caller gets no offer, the handler
+can store that it found none only where every reader may also read what
+decided it. The same limits apply to the answer a rule gets from
+`isUnavailable`. A handler that uses an offer below the required integrity
+is refused even if the wish is optional.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
@@ -1936,6 +1981,9 @@ send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
+
+No server can run an agent for a pattern yet. On a server, an `agent` call gets
+the `error` `unsupported` at once. In `cf test`, a mock answers it.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the

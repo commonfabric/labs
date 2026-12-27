@@ -1027,6 +1027,24 @@ impl Writer<'_> {
     }
 }
 
+const EXISTENCE: &str = "SELECT label FROM instance_labels WHERE instance=?";
+
+impl Store {
+    /// Reads the current existence class in one statement on the store's
+    /// read connection. This lookup needs no relation layout.
+    pub fn instance_label(&self, instance: Id) -> Result<Option<LabelClassId>> {
+        let (label, work) = self.with_reader(|reader| {
+            reader.query_metadata(|db| {
+                Ok(db
+                    .query(EXISTENCE, [instance.as_bytes()], |row| row.get(0))?
+                    .pop())
+            })
+        })?;
+        self.add_work(work);
+        Ok(label)
+    }
+}
+
 impl Snapshot<'_> {
     pub fn placed_pattern(&self, destination: Id) -> Result<Option<(i64, LabelClassId)>> {
         Ok(self
@@ -1042,11 +1060,7 @@ impl Snapshot<'_> {
     pub fn instance_label(&self, instance: Id) -> Result<Option<LabelClassId>> {
         Ok(self
             .db()
-            .query(
-                "SELECT label FROM instance_labels WHERE instance=?",
-                [instance.as_bytes()],
-                |r| r.get(0),
-            )?
+            .query(EXISTENCE, [instance.as_bytes()], |r| r.get(0))?
             .pop())
     }
 

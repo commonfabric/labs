@@ -3041,8 +3041,13 @@ export const Page = pattern((s: PatternState<State>) => {
         let mut reader = server.connect(1).await;
         let rows = rows(&mut reader, app, view, scope).await;
         // No payer is configured for the model.
-        assert_value(&rows, Value::Text("MissingPayer".into()));
+        assert_value(&rows, Value::Text("MissingService".into()));
     }
+    server.stop().await;
+    // From its next start on, the space opens with this instance as its root.
+    let server = Server::start(dir.path(), 99).await;
+    let rows = rows(&mut server.connect(1).await, app, view, None).await;
+    assert_value(&rows, Value::Text("MissingService".into()));
     server.stop().await;
 }
 
@@ -3237,16 +3242,14 @@ export const Page = pattern((s: PatternState<State>) => ({
         Value::text(&"waiting, no title, no title".into()),
     );
 
-    if rooted {
-        // Someone who may not read the space may not learn what its root offers.
-        let grant = SpaceVerb::Grant(person(2), Role::Sender);
-        commit(&mut owner, target, 11, grant).await;
-        let mut sender = server.connect(2).await;
-        invoke_unit(&mut sender, app, "reset", 12).await;
-        let call = unit_event(&mut sender, app, "note", 13).await;
-        let reply = invoke(&mut sender, call).await;
-        assert_wish_refused(&reply, "missing");
-    }
+    // Someone who may not read the space may not learn what its root offers.
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 11, grant).await;
+    let mut sender = server.connect(2).await;
+    invoke_unit(&mut sender, app, "reset", 12).await;
+    let call = unit_event(&mut sender, app, "note", 13).await;
+    let reply = invoke(&mut sender, call).await;
+    assert_wish_refused(&reply, "missing");
     server.stop().await;
 }
 
@@ -5186,19 +5189,16 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         .id;
     assert!(me.windows(16).any(|v| v == entry));
     store.park().unwrap();
-    let server = Binary::launch(
-        dir.path(),
-        json!({"outcome_policies":{(hex::encode(site)):{"detail":{"grant":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}}),
-    );
+    let server = Binary::launch(dir.path(), json!({}));
     let mut sender = server.socket(2).await;
     assert_eq!(rows(&mut sender, target, 1, None).await, me);
     let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
     assert!(matches!(
         settled.state,
         SettledState::Found(call::Outcome {
-            observation: None,
+            observation: Some(_),
             disposition: Disposition::Committed {
-                result: Shown::Withheld,
+                result: Shown::Value(Value::Unit),
                 ..
             },
             ..
@@ -6654,6 +6654,8 @@ mod given_records;
 mod instance_bindings;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
+#[path = "support/list_orders.rs"]
+mod list_orders;
 #[path = "support/list_positions.rs"]
 mod list_positions;
 #[path = "support/named_readers.rs"]

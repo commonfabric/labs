@@ -621,13 +621,20 @@ impl Live {
         if !direct && peer.reader(self).is_none() {
             return Ok(None);
         }
-        let mut reader = self.reader.borrow_mut();
-        let Some(row) = reader.read(|s| s.instance(id))? else {
+        let Some((row, labeled)) = self.reader.borrow_mut().read(|s| {
+            let Some(row) = s.instance(id)? else {
+                return Ok(None);
+            };
+            let labeled = s
+                .instance_label(id)?
+                .map(|class| (class, commonfabric_core_store::labels::LabelStore::load(s)));
+            Ok(Some((row, labeled)))
+        })?
+        else {
             return Ok(None);
         };
-        let existence = if let Some(class) = reader.read(|s| s.instance_label(id))? {
-            let labels =
-                reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
+        let existence = if let Some((class, labels)) = labeled {
+            let labels = labels?;
             let handle = labels.label(class).ok_or("missing instance label class")?;
             let l = labels.dictionary().resolve(handle)?;
             let label = commonfabric_core_kernel::Label {

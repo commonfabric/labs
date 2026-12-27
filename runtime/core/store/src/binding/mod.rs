@@ -1618,11 +1618,18 @@ impl Store {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
+        self.with_reader(|reader| reader.read(query))
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        query: impl FnOnce(&mut Reader) -> Result<T>,
+    ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
             None => self.reader()?,
         };
-        let value = reader.read(query)?;
+        let value = query(&mut reader)?;
         // A vector scan can enable mapping on this connection. Release the
         // mapping after the snapshot closes, before caching the reader.
         if self.lock.is_some() {

@@ -1,11 +1,8 @@
 //! A typed pair in a committed replacement permits a lookup against
 //! the predecessor. The ordinary live checks still decide each use.
 
-use crate::{
-    connectors::{Registry, SinkBinding},
-    lifecycle::chain::Verified,
-};
-use commonfabric_core_exec::{outbox::SinkSpec, space_instance::SpaceInstance};
+use crate::lifecycle::chain::Verified;
+use commonfabric_core_exec::space_instance::SpaceInstance;
 use commonfabric_core_identity::releases::{Action, ReplacementMap, SignedStatement, Statement};
 use commonfabric_core_ir::plan::*;
 
@@ -58,27 +55,4 @@ pub(in crate::directory) fn permits(
                     .iter()
                     .any(|&(from, to)| to == verb.0 && allows(&old, VerbId(from)))
             })
-}
-
-pub(in crate::directory) fn sink<'a>(
-    core: &SpaceInstance,
-    registry: &'a Registry,
-    plan: &ExecutablePlan,
-    effect: EffectId,
-) -> Option<(&'a SinkSpec, &'a SinkBinding)> {
-    let (hash, old, map) = mapped(core, plan.header.lineage)?;
-    let mut result = None;
-    for (from, to) in map.sinks {
-        if to != effect.0 {
-            continue;
-        }
-        let id = EffectId(from);
-        if let Some(binding) = registry.binding(hash, id, &old.effects.get(&id)?.sink) {
-            if result.is_some() {
-                return None;
-            }
-            result = Some(binding)
-        }
-    }
-    result
 }

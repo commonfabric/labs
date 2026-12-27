@@ -559,6 +559,7 @@ impl Subscription {
                     named,
                     &windows,
                     Some(super::Capture::Window(publication.take())),
+                    true,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -607,17 +608,26 @@ impl Subscription {
         let evaluate = || {
             let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
             let compare = || {
+                // A tab can close during a refresh. A later read of an
+                // instance then lacks the session of the first read.
+                let comparable =
+                    |asked: &BTreeSet<_>| live.application.comparable(asked) && peer.registered();
                 if !check_loads() || names.is_none() {
-                    return self.window.evaluate(plan, names, compute);
+                    return self.window.evaluate(plan, names, compute, comparable);
                 }
                 let sources = super::compose::CheckedSources::new(&live.application);
-                self.window.evaluate(plan, names, |named| {
-                    let result = compute(named.clone());
-                    if named.is_some() && sources.republished() {
-                        return compute(named);
-                    }
-                    result
-                })
+                self.window.evaluate(
+                    plan,
+                    names,
+                    |named| {
+                        let result = compute(named.clone());
+                        if named.is_some() && sources.republished() {
+                            return compute(named);
+                        }
+                        result
+                    },
+                    comparable,
+                )
             };
             if pin {
                 commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
