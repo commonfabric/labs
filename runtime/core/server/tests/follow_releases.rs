@@ -1037,7 +1037,6 @@ fn a_followed_release_adds_a_list_to_a_home() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
-    // A release that changes a relation is refused under `ROOT`'s policy.
     let source = personal();
     let mut home = RootSpace::home(root, &cli, &source);
     home.server.call(1, &["call", &home.export("update"), "{}"]);

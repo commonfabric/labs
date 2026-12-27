@@ -93,17 +93,17 @@ fn a_property_for_public_data_is_computed_first() {
     }
 }
 
-/// An assigned variable has its value at one place only.
+/// Nothing in the body of a pattern assigns a variable again.
 #[test]
-fn a_property_that_reads_a_variable_keeps_its_place() {
+fn a_property_that_reads_a_variable_is_computed_first() {
     let before = r#"let all = s.others.join(", ");"#;
-    for (value, expected) in [(r#"[all].join("")"#, false), ("last(s.others)", true)] {
+    for value in [r#"[all].join("")"#, "last(s.others)"] {
         let body = format!(
             "{{s.others.length > 0 && <div><b>{{all}}</b><i>{{s.note}}</i><cf-copy-button text={{{value}}} /></div>}}"
         );
         assert_eq!(
             plans(before, &body).map(|plan| first(&plan)),
-            [expected; 2],
+            [true; 2],
             "{value}"
         );
     }

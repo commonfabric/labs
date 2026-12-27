@@ -98,6 +98,50 @@ async fn exported_click_commits_broadcasts_and_survives_reload() {
     check_counter(COUNTER, true).await;
 }
 
+/// CORE-111. After the first write, eight more cost 990,400 units.
+/// Losing either credit would put this press over the fuel limit.
+#[tokio::test]
+async fn a_press_that_sends_the_same_text_twice_predicts_and_commits_both_copies() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { kept: Default<string[], []> };
+const save = handler<{ texts: string[]; writes: number }, State>(({ texts, writes }, s) => {
+  for (let i = 0; i < writes; i++) s.kept = texts;
+});
+export default pattern((s: PatternState<State>) => {
+  const keep = save(s);
+  const part = "TEXT";
+  return { [UI]: <div>
+    <button onClick={() => keep({ texts: [part, part], writes: 10 })}>Too many</button>
+    <button onClick={() => keep({ texts: [part, part], writes: 9 })}>Save</button>
+    <span>{s.kept.length}</span>
+  </div> };
+});
+"#
+    .replace("TEXT", &"x".repeat(61_900));
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    let stopped = app.fire(0, click("Too many")).await;
+    assert!(stopped.submission.predicted.refused);
+    assert!(stopped.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "0");
+    let result = app.fire(0, click("Save")).await;
+    assert_eq!(result.submission.predicted.one("span").text, "2");
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "2");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_readable_text_property_allows_the_count_to_change_before_the_reply() {
+    let source = COUNTER.replace("<span>", r#"<input value={`Count ${s.count}`} /><span>"#);
+    check_counter(&source, true).await;
+}
+
 #[tokio::test]
 async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     let source = COUNTER
@@ -5061,26 +5105,20 @@ async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
     app.shutdown().await;
 }
 
-// An instance whose text nobody may read cannot be created. The event is
-// refused, and the space stays open.
+// A letter whose text nobody may read yet can be written. The page lists it.
 #[tokio::test]
-async fn a_creation_that_names_no_reader_is_refused() {
+async fn a_new_instance_can_have_a_role_without_people() {
     let source = LETTERS.replace("readers: [person]", "readers: []");
     assert_ne!(source, LETTERS);
     let mut app = letters(&source).await;
-    for _ in 0..2 {
-        let written = app.fire(1, click("Write")).await;
-        assert!(
-            matches!(&written.outcome, Some(Outcome::Refused { reason })
-                if reason.class() == ReasonClass::Invalid),
-            "{:?}",
-            written.outcome
-        );
-    }
-    let joined = app.fire(1, click("Join")).await;
-    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
     app.reload(1).await;
-    assert_eq!(app.view(1).one("i").text, "0");
+    assert_eq!(app.view(1).one("i").text, "1");
     app.shutdown().await;
 }
 

@@ -1410,7 +1410,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="11"><rect width="13" height="11" fill="green"/></svg>';
         try {
           await Deno.writeTextFile(file, picture);
-          await ada.locator("cf-file input").setInputFiles(file);
+          await ada.locator("cf-file input[type=file]").setInputFiles(file);
           await ada.getByRole("button", { name: /Download .*\.svg/ }).waitFor();
         } finally {
           await Deno.remove(file);

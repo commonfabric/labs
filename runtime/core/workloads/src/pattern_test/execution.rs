@@ -370,52 +370,6 @@ fn principal_bindings(
     Ok(bindings)
 }
 
-fn integrity_floor(
-    expr: &IntegrityExpr,
-    viewer: &str,
-) -> Option<Vec<commonfabric_core_kernel::IntegrityPattern>> {
-    use commonfabric_core_kernel::IntegrityPattern;
-    match expr {
-        IntegrityExpr::All { terms } => {
-            let mut result = vec![];
-            for term in terms {
-                result.extend(integrity_floor(term, viewer)?);
-            }
-            Some(result)
-        }
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [arg] = atom.parameters.as_slice() else {
-                return None;
-            };
-            let subject = || match arg {
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok(),
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => Some(viewer.to_owned()),
-                _ => None,
-            };
-            Some(vec![match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject()?),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
-                    principal: subject()?,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
-                    subject: subject()?,
-                },
-                atom_kind::POLICY_CERTIFIED => IntegrityPattern::PolicyCertified {
-                    policy_id: Some(arg.nonempty_text()?),
-                    enforcer: None,
-                },
-                _ => return None,
-            }])
-        }
-        _ => None,
-    }
-}
-
 fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
     Field {
         relation: RelationKey {
@@ -485,6 +439,7 @@ fn restore_text(
                         let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
                         dictionary.intern(shape.clone()).map_err(|_| invalid())
                     },
+                    true,
                 )?;
             }
             Ok(())
@@ -715,8 +670,8 @@ impl Runner<'_> {
             if declaration.integrity != IntegrityExpr::None {
                 policy.floors.insert(
                     id,
-                    integrity_floor(&declaration.integrity, &browser.principal)
-                        .ok_or("unsupported integrity floor")?,
+                    cfc::integrity_floor(&declaration.integrity, &browser.principal)
+                        .map_err(|_| "unsupported integrity floor")?,
                 );
             }
         }
@@ -2353,7 +2308,10 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             (reference::Destination::Membership(items), write.clone()),
             (reference::Destination::Field(items, titles), write),
@@ -2551,7 +2509,10 @@ export const add = test("create a card", t => {
         inputs: snap.world.inputs.clone(),
         ..Default::default()
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             reference::Destination::Membership(cards),
             reference::Destination::Field(cards, card),

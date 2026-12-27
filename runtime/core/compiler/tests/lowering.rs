@@ -4,8 +4,8 @@ use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, EventArgument, ExecutablePlan, Exit,
     ExportName, ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal,
-    Operation, Operator, Prediction, QueryId, Scope, SubPlanUseId, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Operation, Operator, Prediction, QueryArgument, QueryId, Scope, SubPlanUseId, TemplateNode,
+    Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -2347,6 +2347,42 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     assert_eq!(linked(&req).0, a);
 }
 
+/// A pattern whose handler `sort` has this body.
+fn sorts(body: &str) -> CompileRequest {
+    request(&format!(
+        r#"
+import {{handler,pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+type State={{ns:Default<number[],[]>;first:Default<number,0>}};
+const sort=handler<void,State>((_,s)=>{{ {body} }});
+export default pattern((s:PatternState<State>)=>({{sort:sort(s),first:s.first}}));
+"#
+    ))
+}
+
+/// Sorts by the result of a value library.
+fn sorted_by(factor: &str) -> String {
+    let scaled = format!("(b-a)*Scale({{by:{factor}}}).result");
+    format!("s.first=s.ns.toSorted((a,b)=>{scaled}).at(0)??0;")
+}
+
+#[test]
+fn several_places_in_a_handler_can_use_one_value_library() {
+    let (one, plan) = linked(&sorts(&sorted_by("3")));
+    let inputs = |plan: &ExecutablePlan| {
+        let mut entries = plan.sub_plans.values();
+        let entry = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        entry.bindings.len()
+    };
+    assert_eq!(inputs(&plan), 1);
+    for (second, bound) in [("3", 1), ("4", 0)] {
+        let (two, plan) = linked(&sorts(&[sorted_by("3"), sorted_by(second)].concat()));
+        assert_eq!(two.updated_lock, one.updated_lock);
+        assert_eq!(inputs(&plan), bound, "{second}");
+    }
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(
@@ -4513,6 +4549,145 @@ export const App=pattern((s:PatternState<Input>)=>({
     );
 }
 
+/// A page shows one place for each row of a list, so a method that gives another
+/// number of places, or a place for an index, is refused with what to write.
+#[test]
+fn a_list_on_a_page_names_the_methods_that_it_does_not_have() {
+    for (list, message) in [
+        (
+            "s.rows.flatMap(row=>row.tags).map(tag=><li>{tag}</li>)",
+            "flatten values outside JSX",
+        ),
+        (
+            "s.rows.map(row=>row.tags).flat().map(tag=><li>{tag}</li>)",
+            "flatten values outside JSX",
+        ),
+        (
+            "s.rows.entries().map(([i,row])=><li>{row.text}</li>)",
+            "use entries on an array snapshot outside JSX",
+        ),
+        (
+            "s.rows.toSorted().map(row=><li>{row.text}</li>)",
+            "provide a sorting comparator",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{pattern,UI,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type State={{rows:Default<{{text:string;tags:string[]}}[],[]>}};
+export default pattern((s:PatternState<State>)=>({{[UI]:<ul>{{{list}}}</ul>}}));"#
+        );
+        refused_with(&request(&source), message, list);
+    }
+}
+
+/// A list callback runs in a query of its own, which gets the guarded input as an
+/// argument.
+#[test]
+fn a_list_callback_asks_whether_a_wish_has_a_value() {
+    let source = r#"
+import {isReady,isRefused,isUnavailable,pattern,UI,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {rows:Default<{text:string}[],[]>;own:Wish<string,"home","name">;board:Wish<{text:string}[],"home","board">};
+export default pattern((s:PatternState<State>)=>(RESULT));
+"#;
+    for own in ["own:", "own?:"] {
+        for (result, values) in [
+            (
+                r#"{out:s.rows.map(row=>({text:isUnavailable(s.own)?"away":row.text}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.map(row=>({text:isReady(s.own)?row.text:"away"}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.map(row=>({text:isRefused(s.own)?"away":row.text}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.filter(row=>isReady(s.own)).map(row=>({text:row.text}))}"#,
+                1,
+            ),
+            (
+                r#"{out:s.rows.filter(row=>isReady(s.board)).map(row=>({text:row.text}))}"#,
+                1,
+            ),
+            // The first stage reads the value that only the second one tests.
+            (
+                r#"{[UI]:<ul>{s.rows.map(row=>({text:s.own})).filter(row=>isReady(s.own)).map(row=><li>{row.text}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.map(row=><li>{isUnavailable(s.own)?"away":s.own}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.map(row=><li>{isReady(s.board)?s.board.length:0}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.filter(row=>isReady(s.board)).map(row=><li>{row.text}</li>)}</ul>}"#,
+                1,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.filter(row=>isReady(s.own)).map(row=><li>{s.own}</li>)}</ul>}"#,
+                2,
+            ),
+        ] {
+            let source = source.replace("own:", own).replace("RESULT", result);
+            let (_, plan) = accepted(&request(&source));
+            let arguments = plan
+                .queries
+                .values()
+                .flat_map(|query| &query.nodes)
+                .filter_map(|node| match &node.operator {
+                    Operator::Project { arguments, .. } => Some(arguments),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|argument| matches!(argument, QueryArgument::GuardedParameter { .. }));
+            assert_eq!(arguments.count(), values, "{own} {result}");
+        }
+    }
+    // The test has to be in a stage that the output reads.
+    let source = source.replace(
+        "RESULT",
+        r#"{out:s.rows.filter(row=>isReady(s.board)).map(row=>({text:row.text}))}"#,
+    );
+    let (_, mut plan) = accepted(&request(&source));
+    assert!(verify_plan(&plan).is_ok());
+    let tests = |operator: &Operator| match operator {
+        Operator::Project {
+            from, arguments, ..
+        } if matches!(
+            arguments[..],
+            [QueryArgument::GuardedParameter {
+                available: true,
+                ..
+            }]
+        ) =>
+        {
+            Some(from.clone())
+        }
+        _ => None,
+    };
+    let mut queries = plan.queries.values_mut();
+    let (nodes, stage, before) = queries
+        .find_map(|query| {
+            let mut stages = query.nodes.iter().enumerate();
+            let (stage, before) = stages.find_map(|(i, node)| Some((i, tests(&node.operator)?)))?;
+            Some((&mut query.nodes, stage, before))
+        })
+        .unwrap();
+    match &mut nodes[stage + 1].operator {
+        Operator::Project { from, .. } | Operator::Map { from, .. } => *from = before,
+        operator => panic!("{operator:?}"),
+    }
+    assert_eq!(
+        verify_plan(&plan).map(|_| ()),
+        Err(PlanRejection::InvalidInputKind)
+    );
+}
+
 #[test]
 fn t_lang_23_guarded_collection_count() {
     let (_, plan) = accepted(&request(
@@ -4527,7 +4702,6 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
 
 #[test]
 fn rows_share_a_variable_that_no_row_changes() {
-    use commonfabric_core_ir::plan::{Operation, Operator, QueryArgument};
     let source = r#"
 import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
 interface Item { n:number }
@@ -4536,7 +4710,7 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
     VARIABLE
     return <li>{x.n>1 ? total : 0}</li>;
 })}</ul>}));"#;
-    for (variable, passed) in [
+    for (variable, shared) in [
         ("let total=s.parts.filter(p=>p.n>1).length;", true),
         (
             "let own=x.n; let total=s.parts.filter(p=>p.n>own).length;",
@@ -4545,17 +4719,7 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
         ("let total=s.parts.filter(p=>p.n>x.n).length;", false),
     ] {
         let (_, plan) = accepted(&request(&source.replace("VARIABLE", variable)));
-        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
-        let shared = nodes.filter_map(|node| match &node.operator {
-            Operator::Project { arguments, .. } => QueryArgument::shared_function(arguments),
-            _ => None,
-        });
-        // The shared function returns the variable to every row.
-        let returned = shared.map(|id| &plan.functions[id.0 as usize].body.instructions);
-        let returned = returned
-            .flatten()
-            .any(|ins| matches!(ins.operation, Operation::LocalGet { .. }));
-        assert_eq!(returned, passed, "{variable}");
+        assert_eq!(shared_parameters(&plan).is_some(), shared, "{variable}");
     }
 }
 
@@ -6510,12 +6674,11 @@ fn component_properties_and_events_have_registered_types() {
         const upload=handler<{value:string},S>((e,s)=>{s.text=e.value;});
         export const App=pattern((s:PatternState<S>)=>({[UI]:<div>
             <cf-empty-state message={s.text}/>
-            <cf-link-preview url={s.text}/>
             <cf-message-input placeholder={s.text} appearance="rounded" oncf-send={send(s)}/>
             <cf-image-input buttonText={s.text} multiple maxSizeBytes={4000000} includeData showPreview={false} variant="secondary" oncf-change={upload(s)}/>
         </div>}));"#;
     let (_, plan) = accepted(&request(src));
-    for name in ["message", "url", "placeholder", "buttonText"] {
+    for name in ["message", "placeholder", "buttonText"] {
         let mut altered = plan.clone();
         let hole = altered.templates.values_mut().flat_map(|t| t.holes.values_mut())
             .find(|h| matches!(&h.sink, SinkClass::ComponentProperty {property} if property.index_key() == name.as_bytes()))
@@ -6523,17 +6686,48 @@ fn component_properties_and_events_have_registered_types() {
         hole.sink = SinkClass::Attribute;
         assert!(verify_plan(&altered).is_err(), "{name}");
     }
-    accepted(&request(
-        &src.replace("url={s.text}", r#"url="https://example.org/""#),
-    ));
-    let unsafe_url = src.replace("url={s.text}", r#"url="javascript:alert(1)""#);
-    assert!(matches!(
-        parity(&request(&unsafe_url)),
-        CompileResponse::Rejected(_)
-    ));
+    let with = |added: &str| src.replace("<cf-empty-state", &format!("{added}<cf-empty-state"));
+    let claim = "<cf-cfc-authorship $value={s.text} author={s.text}/>";
+    accepted(&request(&with(claim)));
+    for (removed, message) in [
+        ("<cf-link-preview url={s.text}/>", "use <a href> instead"),
+        (
+            claim.replace("/>", " avatar={s.text}/>").as_str(),
+            "remove avatar, which draws nothing",
+        ),
+    ] {
+        refused_with(&request(&with(removed)), message, removed);
+    }
+    for (wrong, message) in [
+        (
+            "<cf-cfc-authorship $value={s.text}/>",
+            "supply one author claim",
+        ),
+        (
+            "<cf-iframe/>",
+            "declare a guest<Contract> instead of cf-iframe",
+        ),
+        (
+            "<p data-ui-pattern={s.text}/>",
+            "use literal trusted surface metadata",
+        ),
+        (
+            "<p discloses={s.text}/>",
+            "expected an array of disclosed values",
+        ),
+        (
+            "<p discloses=\"text\"/>",
+            "expected an array of disclosed values",
+        ),
+        (
+            "<p discloses={[s.text]} discloses={[s.text]}/>",
+            "duplicate disclosure set",
+        ),
+    ] {
+        refused_with(&request(&with(wrong)), message, wrong);
+    }
     for (old, bad) in [
         ("message={s.text}", "message={42}"),
-        ("url={s.text}", "url={false}"),
         ("rounded", "square"),
         ("showPreview={false}", "showPreview={42}"),
     ] {
@@ -6919,15 +7113,24 @@ export const App=pattern((s:PatternState<State>)=>({
     let message = "The state of a handler in `Pair` has `both`, so pass a stored field of this page. \
         To pass another value, leave `both` out of the state and send it with the event";
     refused_with(&state, message, "state");
-    let row = source(interface, own, "void", "press(s)", object);
+    // Without stored rows of the type, an input of an interface is a record too.
+    let record = source(interface, own, "void", "press(s)", object);
+    linked(&record);
     let message = "`Pair` takes a stored row as `both`, because its type is the interface `Both`. \
         To pass an object, declare the type as `type Both = {";
-    refused_with(&row, message, "interface");
-    // It is no stored row either where the page stores others of the type.
+    // An object is no stored row where the page stores others of the type.
     let state = "interface State {";
     let stored = "interface State {rows:Default<Both[],[]>; ";
     let other = source(interface, own, "void", "press(s)", object);
     refused_with(&replaced(&other, state, stored), message, "rows");
+    // A child has one form in a program, so another page's rows count too.
+    let list = r#"const List=pattern((s:PatternState<{rows:Default<Both[],[]>}>)=>({
+    [UI]:<main>{s.rows.map(row=><Pair both={row}/>)}</main>
+}));
+export const App="#;
+    let mixed = replaced(&record, "export const App=", list);
+    let mixed = replaced(&mixed, "<main><Pair", "<main><List/><Pair");
+    refused_with(&mixed, message, "another page");
     let without = |value, input| {
         let page = source(interface, own, "void", "press(s)", value);
         let page = replaced(&page, "both:Both;", input);
@@ -6938,7 +7141,7 @@ export const App=pattern((s:PatternState<State>)=>({
     linked(&without(object, "both:Both|null;"));
     let page = without("undefined", "both?:Both;");
     linked(&replaced(&page, state, stored));
-    refused_with(&page, message, "no value");
+    linked(&page);
 }
 
 #[test]
@@ -7930,6 +8133,8 @@ export default pattern((s: PatternState<State>) => ({
         "<img src={`https://a.example/${s.file.size}`} alt=\"\"/>",
         "<cf-avatar src=\"https://a.example/x.png\"/>",
         "<cf-file src={undefined}/>",
+        "<cf-file address=\"https://a.example/x.png\"/>",
+        "<cf-file addPicture={s.file.type}/>",
         "<cf-file oncf-files={store(s)} />",
     ] {
         assert!(
@@ -10370,7 +10575,6 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ),
         ("trimmed(s.note)", "<cf-copy-button text={value} />"),
         ("s.note", "<Copy text={value} />"),
-        ("s.note", "<cf-link-preview url={value} />"),
         ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
         ("s.done", "<cf-checkbox checked={value} />"),
         ("s.note", "<cf-message-input value={value} />"),
@@ -13336,9 +13540,14 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 
 #[path = "lowering/arrays.rs"]
 mod arrays;
+#[path = "lowering/required_authors.rs"]
+mod required_authors;
 
 #[path = "lowering/matches.rs"]
 mod matches;
+
+#[path = "lowering/named_records.rs"]
+mod named_records;
 
 #[path = "lowering/nested.rs"]
 mod nested;

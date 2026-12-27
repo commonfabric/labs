@@ -99,7 +99,7 @@ the receipt, the pressed control shows a refusal, as today.
 /// Signed by the key of the session.
 struct CarriedSession {
     signed_in: MlDsa65Did,       // every delegation names this server
-    through: Option<MlDsa65Did>, // the server that presents it; none: the page
+    through: MlDsa65Did,         // the server that presents it
     at: MlDsa65Did,              // the server that receives it
     space: Option<SpaceId>,      // none only where `at` is `signed_in`
     until_ms: u64,
@@ -108,21 +108,22 @@ struct CarriedSession {
 ```
 
 The receiver checks that `at` is its own key, that `space` is the space that is
-opened, that the connection has proved the key `through` (the session's key if
-there is none), and that every delegation names `signed_in` and ends no earlier
-than `until_ms`. It then opens an ordinary session with the person's own role.
-If the bakery's page reads a third server, `through` is the bakery's server.
-Without `through`, a page opens a session at another server itself (plan 12,
-change 6).
+opened, that the connection has proved the key `through`, and that every
+delegation names `signed_in` and ends no earlier than `until_ms`. It then opens
+an ordinary session with the person's own role. If the bakery's page reads a
+third server, `through` is the bakery's server. A page opens no session at
+another server. Its own server passes on what it sends there, also for an
+instance of another server that the page shows (plan 12, change 6).
 
 **What was pressed.** The statement is no evidence of a press. A press on the
-caller's page counts for that page and is not forwarded. An act that changes who
-may use a space ("Invite Ben to Family as editor") is signed by itself, as the
-`SignedAct` of plan 10: the act, the space, the event and an end. `outgoing`
-adds it only to calls into the space that it names. That space checks the
-signature with the same key, compares the change with the act, and records the
-act as used. A server in between can withhold it, but cannot use it for another
-space, person or role, or twice.
+caller's page counts for that page and is not forwarded with a call. A press in
+a part counts for the instance of the part, and goes to its server with the
+event (plan 12, change 6). An act that changes who may use a space ("Invite Ben
+to Family as editor") is signed by itself, as the `SignedAct` of plan 10: the
+act, the space, the event and an end. `outgoing` adds it only to calls into the
+space that it names. That space checks the signature with the same key, compares
+the change with the act, and records the act as used. A server in between can
+withhold it, but cannot use it for another space, person or role, or twice.
 
 ## The decision about servers
 
