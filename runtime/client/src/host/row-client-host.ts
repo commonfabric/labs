@@ -169,7 +169,7 @@ export interface RowClientHostOptions {
    * Receives a notice with text that a person typed into an editor and that
    * was not saved, if the editor is no longer on the page to show it.
    */
-  readonly onUnsavedText?: (notice: HTMLElement) => void;
+  readonly onUnsavedText?: (notice: HTMLElement, subId: number) => void;
 
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
@@ -343,7 +343,7 @@ interface PreparedReview {
 
 interface Job {
   readonly run: () => void | Promise<void>;
-  readonly connectionScoped: boolean;
+  readonly connectionScoped: boolean | "editors";
   readonly deliveryBytes: number;
   readonly recoveryFrame?: RecoveryFrame;
 }
@@ -412,6 +412,7 @@ export class RowClientHost {
   #cancelPreview?: () => void;
   #applied = 0n;
   #queuedDeliveryBytes = 0;
+  #queuedEditors = 0;
   #deferredDeliveryBytes = 0;
   #deliveringOutcomes: readonly EventOutcome[] = [];
   #drainingDeferredFrame = false;
@@ -1352,6 +1353,7 @@ export class RowClientHost {
     this.#cancelSources("Row session closed");
     this.#queue = [];
     this.#queuedDeliveryBytes = 0;
+    this.#queuedEditors = 0;
     return this.#closing;
   }
 
@@ -1452,7 +1454,11 @@ export class RowClientHost {
         return relayed && message.action !== "leave" || this.#send(message);
       },
       submit: (edit) => this.#submitEdit(edit, bound.place!),
-      unsaved: (notice) => this.#options.onUnsavedText?.(notice),
+      unsaved: (notice) => {
+        if (bound.place) {
+          this.#options.onUnsavedText?.(notice, bound.place.subId);
+        }
+      },
     });
     const bound: BoundEditor = {
       editor,
@@ -1535,6 +1541,8 @@ export class RowClientHost {
   ): void {
     const view = this.#subscriptions.get(place.subId)?.view;
     if (!view) return editor.close("changed");
+    // The client can name any path that fits on the wire. The server
+    // decides which of those paths it can open.
     if (view.branch !== undefined || place.path.length > maxPath) {
       return editor.close("unsupported");
     }
@@ -1562,7 +1570,7 @@ export class RowClientHost {
       if (update.kind === "editorClosed") editor.close(update.reason);
       else if (update.kind === "presence") editor.presence(update);
     }
-    if (!later.size || !this.#checkDeliveryCapacity(bytes)) return;
+    if (!later.size || !this.#checkDeliveryCapacity(bytes, true)) return;
     this.#enqueue(
       async () => {
         for (const [editor, update] of updatesByEditor(this.#editors, later)) {
@@ -1570,7 +1578,7 @@ export class RowClientHost {
           else if (update.kind !== "presence") await editor.receive(update);
         }
       },
-      true,
+      "editors",
       bytes,
     );
   }
@@ -2293,9 +2301,12 @@ export class RowClientHost {
   }
 
   /** Closes the session if queued and deferred frames exceed the backlog limit. */
-  #checkDeliveryCapacity(deliveryBytes: number): boolean {
+  #checkDeliveryCapacity(deliveryBytes: number, editors = false): boolean {
+    // A page can open more text streams than the limit on view deliveries.
+    const count = this.#queue.length - this.#queuedEditors +
+      this.#deferredFrames.size;
     if (
-      this.#queue.length + this.#deferredFrames.size < maxQueuedDeliveries &&
+      (editors || count < maxQueuedDeliveries) &&
       this.#queuedDeliveryBytes + this.#deferredDeliveryBytes + deliveryBytes <=
         this.#maxQueuedDeliveryBytes
     ) return true;
@@ -2372,6 +2383,7 @@ export class RowClientHost {
       return !job.connectionScoped;
     });
     this.#queuedDeliveryBytes = 0;
+    this.#queuedEditors = 0;
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
   }
@@ -2955,7 +2967,7 @@ export class RowClientHost {
 
   #enqueue(
     run: Job["run"],
-    connectionScoped = false,
+    connectionScoped: Job["connectionScoped"] = false,
     deliveryBytes = 0,
     recoveryFrame?: RecoveryFrame,
     isolated = false,
@@ -2963,6 +2975,7 @@ export class RowClientHost {
     if (this.#closing) return;
     this.#cancelSettlement?.();
     this.#cancelSettlement = undefined;
+    if (connectionScoped === "editors") this.#queuedEditors++;
     this.#queuedDeliveryBytes += deliveryBytes;
     this.#queue.push({ run, connectionScoped, deliveryBytes, recoveryFrame });
     if (this.#running) return;
@@ -2984,6 +2997,7 @@ export class RowClientHost {
     this.#running = true;
     let job: Job | undefined;
     while ((job = this.#queue.shift()) !== undefined) {
+      if (job.connectionScoped === "editors") this.#queuedEditors--;
       this.#queuedDeliveryBytes -= job.deliveryBytes;
       try {
         this.#turn++;

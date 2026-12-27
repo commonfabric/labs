@@ -139,12 +139,16 @@ export class CollaborativeEditor {
   #marks: readonly Highlight[] = [];
   #paint = 0;
   #closed = false;
+
   /** Called when nothing that a person typed waits for the server any more. */
   #released?: () => void;
+
   /** The text that the template passes. */
   #value = "";
+
   /** The last report of unsaved text, which outlives the editor. */
   #notice?: HTMLElement;
+
   #composing = false;
 
   /** What has arrived and is not applied yet, the oldest first. */
@@ -152,6 +156,7 @@ export class CollaborativeEditor {
 
   /** Whether the editor needs the saved text and has not received it yet. */
   #requested = false;
+
   #applying?: Promise<void>;
   #selectionPending = false;
   #selected = false;
