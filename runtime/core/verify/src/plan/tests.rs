@@ -4,6 +4,7 @@ use super::{reasons::*, *};
 
 mod charges;
 mod members;
+mod prediction;
 mod requests;
 
 const UNIT: TypeId = TypeId(0);
