@@ -79,6 +79,7 @@ fn shared_subscribe_vectors() {
                     once: true,
                     projection: Some(vec![0, 4]),
                     rows: false,
+                    page: None,
                 }
             );
             assert_eq!(

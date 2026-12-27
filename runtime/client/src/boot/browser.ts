@@ -210,7 +210,12 @@ export const host = createHost({
         if (result.subId !== subscription) {
           throw new Error("Retired event binding");
         }
-        events.track(result.event, actions[0]);
+        events.track(
+          result.event,
+          actions[0],
+          undefined,
+          result.independentOf,
+        );
       }
       finishGesture();
       return result;

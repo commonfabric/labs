@@ -63,6 +63,47 @@ fn may_lift(label: &Label, person: &str) -> bool {
     })
 }
 
+/// Checks whether a page may open the instance that a reference names without
+/// an act of the person. `people` are those who can see who opened it. `None`
+/// means that nobody can.
+///
+/// Opening tells `people` that the page had the reference. `labels` are those of
+/// the reference, of the row that holds it, and of each condition that chose it.
+/// `people` must be permitted to read all of them.
+pub fn may_open(labels: &[Label], people: Option<&Label>) -> bool {
+    people.is_none_or(|people| labels.iter().all(|label| within_ceiling(label, people)))
+}
+
+#[test]
+fn a_part_opens_if_those_who_see_it_may_read_every_label() {
+    let public = Label::default();
+    let readers = |names: &[&str]| Label {
+        confidentiality: vec![
+            names
+                .iter()
+                .map(|n| crate::Atom::User((*n).into()))
+                .collect(),
+        ],
+        ..Label::default()
+    };
+    let (alice, both) = (readers(&["did:alice"]), readers(&["did:alice", "did:bob"]));
+    let private = std::slice::from_ref(&alice);
+    // Nobody sees who opens it, so no label matters.
+    assert!(may_open(private, None));
+    assert!(may_open(&[], Some(&public)));
+    assert!(may_open(private, Some(&alice)));
+    assert!(may_open(std::slice::from_ref(&both), Some(&alice)));
+    for people in [&both, &public] {
+        assert!(!may_open(private, Some(people)));
+        for mixed in [
+            [public.clone(), alice.clone()],
+            [alice.clone(), public.clone()],
+        ] {
+            assert!(!may_open(&mixed, Some(people)));
+        }
+    }
+}
+
 #[test]
 fn an_outside_link_leaves_with_whoever_may_lift_its_limits() {
     let public = Label::default();

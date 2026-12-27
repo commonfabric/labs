@@ -135,7 +135,7 @@ impl Execution<'_> {
                 .read(|s| {
                     let bindings = s.authenticated_bindings(row)?;
                     let plan = |hash| {
-                        let bytes = s.plan_bytes(hash)?;
+                        let bytes = following::executable_bytes(s, hash)?;
                         Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
                     };
                     inputs::policy_roles(s, &mut classes, &policies, &bindings, plan)

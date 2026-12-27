@@ -3,7 +3,7 @@
 use super::{
     cross_space_verbs::refused,
     instance_bindings::{database, instance, pattern, upgrade},
-    part_lookups::{Tab, attempt, call, times},
+    part_lookups::{Tab, call, outcome, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -180,7 +180,7 @@ impl Desk {
         let mut caller = self.server.connect(person).await;
         let n = self.next();
         let text = vec![("text", Argument::Text(text.into()))];
-        refused(&attempt(&mut caller, target, verb, n, text).await)
+        refused(&outcome(&mut caller, target, verb, n, text).await)
     }
 
     /// Counts texts in the list as this person reads it from the page or a card.
@@ -395,7 +395,7 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
                     ("text", Argument::Text("Bread".into())),
                     ("page", Argument::Handle(page.1)),
                 ];
-                let outcome = attempt(&mut caller, card, "pass", n, passed).await;
+                let outcome = outcome(&mut caller, card, "pass", n, passed).await;
                 assert_eq!(refused(&outcome).is_none(), taken, "{outcome:?}");
             }
         }
@@ -458,7 +458,7 @@ async fn a_card_adds_a_row_with_the_default_that_the_page_declares() {
         ("from", Argument::Text("Milk".into())),
         ("to", Argument::Text("signed".into())),
     ];
-    let outcome = attempt(&mut desk.owner, card, "change", n, texts).await;
+    let outcome = outcome(&mut desk.owner, card, "change", n, texts).await;
     assert_eq!(refused(&outcome), Some(ReasonClass::Policy));
     assert_eq!(desk.read(1, page, shown).await, [0, 1, 1, 2, 0]);
 }

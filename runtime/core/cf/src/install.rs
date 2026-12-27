@@ -9,6 +9,8 @@ use commonfabric_core_client::{
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
 };
+use commonfabric_core_ir::plan::decode_executable;
+use commonfabric_core_server::exec_core::collection_refusal;
 use notify::{RecursiveMode, Watcher};
 use serde_json::{Value, json};
 
@@ -474,6 +476,10 @@ async fn home_root(
     let lock = &plan.updated_lock;
     let lineage = fixed(&lock.lineage)?;
     let text = lock.to_json().map_err(|_| "Invalid compiler lock")?;
+    let executable = decode_executable(&plan.plan_bytes).map_err(|_| "Invalid compiled plan")?;
+    if let Some(reason) = collection_refusal(&executable, lock) {
+        return Err(usage(&reason).into());
+    }
     if !exists {
         committed(client.create(true, Some(lineage), random()?).await?)?;
     }
