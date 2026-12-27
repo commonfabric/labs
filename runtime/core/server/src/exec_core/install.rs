@@ -44,6 +44,24 @@ impl Selection {
         self.directory.is_some() || !self.excluded.is_empty()
     }
 
+    /// The sole owner whose rows the selection can include. A configured
+    /// collection can contain shared rows from many owners.
+    pub(super) fn owner(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> Option<[u8; 32]> {
+        if let Some(inputs) = &self.directory {
+            let instance = inputs.collection_instance(relation);
+            Some(crate::directory::application::owner(
+                instance, actor.0, scope,
+            ))
+        } else {
+            (scope == Scope::PerUser).then_some(actor.0)
+        }
+    }
+
     pub fn visible(
         &self,
         relation: RelationId,
@@ -52,8 +70,7 @@ impl Selection {
         owner: [u8; 32],
         actor: PrincipalId,
     ) -> bool {
-        if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
+        if self.directory.is_some() {
             scope != Scope::PerSession
                 && part
                     == if scope == Scope::PerSpace {
@@ -61,7 +78,7 @@ impl Selection {
                     } else {
                         partition(actor)
                     }
-                && owner == crate::directory::application::owner(instance, actor.0, scope)
+                && Some(owner) == self.owner(relation, scope, actor)
         } else {
             !self.excluded.contains(&owner) && visible_to(scope, part, owner, actor)
         }
