@@ -594,12 +594,21 @@ pub struct Refusal {
     pub difference: Option<Vec<u8>>,
 }
 
+// The table `release_refusals` names no version of the comparison, so it is not
+// read, and each release in it is tried once more.
 impl Store {
-    pub fn release_refusal(&self, id: Hash, release: Hash) -> Result<Option<Refusal>> {
+    /// The refusal of `release`, unless a comparison earlier than `comparison`
+    /// gave it (FOLLOW-24).
+    pub fn release_refusal(
+        &self,
+        id: Hash,
+        release: Hash,
+        comparison: u32,
+    ) -> Result<Option<Refusal>> {
         let db = self.db();
         if db
             .query(
-                "SELECT 1 FROM sqlite_schema WHERE name='release_refusals'",
+                "SELECT 1 FROM sqlite_schema WHERE name='refused_releases'",
                 [],
                 |_| Ok(()),
             )?
@@ -607,9 +616,10 @@ impl Store {
         {
             return Ok(None);
         }
-        let sql = "SELECT reason,changes,difference FROM release_refusals WHERE follow_id=? AND release=?";
+        let sql = "SELECT reason,changes,difference FROM refused_releases
+            WHERE follow_id=? AND release=? AND comparison>=?";
         Ok(db
-            .query(sql, params![id, release], |row| {
+            .query(sql, params![id, release, comparison], |row| {
                 Ok(Refusal {
                     reason: row.get(0)?,
                     changes: row.get(1)?,
@@ -619,19 +629,26 @@ impl Store {
             .pop())
     }
 
-    pub fn refuse_release(&mut self, id: Hash, release: Hash, refusal: Refusal) -> Result<()> {
+    pub fn refuse_release(
+        &mut self,
+        id: Hash,
+        release: Hash,
+        comparison: u32,
+        refusal: Refusal,
+    ) -> Result<()> {
         self.write(|w| {
             w.write_op(|db| {
                 db.batch(
-                    "CREATE TABLE IF NOT EXISTS release_refusals(
-                    follow_id BLOB PRIMARY KEY, release BLOB, reason TEXT,
-                    changes BLOB, difference BLOB) WITHOUT ROWID",
+                    "CREATE TABLE IF NOT EXISTS refused_releases(
+                    follow_id BLOB PRIMARY KEY, release BLOB, comparison INTEGER,
+                    reason TEXT, changes BLOB, difference BLOB) WITHOUT ROWID",
                 )?;
                 db.execute(
-                    "INSERT OR REPLACE INTO release_refusals VALUES(?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO refused_releases VALUES(?,?,?,?,?,?)",
                     params![
                         id,
                         release,
+                        comparison,
                         refusal.reason,
                         refusal.changes,
                         refusal.difference

@@ -166,6 +166,21 @@ pub(super) async fn send(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> Option<ReasonClass> {
+    match outcome(caller, target, verb, n, arguments).await {
+        Outcome::Committed { .. } => None,
+        Outcome::Refused { reason } => Some(reason.class()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Invokes a verb and returns its final outcome, including a handler fault.
+pub(super) async fn outcome(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Outcome {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -191,9 +206,7 @@ pub(super) async fn send(
                 let time = std::time::Duration::from_millis((*retry_after_ms).into());
                 tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return None,
-            Outcome::Refused { reason } => return Some(reason.class()),
-            _ => panic!("{reply:?}"),
+            final_outcome => return final_outcome.clone(),
         }
     }
 }
@@ -383,10 +396,12 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
-    socket: Socket,
+    pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
     /// The message that opened the page.
     pub(super) first: Vec<u8>,
+    /// Every message about the page, one after the other.
+    received: Vec<u8>,
 }
 
 impl Tab {
@@ -409,29 +424,41 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let shown = Self::attempt(socket, app, lock).await;
+        shown.unwrap_or_else(|reason| panic!("{page}: {reason:?}"))
+    }
+
+    /// The same, or the reason why the server does not open the page.
+    pub(super) async fn attempt(
+        socket: Socket,
+        app: Space,
+        lock: &PlanLock,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
         let mut tab = Self {
             socket,
             browser: Default::default(),
             first: vec![],
+            received: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
-        assert!(
-            matches!(reply, ServerMessage::First(_)),
-            "{page}: {reply:?}"
-        );
+        if let ServerMessage::Refusal(refusal) = reply {
+            return Err(refusal.reason);
+        }
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         tab.first = reply.encode().unwrap();
-        let render = tab.paint(page, &tab.first.clone());
-        (tab, render)
+        let render = tab.paint(&tab.first.clone());
+        Ok((tab, render))
     }
 
-    fn paint(&mut self, page: &str, message: &[u8]) -> Vec<u8> {
-        let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{page}: {reply:?}");
-        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-        let render = self.browser.tick(&clock);
-        assert!(render.starts_with(b"CRAB\x01\x00"), "{page}: {render:?}");
-        render
+    /// Whether a message had the text, painted or not.
+    pub(super) fn received(&self, text: &str) -> bool {
+        super::cross_space_verbs::holds(&self.received, text)
+    }
+
+    pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+        self.received.extend(message);
+        paint(&mut self.browser, message)
     }
 
     /// Waits until the open page has painted each text.
@@ -446,10 +473,20 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(page, &message);
+            let render = self.paint(&message);
             texts.retain(|text| !paints(&render, text));
         }
     }
+}
+
+/// Gives a message to a browser and returns what it paints.
+pub(super) fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
 }
 
 pub(super) fn paints(render: &[u8], text: &str) -> bool {
@@ -647,6 +684,40 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
     for (content, mut tab) in tabs {
         tab.follow(content, vec!["Carpe diem"]).await;
     }
+}
+
+/// The page names each card and has a place for its view.
+const VIEWLESS: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+type State = {cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const Plain = pattern((s:PatternState<{name:string}>)=>({title:s.name}));
+const Drawn = pattern((s:PatternState<{name:string}>)=>({title:s.name,[UI]:<b>{s.name}</b>}));
+const plain = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Plain({name}); s.cards.push({card});
+});
+const drawn = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Drawn({name}); s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    plain:plain(s),drawn:drawn(s),[UI]:<ul>{s.cards.map(c=><li>{c.card.title}{c.card}</li>)}</ul>
+}));
+"#;
+
+#[tokio::test]
+async fn a_page_names_a_created_instance_that_has_no_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, VIEWLESS, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    for (n, name) in [(30, "plain"), (31, "drawn")] {
+        let title = Argument::Text(name.into());
+        call(&mut owner, app, name, n, vec![("name", title)]).await;
+    }
+    let (_, render) = Tab::open(&server, "the page", app, &lock).await;
+    let texts = ["plain", "drawn", "This item is not available."];
+    assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
 }
 
 /// The server composes the pages with an editor, and gives each instance that
