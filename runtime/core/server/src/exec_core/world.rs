@@ -890,8 +890,35 @@ impl Worlds {
         if entry.head != (pos.generation, pos.batch)
             || entry.plan != Some(verified.hash())
             || !entry.dirty.is_empty()
-            || entry.loaded.contains(&relation)
         {
+            return None;
+        }
+        let reader = read.host.reader(read.actor.principal, read.policy.instance);
+        if reader.selection.directory.is_none() {
+            // A configured page has no single owner to seek. Its complete
+            // projection has already selected the reader's identifiers.
+            // Reuse that bounded set even if many sibling rows are loaded.
+            if !entry.loaded.contains(&relation) {
+                return None;
+            }
+            let source = read.root.relation(key(plan, relation))?;
+            let mut rows = Vec::new();
+            for (id, &r) in &entry.references {
+                if r != relation {
+                    continue;
+                }
+                if rows.len() == limit {
+                    return Some(Collection::TooLong);
+                }
+                let row = source.unindexed_row(source.slot(id)?)?;
+                if !reader.visible(plan, r, &row) {
+                    return None;
+                }
+                rows.push(confirmed_row(r, row));
+            }
+            return Some(Collection::Complete(rows));
+        }
+        if entry.loaded.contains(&relation) {
             return None;
         }
         let count = *entry.inspected.get(&relation)?;

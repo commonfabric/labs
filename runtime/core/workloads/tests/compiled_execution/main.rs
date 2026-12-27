@@ -1009,6 +1009,7 @@ impl render::Snapshot for Snapshot<'_> {
             .find(|(p, _)| p.verified().hash() == *hash)
             .ok_or(Refusal::Missing)?;
         Ok(render::ChildSnapshot {
+            confirmed: None,
             installed,
             view: *view,
             world: match key {
@@ -1026,6 +1027,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         _: &commonfabric_core_exec::subs::Subscription,
         _: Option<&commonfabric_core_exec::eval::OutputRow>,
+        _: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Binding::Collection { relation } = binding else {

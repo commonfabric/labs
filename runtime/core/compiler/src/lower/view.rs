@@ -594,15 +594,11 @@ impl<'a> Lower<'a, '_> {
                     };
                     arguments.insert(id, argument);
                 }
-                // The binding site decides which parent handler receives this press.
-                let prediction = if event.index_key() == b"cf-files" {
+                // Only the mount knows the parent handler. It can opt in
+                // after checking the verb against the parent's own plan.
+                if event.index_key() == b"cf-files" {
                     self.unpredicted(f, e.span());
-                    Prediction::ConfirmedOnly
-                } else {
-                    Prediction::Predict {
-                        holes: Default::default(),
-                    }
-                };
+                }
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -611,7 +607,7 @@ impl<'a> Lower<'a, '_> {
                     arguments,
                     lookups: vec![],
                     session_reads: Set::new(),
-                    prediction,
+                    prediction: Prediction::ConfirmedOnly,
                 });
             }
             if let Expression::StaticMemberExpression(m) = callee.get_inner_expression()

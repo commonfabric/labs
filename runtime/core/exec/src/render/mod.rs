@@ -223,8 +223,37 @@ fn protected_template(def: &PlanTemplate) -> bool {
     def.has_reviewed_event() || def.holes.values().any(protected_hole)
 }
 
-pub(crate) fn protected(plan: &ExecutablePlan) -> bool {
-    plan.templates.values().any(protected_template)
+/// A press can switch to another arm or add the first row of an empty list.
+/// Check those templates too, but skip unrelated views of the same plan.
+pub(crate) fn protected(plan: &ExecutablePlan, view: ViewId) -> bool {
+    let Some(root) = plan.views.get(&view).and_then(|view| view.template) else {
+        return false;
+    };
+    let mut pending = vec![root];
+    let mut seen = PlanKeys::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let template = &plan.templates[&id];
+        if protected_template(template) {
+            return true;
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region { arms, default, .. } => {
+                    pending.extend(arms.values().chain(default).copied());
+                }
+                TemplateNode::List { item, .. } => pending.push(*item),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 impl Scene {
@@ -253,7 +282,13 @@ impl Node {
 
     fn restore(&mut self, confirmed: Self, definitions: &PlanTable<TemplateId, Registration>) {
         let def = &definitions[&self.template].definition;
-        if self.template != confirmed.template || def.has_reviewed_event() {
+        if self.template != confirmed.template {
+            if self.protected(definitions) || confirmed.protected(definitions) {
+                *self = confirmed;
+            }
+            return;
+        }
+        if def.has_reviewed_event() {
             *self = confirmed;
             return;
         }
@@ -768,6 +803,66 @@ mod tests {
     use super::*;
     use crate::{browser_fixture as fixture, runtime::QueryOrder};
     use commonfabric_core_kernel::LabelDictionary;
+
+    #[test]
+    fn a_trusted_sibling_preserves_a_switch_between_ordinary_arms() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let ordinary = plan.templates[&TemplateId(0)].clone();
+        plan.templates.insert(TemplateId(1), ordinary.clone());
+        plan.templates.insert(TemplateId(2), ordinary.clone());
+        let mut other = ordinary;
+        other.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Trusted {
+            policy: PolicyId(0),
+        };
+        plan.templates.insert(TemplateId(3), other.clone());
+        assert!(!protected(&plan, fixture::VIEW));
+        let mut root = other;
+        let mut selector = root.holes[&HoleId(0)].clone();
+        selector.sink = SinkClass::Text;
+        root.holes.insert(HoleId(1), selector);
+        root.root = TemplateNode::Fragment {
+            children: vec![
+                TemplateNode::Hole { hole: HoleId(0) },
+                TemplateNode::Region {
+                    selector: HoleId(1),
+                    arms: [(1, TemplateId(1)), (2, TemplateId(2))].into(),
+                    default: None,
+                },
+            ],
+        };
+        plan.templates.insert(TemplateId(0), root);
+        assert!(protected(&plan, fixture::VIEW));
+        let hash = executable_hash(&plan).unwrap();
+        let public = LabelDictionary::default().public();
+        let draw = |n| {
+            let row = OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(
+                    Value::Record(
+                        [(fixture::KEY.0, Datum::new(Value::Int(n), public.clone()))].into(),
+                    ),
+                    public.clone(),
+                ),
+                order: Rc::new(QueryOrder::Ordinal(0)),
+            };
+            scene(
+                &plan,
+                hash,
+                fixture::VIEW,
+                &[row],
+                None,
+                &mut |_, _| unreachable!(),
+                &mut |_, _, _, v| Ok(Some(v.clone())),
+            )
+            .unwrap()
+        };
+        let mut visible = draw(2);
+        visible.restore(draw(1));
+        let root = visible.root.unwrap();
+        assert_eq!(*root.holes[&HoleId(0)].value, Value::Int(1));
+        assert_eq!(root.regions[0].1.as_ref().unwrap().template, TemplateId(2));
+    }
 
     #[test]
     fn only_the_ordinary_display_changes_before_confirmation() {

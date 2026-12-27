@@ -505,18 +505,16 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        if missing(&run, &stated) || self.shifted(&run) {
+        if missing(&run, &stated) {
             failed.insert(self.id.clone());
             return None;
         }
-        for state in replay.local {
-            if state.ordinal > self.ordinal
-                && state.space == self.space
-                && state.plan == self.plan
-                && state.instance == self.instance
-            {
-                run.changes.retain(|edit| !state.replaces(edit));
-            }
+        // Filter both runs even on the first replay after a new local edit.
+        run.changes
+            .retain(|edit| !self.superseded(edit, replay.local));
+        if self.shifted(&run, replay.local) {
+            failed.insert(self.id.clone());
+            return None;
         }
         if let Some(changes) = &mut revisions {
             for entry in &run.changes {
@@ -572,7 +570,9 @@ fn same_values(a: &crate::Row, b: &crate::Row) -> bool {
 }
 
 /// Final values of the rows a run created and did not remove again.
-fn creations(edits: &[Staged]) -> PlanMap<Id, (RelationId, crate::Row)> {
+fn creations<'a>(
+    edits: impl IntoIterator<Item = &'a Staged>,
+) -> PlanMap<Id, (RelationId, crate::Row)> {
     let mut rows = PlanMap::new();
     for edit in edits {
         match &edit.change {
@@ -594,13 +594,27 @@ fn creations(edits: &[Staged]) -> PlanMap<Id, (RelationId, crate::Row)> {
 }
 
 impl Pending {
+    fn superseded(&self, edit: &Staged, local: &[SessionOverlay]) -> bool {
+        local.iter().any(|state| {
+            state.ordinal > self.ordinal
+                && state.space == self.space
+                && state.plan == self.plan
+                && state.instance == self.instance
+                && state.replaces(edit)
+        })
+    }
+
     /// Replaying a loop reuses its provisional ordinals. A different set
     /// of creations must never take over the elements of the previous run.
-    fn shifted(&self, run: &crate::runtime::Run) -> bool {
+    fn shifted(&self, run: &crate::runtime::Run, local: &[SessionOverlay]) -> bool {
         if !self.allocations.values().any(|made| made.place.is_none()) {
             return false;
         }
-        let before = creations(&self.edits);
+        let before = creations(
+            self.edits
+                .iter()
+                .filter(|edit| !self.superseded(edit, local)),
+        );
         let after = creations(&run.changes);
         before.len() != after.len()
             || before.iter().any(|(id, (relation, row))| {
@@ -676,15 +690,7 @@ pub(super) fn visible_edits(
         for edit in &event.edits {
             let presence = matches!(&edit.change, RowChange::Set(key, field, _)
                 if plan.relations[&key.relation].fields[field].storage == StorageClass::Presence);
-            if !(event.predict || presence)
-                || local.iter().any(|state| {
-                    state.ordinal > event.ordinal
-                        && state.space == space
-                        && state.plan == hash
-                        && state.instance == instance
-                        && state.replaces(edit)
-                })
-            {
+            if !(event.predict || presence) || event.superseded(edit, local) {
                 continue;
             }
             let mut edit = edit.clone();

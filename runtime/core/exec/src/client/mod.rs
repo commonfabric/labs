@@ -1537,7 +1537,15 @@ impl BrowserCore {
             child_binding = EventBinding {
                 target: EventBindingTarget::Handler { handler },
                 argument_row_type: verified.handlers[&handler].argument_row_type,
-                prediction: child.binding.prediction.clone(),
+                // Only a direct slot whose verified handler passed
+                // parent_verbs reaches this branch. A window stays remote.
+                prediction: if gesture.event_type.index_key() == b"cf-files" {
+                    Prediction::ConfirmedOnly
+                } else {
+                    Prediction::Predict {
+                        holes: Default::default(),
+                    }
+                },
                 arguments: Default::default(),
                 lookups: vec![],
                 session_reads: session_reads(
@@ -2623,6 +2631,7 @@ impl BrowserCore {
                 sub.window = ViewWindow::default();
             }
             let support = &snapshot.support;
+            let start = self.counters.fuel_used;
             let compose = |world: &World,
                            labels: &mut LabelDictionary,
                            counters: &mut EvalCounters| {
@@ -2643,12 +2652,11 @@ impl BrowserCore {
                     &sub,
                     labels,
                     counters,
-                    BUDGET,
+                    BUDGET.saturating_sub(counters.fuel_used - start),
                     subscriptions.root(request.id),
                 )
                 .ok()
             };
-            let start = self.counters.fuel_used;
             self.counters.limit = None;
             let edits = prediction::visible_edits(
                 &verified,
@@ -2661,7 +2669,7 @@ impl BrowserCore {
             )?;
             // Ordinary pages need one drawing. Only a protected place needs a
             // second drawing to supply its confirmed values and captures.
-            let protected = !edits.is_empty() && render::protected(&verified);
+            let protected = !edits.is_empty() && render::protected(&verified, request.view);
             let confirmed =
                 protected.then(|| compose(&world, &mut self.labels, &mut self.counters));
             crate::runtime::apply_rows(&mut world, &edits, session.partition());

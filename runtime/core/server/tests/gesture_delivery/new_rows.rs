@@ -46,6 +46,10 @@ fn lines(scope: &str, add: &str) -> String {
     LINES.replace("SCOPE", scope).replace("ADD", add)
 }
 
+// The list can already contain a committed row called "mine". The name
+// in a second press must refer to the row created by the pending press.
+const CHOOSE_NEW: &str = r#"s.chosen = s.lines.findLast((line) => line.text === "mine");"#;
+
 /// Whether another person closes the list before the first press arrives.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum List {
@@ -221,24 +225,22 @@ fn created(outcome: &Option<Outcome>) -> [u8; 32] {
 
 #[tokio::test]
 async fn an_event_field_that_holds_a_new_row_reaches_no_other_row() {
-    let add = format!(r#"if (s.open) {{ put("mine"); {CHOOSE} }} else put("late");"#);
-    let source = lines("PerSpace", &add);
+    let source = lines("PerSpace", r#"if (s.open) put("mine"); else put("late");"#);
     for list in [List::Kept, List::Closed] {
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
-        let first = created(&app.fire(1, click("Add")).await.outcome);
+        app.fire(1, click("Add")).await;
         let added = app.submit(1, click("Add"));
-        let strike = app.submit(1, click("Strike"));
-        let mut pressed = app.submit(1, click("Mark"));
-        let event = added.event.as_ref().unwrap().client_event_id.clone();
-        let bytes = &strike.event.as_ref().unwrap().session_values;
-        let name = &bytes[name(bytes, &event)];
-        on_new_row(pressed.event.as_mut().unwrap(), &first, &event, name);
+        assert_eq!(texts(app.view(1), "p"), ["mine:", "mine:"]);
+        let pressed = app.submit(1, click("Mark").nth(1));
+        assert_eq!(texts(app.view(1), "p"), ["mine:", "mine:struck"]);
         if list == List::Closed {
             app.fire(0, click("Close")).await;
         }
         app.settle(added).await;
         let answer = app.settle(pressed).await;
         if list == List::Kept {
+            assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(texts(app.view(0), "p"), ["mine:", "mine:struck"]);
             assert_eq!(texts(app.view(1), "p"), ["mine:", "mine:struck"]);
         } else {
             refused(&app, &answer, ReasonClass::Evidence, "an event field");
@@ -300,7 +302,7 @@ async fn a_stored_answer_without_places_admits_no_name() {
 /// second one from a page with the edited pattern.
 #[tokio::test]
 async fn a_press_after_an_edit_reaches_no_other_row() {
-    let add = format!(r#"put("first"); put("mine"); {CHOOSE}"#);
+    let add = format!(r#"put("first"); put("mine"); {CHOOSE_NEW}"#);
     let source = lines("PerSpace", &add);
     // The first call now creates the row that the page chooses.
     let edited = source.replace(

@@ -2285,15 +2285,7 @@ impl Schema<'_> {
             require(lookups.is_empty(), EventLookups)?;
             require(event.session_reads.is_empty(), EventSessionReads)?;
             require(
-                event.prediction == Prediction::ConfirmedOnly
-                    || source != EventSource::File
-                        && matches!(
-                            event.target,
-                            EventBindingTarget::VerbRef {
-                                reference: Binding::Input { .. }
-                            }
-                        )
-                        && matches!(&event.prediction, Prediction::Predict { holes } if holes.is_empty()),
+                event.prediction == Prediction::ConfirmedOnly,
                 EventPrediction,
             )?;
         }

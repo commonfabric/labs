@@ -36,6 +36,8 @@ pub struct ChildSnapshot<'a> {
     pub installed: &'a InstalledPlan,
     pub instance: Vec<u8>,
     pub world: &'a World,
+    /// Present when the browser supplies a drawing with pending child edits.
+    pub confirmed: Option<&'a World>,
     pub provider: Option<&'a dyn QueryBindings>,
     pub view: ViewId,
 }
@@ -57,6 +59,7 @@ pub trait Snapshot {
         &self,
         _parent: &Subscription,
         _row: Option<&OutputRow>,
+        _input: InputId,
         _binding: &Binding,
     ) -> Result<Datum, Refusal> {
         Err(Refusal::Missing)
@@ -170,6 +173,7 @@ impl Composition {
             evaluator,
             request,
             inputs: &PlanTable::new(),
+            confirmed: None,
         };
         let root = if let Some(mounted) = mounted {
             frame.renderer.reserve_below(mounted.first_child);
@@ -223,6 +227,7 @@ impl Composition {
 #[derive(Clone, Copy)]
 struct Source<'a> {
     evaluator: &'a Evaluator<'a>,
+    confirmed: Option<&'a Evaluator<'a>>,
     request: &'a Subscription,
     inputs: &'a PlanTable<InputId, Datum>,
 }
@@ -256,8 +261,14 @@ impl Frame<'_> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel)?;
+        let mut scene = compose(evaluator, request, self.labels, self.counters, self.fuel)?;
         self.charge(self.counters.fuel_used - start)?;
+        if let Some(confirmed) = source.confirmed {
+            let start = self.counters.fuel_used;
+            let prior = compose(confirmed, request, self.labels, self.counters, self.fuel)?;
+            self.charge(self.counters.fuel_used - start)?;
+            scene.restore(prior);
+        }
         let mut batch = RenderBatch::default();
         let root = self.renderer.render(previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
@@ -410,13 +421,13 @@ impl Frame<'_> {
                 }
                 for (input, binding) in &sub.bindings {
                     if !bindings.contains_key(input) {
-                        inputs.insert(*input, self.capture(source, row, binding)?);
+                        inputs.insert(*input, self.capture(source, row, *input, binding)?);
                     }
                 }
                 for (input, binding) in bindings.iter() {
-                    let mut value = self.capture(source, row, binding)?;
                     let mut input = *input;
-                    if evaluator.plan().interface.ref_sites.contains_key(id) {
+                    let reference = evaluator.plan().interface.ref_sites.contains_key(id);
+                    if reference {
                         let SubPlanTarget::Plan { hash } = target else {
                             self.slot_error(&address, old);
                             return Ok(());
@@ -426,23 +437,25 @@ impl Frame<'_> {
                             self.slot_error(&address, old);
                             return Ok(());
                         };
-                        if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
-                        {
-                            let mut datum = evaluator
-                                .world
-                                .rows
-                                .get(row)
-                                .and_then(|r| r.fields.get(field))
-                                .ok_or(Refusal::Missing)?
-                                .clone();
-                            datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
-                            value = datum;
-                        }
                         input = mapped;
                         if inputs.contains_key(&input) {
                             self.slot_error(&address, old);
                             return Ok(());
                         }
+                    }
+                    let mut value = self.capture(source, row, input, binding)?;
+                    if reference
+                        && let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
+                    {
+                        let mut datum = evaluator
+                            .world
+                            .rows
+                            .get(row)
+                            .and_then(|r| r.fields.get(field))
+                            .ok_or(Refusal::Missing)?
+                            .clone();
+                        datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
+                        value = datum;
                     }
                     inputs.insert(input, value);
                 }
@@ -653,9 +666,33 @@ impl Frame<'_> {
                 });
                 current.minimum = Some(text);
             } else {
+                // Bind the same mount inputs to the confirmed rows. A child
+                // paints after its parent, outside the parent's restoration.
+                let confirmed = child
+                    .confirmed
+                    .filter(|_| protected(plan, sub.view))
+                    .map(|base| {
+                        let mut base = base.clone();
+                        base.inputs.clone_from(&world.inputs);
+                        base.query_parameters.clone_from(&world.query_parameters);
+                        base
+                    });
+                let prior = confirmed.as_ref().map(|base| {
+                    let mut prior = Evaluator::new(
+                        &verified,
+                        base,
+                        evaluator.session,
+                        evaluator.identity,
+                        &bindings,
+                        &authority,
+                    );
+                    prior.query_bindings = child.provider;
+                    prior
+                });
                 current.root = self.paint(
                     Source {
                         evaluator: &eval,
+                        confirmed: prior.as_ref(),
                         request: &sub,
                         inputs: &inputs,
                     },
@@ -696,6 +733,7 @@ impl Frame<'_> {
         &mut self,
         source: Source<'_>,
         row: Option<&OutputRow>,
+        input: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Source {
@@ -730,7 +768,7 @@ impl Frame<'_> {
                     _ => return Err(Refusal::InvalidInput),
                 }
             }
-            _ => self.snapshot.reference(request, row, binding)?,
+            _ => self.snapshot.reference(request, row, input, binding)?,
         };
         if !cfc::readable(&value, evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?

@@ -188,7 +188,7 @@ impl Holds {
                     .filter(|r| r.relation == relation)
                     .cloned()
                     .collect()
-            } else if revision.is_some()
+            } else if !singleton
                 && let Some(collection) = worlds.collection(read, verified, relation, remaining)
             {
                 match collection {
@@ -564,16 +564,12 @@ fn collect(
     let mut rows = vec![];
     if let Some(source) = read.root.relation(key) {
         let mut slots = source.slots();
-        // A configured collection can have several authors. Walk its
-        // loaded headers until this reader reaches the limit, skipping
-        // sibling owners just as the confirmed projection does. A directory
-        // instance has an owner index to seek after the first page.
-        let headers = if directory.is_some() {
-            limit
-        } else {
-            usize::MAX
-        };
-        for slot in slots.by_ref().take(headers) {
+        // Without the configured projection, a limit on all the row
+        // headers would let sibling owners affect the choice of hold.
+        if directory.is_none() && !reader.selection.excluded.is_empty() {
+            return Ok(None);
+        }
+        for slot in slots.by_ref().take(limit) {
             let header = source.row_header(slot).ok_or("Missing row header")?;
             if reader.visible(plan, relation, &header) {
                 if rows.len() == limit {
@@ -588,8 +584,8 @@ fn collect(
         if slots.next().is_none() {
             return Ok(Some(rows));
         }
-        // Even excluded slots count toward the scan limit. Seek just this
-        // owner so a large sibling cannot force a change of representation.
+        // Even excluded slots count toward the scan limit. Seek this
+        // owner if the installation has an owner index.
         rows.clear();
     }
     if let Some(directory) = directory {

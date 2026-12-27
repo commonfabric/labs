@@ -38,6 +38,70 @@ pub fn predictable(
     {
         return false;
     }
+    // A writable input names its column by row type. Several relations
+    // can share the type, so all possible destinations must be ordinary.
+    let ordinary = |relation: &RelationDef, field| {
+        relation.policies.authorized_writers.is_none()
+            && relation
+                .fields
+                .get(&field)
+                .is_some_and(|column| column.write_requirement(&relation.policies).is_none())
+    };
+    for write in &effects.writes {
+        if !charge(1)
+            || !plan
+                .relations
+                .get(&write.relation)
+                .is_some_and(|r| ordinary(r, write.field))
+        {
+            return false;
+        }
+    }
+    for (&parameter, fields) in &effects.writes_through_parameters {
+        let Some(input) = handler
+            .state
+            .get(&parameter)
+            .and_then(|id| plan.inputs.get(id))
+        else {
+            return false;
+        };
+        let Some(TypeDef::Reference { kind }) = plan.types.get(input.ty.0 as usize) else {
+            return false;
+        };
+        let (row, column) = match *kind {
+            RefKind::Writable { row_type, field } | RefKind::FieldRef { row_type, field } => {
+                (row_type, Some(field))
+            }
+            RefKind::RowRef { row_type } => (row_type, None),
+            _ => return false,
+        };
+        if !charge(plan.relations.len()) {
+            return false;
+        }
+        for relation in plan.relations.values().filter(|r| r.row_type == row) {
+            if !charge(1 + fields.len())
+                || column.is_some_and(|field| !ordinary(relation, field))
+                || fields.iter().any(|&field| !ordinary(relation, field))
+            {
+                return false;
+            }
+        }
+    }
+    for id in effects.creates.iter().chain(&effects.removes) {
+        let Some(relation) = plan.relations.get(id) else {
+            return false;
+        };
+        if !charge(1 + relation.fields.len())
+            || relation.policies.authorized_writers.is_some()
+            || effects.creates.contains(id)
+                && relation
+                    .fields
+                    .keys()
+                    .any(|&field| !ordinary(relation, field))
+        {
+            return false;
+        }
+    }
     let mut pending = vec![handler.function];
     let mut seen = PlanKeys::new();
     while let Some(id) = pending.pop() {

@@ -363,7 +363,7 @@ d446443222 opens it with 300. More were not tried.
 | --- | --- |
 | 0 | 0, and about 2,300 bytes of script before compression |
 | 1 | Below 1 KB |
-| 2 | Measured growth of 5,478 bytes with gzip, to 660,350 bytes |
+| 2 | Measured growth of 5,208 bytes with gzip, to 660,080 bytes |
 | 3 | Close to 0 |
 | 4 | Below 1 KB |
 | 5 | Unknown |

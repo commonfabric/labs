@@ -1883,13 +1883,13 @@ export const Page = pattern((s: PatternState<State>) => ({
             let state = core.bindings.installations.get_mut(&instance).unwrap();
             Arc::make_mut(&mut state.selection).directory = Some(
                 install::DirectoryInputs::unbound(instance, actor.principal, hash),
-            )
-            .filter(|_| matches!(page, Page::Added(_)));
+            );
             let siblings = match page {
                 Page::Added(with_rows) => with_rows,
                 Page::Configured(with_rows) => {
                     core.bindings.directory_instances = Some(BTreeSet::new());
                     let selection = Arc::make_mut(&mut state.selection);
+                    selection.directory = None;
                     if with_rows {
                         selection.excluded.insert([3; 32]);
                     }
@@ -1926,10 +1926,12 @@ export const Page = pattern((s: PatternState<State>) => ({
                 // Force the in-memory path with more than a page of rows
                 // from a sibling instance in the same relation.
                 store.write(|w| {
-                    for id in 150..210 {
-                        let mut row = empty([id; 32], [3; 32], 0, &indexes);
+                    for id in 0..300u16 {
+                        let mut key = [150; 32];
+                        key[..2].copy_from_slice(&id.to_be_bytes());
+                        let mut row = empty(key, [3; 32], 0, &indexes);
                         row.version = 1;
-                        row.occurrence = Some(vec![id]);
+                        row.occurrence = Some(id.to_be_bytes().to_vec());
                         row.fields
                             .insert(fields.active["title"], Stored::text(&"Other".into()));
                         w.upsert(list, &row)?;

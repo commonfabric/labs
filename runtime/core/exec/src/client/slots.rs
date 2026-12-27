@@ -617,6 +617,7 @@ impl render::Snapshot for Library<'_> {
         &self,
         parent: &Subscription,
         row: Option<&OutputRow>,
+        input: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Binding::Verb { handler, .. } = binding else {
@@ -626,7 +627,7 @@ impl render::Snapshot for Library<'_> {
             return Err(Refusal::Missing);
         }
         let row = row.ok_or(Refusal::Missing)?;
-        let handle = projected::endpoint(row.id, *handler, InputId(0));
+        let handle = projected::endpoint(row.id, *handler, input);
         Ok(Datum::new(
             Value::Reference(Reference::Handle(handle)),
             row.record.label.clone(),
@@ -905,6 +906,7 @@ impl render::Snapshot for Library<'_> {
             installed,
             instance,
             world: ctx.visible.as_ref().unwrap_or(&ctx.world),
+            confirmed: ctx.visible.as_ref().map(|_| &ctx.world),
             provider: Some(ctx.as_ref()),
             view,
         })

@@ -695,6 +695,23 @@ export default pattern((s: PatternState<State>) => {
 }
 
 #[test]
+fn a_write_through_a_bound_input_respects_the_columns_policy() {
+    let source = r#"
+import {handler, pattern, type Confidential, type Default, type MaxConfidentiality, type PatternState, UI} from '@commonfabric/pattern-language';
+type Alice = readonly [{type:'https://commonfabric.org/cfc/atom/User'; subject:'alice'}];
+type State = { size: POLICY<Default<number, 1>, Alice> };
+const change = handler<void, State>((_, s) => { s.size = 2; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <button onClick={change(s)}>{s.size}</button>
+}));
+"#;
+    for policy in ["Confidential", "MaxConfidentiality"] {
+        let (_, plan) = accepted(&request(&source.replace("POLICY", policy)));
+        assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly], "{policy}");
+    }
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';

@@ -241,6 +241,7 @@ impl Snapshot for Library {
         };
         let (installed, provider) = &self.entries[&instance];
         Ok(ChildSnapshot {
+            confirmed: None,
             installed,
             provider: Some(provider),
             instance: instance.as_bytes().to_vec(),

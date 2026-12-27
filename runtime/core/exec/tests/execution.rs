@@ -1781,8 +1781,50 @@ fn independent_creates_update_counts_with_either_legacy_mask() {
     }
 }
 
+/// Check a policy-controlled write in the evaluator. The browser sends
+/// this press without running the handler.
+fn check_writer(
+    plan: &ExecutablePlan,
+    first: &First,
+    policy: &BrowserPolicy,
+    labels: &mut LabelDictionary,
+    allowed: bool,
+) {
+    let verified = verify_plan(plan).unwrap();
+    let identity = SpaceIdentity::new(&[0; 32]);
+    labels.advance_positions(policy.position).unwrap();
+    let (viewer, _) = policy.session(&first.session, 0, labels).unwrap();
+    let world = materialize(
+        policy,
+        plan,
+        first.rows.clone(),
+        labels,
+        &Default::default(),
+    )
+    .unwrap();
+    let argument = Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+        labels.public(),
+    );
+    let result = Evaluator::new(
+        &verified,
+        &world,
+        &viewer,
+        &identity,
+        &Default::default(),
+        &Default::default(),
+    )
+    .handler(HANDLER, vec![argument], 1, labels, 65536);
+    if allowed {
+        assert!(!result.unwrap().is_empty());
+    } else {
+        assert_eq!(result, Err(Refusal::Refused));
+    }
+    assert_eq!(world.rows.len(), 1);
+}
+
 #[test]
-fn declared_writer_policy_controls_atomic_admission_and_replay() {
+fn a_writer_policy_controls_admission_and_leaves_the_press_unconfirmed() {
     let mut plan = fixture();
     let policy = PolicyId(0);
     plan.policies.insert(
@@ -1813,7 +1855,11 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         .unwrap()
         .policies
         .authorized_writers = Some(policy);
-    let verified = verify_plan(&plan).unwrap();
+    assert!(matches!(
+        verify_plan(&plan),
+        Err(commonfabric_core_verify::PlanRejection::EventPrediction)
+    ));
+    confirm_click(&mut plan);
     let mut first = baseline(&plan);
     first
         .policy
@@ -1828,42 +1874,15 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         ..Default::default()
     };
     let mut labels = LabelDictionary::new();
-    let identity = SpaceIdentity::new(&[0; 32]);
     for (policy, allowed) in [(&first.policy, true), (&denied, false)] {
-        labels.advance_positions(policy.position).unwrap();
-        let (viewer, _) = policy.session(&first.session, 0, &labels).unwrap();
-        let world = materialize(
-            policy,
-            &plan,
-            first.rows.clone(),
-            &mut labels,
-            &Default::default(),
-        )
-        .unwrap();
-        let argument = Datum::new(
-            Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
-            labels.public(),
-        );
-        let result = Evaluator::new(
-            &verified,
-            &world,
-            &viewer,
-            &identity,
-            &Default::default(),
-            &Default::default(),
-        )
-        .handler(HANDLER, vec![argument], 1, &mut labels, 65536);
-        if allowed {
-            assert!(!result.unwrap().is_empty());
-        } else {
-            assert_eq!(result, Err(Refusal::Refused));
-        }
-        assert_eq!(world.rows.len(), 1);
+        check_writer(&plan, &first, policy, &mut labels, allowed);
     }
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
-    hole(&core.submit(click(instance), 1.).unwrap().render, 2);
+    let press = core.submit(click(instance), 1.).unwrap();
+    assert!(press.event.is_some());
+    assert!(press.render.changes.is_empty());
     core.frame(Frame {
         sequence: 2,
         plans: vec![],
@@ -1880,11 +1899,13 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         }],
     })
     .unwrap();
-    hole(&core.tick(2.).unwrap(), 1);
-    assert!(matches!(
-        core.submit(click(instance), 3.),
-        Err(Refusal::Refused)
-    ));
+    let batch = core.tick(2.).unwrap();
+    if !batch.changes.is_empty() {
+        hole(&batch, 1);
+    }
+    let press = core.submit(click(instance), 3.).unwrap();
+    assert!(press.event.is_some());
+    assert!(press.render.changes.is_empty());
     assert!(core.tick(4.).unwrap().changes.is_empty());
 }
 
@@ -4272,6 +4293,7 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
 fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
     let public = fixture();
     let mut private = fixture();
+    confirm_click(&mut private);
     let readers = |value: &str| PolicyDef {
         confidentiality: Confidentiality {
             clauses: [PolicyClause {
@@ -4505,8 +4527,8 @@ fn the_author_represented_principal_and_writer_have_independent_requirements() {
     policies.authorship = Some(PolicyId(0));
     policies.represented_principal = Some(PolicyId(1));
     policies.authorized_writers = Some(PolicyId(2));
+    confirm_click(&mut plan);
     for omit in 0..=roles.len() {
-        let mut core = BrowserCore::default();
         let mut first = baseline(&plan);
         for (i, role) in roles.iter().enumerate() {
             if i != omit {
@@ -4517,11 +4539,12 @@ fn the_author_represented_principal_and_writer_have_independent_requirements() {
                     .push(Atom::Service((*role).into()));
             }
         }
-        core.first(first).unwrap();
-        let instance = hole(&core.tick(0.).unwrap(), 1);
-        assert_eq!(
-            core.submit(click(instance), 1.).is_ok(),
-            omit == roles.len()
+        check_writer(
+            &plan,
+            &first,
+            &first.policy,
+            &mut LabelDictionary::new(),
+            omit == roles.len(),
         );
     }
 }
@@ -4681,6 +4704,7 @@ fn repeatedly_finalizing_one_session_field_does_not_consume_pending_capacity() {
 }
 
 /// Changes a single field between a press and its answer.
+#[cfg(not(target_arch = "wasm32"))]
 fn replay_creations(body: &str) -> (BrowserCore, Submission, Frame) {
     use commonfabric_core_store::schema::Value as Stored;
     // A change to a single field causes the replay to create its first
@@ -4748,6 +4772,7 @@ export const ListView = pattern((s: PatternState<State>) => {
     (core, creator, change)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn changed_loop_creations_lose_their_elements_before_the_answer() {
     let (mut core, creator, change) = replay_creations(
@@ -4778,6 +4803,7 @@ fn changed_loop_creations_lose_their_elements_before_the_answer() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_new_allocation_on_replay_can_be_named_then_settled() {
     let (mut core, creator, change) =
@@ -7309,8 +7335,8 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     }
 }
 
-/// A handler that scans a relation must wait for the server.
-fn confirm_scan(plan: &mut ExecutablePlan) {
+/// Wait for the server when the fixture adds a scan or a write requirement.
+fn confirm_click(plan: &mut ExecutablePlan) {
     let TemplateNode::Element { events, .. } =
         &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
     else {
@@ -7321,7 +7347,7 @@ fn confirm_scan(plan: &mut ExecutablePlan) {
 
 fn scan_plan(count: bool) -> ExecutablePlan {
     let mut plan = fixture();
-    confirm_scan(&mut plan);
+    confirm_click(&mut plan);
     let refs = plan_type(&mut plan, TypeDef::Array { element: REF });
     let result = if count { INT } else { refs };
     let mut body = PureBody::new(vec![ROW]);

@@ -230,11 +230,7 @@ pub(crate) fn needs_mounted_window(
     // The same child plan can appear in a direct slot and under another
     // parent. Only a direct slot has the root's event namespace.
     let nested_verb = child.sub_plans.values().any(|site| {
-        let SubPlanTarget::Plan { hash } = site.target else {
-            return true;
-        };
-        assets.entries.get(&hash).is_none_or(|entry| {
-            let plan = entry.installed.verified();
+        let receives_verb = |plan: &ExecutablePlan| {
             plan.inputs.values().any(|input| {
                 matches!(
                     plan.types[input.ty.0 as usize],
@@ -243,7 +239,17 @@ pub(crate) fn needs_mounted_window(
                     }
                 )
             })
-        })
+        };
+        match site.target {
+            SubPlanTarget::Plan { hash } => assets
+                .entries
+                .get(&hash)
+                .is_none_or(|entry| receives_verb(&entry.installed.verified())),
+            SubPlanTarget::Reference { interface } => assets.entries.values().any(|entry| {
+                let plan = entry.installed.verified();
+                plan.interface.provides.contains_key(&interface) && receives_verb(&plan)
+            }),
+        }
     });
     nested_verb
         || child.reads_membership()

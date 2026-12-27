@@ -53,7 +53,7 @@ fn policy(name: &str) -> PolicyDef {
 
 fn scenario(case: Case, strict: bool) -> ExecutablePlan {
     let mut plan = fixture();
-    confirm_scan(&mut plan);
+    confirm_click(&mut plan);
     plan.policies = [(ALICE, policy("alice")), (BOB, policy("bob"))].into();
     plan.types.extend([
         TypeDef::Array { element: LINK },
