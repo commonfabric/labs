@@ -127,3 +127,8 @@ T-STORE-35
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
 T-TOOL-18
+
+# Connection and compatibility: compressed messages (CONN-27). Written in
+# server/src/session/compression.rs, server/tests/describe_read.rs and
+# runtime/client/test/host/session-sockets.test.ts, outside any package.
+T-CONN-17
