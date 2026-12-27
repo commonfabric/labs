@@ -52,6 +52,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    roles::SpaceRoles,
     space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
@@ -2165,10 +2166,13 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        // The walk answers every reference in these stored rows. Values that
+        // arrive later from the tab can name other rows and need a full scan.
+        let mut stored_targets = std::borrow::Cow::Borrowed(&complete);
         if let Some(loaded) = &loaded
             && !loaded.referenced.is_empty()
         {
-            let complete = reader
+            let followed = reader
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
@@ -2207,12 +2211,13 @@ impl Execution<'_> {
                     })
                 })
                 .ok()?;
-            if !complete {
+            if !followed {
                 // A long chain is cheaper to scan. Retry the full projection
                 // with every normal admission check.
                 drop(reader);
                 return self.project_with(actor, peer, instance, installed, skip, labels, None);
             }
+            stored_targets.to_mut().extend(&loaded.referenced);
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &mut rows))
@@ -2490,7 +2495,7 @@ impl Execution<'_> {
             (
                 Some(crate::exec_core::window::Inputs {
                     rows,
-                    complete: complete.clone(),
+                    stored_targets: stored_targets.into_owned(),
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
@@ -2500,7 +2505,7 @@ impl Execution<'_> {
         } else {
             let (caller, _) = policy.session(&session, 0, labels).ok()?;
             let missing = client::MissingTarget::Gone {
-                loaded: &|r| complete.contains(&r),
+                loaded: &|r| stored_targets.contains(&r),
                 reader: caller.clearance(),
             };
             let mut world = client::materialize_restricted(
@@ -2589,18 +2594,21 @@ impl Execution<'_> {
                     &store,
                     &caller,
                     &self.application.effects,
-                    &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
+                    self.core.and_then(|core| {
+                        let creator = core.instance_creator(Id::from_bytes(policy.instance))?;
+                        Some((
+                            core.space_id(),
+                            SpaceRoles::new(core.store().members()),
+                            creator,
+                        ))
+                    }),
                 ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.
                 if installed.branch.is_some() {
-                    host.wait_over_rate();
+                    host.wait_for_requests();
                 } else {
                     requests = Some(host);
                 }
