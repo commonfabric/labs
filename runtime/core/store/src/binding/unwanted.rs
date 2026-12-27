@@ -69,7 +69,7 @@ pub(super) fn watch(db: &Connection) {
 }
 
 /// Asks between two statements, which can each be shorter than [`STEPS`].
-pub(super) fn check() -> Result<()> {
+pub(crate) fn check() -> Result<()> {
     if is_unwanted() {
         let interrupted = ffi::Error::new(ffi::SQLITE_INTERRUPT);
         return Err(rusqlite::Error::SqliteFailure(interrupted, None).into());

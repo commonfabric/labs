@@ -6654,6 +6654,8 @@ mod given_records;
 mod instance_bindings;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
+#[path = "support/list_positions.rs"]
+mod list_positions;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]

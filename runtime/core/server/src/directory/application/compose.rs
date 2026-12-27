@@ -3822,6 +3822,8 @@ pub(super) struct Effects {
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
+    /// The former places of the stored rows that the event removes or moves.
+    pub left: BTreeMap<RowKey, super::Place>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
@@ -3860,6 +3862,21 @@ fn same_changes_compares_the_deadlines_of_text_labels_across_dictionaries() {
     assert!(!effects(30).same_changes(&effects(60)));
 }
 
+#[test]
+fn same_changes_compares_the_former_places_of_rows() {
+    let relation = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(1),
+    };
+    let effects = |at| Effects {
+        left: [((relation, [2; 32]), ([3; 32], Some(at)))].into(),
+        ..Default::default()
+    };
+    assert!(effects(4).same_changes(&effects(4)));
+    assert!(!effects(4).same_changes(&effects(5)));
+    assert!(!effects(4).same_changes(&Effects::default()));
+}
+
 impl Effects {
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
@@ -3870,7 +3887,8 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
-        self.removed_owners == other.removed_owners
+        self.left == other.left
+            && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child

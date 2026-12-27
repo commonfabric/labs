@@ -43,6 +43,7 @@ mod source_stage;
 pub(crate) mod steps;
 mod text;
 mod unwanted;
+pub(crate) use unwanted::check as check_wanted;
 pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
@@ -322,7 +323,10 @@ impl Catalog {
                         db.batch(&ddl)?;
                     }
                 }
-                Some(_) => migrate(db, self, key, plan, &schema, retirement, visibility)?,
+                Some(old) => {
+                    crate::sequencer::forget_redefined_indexes(db, key, old, &schema)?;
+                    migrate(db, self, key, plan, &schema, retirement, visibility)?;
+                }
             }
             cover_windows()?;
             db.execute(

@@ -275,36 +275,54 @@ async fn a_plan_that_something_names_by_its_hash_stays() {
         let mut turn = shared.turn(space).await.ok().unwrap();
         let live = turn.slot.live.as_mut().unwrap();
         let page = live.core.running(id).unwrap();
-        assert_eq!(wanted(&shared, rt, live, &page).unwrap(), now);
+        assert_eq!(
+            wanted(&shared, rt, live, &page, Cause::Outdated).unwrap(),
+            now
+        );
 
         let mut running = live.core.running_with_source();
         let proposals = running.find(|r| r.plan_hash == PROPOSALS.hash()).unwrap();
-        assert_eq!(wanted(&shared, rt, live, &proposals).unwrap(), None);
+        assert_eq!(
+            wanted(&shared, rt, live, &proposals, Cause::Outdated).unwrap(),
+            None
+        );
 
         // The binding names one plan, and could name any plan of the space.
         live.application.effects = Arc::new(bound(PROPOSALS.hash()));
-        assert_eq!(wanted(&shared, rt, live, &page).unwrap(), None);
+        assert_eq!(
+            wanted(&shared, rt, live, &page, Cause::Outdated).unwrap(),
+            None
+        );
         live.application.effects = Default::default();
-        assert_eq!(wanted(&shared, rt, live, &page).unwrap(), now);
+        assert_eq!(
+            wanted(&shared, rt, live, &page, Cause::Outdated).unwrap(),
+            now
+        );
     }
 
     publish(&mut host, space, id.0, 1).await;
     let mut turn = shared.turn(space).await.ok().unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     let page = live.core.running(id).unwrap();
-    assert_eq!(wanted(&shared, rt, live, &page).unwrap(), None);
+    assert_eq!(
+        wanted(&shared, rt, live, &page, Cause::Outdated).unwrap(),
+        None
+    );
     // Nobody can follow the release to a plan that the server refuses.
     let plans = &live.application.plans;
     plans.refuse(page.plan_hash, PlanRejection::SizeLimit);
     plans.take_unreplaced();
-    assert_eq!(wanted(&shared, rt, live, &page).unwrap(), now);
+    assert_eq!(
+        wanted(&shared, rt, live, &page, Cause::Refused).unwrap(),
+        now
+    );
     drop(turn);
     host.stop().await;
 }
 
 /// Gives the page a different greeting so a recompile changes its plan.
 fn earlier_greeting(lineage: &str) {
-    other_compiler::select(lineage, "1", |plan| {
+    other_compiler::select(lineage, "0.0.0", |plan| {
         for constant in &mut plan.constants {
             if let Constant::Value {
                 value: Literal::String { value },
@@ -316,6 +334,39 @@ fn earlier_greeting(lineage: &str) {
             }
         }
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_try_covers_the_same_fixes_after_an_unrelated_compiler_change() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let draft = host.create(None, 9).await;
+    let draft = save(&mut host, draft, PAGE, None, 0).await;
+    let space = host.create(None, 10).await;
+    let lineage = draft["lineage"].as_str().unwrap();
+    other_compiler::select(lineage, "0.0.0", |_| {});
+    let saved = save(&mut host, space, PAGE, draft["lock"].as_str(), 1).await;
+    other_compiler::clear(lineage);
+    let mut turn = host.shared.turn(space).await.ok().unwrap();
+    let live = turn.slot.live.as_mut().unwrap();
+    let id = LineageId(digest(&saved["lineage"]));
+    let page = live.core.running(id).unwrap();
+    let mut entry = last(live, &page).unwrap();
+    entry.build = format!("{}.{RULES}", last_installed_fix());
+    entry.starts = 1;
+    live.core.record_recompile(id, &entry).unwrap();
+    assert!(unfixed(live).contains(&page.plan_hash));
+
+    entry.refused = Some("This compiler gives the same plan".into());
+    live.core.record_recompile(id, &entry).unwrap();
+    assert!(!unfixed(live).contains(&page.plan_hash));
+
+    entry.build = format!("0.{RULES}");
+    live.core.record_recompile(id, &entry).unwrap();
+    assert!(unfixed(live).contains(&page.plan_hash));
+    drop(turn);
+    host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -333,7 +384,7 @@ async fn a_release_published_during_a_compile_keeps_its_runnable_plan() {
     let id = digest(&saved["lineage"]);
     let (page, _) = versions(&host, space, id).await;
     let shared = host.shared.clone();
-    let Ok(Ok(compiled)) = ask(&shared, space, page).await else {
+    let Ok(Ok(compiled)) = ask(&shared, space, page, false).await else {
         panic!("The stored page must compile");
     };
     assert_ne!(compiled.1.plan_hash, page.plan_hash.0);
@@ -343,7 +394,7 @@ async fn a_release_published_during_a_compile_keeps_its_runnable_plan() {
         let mut turn = shared.turn(space).await.ok().unwrap();
         let live = turn.slot.live.as_mut().unwrap();
         assert_eq!(live.core.running(page.lineage), Some(page));
-        let installed = finish(&shared, live, page, Ok(compiled), true).unwrap();
+        let installed = finish(&shared, live, page, Ok(compiled), true, Cause::Unfixed).unwrap();
         assert_eq!(installed, None);
         assert_eq!(live.core.running(page.lineage), Some(page));
     }
@@ -374,7 +425,7 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     let compiler = &shared.following.runtime().compiler;
     let mut followers = vec![];
     for n in [40, 50] {
-        let permit = compiler.turn().await.unwrap();
+        let permit = compiler.turn(false).await.unwrap();
         let space = host.create(Some(id), n).await;
         host.follow(space, &publisher, Mode::Review, n + 1).await;
         let address = host.address(space);
@@ -403,7 +454,15 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
                 .unwrap();
         }
         drop(permit);
-        host.wait_for_compiler(space, plan, "1").await;
+        host.wait_for_compiler(space, plan, "0.0.0").await;
+        {
+            let turn = shared.turn(space).await.ok().unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let running = live.core.running(LineageId(id)).unwrap();
+            let version = live.core.compiler_version(&running).unwrap();
+            assert_eq!(version.as_deref(), Some("0.0.0"));
+            assert!(unfixed(live).is_empty());
+        }
         if !followers.is_empty() {
             // A new follow keeps the installed plan until its first release.
             let stop = host.client.unfollow(&address, Some(id), [n + 4; 32]);
