@@ -180,7 +180,25 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-14.** Two references are equal when they name the same thing.
   Equality reads no row.
 - **DATA-15.** A reference whose target was removed reads as absent. It does
-  not fault, and it does not read as a row of defaults.
+  not fault, and it does not read as a row of defaults. A row of another
+  person's own collection reads the same, so nobody learns from the reference
+  that it exists.
+  - An optional value is `undefined`, and a list leaves the element out. A
+    required value has no form for that. It equals no row that the reader has,
+    a view loses only what it reads through it (VIEW-79), and a handler that
+    reads through it is refused as DATA-61 says.
+  - The handler that removes the row still finds the references to it, so that
+    it can compare them with the row and remove what names it (DATA-14). A read
+    through one is refused as DATA-61 says. The next event finds them absent.
+  - The tab says itself what its `PerSession` values are. A handler that would
+    store or send a reference from them to a row that the person does not have
+    is refused as DATA-61 says, unless a stored field that the person may read
+    names the row too.
+  - The reference stays stored until a handler writes the field that holds it.
+    An event that writes another field of the same row keeps it, so the field
+    names its row again if an undo restores the row. A handler that writes a
+    whole record or a whole list back writes what it read. A reference that it
+    read as absent is lost then, also if somebody else still has the row.
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).

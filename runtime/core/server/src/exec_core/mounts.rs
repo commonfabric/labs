@@ -1086,6 +1086,7 @@ pub(crate) fn captured_world(
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         omitted: Default::default(),
+        gone: parent.gone.clone(),
         row_order: Default::default(),
         append_positions: Default::default(),
         cursors: parent.cursors.clone(),

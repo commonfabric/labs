@@ -799,14 +799,25 @@ pub(super) fn apply_controls(
     controls: &State,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    session: &client::BrowserSession,
+    looked_for: &super::LookedFor,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
     let mut saved = BTreeMap::new();
+    let (session, _) = policy.session(session, 0, labels).ok()?;
     for (field, packed) in &controls.lock().ok()?.controls {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
-        let value = packed.restore(plan, ty, labels).ok()?;
+        let mut value = packed.restore(plan, ty, labels).ok()?;
+        // A tab can name a row that somebody has removed since.
+        let gone = |row: &commonfabric_core_exec::RowKey, labels: &mut LabelDictionary| {
+            looked_for.has(row.relation, row.id.as_bytes())
+                && !world.rows.get(row).is_some_and(|row| {
+                    labels.can_access_id(session.clearance(), &row.existence) == Ok(true)
+                })
+        };
+        client::forget_gone(plan, ty, &mut value, gone, &mut world.gone, labels).ok()?;
         let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
         saved.insert(field.clone(), (packed.clone(), default));
     }
@@ -1316,6 +1327,8 @@ impl Subscription {
                 &mount.controls,
                 plan,
                 &projection.policy,
+                &projection.session,
+                &projection.looked_for,
                 &mut projection.world,
                 &mut projection.labels,
             )?
@@ -2592,7 +2605,16 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                     &Default::default(),
                 )
                 .unwrap();
-                apply_controls(&controls, &plan, &policy, &mut world, &mut labels).unwrap();
+                apply_controls(
+                    &controls,
+                    &plan,
+                    &policy,
+                    &member,
+                    &Default::default(),
+                    &mut world,
+                    &mut labels,
+                )
+                .unwrap();
                 let identity = SpaceIdentity::new(&[7; 32]);
                 let bindings = Default::default();
                 let authority = Default::default();

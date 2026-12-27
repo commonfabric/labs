@@ -192,7 +192,7 @@ pub fn valid_lists(
 pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDictionary) -> bool {
     let rows = lists.values().flatten();
     rows.flat_map(|row| row.fields.values())
-        .all(|value| evaluator.may_name(value, labels))
+        .all(|value| evaluator.may_hold(value, labels))
 }
 
 /// Whether the run of a handler on the server knew every field and list of the

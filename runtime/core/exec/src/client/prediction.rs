@@ -366,14 +366,9 @@ pub(super) struct Candidate<'a> {
 }
 
 /// Puts what the handler found in the fields of the tab in place of what the run
-/// left there, because the server runs the handler again from these values. A
-/// found value that names a row which the page does not have stays out. Another
-/// person may have removed that row, and the server would refuse the event.
-pub(super) fn restore_found(
-    observed: &mut Observations,
-    evaluator: &Evaluator,
-    labels: &mut LabelDictionary,
-) {
+/// left there, because the server runs the handler again from these values. If
+/// a found value names a row that somebody has removed, it is absent there.
+pub(super) fn restore_found(observed: &mut Observations, evaluator: &Evaluator) {
     let (plan, world) = (evaluator.plan.executable(), evaluator.world);
     for ((row, field), value) in observed.fields.iter_mut() {
         if plan.relations[&row.relation].scope != Scope::PerSession {
@@ -390,9 +385,7 @@ pub(super) fn restore_found(
             (None, Some(label)) => Datum::new(Value::Undefined, label.clone()),
             (None, None) => continue,
         };
-        if evaluator.may_name(&found, labels) {
-            *value = found;
-        }
+        *value = found;
     }
 }
 

@@ -427,7 +427,7 @@ export const Feed = pattern((s: PatternState<State>) => ({title: s.selected?.abo
                 },
             )
             .unwrap();
-        assert!(complete);
+        assert!(complete.is_some());
         assert_eq!(rows.len(), 3);
         assert!(
             rows.iter()
@@ -468,7 +468,7 @@ fn a_reference_cycle_ends_and_a_long_chain_asks_for_a_scan() {
                 },
             )
             .unwrap();
-        assert_eq!(complete, length <= SUPPORT_LOOKUPS);
+        assert_eq!(complete.is_some(), length <= SUPPORT_LOOKUPS);
         assert_eq!(reads, length.min(SUPPORT_LOOKUPS));
     }
 }
@@ -1430,7 +1430,7 @@ fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId,
                 )
             })
             .unwrap();
-        assert!(complete);
+        assert!(complete.is_some());
         work.rows_decoded
     };
     // Start with a fresh page whose selection lies inside the top twenty.

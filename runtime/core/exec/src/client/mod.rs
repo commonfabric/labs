@@ -15,6 +15,7 @@ use crate::{
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
 
+mod gone;
 mod image;
 #[cfg(test)]
 mod local_model;
@@ -33,6 +34,7 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+pub use gone::{forget_gone, mark_gone};
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
@@ -1743,7 +1745,7 @@ impl BrowserCore {
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
-                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
+                        prediction::restore_found(&mut observed, &evaluator);
                         edits = run.changes;
                     }
                     // The handler refused the gesture, so nothing is sent.

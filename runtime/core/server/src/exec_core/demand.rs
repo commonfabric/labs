@@ -597,6 +597,12 @@ impl Demand {
         let mut targets = relations.clone();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
+        // Only the server knows that a row is gone which a tab still names.
+        let names_rows = |field: &FieldUse| {
+            let definition = &plan.relations[&field.relation];
+            definition.scope == Scope::PerSession
+                && !relations_named_by(plan, vec![definition.fields[&field.field].ty.ty]).is_empty()
+        };
         let mut remote: BTreeSet<_> = mounted
             .iter()
             .copied()
@@ -609,9 +615,10 @@ impl Demand {
                     ViewInput::ThroughField { field, target } => {
                         !relations.contains(&field.relation) || !relations.contains(target)
                     }
-                    ViewInput::Binding { input } => {
-                        plan.inputs[input].wish.is_some() && !policy.inputs.contains_key(input)
-                    }
+                    ViewInput::Binding { input } => match policy.inputs.get(input) {
+                        Some(field) => names_rows(field),
+                        None => plan.inputs[input].wish.is_some(),
+                    },
                     ViewInput::View { .. } | ViewInput::Members { .. } => true,
                     _ => false,
                 }) || plan.queries[&view.query].nodes.iter().any(|n| {
@@ -827,6 +834,46 @@ pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -
     )
 }
 
+/// The relations whose rows a field of `relation` names itself.
+pub(super) fn named_relations(plan: &ExecutablePlan, relation: RelationId) -> BTreeSet<RelationId> {
+    let types = plan.relations[&relation].fields.values();
+    relations_named_by(plan, types.map(|f| f.ty.ty).collect())
+}
+
+/// The relations whose rows a value of one of the types names itself.
+pub(super) fn relations_named_by(
+    plan: &ExecutablePlan,
+    mut work: Vec<TypeId>,
+) -> BTreeSet<RelationId> {
+    let (mut seen, mut types) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(ty) = work.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match plan.types.get(ty.0 as usize) {
+            Some(TypeDef::Optional { value } | TypeDef::Array { element: value }) => {
+                work.push(*value)
+            }
+            Some(TypeDef::Union { cases }) => work.extend(cases.values()),
+            Some(TypeDef::Record { fields }) => work.extend(fields.values().map(|f| f.ty)),
+            Some(TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::FieldRef { row_type, .. },
+            }) => {
+                types.insert(*row_type);
+            }
+            _ => {}
+        }
+    }
+    let named = plan.relations.iter();
+    named
+        .filter(|(_, def)| types.contains(&def.row_type))
+        .map(|(&id, _)| id)
+        .collect()
+}
+
 fn type_targets(
     plan: &ExecutablePlan,
     mut work: Vec<TypeId>,
@@ -941,13 +988,15 @@ impl Demand {
                 let source = root
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
-                if let Some(row) = source.slot(&id).and_then(|slot| source.row(slot))
-                    && reader.visible(plan, relation, &row)
+                if let Some(row) = source
+                    .slot(&id)
+                    .and_then(|slot| source.unindexed_row(slot))
+                    .and_then(|row| world::row(root, plan, &reader, relation, row))
                 {
-                    for value in row.fields.values() {
+                    for value in row.row.fields.values() {
                         collect(value, &mut pending)
                     }
-                    result.push(confirmed_row(relation, row));
+                    result.push(row);
                     break;
                 }
             }

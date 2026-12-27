@@ -110,6 +110,7 @@ pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
 pub use world::Worlds;
+pub(crate) use world::gone;
 
 use crate::{
     HostResult,
@@ -1255,6 +1256,7 @@ impl BrowserBindings {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
         )?;
+        let loaded = projection.whole();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
@@ -1412,7 +1414,7 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) =
+        let Some(mut values) =
             commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
         else {
             return unnamed(ReasonClass::Invalid);
@@ -1421,14 +1423,27 @@ impl BrowserBindings {
         if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
             return decline(ReasonClass::Invalid);
         }
-        // Later events of the batch find a projection without these rows.
-        let mut stated = std::borrow::Cow::Borrowed(&*world);
-        if !values.lists.is_empty() {
-            let world = stated.to_mut();
-            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
-        }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
+        let gone = checked(values.forget_gone(
+            &Evaluator::new(
+                &verified,
+                world,
+                &session,
+                self.identity.as_ref().ok_or("Missing mint")?,
+                &bindings,
+                &authority,
+            ),
+            |key| loaded.contains(&key.relation),
+            dictionary,
+        ))?;
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() || !gone.is_empty() {
+            let world = stated.to_mut();
+            world.gone.extend(gone);
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
+        }
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
@@ -2218,7 +2233,25 @@ impl BrowserBindings {
                 let mut edits = Vec::new();
                 if !demand.projected_only {
                     let viewer = self.reader(peer.actor.principal, instance);
-                    for &(k, id) in changed {
+                    // A field that names a row is absent without that row, so
+                    // it changes when the row comes or goes.
+                    let mut touched = changed.iter().copied().collect::<BTreeSet<_>>();
+                    touched.extend(world::naming(
+                        root,
+                        plan,
+                        &demand.relations,
+                        changed.iter().filter(|(k, id)| {
+                            let row = root.relation(*k).and_then(|source| {
+                                source.slot(id).and_then(|slot| source.row_header(slot))
+                            });
+                            // An update of the pattern can add relations.
+                            k.lineage == plan.header.lineage
+                                && plan.relations.contains_key(&k.relation)
+                                && peer.recipient.confirmed(sub, id).is_some()
+                                    != row.is_some_and(|row| viewer.visible(plan, k.relation, &row))
+                        }),
+                    ));
+                    for (k, id) in touched {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
                         {
@@ -2227,10 +2260,9 @@ impl BrowserBindings {
                         let source = root.relation(k).ok_or("Missing loaded relation")?;
                         let current = source
                             .slot(&id)
-                            .and_then(|slot| source.row(slot))
-                            .filter(|row| viewer.visible(plan, k.relation, row))
-                            .map(|row| {
-                                let mut row = confirmed_row(k.relation, row);
+                            .and_then(|slot| source.unindexed_row(slot))
+                            .and_then(|row| world::row(root, plan, &viewer, k.relation, row))
+                            .map(|mut row| {
                                 demand.mask_editor(
                                     plan,
                                     &self.installations[&instance].inputs,

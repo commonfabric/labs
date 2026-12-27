@@ -1006,6 +1006,9 @@ pub(crate) struct Loaded {
     pub arguments: BTreeSet<[u8; 32]>,
 }
 
+/// The rows that were looked up by their identifiers.
+pub(crate) type LookedUp = BTreeSet<(RelationId, [u8; 32])>;
+
 impl Loaded {
     pub(crate) fn scan(&self, relation: RelationId, borrowed: bool) -> bool {
         borrowed || self.scanned.contains(&relation)
@@ -1013,8 +1016,8 @@ impl Loaded {
 
     /// Follows the stored inputs and event argument in the same snapshot as
     /// the window. A row already in the window is present only once. A removed
-    /// row is absent, as in a scan. False asks the caller to discard this
-    /// projection and load the whole one.
+    /// row is absent, as in a scan. Returns the rows that it looked for, or
+    /// `None` to ask the caller to discard this projection and load the whole one.
     pub(crate) fn include_references(
         &self,
         rows: &mut Vec<ConfirmedRow>,
@@ -1029,11 +1032,11 @@ impl Loaded {
         ) -> commonfabric_core_store::binding::Result<
             Option<commonfabric_core_store::image::Row>,
         >,
-    ) -> commonfabric_core_store::binding::Result<bool> {
+    ) -> commonfabric_core_store::binding::Result<Option<LookedUp>> {
         use super::demand::{SUPPORT_LOOKUPS, collect_up_to};
 
         if self.arguments.len() > SUPPORT_LOOKUPS {
-            return Ok(false);
+            return Ok(None);
         }
         let mut known = BTreeSet::new();
         let mut pending = self.arguments.clone();
@@ -1051,7 +1054,7 @@ impl Loaded {
             if (referenced || self.singletons.contains(&row.relation))
                 && !enqueue(&row.row, &mut pending)
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let mut remaining = SUPPORT_LOOKUPS;
@@ -1084,7 +1087,7 @@ impl Loaded {
                     if self.referenced.contains(&relation)
                         && !follow(relation, id, &mut pending, rows)?
                     {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
                 next += 1;
@@ -1094,11 +1097,11 @@ impl Loaded {
             // different relations, so a hit in one cannot rule out another.
             for &relation in &self.referenced {
                 if !follow(relation, id, &mut pending, rows)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        Ok(true)
+        Ok(Some(known))
     }
 }
 

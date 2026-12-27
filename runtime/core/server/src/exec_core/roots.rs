@@ -1605,7 +1605,7 @@ impl BrowserBindings {
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
         reads
             .iter()
-            .filter_map(|&r| self.revisions.get(&key(plan, r)))
+            .filter_map(|&r| self.revisions.rows.get(&key(plan, r)))
             .copied()
             .max()
             .unwrap_or_default()
