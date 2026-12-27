@@ -266,6 +266,15 @@ fn a_release_keeps_a_private_list_private() {
 /// server had refused it.
 #[test]
 fn a_follow_tries_a_release_again_that_an_earlier_comparison_refused() {
+    check_refusals(&[(COMPARISON, "refused"), (COMPARISON - 1, "current")]);
+}
+
+#[test]
+fn a_follow_retries_a_release_refused_by_comparison_two() {
+    check_refusals(&[(2, "current")]);
+}
+
+fn check_refusals(cases: &[(u32, &str)]) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -289,7 +298,7 @@ fn a_follow_tries_a_release_again_that_an_earlier_comparison_refused() {
     let release = SignedStatement::decode_stored(&statements.last().unwrap().bytes).unwrap();
     let release = release.digest().unwrap();
     catalog.park().unwrap();
-    for (comparison, state) in [(COMPARISON, "refused"), (COMPARISON - 1, "current")] {
+    for &(comparison, state) in cases {
         let mut db = Store::open(database(root, &space)).unwrap();
         let follow = db.list_follows().unwrap()[0];
         assert_eq!(follow.installed_number, 1);
