@@ -397,6 +397,32 @@ export async function describeRunnable(
 }
 
 /**
+ * Calls `reopen` when the server can run the plan or the instance is gone.
+ * Stops asking when the notice leaves the page.
+ */
+export async function whenRunnable(
+  driver: Pick<RowDriver, "describe">,
+  instance: string,
+  message: Pick<Element, "isConnected">,
+  reopen: () => void,
+) {
+  for (let wait = 2_000;; wait = Math.min(2 * wait, 60_000)) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    if (!message.isConnected) return;
+    try {
+      await driver.describe(instance);
+    } catch (error) {
+      // Resolve the address again if the instance is gone or a limit applies.
+      if (!(error instanceof RowUnavailable) || error.code === "unavailable") {
+        continue;
+      }
+    }
+    if (message.isConnected) return reopen();
+    return;
+  }
+}
+
+/**
  * Resolves an address. While the server cannot open its space, this asks again,
  * for as long as `panel` is on the page. `panel` says so after `quietMs`, and
  * `waited` is then called once.
@@ -839,7 +865,11 @@ async function drawPanels(
     result.entity;
   try {
     const description = await describeRunnable(app, driver, instance);
-    if (!description) return;
+    if (!description) {
+      const message = app.lastElementChild!;
+      whenRunnable(driver, instance, message, () => location.reload());
+      return;
+    }
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;
