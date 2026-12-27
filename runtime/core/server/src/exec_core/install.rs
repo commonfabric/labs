@@ -690,7 +690,8 @@ impl BrowserBindings {
                         &mut bindings,
                         labels.as_ref(),
                         |hash| {
-                            // The engine needs the owner's declaration to bind the list.
+                            // Only the directory applies OwnerReaders to an unreadable
+                            // declaration. The engine would load the supplier's rows.
                             let plan = declared_plan(&self.assets, snapshot, hash)?;
                             plan.map(Some)
                                 .ok_or(binding::Error::Format("the list owner cannot run"))

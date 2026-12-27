@@ -892,8 +892,29 @@ impl Live {
         sources.any(|source| {
             let named = self.named_instances(peer, event, instance, installed, source);
             named.into_iter().flatten().any(|id| {
-                let called = self.instance_plan(peer, *id.as_bytes(), None);
-                called.is_some_and(|called| !lent(id, &called.plan).is_empty())
+                let sends = &installed.plan.handlers[&handler].effects.sends;
+                sends.iter().any(|target| {
+                    let commonfabric_core_ir::plan::EventTarget::Member { interface, verb } =
+                        target
+                    else {
+                        return false;
+                    };
+                    let expected = &installed.plan.interface.requires[interface].verbs[verb];
+                    let passed = self.member_owner(
+                        peer,
+                        &self.path_reader(peer, None),
+                        *id.as_bytes(),
+                        &expected.name,
+                    );
+                    let Some((owner, called)) = passed.ok().and_then(|passed| passed.owner) else {
+                        return false;
+                    };
+                    let lists = lent(Id::from_bytes(owner), &called.plan);
+                    called.plan.interface.verbs.values().any(|export| {
+                        export.name.accepts(&expected.name)
+                            && super::writes_lent(&called.plan.handlers[&export.handler], &lists)
+                    })
+                })
             })
         })
     }

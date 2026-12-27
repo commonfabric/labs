@@ -388,7 +388,8 @@ The server refuses these changes from the new instance. The first two get
   collection, and call its verb.
 - Only the owner may write the collection, as with `ownerPrincipal`, and somebody
   else presses. The owner is the person who created the instance that owns it.
-- The change comes from a `once` rule, or is made on a branch.
+- The change comes from a `once` rule or a member event, or is made on a branch.
+- The handler changes the list and also calls another instance.
 - The change sets a `PerSession` field of a row.
 
 A handler cannot create an instance with a collection that is `PerUser`, or that

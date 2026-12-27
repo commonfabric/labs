@@ -273,6 +273,41 @@ async fn a_card_changes_the_list_that_its_page_gave_it() {
     assert_eq!(desk.read(1, page, ["Soap"]).await, [0]);
 }
 
+/// A card can clear an optional field. A change of another field keeps it.
+#[tokio::test]
+async fn a_card_clears_only_the_field_that_it_sets_to_undefined() {
+    let source = SOURCE
+        .replace("LINES", "Line[]")
+        .replace(
+            "interface Line {text:string}",
+            "interface Line {text:string; note?:string}",
+        )
+        .replace(
+            "s.lines.push({text});",
+            r#"s.lines.push({text,note:"keep"});"#,
+        )
+        .replace("s.lines.remove(line);", "line.note=undefined;")
+        .replace(
+            "({text:l.text})), counted",
+            r#"({text:l.text,note:l.note ?? "empty"})), counted"#,
+        );
+    let mut desk = Desk::install(&source).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    desk.add(card, "Milk").await;
+    let n = desk.next();
+    let rename = vec![
+        ("from", Argument::Text("Milk".into())),
+        ("to", Argument::Text("Oats".into())),
+    ];
+    call(&mut desk.owner, card, "change", n, rename).await;
+    let shown = ["Oats", "keep", "empty"];
+    assert_eq!(desk.read(1, page, shown).await, [1, 1, 0]);
+    assert_eq!(desk.press(1, card, "remove", "Oats").await, None);
+    let desk = desk.restart().await;
+    assert_eq!(desk.read(1, page, shown).await, [1, 0, 1]);
+}
+
 /// LIFE-15. A save of the page leaves its cards on the version that made them. They go on
 /// writing to the page's list, by the rules that the page has now.
 #[tokio::test]

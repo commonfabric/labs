@@ -1083,8 +1083,14 @@ fn collection_input(
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &BTreeMap<InputId, Binding>,
-) -> Option<InputId> {
-    let rows = plan.relations.get(&relation)?.row_type;
+) -> commonfabric_core_store::binding::Result<Option<InputId>> {
+    use commonfabric_core_store::binding::Error::Format;
+    // Linked plans share relation and field numbers, but not row type numbers.
+    let rows = plan
+        .relations
+        .get(&relation)
+        .ok_or(Format("the supplier has no such list"))?
+        .row_type;
     let input = |(&input, slot): (&InputId, &InputDef)| {
         let collection = TypeDef::Reference {
             kind: RefKind::Collection { row_type: rows },
@@ -1092,7 +1098,12 @@ fn collection_input(
         (plan.types[slot.ty.0 as usize] == collection && bindings.contains_key(&input))
             .then_some(input)
     };
-    plan.inputs.iter().find_map(input)
+    let mut matches = plan.inputs.iter().filter_map(input);
+    let found = matches.next();
+    if matches.next().is_some() {
+        return Err(Format("more than one input supplies the list"));
+    }
+    Ok(found)
 }
 
 /// The lists that an instance with these bindings reads from another one. It reads the
@@ -1118,7 +1129,7 @@ pub(super) fn lent_lists(
     };
     let relations = plan.relations.keys().copied();
     relations
-        .filter(|&relation| collection_input(plan, relation, &bindings).is_some())
+        .filter(|&relation| !matches!(collection_input(plan, relation, &bindings), Ok(None)))
         .collect()
 }
 
@@ -1147,9 +1158,9 @@ impl Shows<'_> {
         Some(rules.map(|id| &self.plan.policies[id]).collect())
     }
 
-    /// The clauses of these rules that name a role. It is `None` where a role has nobody,
-    /// or not everyone may read who has it. `all` keeps the classes of the whole space for
-    /// the next call.
+    /// The clauses of these rules that name a role. A role with no members gives an
+    /// empty set. A missing, private or expired binding gives `None`. `all` keeps the
+    /// classes of the whole space for the next call.
     fn role_clauses(
         &self,
         rules: &[&PolicyDef],
@@ -1261,7 +1272,7 @@ pub(crate) fn collection_owner(
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Lender>> {
     use commonfabric_core_store::binding::Error::Format;
-    let Some(input) = collection_input(plan, relation, bindings) else {
+    let Some(input) = collection_input(plan, relation, bindings)? else {
         return Ok(None);
     };
     if plan.relations[&relation].scope != Scope::PerSpace {
@@ -1298,7 +1309,7 @@ pub(crate) fn collection_owner(
             // Its own rules must withhold the list if it cannot be read.
             break;
         };
-        if let Some(input) = collection_input(&supplier, relation, &bound) {
+        if let Some(input) = collection_input(&supplier, relation, &bound)? {
             rows = supplier.relations[&relation].row_type;
             binding = bound.remove(&input);
         }

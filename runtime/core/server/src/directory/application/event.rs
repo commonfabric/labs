@@ -4630,7 +4630,9 @@ impl Execution<'_> {
                         field.0,
                         client::encode_field(plan, known.fields[&field].ty.ty, v)?,
                     );
-                } else {
+                } else if changes_lent {
+                    // Only a lent row still has its previous values here. The loop
+                    // visits just the fields that this event set on that row.
                     stored.fields.remove(&field.0);
                 }
             }

@@ -1708,30 +1708,26 @@ impl Machine<'_, '_, '_> {
             let initial = fields
                 .get(&field.0)
                 .filter(|v| *v.value != Value::Undefined);
-            let mut value = match (initial, definition.default) {
+            // A newer owner can give a field a default that the card does not have.
+            let (source, column) = lent.map_or((self.plan, definition), |plan| {
+                (plan, &plan.relations[&relation].fields[field])
+            });
+            let mut value = match (initial, column.default, definition.default) {
                 _ if issuer == Some(*field) => {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }
-                (Some(value), _) => value.clone(),
-                (None, Some(constant)) => {
-                    // The owner of a lent list declares its defaults. The plan that
-                    // runs chooses no value for a field that it may not write.
-                    let (plan, column) = lent.map_or((self.plan, definition), |plan| {
-                        (plan, &plan.relations[&relation].fields[field])
-                    });
-                    match column.default {
-                        Some(constant) => {
-                            if column.write_ceiling.is_some() {
-                                self.defaults.insert((key.clone(), *field));
-                            }
-                            self.constant_of(plan, constant)?
-                        }
-                        None => self.constant(constant)?,
+                (Some(value), _, _) => value.clone(),
+                (None, Some(constant), _) => {
+                    if column.write_ceiling.is_some() {
+                        self.defaults.insert((key.clone(), *field));
                     }
+                    self.constant_of(source, constant)?
                 }
+                // A default of the card alone is a write under the owner's rules.
+                (None, None, Some(constant)) => self.constant(constant)?,
                 // An omitted optional field has no writer until its first assignment.
-                (None, None) if definition.ty.optional => continue,
-                (None, None) => Datum::new(Value::Undefined, existence.clone()),
+                (None, None, None) if definition.ty.optional => continue,
+                (None, None, None) => Datum::new(Value::Undefined, existence.clone()),
             };
             if *value.value == Value::Undefined && !definition.ty.optional {
                 return Err(Failure::invalid_value());
