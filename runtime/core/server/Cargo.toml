@@ -22,6 +22,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = "0.22"
 commonfabric-core-address = { path = "../address" }
 commonfabric-core-exec = { path = "../exec" }
+commonfabric-core-fetch = { path = "../fetch" }
 commonfabric-core-abi = { path = "../abi" }
 commonfabric-core-compiler = { path = "../compiler" }
 commonfabric-core-kernel = { path = "../kernel" }

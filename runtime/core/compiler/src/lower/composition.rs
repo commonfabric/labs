@@ -24,6 +24,8 @@ pub(super) struct Application {
     pub inputs: Fields,
     pub contract: Option<Ty>,
     pub handler_fields: Set<String>,
+    /// The interfaces of the stored rows that the target refers to.
+    pub rows: Set<Key>,
     pub has_view: bool,
 }
 
@@ -779,6 +781,7 @@ pub(super) fn declarations<'a>(
                     has_view: false,
                     contract: None,
                     handler_fields: Set::new(),
+                    rows: Set::new(),
                     site,
                     target,
                     inputs,
@@ -973,8 +976,10 @@ pub(super) fn declarations<'a>(
                     };
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
+                    // The entry holds only the pattern, and each place has its
+                    // inputs in the plan, so all places share the entry.
                     let site = format!("{name}/instance:{target}");
-                    if fresh {
+                    if !decl.derived_sites.contains(&site) {
                         decl.derived_sites.push(site.clone());
                     }
                     let inputs = match ty {
@@ -1035,6 +1040,7 @@ pub(super) fn declarations<'a>(
                             inputs,
                             contract,
                             handler_fields: Set::new(),
+                            rows: Set::new(),
                             has_view: false,
                         },
                     );
@@ -1175,6 +1181,7 @@ pub(super) fn storage(
     graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
+    let mut given = Map::<String, Set<String>>::new();
     for root in sequence.iter().rev() {
         let pattern = patterns.get_mut(root).unwrap();
         let sources = owners.remove(root).unwrap_or_default();
@@ -1182,17 +1189,47 @@ pub(super) fn storage(
             .applications
             .keys()
             .any(|key| graph.facts.instance_args.contains_key(key));
-        pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| {
-                let (file, start) = &pattern.origin;
-                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
-            })?;
-        for app in pattern.applications.values() {
+        pattern.rows = schema::inventory(
+            &sources,
+            root,
+            &pattern.state,
+            decl,
+            &given.remove(root).unwrap_or_default(),
+            needs_owner,
+        )
+        .map_err(|message| {
+            let (file, start) = &pattern.origin;
+            graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+        })?;
+        for (place, app) in &pattern.applications {
+            let all = given.entry(app.target.clone()).or_default();
+            all.extend(graph.facts.given.get(place).into_iter().flatten().cloned());
+            // Whoever gets a bound pattern gives the inputs that `bind` leaves out,
+            // and only those that the contract names.
+            if let Some(Ty::Pattern(inputs, _)) = &app.contract {
+                let names = inputs.fields().into_iter().flat_map(|f| f.keys().cloned());
+                all.extend(names);
+            }
             owners
                 .entry(app.target.clone())
                 .or_default()
                 .inherit(&pattern.rows);
         }
+    }
+    let rows: Map<_, Set<_>> = patterns
+        .iter()
+        .map(|(root, p)| {
+            (
+                root.clone(),
+                p.rows.iter().filter_map(|r| r.key.clone()).collect(),
+            )
+        })
+        .collect();
+    for app in patterns
+        .values_mut()
+        .flat_map(|p| p.applications.values_mut())
+    {
+        app.rows.clone_from(&rows[&app.target]);
     }
     Ok(())
 }
@@ -1270,8 +1307,8 @@ pub(super) fn output_policies(
 }
 
 impl<'a> Lower<'a, '_> {
-    /// Removes each application that has an entry in `pending`. No code used the
-    /// others.
+    /// Removes each application whose site has an entry in `pending`. No code
+    /// used the others.
     pub(super) fn drop_used_applications(&mut self) {
         let sites = &self.lock.derived_sites.active;
         self.applications
@@ -1389,13 +1426,18 @@ impl<'a> Lower<'a, '_> {
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
         // A title is a projection of the same child. Its captures must not
         // replace the bindings of an already mounted application.
-        self.pending.entry(sub_plan).or_insert(PendingUse {
+        let used = self.pending.entry(sub_plan).or_insert_with(|| PendingUse {
             site,
             mode: SubPlanMode::Once,
             target: app.target,
-            bindings: captures,
+            bindings: captures.clone(),
             element: None,
         });
+        // Several places in a handler can share the entry. If their inputs
+        // differ, it has none, as for an instance that a handler creates.
+        if !title && used.bindings != captures {
+            used.bindings.clear();
+        }
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());

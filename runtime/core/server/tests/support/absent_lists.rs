@@ -8,7 +8,6 @@ use super::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
-use std::time::{Duration, Instant};
 
 const BOARD: &str = r#"
 import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
@@ -55,8 +54,8 @@ const PLACES: [&str; 7] = [
 
 const TITLES: [&str; 3] = ["Ann", "Ben", "Cleo"];
 
-/// Opens the page until it shows the text of the last step, and `title` once in
-/// each place or nowhere. Returns what is wrong if that takes too long.
+/// Checks the first rendering on a fresh connection after the open page
+/// has reached this step.
 async fn wrong(
     server: &Server,
     viewer: u8,
@@ -64,31 +63,22 @@ async fn wrong(
     title: Option<&str>,
     step: &str,
 ) -> Option<String> {
-    let start = Instant::now();
-    loop {
-        let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, viewer).await;
-        let (_tab, render) = Tab::show(socket, step, app, lock).await;
-        let mut found = vec![];
-        for place in PLACES {
-            for other in TITLES {
-                let seen = times(&render, &format!("{place} {other}"));
-                if seen != usize::from(Some(other) == title) {
-                    found.push(format!("{place} {other}: {seen}"));
-                }
+    let url = format!("ws://{}/ws", server.addr);
+    let socket = socket::authenticate_url(url, viewer).await;
+    let (_tab, render) = Tab::show(socket, step, app, lock).await;
+    let mut found = vec![];
+    for place in PLACES {
+        for other in TITLES {
+            let seen = times(&render, &format!("{place} {other}"));
+            if seen != usize::from(Some(other) == title) {
+                found.push(format!("{place} {other}: {seen}"));
             }
         }
-        if times(&render, step) != 1 {
-            found.push(format!("no {step}"));
-        }
-        if found.is_empty() {
-            return None;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            return Some(format!("viewer {viewer} at {step}: {found:?}"));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    if times(&render, step) != 1 {
+        found.push(format!("no {step}"));
+    }
+    (!found.is_empty()).then(|| format!("viewer {viewer} at {step}: {found:?}"))
 }
 
 #[tokio::test]
@@ -169,6 +159,9 @@ async fn comes_and_goes(editor: &str, rooted: bool) {
     found.push(wrong(&server, 1, at, None, "three").await);
 
     call(&mut owner, app, "take", 43, take(boards[2], "four")).await;
+    let texts = PLACES.map(|place| format!("{place} Cleo"));
+    tab.follow("Cleo", texts.iter().map(String::as_str).collect())
+        .await;
     found.push(wrong(&server, 1, at, Some("Cleo"), "four").await);
     // A person who may not enter the other space never gets its items.
     let reply = read(&server, 2, app, &page).await;

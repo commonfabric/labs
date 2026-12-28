@@ -1299,6 +1299,12 @@ impl Client {
                     dependencies,
                     session_scope_values: m.session_values.clone(),
                     authority: Authority::Ordinary,
+                    // An earlier server takes no signature over a statement.
+                    statement: if self.statements {
+                        m.statement.clone()
+                    } else {
+                        vec![]
+                    },
                 })),
             }),
             signature: vec![],
@@ -1566,6 +1572,30 @@ mod tests {
         assert_eq!(receipt["status"], "committed");
         assert!(journal.holds([2; 32])?);
         Ok(())
+    }
+
+    #[test]
+    fn a_miss_is_certain_only_within_the_history_that_the_server_kept() {
+        let miss = json!({"trimmed_before_ms":10,"generation":4,"journal_gap_gen":4});
+        assert!(!uncertain_miss(&miss, Some(4), 10.0).unwrap());
+        for (name, sent, created, changed) in [
+            ("trimmed", Some(4), 9.0, json!({})),
+            ("rolled back", Some(4), 10.0, json!({"generation":3})),
+            (
+                "gap",
+                Some(4),
+                10.0,
+                json!({"generation":5,"journal_gap_gen":5}),
+            ),
+            ("unknown generation", None, 10.0, json!({})),
+        ] {
+            let mut miss = miss.clone();
+            for (key, value) in changed.as_object().unwrap() {
+                miss[key] = value.clone();
+            }
+            assert!(uncertain_miss(&miss, sent, created).unwrap(), "{name}");
+        }
+        assert!(uncertain_miss(&json!({"generation":4}), Some(4), 10.0).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -14,7 +14,10 @@ use std::{
 use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store, is_unused};
+use commonfabric_core_store::{
+    binding::{Error as StoreError, SenderLimits, Store, is_unused},
+    outbox,
+};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
@@ -61,6 +64,9 @@ pub struct CreationPolicy {
     pub composition: CompositionPolicy,
     #[serde(skip)]
     pub supplied: Arc<super::system::Supplied>,
+    /// Replaces the network of this machine in a test of downloads (EFFECT-76).
+    #[serde(skip)]
+    pub network: Option<Arc<dyn commonfabric_core_fetch::Network>>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -103,11 +109,6 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub require_plan_endorsement: bool,
 
-    /// Record an `AuthoredFor` claim on what a
-    /// delegate writes into a field that declares authorship.
-    #[serde(default)]
-    pub record_delegate_authors: bool,
-
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
     pub endorsed_plans: BTreeSet<String>,
@@ -116,9 +117,6 @@ pub struct CreationPolicy {
     pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
     pub max_unspent_reviews: Option<usize>,
-    /// CALL-15 ceilings keyed by the hex-encoded invocation target.
-    #[serde(default)]
-    pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,10 +141,10 @@ pub(super) struct Live {
     pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    /// In a box, because each step of an evaluation moves this value.
+    // The large parts are in boxes, because each step of an evaluation moves this
+    // value.
     pub application: Box<super::application::Worker>,
-
-    pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
+    pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
     pub journal_gap_gen: u64,
@@ -201,7 +199,7 @@ impl Live {
             core,
             application: Box::new(application),
 
-            reader: std::cell::RefCell::new(reader),
+            reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
             generation,
             journal_gap_gen: 0,
@@ -219,7 +217,7 @@ impl Live {
         // Keep the recovery mark until an enabled dispatcher has settled it.
         let dirty = self.application.undelivered()
             || !self.application.issue_deadlines.is_empty()
-            || commonfabric_core_store::outbox::has_pending(self.core.store())?;
+            || outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
         drop(self.engine);
         drop(self.reader);
@@ -271,6 +269,13 @@ impl SpaceSlot {
         matches!(self.record, Registration::Fenced)
     }
 
+    /// How long the clients of a fenced space should wait before they repeat
+    /// a request, or `None` if the space is not fenced.
+    pub(super) fn fenced_for_ms(&self) -> Option<u32> {
+        self.fenced()
+            .then(|| retry_ms(self.faults.reopen_at, self.faults.damaged_at))
+    }
+
     /// Closes the space's files because of `error`. The space reopens from
     /// them only through [`Shared::reopen_fenced`] or a restart.
     pub(super) fn fence(&mut self, error: &(dyn std::error::Error + 'static)) {
@@ -302,7 +307,16 @@ impl SpaceSlot {
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
-        match apply(*live) {
+        // Any publication can end a subscription. Send the departed
+        // editors' carets after that turn has released its subscriber locks.
+        let updated = apply(*live).and_then(|live| {
+            if !live.core.deleted() && live.owes_carets() {
+                live.send_carets()
+            } else {
+                Ok(live)
+            }
+        });
+        match updated {
             Ok(mut live) => {
                 if let Some(engine) = &mut live.engine {
                     engine.queue_missing_requests(&mut live.application);
@@ -385,6 +399,18 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 /// an attempt that is due or running.
 const MIN_FENCED_RETRY_MS: u32 = 50;
 
+/// The delay between two attempts to read a Home that the gate does not admit,
+/// for example while the Home moves to another server.
+const GATE_RETRY_MS: u32 = 1000;
+
+/// The delay for the clients of a fenced space ([`Faults::client_delay`]).
+///
+/// [`Faults::client_delay`]: super::fence::Faults::client_delay
+pub(crate) fn retry_ms(reopen_at: Option<Instant>, damaged_at: Option<Instant>) -> u32 {
+    let wait = super::fence::Faults::client_delay(reopen_at, damaged_at, Instant::now());
+    (wait.as_millis() as u32).max(MIN_FENCED_RETRY_MS)
+}
+
 /// A space has at most one pending turn. More work after dequeue goes
 /// behind all spaces that were waiting when that turn started.
 #[derive(Default)]
@@ -445,6 +471,8 @@ struct Registry {
     #[cfg(test)]
     trimmed: Option<mpsc::Sender<Option<Duration>>>,
     slots: BTreeMap<SpaceId, Resident>,
+    /// The fenced spaces, for readers that cannot take this lock.
+    closed: crate::exec_core::roots::ClosedSpaces,
     signal: Option<mpsc::SyncSender<()>>,
 }
 
@@ -472,6 +500,16 @@ impl Registry {
             .chain(inputs)
             .any(|space| self.slots.get(space).is_some_and(|slot| slot.fenced))
     }
+
+    fn set_fenced(&mut self, id: SpaceId, fenced: bool) {
+        if let Some(resident) = self.slots.get_mut(&id)
+            && (resident.fenced || fenced)
+        {
+            resident.fenced = fenced;
+            let times = (resident.reopen_at, resident.damaged_at);
+            self.closed.set(id, fenced.then_some(times));
+        }
+    }
 }
 
 struct Resident {
@@ -484,6 +522,8 @@ struct Resident {
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
     reopen_at: Option<Instant>,
+    /// When the space's files were found damaged, if they were.
+    damaged_at: Option<Instant>,
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
@@ -558,7 +598,7 @@ impl Drop for Turn {
     fn drop(&mut self) {
         if self.slot.fenced() {
             // A panic can unwind a change without returning its error.
-            if self.slot.faults.reopen_at.is_none() && !self.slot.faults.corrupt {
+            if self.slot.faults.reopen_at.is_none() && self.slot.faults.damaged_at.is_none() {
                 self.slot.fence(&*Box::<dyn std::error::Error>::from(
                     "A change to the space did not finish",
                 ));
@@ -607,9 +647,11 @@ impl Drop for Turn {
         resident.subscribed = subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
-        let newly_fenced = !resident.fenced && self.slot.fenced();
-        resident.fenced = self.slot.fenced();
-        resident.reopen_at = self.slot.faults.reopen_at.filter(|_| resident.fenced);
+        let fenced = self.slot.fenced();
+        let newly_fenced = !resident.fenced && fenced;
+        resident.reopen_at = self.slot.faults.reopen_at.filter(|_| fenced);
+        resident.damaged_at = self.slot.faults.damaged_at.filter(|_| fenced);
+        registry.set_fenced(self.id, fenced);
         if newly_fenced {
             registry.projection_changed.notify_waiters();
         }
@@ -724,6 +766,11 @@ impl Sweeper {
                         super::measurement::record(
                             super::measurement::Observation::JournalMaintenance(true),
                         );
+                        if live.application.plans.has_unreplaced()
+                            && let Some(directory) = shared.weak.upgrade()
+                        {
+                            super::follow::recompile::start(&directory, live);
+                        }
                         let passive = match live.application.maintain(&mut live.core) {
                             Ok(passive) => {
                                 if live.application.needs_maintenance() {
@@ -896,7 +943,9 @@ impl Directory {
         self.shared.deliveries.available_permits()
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Ends the background work. Dropping the directory then releases its lock at
+    /// once, so that another server can open it.
+    pub async fn shutdown(&self) {
         self.shared.stop.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
@@ -907,19 +956,6 @@ impl Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         self.shared.stop.cancel();
-    }
-}
-
-/// Embedded hosts can supply a shared registry. Deployment credentials are
-/// selected by the durable space ID, including on recovery and wake.
-struct Registries {
-    shared: Arc<Effects>,
-    spaces: BTreeMap<SpaceId, Arc<Effects>>,
-}
-
-impl Registries {
-    fn select(&self, id: SpaceId) -> Arc<Effects> {
-        self.spaces.get(&id).unwrap_or(&self.shared).clone()
     }
 }
 
@@ -959,6 +995,8 @@ pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
+    /// The timers for events that a read caused, with the sessions that wait.
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -999,13 +1037,15 @@ pub(crate) struct Shared {
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     /// The chain of rules that runs in each space (VIEW-70).
     pub(super) chains: Mutex<BTreeMap<SpaceId, super::routing::Chain>>,
+    /// The sessions that read each space from another one. Locked after
+    /// `registry`, so code that holds it must not ask whether a space is fenced.
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
-    effects: Registries,
+    pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) worlds: super::engine::WorldPool,
@@ -1172,16 +1212,7 @@ impl Directory {
         policy: CreationPolicy,
         effects: Arc<Effects>,
     ) -> HostResult<Self> {
-        Self::open_with(
-            path,
-            policy,
-            Registries {
-                shared: effects,
-                spaces: BTreeMap::new(),
-            },
-            None,
-            Arc::new(NoRemoteView),
-        )
+        Self::open_with(path, policy, effects, None, Arc::new(NoRemoteView))
     }
 
     /// Opens a directory that writes a space only while `gate` admits it.
@@ -1192,14 +1223,10 @@ impl Directory {
         policy: CreationPolicy,
         gate: Option<Arc<dyn InterconnectGate>>,
     ) -> HostResult<Self> {
-        let effects = Registries {
-            shared: Arc::default(),
-            spaces: BTreeMap::new(),
-        };
-        Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
+        Self::open_with(path, policy, Arc::default(), gate, Arc::new(NoRemoteView))
     }
 
-    /// As `gated`, with connectors for the effects of every space.
+    /// As `gated`, with services for the effects of every space.
     #[cfg(test)]
     pub(super) fn gated_with_effects(
         path: &Path,
@@ -1207,10 +1234,7 @@ impl Directory {
         gate: Arc<dyn InterconnectGate>,
         effects: Effects,
     ) -> HostResult<Self> {
-        let effects = Registries {
-            shared: Arc::new(effects),
-            spaces: BTreeMap::new(),
-        };
+        let effects = Arc::new(effects);
         Self::open_with(path, policy, effects, Some(gate), Arc::new(NoRemoteView))
     }
 
@@ -1222,37 +1246,13 @@ impl Directory {
         gate: Arc<dyn InterconnectGate>,
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
-        let effects = Registries {
-            shared: Arc::default(),
-            spaces: BTreeMap::new(),
-        };
-        Self::open_with(path, policy, effects, Some(gate), remote)
-    }
-
-    pub(crate) fn with_space_effects(
-        path: &Path,
-        policy: CreationPolicy,
-        spaces: BTreeMap<SpaceId, Effects>,
-    ) -> HostResult<Self> {
-        Self::open_with(
-            path,
-            policy,
-            Registries {
-                shared: Arc::default(),
-                spaces: spaces
-                    .into_iter()
-                    .map(|(id, effects)| (id, Arc::new(effects)))
-                    .collect(),
-            },
-            None,
-            Arc::new(NoRemoteView),
-        )
+        Self::open_with(path, policy, Arc::default(), Some(gate), remote)
     }
 
     fn open_with(
         path: &Path,
         policy: CreationPolicy,
-        effects: Registries,
+        effects: Arc<Effects>,
         gate: Option<Arc<dyn InterconnectGate>>,
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
@@ -1287,13 +1287,6 @@ impl Directory {
             {
                 return Err("Invalid reviewed action".into());
             }
-        }
-        if policy
-            .outcome_policies
-            .keys()
-            .any(|k| decode_hex::<32>(k).is_none())
-        {
-            return Err("Invalid outcome target".into());
         }
         if policy
             .creators
@@ -1332,6 +1325,10 @@ impl Directory {
         }
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
+        let registry = Registry {
+            closed: homes.closed.clone(),
+            ..Default::default()
+        };
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
@@ -1348,6 +1345,7 @@ impl Directory {
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
+            held_reads: Default::default(),
             heads: homes.heads.clone(),
             homes,
             cold,
@@ -1391,7 +1389,7 @@ impl Directory {
             root,
             space_roots: Default::default(),
             policy,
-            registry: Default::default(),
+            registry: Arc::new(Mutex::new(registry)),
             pending: Default::default(),
             ingress: Default::default(),
             catalog: Arc::new(catalog),
@@ -1747,14 +1745,14 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let tree = root.join("data");
     // An earlier removal can have failed.
     if moved.try_exists()? {
-        fs::remove_dir_all(&moved)?;
+        remove_tree(&moved)?;
         File::open(&tree)?.sync_all()?;
     }
     if path.try_exists()? {
         fs::rename(&path, &moved)?;
         File::open(path.parent().unwrap())?.sync_all()?;
         File::open(&tree)?.sync_all()?;
-        fs::remove_dir_all(&moved)?;
+        remove_tree(&moved)?;
         File::open(&tree)?.sync_all()?;
     }
     Ok(())
@@ -1774,12 +1772,35 @@ fn remove_moved(root: &Path) -> HostResult<()> {
     for entry in fs::read_dir(&tree)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(MOVED) {
-            fs::remove_dir_all(entry.path())?;
+            remove_tree(&entry.path())?;
             File::open(&tree)?.sync_all()?;
         }
     }
     Ok(())
 }
+
+/// Removes a directory that has moved away, with its files. An open that found
+/// the directory before the move can make its file after the removal has listed
+/// the others, and the directory is then not empty. Another pass removes such a
+/// file. No later open finds the directory, so few files can come.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    remove_in_passes(|| fs::remove_dir_all(path))
+}
+
+/// Calls `remove` again while it finds the directory not empty at its end. The
+/// last pass returns that error.
+fn remove_in_passes(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 1..REMOVAL_PASSES {
+        match remove() {
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            result => return result,
+        }
+    }
+    remove()
+}
+
+/// How often the removal of a directory runs at most.
+const REMOVAL_PASSES: usize = 8;
 
 /// Rewinds the rows in `id`'s files under `root`, the server's root or one
 /// of the space's own, to their state as of `target_ms`
@@ -1828,7 +1849,7 @@ impl SpaceSlot {
         root: &Path,
         policy: &CreationPolicy,
         id: SpaceId,
-        effects: &Registries,
+        effects: &Arc<Effects>,
     ) -> HostResult<Option<Live>> {
         let (instance, generation) = match self.record {
             Registration::Active {
@@ -1855,13 +1876,15 @@ impl SpaceSlot {
         }
 
         let journal = layout::locate(&root.join("restore"), id)?;
+        let restore = read_restore(&journal)?;
+        let requests = restore.attempted() || outbox::dispatches(&store)?;
         let Restore {
             authority: records,
             journal_gap_gen,
             ingress,
             follows,
             ..
-        } = read_restore(&journal)?;
+        } = restore;
         commonfabric_core_store::events::IngressReservations::open(
             &mut store,
             1.try_into().unwrap(),
@@ -1886,9 +1909,9 @@ impl SpaceSlot {
         }
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
-        let effects = effects.select(id);
         application.effects = effects.clone();
-        if !effects.specs().is_empty() {
+        // A space that has never sent a request opens without this work.
+        if requests {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
             application.pending = !dispatcher.outbox().ready()?.is_empty()
                 || !reader
@@ -1917,13 +1940,19 @@ impl SpaceSlot {
         Ok(Some(live))
     }
 
-    /// Every path to a space's files passes here first, under its turn.
+    /// Every path to a space's files passes here first, under its turn. Only
+    /// [`Shared::reopen_fenced`] reads those of a fenced space.
     fn discover(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
-        directory.recover_deferred(id)?;
-        if matches!(self.record, Registration::Unknown) {
-            self.record = read_registration(&directory.space_root(id), id)?;
+        if self.fenced() {
+            return Ok(());
         }
-        Ok(())
+        let found = directory.recover_deferred(id).and_then(|()| {
+            if matches!(self.record, Registration::Unknown) {
+                self.record = read_registration(&directory.space_root(id), id)?;
+            }
+            Ok(())
+        });
+        self.fence_failed(found)
     }
 
     /// Whether the space has its database open, to write or to read.
@@ -1942,6 +1971,17 @@ impl SpaceSlot {
 
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
         self.wake_for(directory, id, None)
+    }
+
+    /// Fences the space if `result` is a failure of the space itself. Files
+    /// that something else holds for a moment, and a gate that does not admit
+    /// the space, are no fault of it.
+    pub(super) fn fence_failed<T>(&mut self, result: HostResult<T>) -> HostResult<T> {
+        result.inspect_err(|error| {
+            if !error.is::<GateRefusal>() && !super::routing::retryable_wake(&**error) {
+                self.fence(&**error);
+            }
+        })
     }
 
     pub(super) fn wake_for(
@@ -1966,50 +2006,51 @@ impl SpaceSlot {
             } else {
                 directory.catch_up(id)?;
             }
-            if let Some(mut live) = self.reopen(directory, id)? {
-                directory.failed_effects.lock().unwrap().remove(&id);
-                if let Some(cut) = super::restore::transfer_engine_intent(
-                    live.core.store(),
-                    id,
-                    &directory.catalog,
-                )? {
-                    directory
-                        .weak
-                        .upgrade()
-                        .ok_or("Directory stopped")?
-                        .resume_cut(cut, None)?;
-                }
-                live.application.plans = SpacePlans::new(directory.plans.clone());
-                directory.prepare_live(id, &mut live, self.home(id))?;
-                // The rules can read other spaces, so the space needs the
-                // directory first.
-                if live.restore_scans()? {
-                    live = live.drain_issues(None, &directory.policy)?.0;
-                    live = live.advance_image(&directory.policy)?;
-                    let shared = directory.weak.upgrade().ok_or("Directory stopped")?;
-                    shared.finish_sources(&mut live)?;
-                }
-                directory.following.watch(&mut live)?;
-                // The deliveries wait for the turn that opened the space.
-                if let Some(shared) = directory.weak.upgrade() {
-                    shared.deliver_calls(id, &live.application.calls.routes);
-                    shared.resume_calls(Some(id));
-                }
-                self.live = Some(Box::new(live));
-                self.last_activity = Instant::now();
-            } else {
-                directory.delete(id, self)?;
-            }
+            let opened = self.open_live(directory, id);
+            self.fence_failed(opened)?;
         }
+        Ok(())
+    }
+
+    /// Opens the space's files, or deletes them if the space was deleted.
+    fn open_live(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        let Some(mut live) = self.reopen(directory, id)? else {
+            return directory.delete(id, self);
+        };
+        directory.failed_effects.lock().unwrap().remove(&id);
+        if let Some(cut) =
+            super::restore::transfer_engine_intent(live.core.store(), id, &directory.catalog)?
+        {
+            directory
+                .weak
+                .upgrade()
+                .ok_or("Directory stopped")?
+                .resume_cut(cut, None)?;
+        }
+        live.application.plans = SpacePlans::new(directory.plans.clone());
+        live.application.plans.unfixed = super::follow::recompile::unfixed(&live);
+        directory.prepare_live(id, &mut live, self.home(id))?;
+        // The rules can read other spaces, so the space needs the directory
+        // first.
+        if live.restore_scans()? {
+            live = live.drain_issues(None, &directory.policy)?.0;
+            live = live.advance_image(&directory.policy)?;
+            let shared = directory.weak.upgrade().ok_or("Directory stopped")?;
+            shared.finish_sources(&mut live)?;
+        }
+        directory.following.watch(&mut live)?;
+        // The deliveries wait for the turn that opened the space.
+        if let Some(shared) = directory.weak.upgrade() {
+            shared.deliver_calls(id, &live.application.calls.routes);
+            shared.resume_calls(Some(id));
+        }
+        self.live = Some(Box::new(live));
+        self.last_activity = Instant::now();
         Ok(())
     }
 }
 
 impl Shared {
-    pub(super) fn effects_for(&self, id: SpaceId) -> Arc<Effects> {
-        self.effects.select(id)
-    }
-
     /// Whether this host answers for the revocations of `id`'s home. The first
     /// answer after a start, an eviction or an unmount puts the revocations in
     /// the home's files on record.
@@ -2043,17 +2084,26 @@ impl Shared {
         self.projection_fenced(id, &BTreeSet::new())
     }
 
-    /// How long the clients of a fenced space should wait before they repeat
-    /// a request, or `None` if the space is not fenced.
+    /// [`SpaceSlot::fenced_for_ms`] as of the space's last turn.
     pub(crate) fn fenced_for_ms(&self, id: SpaceId) -> Option<u32> {
         let registry = self.registry.lock().unwrap();
         let resident = registry.slots.get(&id).filter(|r| r.fenced)?;
-        let wait = resident
-            .reopen_at
-            .map_or(super::fence::Faults::LONGEST_DELAY, |at| {
-                at.saturating_duration_since(Instant::now())
-            });
-        Some((wait.as_millis() as u32).max(MIN_FENCED_RETRY_MS))
+        Some(retry_ms(resident.reopen_at, resident.damaged_at))
+    }
+
+    /// How many fenced spaces wait for another attempt to open them, and how
+    /// many stay fenced until the server restarts.
+    pub(crate) fn fenced_counts(&self) -> (usize, usize) {
+        let registry = self.registry.lock().unwrap();
+        let fenced = || registry.slots.values().filter(|r| r.fenced);
+        let waiting = fenced().filter(|r| r.reopen_at.is_some()).count();
+        (waiting, fenced().count() - waiting)
+    }
+
+    /// When the server tries to open the fenced space `id` again.
+    #[cfg(test)]
+    pub(super) fn reopens_at(&self, id: SpaceId) -> Option<Instant> {
+        self.registry.lock().unwrap().slots.get(&id)?.reopen_at
     }
 
     pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
@@ -2108,6 +2158,7 @@ impl Shared {
                 activity: Instant::now(),
                 fenced: false,
                 reopen_at: None,
+                damaged_at: None,
             }
         });
         slot.callers += 1;
@@ -2480,7 +2531,10 @@ impl Shared {
                 continue;
             }
             if let Err(error) = turn.slot.wake(self, id) {
-                failure.get_or_insert(error);
+                // A fenced space logs its own failure.
+                if !turn.slot.fenced() {
+                    failure.get_or_insert(error);
+                }
                 continue;
             }
             if turn.slot.live.is_some() {
@@ -2576,6 +2630,8 @@ impl Shared {
     ///   nor an active catalog entry for it, return `Ok(())` without caching
     ///   `Home::Unregistered` so the plan runs with its missing-home fallback
     ///   while still picking up a Home created or mounted later.
+    ///   A Home that cannot open is fenced, and what a plan wishes from it
+    ///   waits. Its reopening evaluates the plans that read it again.
     ///   If the Home is sealed/moving (`current: Some(_)`), stale, busy, mounted,
     ///   active locally, or known to exist in the cluster (`Here`, `Elsewhere`,
     ///   or `Parked`), return the refusal so the caller retries.
@@ -2585,7 +2641,7 @@ impl Shared {
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let turn = match self.available(id) {
+            let mut turn = match self.available(id) {
                 Ok(turn) => turn,
                 Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
                     let exists_in_cluster =
@@ -2600,13 +2656,42 @@ impl Shared {
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
                 Err(reason) => return Err(reason.into()),
             };
-            self.publish_loaded(turn)?;
+            let loaded = self.publish_loaded(&mut turn);
+            drop(turn);
+            if let Err(error) = loaded
+                && !self.fenced(id)
+            {
+                return Err(error);
+            }
         }
         Ok(())
     }
 
+    /// How many milliseconds work that reads the Home `id` has to wait, if this
+    /// server cannot read the Home now. A Home that another server has, or that
+    /// was taken away from this one, counts as missing.
+    pub(super) fn home_wait(&self, id: SpaceId) -> Option<u32> {
+        match self.load_home(id) {
+            Ok(()) => self.home_closed_for_ms(id),
+            Err(error) if error.is::<GateRefusal>() => {
+                (self.returns(id) || !self.has_departed(id)).then_some(GATE_RETRY_MS)
+            }
+            // Something else has the Home or its files for a moment.
+            Err(_) => Some(MIN_FENCED_RETRY_MS),
+        }
+    }
+
+    /// How many milliseconds are left before the server tries to open the Home
+    /// `id`, if nobody can tell now what the Home offers.
+    pub(super) fn home_closed_for_ms(&self, id: SpaceId) -> Option<u32> {
+        self.homes
+            .waits(id)
+            .then(|| self.fenced_for_ms(id))
+            .flatten()
+    }
+
     /// Opens the space that has the turn if it is a Home, which publishes it.
-    pub(super) fn publish_loaded(&self, mut turn: Turn) -> HostResult<()> {
+    pub(super) fn publish_loaded(&self, turn: &mut Turn) -> HostResult<()> {
         let id = turn.id;
         turn.slot.discover(self, id)?;
         if turn.slot.home(id) {
@@ -2835,7 +2920,7 @@ impl Shared {
         let reader = store.reader()?;
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
-        application.effects = self.effects_for(id);
+        application.effects = self.effects.clone();
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {
@@ -2943,9 +3028,7 @@ impl Shared {
             self.published.lock().unwrap().insert(id, cut);
         }
         // No wave takes a space that the registry still lists as fenced.
-        if let Some(resident) = self.registry.lock().unwrap().slots.get_mut(&id) {
-            resident.fenced = false;
-        }
+        self.registry.lock().unwrap().set_fenced(id, false);
         self.invalidate_from(id, None)?;
         self.resume_stalled()?;
         Ok(pending)
@@ -3311,7 +3394,7 @@ async fn a_trim_waits_for_a_quiet_space_but_not_for_ever() -> HostResult<()> {
 #[tokio::test]
 async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
     use commonfabric_core_store::{
-        binding::WAL_PAGE_BOUND,
+        binding::COMMIT_PAGES,
         events::reserved_bound,
         search::{Document, Index, RowKey},
     };
@@ -3335,8 +3418,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 let (mut store, resume) = live.core.pause_rows()?;
                 let index = Index { id: 1, fields: 1 };
                 store.write(|w| w.create_text_index(index))?;
-                for position in 0_u64.. {
-                    assert!(position < WAL_PAGE_BOUND, "WAL did not reach high water");
+                for position in 0_u64..64 {
                     let key = RowKey {
                         relation: 1,
                         id: position.to_be_bytes().to_vec(),
@@ -3350,14 +3432,16 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         fields: &["message".into()],
                         tested: &[],
                     };
-                    match store.write(|w| w.change_text_index(index, None, Some(&row))) {
-                        Err(StoreError::CheckpointBusy) => break,
-                        result => result?,
-                    }
+                    store.write(|w| w.change_text_index(index, None, Some(&row)))?;
                 }
                 assert!(store.text_maintenance_pending());
-                // Merge steps have the larger WAL limits of bulk commits.
-                store.fill_wal_for_test()?;
+                store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
+                // The merge itself has to find the full log, and not a copy.
+                let (done, copied) = mpsc::channel();
+                store.copy_log(move |_| {
+                    let _ = done.send(());
+                })?;
+                copied.recv_timeout(Duration::from_secs(30))?;
                 live.core = resume(store)?;
                 Ok(live)
             })
@@ -3467,6 +3551,57 @@ fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
     Ok(())
 }
 
+/// Every early pass here removes the files that it has listed, and another file
+/// arrives before it removes the directory.
+#[test]
+fn a_directory_goes_although_files_arrive_during_its_removal() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let remove = |late_files: usize| -> HostResult<(io::Result<()>, usize, bool)> {
+        let moved = dir.path().join("moved");
+        fs::create_dir_all(&moved)?;
+        File::create(moved.join("space.sqlite"))?;
+        let mut passes = 0;
+        let removed = remove_in_passes(|| {
+            passes += 1;
+            if passes > late_files {
+                return fs::remove_dir_all(&moved);
+            }
+            for file in fs::read_dir(&moved)? {
+                fs::remove_file(file?.path())?;
+            }
+            File::create(moved.join("space.sqlite-shm"))?;
+            fs::remove_dir(&moved)
+        });
+        Ok((removed, passes, moved.exists()))
+    };
+    let (removed, passes, left) = remove(2)?;
+    removed?;
+    assert_eq!((passes, left), (3, false));
+
+    // Files that never stop arriving end the removal with an error.
+    let (removed, passes, left) = remove(usize::MAX)?;
+    assert_eq!(
+        removed.unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!((passes, left), (REMOVAL_PASSES, true));
+    Ok(())
+}
+
+/// Another pass would not help against any other error.
+#[test]
+fn a_removal_stops_at_an_error_that_no_late_file_causes() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut passes = 0;
+    let removed = remove_in_passes(|| {
+        passes += 1;
+        fs::remove_dir_all(dir.path().join("missing"))
+    });
+    assert_eq!(removed.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(passes, 1);
+    Ok(())
+}
+
 #[test]
 fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult<()> {
     let id = [7; 32];
@@ -3504,4 +3639,13 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
         assert!(!data.exists());
     }
     Ok(())
+}
+
+/// The functions that evaluate take a space and return it, and call each other.
+/// Each call keeps room on the stack for several copies. The size differs between
+/// platforms. With 6,176 bytes, tests reached the end of a test thread's stack.
+#[test]
+fn a_space_that_each_step_moves_is_small() {
+    let size = size_of::<Live>();
+    assert!(size <= 4096, "{size}");
 }
