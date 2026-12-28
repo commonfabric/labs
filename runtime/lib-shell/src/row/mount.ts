@@ -48,7 +48,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
-import type { DeviceIdentity } from "./device-identity.ts";
+import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
 import { pageNotice } from "./notice.ts";
 import { unsavedNotices } from "./notices.ts";
 import {
@@ -291,6 +291,7 @@ export async function mountPattern(
       view.close();
       return;
     }
+    connection.keepPlans(sub.space, screen.plans);
     registerComponents();
     live.connect(socket, view);
     worker ??= startWorker();
@@ -927,7 +928,10 @@ export async function mountAddress(
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
-          if (result.kind === "notFound") throw new Error("Address not found");
+          if (result.kind === "notFound") {
+            connection.forgetPlans(spaceDigest(space));
+            throw new Error("Address not found");
+          }
           const sub = interfaceView(
             result,
             await describeSettled(
