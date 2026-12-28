@@ -211,7 +211,10 @@ pub(super) fn finished(
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership() || child.checked_destinations() || child.has_verb_input()
+    child.reads_membership()
+        || !child.interface.reviewed_writers.is_empty()
+        || child.checked_destinations()
+        || child.has_verb_input()
 }
 
 impl Demand {
