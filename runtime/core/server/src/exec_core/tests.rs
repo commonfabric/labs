@@ -1684,6 +1684,13 @@ fn an_event_that_cannot_read_its_rows_is_refused_alone() -> HostResult<()> {
     )?;
     pressed.refuses_only_the_first();
     assert_eq!(pressed.read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    // Nothing of the first answer is left for the next press of the same person.
+    let presses = [(0, "mark"), (0, "mark"), (1, "mark")];
+    let pressed = Pressed::new(OWN, presses, store_state_twice)?;
+    let answers = pressed.answers.as_ref().unwrap();
+    assert_eq!(answers[0], answers[1]);
+    assert!(matches!(answers[2], Disposition::Committed { .. }));
+    assert_eq!(pressed.read("text")?, vec![Stored::Text(b"!".to_vec())]);
     Ok(())
 }
 
