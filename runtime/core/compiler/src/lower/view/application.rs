@@ -569,6 +569,7 @@ impl<'a> Lower<'a, '_> {
             .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
         let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
+        self.notice_part_handlers(&f.file, span, child, &app, &args);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -791,6 +792,39 @@ impl<'a> Lower<'a, '_> {
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// Says which handlers of a drawn pattern cannot run yet (DATA-36). A handler
+    /// runs if its state has only `PerSession` fields that the page does not pass.
+    /// One that no control uses can also keep the pattern from being drawn. There
+    /// is no notice about an instance in the state, which stores its own fields.
+    fn notice_part_handlers(
+        &mut self,
+        file: &str,
+        span: Span,
+        child: &str,
+        app: &Application,
+        args: &[(String, ArgumentValue<'a>)],
+    ) {
+        let runs = |name: &String| {
+            app.inputs.get(name).is_none_or(|field| {
+                matches!(field.ty.present(), Ty::Instance(_))
+                    || (schema::scope(field) == Ok(Scope::PerSession)
+                        && args.iter().all(|(passed, _)| passed != name))
+            })
+        };
+        let names: Vec<_> = (app.handler_fields.iter())
+            .filter(|name| !runs(name))
+            .map(|name| format!("`{name}`"))
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let names = names.join(", ");
+        let message = format!(
+            "A page that draws `{child}` cannot run a handler that has {names} in its state yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{child}`. Keep the field and its control in the page, or pass a handler of the page to `{child}` as a `Verb` and give that to the control.",
+        );
+        self.notice(file, span, PART_STATE, &message);
     }
 
     /// Whether the expression always gives a list that the view makes. A stored

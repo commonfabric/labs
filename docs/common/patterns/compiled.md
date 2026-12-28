@@ -1639,7 +1639,9 @@ share the limits of the page, and reaching one of these limits ends it. On a
 page that can show instances, a part whose handler writes a passed field is
 drawn, but its control changes nothing, and no message says so. A part can show
 a stored field that the page passes. Keep the field in the page, and put the
-control that writes it there too. A page can also show an
+control that writes it there too, or pass a handler of the page to the part as a
+`Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
+handler that cannot run for one of these reasons. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 

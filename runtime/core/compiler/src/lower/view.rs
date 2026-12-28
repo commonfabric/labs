@@ -29,6 +29,9 @@ fn empty_tab_list(name: &str) -> String {
     )
 }
 
+/// The rule for the storage of a pattern that a page draws.
+const PART_STATE: &str = "DATA-36";
+
 pub(super) enum ComputedBound {
     Query(QueryArgument, Option<Parameter>, Trace),
     Snapshot(&'static str),
