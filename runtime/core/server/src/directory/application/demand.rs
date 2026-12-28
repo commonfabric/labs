@@ -20,7 +20,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig, SinkSpec,
-        derived::{Binding, Demand, DerivedFailure, Site, request_digest},
+        derived::{Binding, Demand, DerivedFailure, Site, request_digest, request_fuel},
         native,
     },
     requests::{Asked, Classes, Host},
@@ -111,6 +111,7 @@ pub(super) fn resolve(
     let asks = roles.asks_for_pages(creator)?;
     let verified = installed.plan.verified();
     let (site, service) = find_site(&verified, instance, id, &live.application.effects).ok()?;
+    let service = service?;
     let rate = verified.executable().rules[&id].budget.effects;
     let sends = service.spec.repeatable && service.spec.serves(&roles);
     sends.then(|| (site, asks, bind(&service, asks, rate, time)))
@@ -126,19 +127,18 @@ pub(super) fn answered_by(
     Site::answered_by(&installed.plan.verified(), instance, receiver)
 }
 
-/// Finds where a page's requests go. Without a service, nothing names their
-/// answers. An error is what the page shows.
+/// Finds the site that owns a page's answers and the service for new requests.
 fn find_site<'a>(
     verified: &commonfabric_core_exec::VerifiedPlan,
     instance: [u8; 32],
     id: RuleId,
     registry: &'a Registry,
-) -> Result<(Site, Service<'a>), &'static str> {
+) -> Result<(Site, Option<Service<'a>>), &'static str> {
     const UNSUPPORTED: &str = "Unsupported";
     let plan = verified.executable();
     let rule = plan.rules.get(&id).ok_or(UNSUPPORTED)?;
     let def = plan.effects.get(&EffectId(id.0)).ok_or(UNSUPPORTED)?;
-    let service = registry.service(&def.sink).ok_or("MissingService")?;
+    let service = registry.service(&def.sink);
     let name = std::str::from_utf8(def.sink.index_key()).map_err(|_| UNSUPPORTED)?;
     let site = Site::from_plan(verified, instance, id, name).map_err(|_| UNSUPPORTED)?;
     if !matches!(rule.principal, RulePrincipal::InstalledBy)
@@ -303,7 +303,9 @@ impl Activation {
         // The page does not wait for what the request waits for.
         let before = (worker.busy_sources.take(), worker.blocked.take());
         worker.remote.borrow_mut().request = true;
-        let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
+        let rows = live.projection_of(
+            peer, instance, installed, false, named, &windows, None, true,
+        );
         worker.remote.borrow_mut().request = false;
         worker.blocked.replace(before.1);
         (rows, !worker.busy_sources.replace(before.0).is_empty())
@@ -388,7 +390,11 @@ impl Activation {
             &execution.application.effects,
             execution.core.and_then(|core| {
                 let creator = core.instance_creator(Id::from_bytes(self.site.instance))?;
-                Some((SpaceRoles::new(core.store().members()), creator))
+                Some((
+                    core.space_id(),
+                    SpaceRoles::new(core.store().members()),
+                    creator,
+                ))
             }),
         );
         self.waits.borrow_mut().clear();
@@ -426,8 +432,7 @@ impl Activation {
                 }
                 let mut request = native::Request::encode(payload, &mut viewer.labels)
                     .ok_or(ReasonClass::Invalid)?;
-                // The commit charges one unit for the row and one for each byte.
-                if request.bytes.len() as u64 >= whole {
+                if request_fuel(&request.bytes) > whole {
                     return Err(ReasonClass::Invalid);
                 }
                 request.label = record.label.clone();
@@ -673,6 +678,15 @@ impl Live {
             &queued,
             &self.application.effects,
         );
+        let previous = self.application.effects.answers.get(
+            self.core.space_id(),
+            call.id.0,
+            call.site.call_site.0,
+            call.installed.plan.effects[&EffectId(call.id.0)]
+                .sink
+                .index_key(),
+            Some(call.binding.sink_id),
+        );
         let mut store = self.core.into_store()?;
         let mut changed = false;
         // A later interval has a new rate, and what could not be read can be
@@ -706,6 +720,24 @@ impl Live {
                     .is_some()
                 {
                     continue;
+                }
+                // The input can change between reading a page and sending its
+                // request. Check the recomputed value for an answer too.
+                if let Some(dest) = previous {
+                    let old = key
+                        .with_sink(dest.sink, &request.payload_bytes)
+                        .row_id(&self.application.identity);
+                    if self
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.get(relation, &old))?
+                        .is_some_and(|r| {
+                            r.fields.get(&8)
+                                != Some(&commonfabric_core_store::schema::Value::Int(0))
+                        })
+                    {
+                        continue;
+                    }
                 }
                 unanswered.insert(row);
                 keys.push((key, row));
@@ -757,13 +789,14 @@ impl Live {
         for asked in &call.asked {
             let (relation, response) = (call.site.relation, asked.response);
             let mut reader = self.reader.borrow_mut();
+            let key = (response, asked.label.clone());
             if reader.read(|s| s.get(relation, &response))?.is_some() {
-                unsent.remove(&target.instance, &response);
+                unsent.remove(&target.instance, &key);
             } else if settled
                 && !waits.contains(&response)
-                && unsent.insert(target.instance, response)
+                && unsent.insert(target.instance, key.clone())
             {
-                failed.insert(response);
+                failed.insert(key);
             }
         }
         if !failed.is_empty() {
@@ -802,7 +835,9 @@ fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
 /// Where a rule's requests go, and the person for whom they are sent.
 struct Sponsor {
     site: Site,
-    sink: SinkSpec,
+    sink: Option<SinkSpec>,
+    service_id: [u8; 32],
+    previous: Option<[u8; 32]>,
 
     /// An error says why no request can be sent now. A page still shows the
     /// stored answers.
@@ -840,11 +875,11 @@ impl Requests {
         classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
         effects: &Registry,
-        space: Option<(SpaceRoles, PrincipalId)>,
+        space: Option<([u8; 32], SpaceRoles, PrincipalId)>,
     ) -> Self {
         let asks = space
             .as_ref()
-            .and_then(|(roles, creator)| roles.asks_for_pages(*creator));
+            .and_then(|(_, roles, creator)| roles.asks_for_pages(*creator));
         let plan = verified.executable();
         let time = (policy.time * 1000) as i64;
         let sponsors = plan
@@ -856,24 +891,40 @@ impl Requests {
                     if session_binding(plan, policy, rule.query) {
                         return Err("Unsupported");
                     }
-                    let (roles, _) = space.as_ref().ok_or("Unsupported")?;
+                    let (space, roles, _) = space.as_ref().ok_or("Unsupported")?;
                     let (site, service) = find_site(verified, policy.instance, id, effects)?;
-                    let sink = service.spec.clone();
-                    let asks = if !sink.repeatable {
-                        let name = &plan.effects[&EffectId(id.0)].sink;
-                        let name = String::from_utf8_lossy(name.index_key());
-                        note_refusal(&name, "a page can only read, with GET");
-                        Err("Destination")
-                    } else if !sink.serves(roles) {
-                        Err("Unsupported")
-                    } else {
-                        let clearance =
-                            |asks| crate::describe::clearance_at(asks, classes, policy.time);
-                        asks.map(clearance).ok_or("Canceled")
+                    let sink = service.map(|s| s.spec.clone());
+                    let current = sink.as_ref().map(|s| s.sink_id);
+                    let previous = effects.answers.get(
+                        *space,
+                        id.0,
+                        site.call_site.0,
+                        plan.effects[&EffectId(id.0)].sink.index_key(),
+                        current,
+                    );
+                    let service_id = current
+                        .or_else(|| previous.map(|p| p.service))
+                        .ok_or("MissingService")?;
+                    let asks = match &sink {
+                        None => Err("MissingService"),
+                        Some(sink) if !sink.repeatable => {
+                            let name = &plan.effects[&EffectId(id.0)].sink;
+                            let name = String::from_utf8_lossy(name.index_key());
+                            note_refusal(&name, "a page can only read, with GET");
+                            Err("Destination")
+                        }
+                        Some(sink) if !sink.serves(roles) => Err("Unsupported"),
+                        Some(_) => {
+                            let clearance =
+                                |asks| crate::describe::clearance_at(asks, classes, policy.time);
+                            asks.map(clearance).ok_or("Canceled")
+                        }
                     };
                     Ok(Sponsor {
                         site,
                         sink,
+                        service_id,
+                        previous: previous.map(|p| p.sink),
                         asks,
                         budget: rule.budget.clone(),
                         clock: ProviderExpiry::clock(
@@ -975,12 +1026,18 @@ impl Host for Requests {
         let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
         if !self.viewer.allows(shape)
             || sponsor.asks.as_ref().is_ok_and(|asks| !asks.allows(shape))
-            || !super::bindings::portable(shape).is_some_and(|label| sponsor.sink.fits(&label))
+            || sponsor.sink.as_ref().is_some_and(|sink| {
+                !super::bindings::portable(shape).is_some_and(|label| sink.fits(&label))
+            })
         {
             return Err("Denied");
         }
         let class = self.classes.name(shape).ok_or("Denied")?;
-        Ok(request.key(&sponsor.site, sponsor.sink.sink_id, class, self.time as u64))
+        Ok(request.key(&sponsor.site, sponsor.service_id, class, self.time as u64))
+    }
+
+    fn previous_sink(&self, rule: RuleId) -> Option<[u8; 32]> {
+        self.sponsor(rule).ok()?.previous
     }
 
     fn absent(
@@ -989,16 +1046,35 @@ impl Host for Requests {
         world: &World,
         labels: &LabelDictionary,
     ) -> Result<(), &'static str> {
-        if let Err(error) = &self.sponsor(asked.rule)?.asks {
+        let sponsor = self.sponsor(asked.rule)?;
+        if let Err(error) = &sponsor.asks {
             return Err(error);
+        }
+        // A stored answer takes precedence. Without one, a request that can
+        // never fit needs neither a rate slot nor a remembered failure.
+        if asked.fuel > sponsor.budget.fuel {
+            if self.waits.get() {
+                return Ok(());
+            }
+            crate::connectors::note("A page request exceeds the fuel of its rule".into());
+            return Err("Unsent");
         }
         let over_rate = if self.waits.get() {
             Ok(())
         } else {
             Err("Budget")
         };
+        let label = labels
+            .resolve(&asked.label)
+            .ok()
+            .and_then(super::bindings::portable)
+            .ok_or("Denied")?;
         let response = *asked.response.as_bytes();
-        let sent = if self.waits.get() || !self.unsent.contains(&self.instance, &response) {
+        let sent = if self.waits.get()
+            || !self
+                .unsent
+                .contains(&self.instance, &(response, label.clone()))
+        {
             Ok(())
         } else {
             Err("Unsent")
@@ -1006,13 +1082,8 @@ impl Host for Requests {
         if let Some(missing) = self.missing.borrow().get(&asked.response) {
             return missing.held_until.map_or(sent, |_| over_rate);
         }
-        let label = labels
-            .resolve(&asked.label)
-            .ok()
-            .and_then(super::bindings::portable)
-            .ok_or("Denied")?;
         let admitted = self.reserve(asked.rule, &asked.key, world);
-        let budget = &self.sponsor(asked.rule)?.budget;
+        let budget = &sponsor.budget;
         if budget.effects == 0 {
             return admitted;
         }

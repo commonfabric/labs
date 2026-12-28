@@ -197,9 +197,10 @@ and tool endpoints too.
 
 ## Stored data and running clients
 
-- Unknown fields stop startup. So the server still accepts `sinks`, which it
-  ignores with one line in the log, until `commonfabric/infra` has `services` in
-  the settings of every host. The field `sinks` goes with change 2a.
+- Unknown fields stop startup. The server accepts `sinks` and records the
+  identifiers of its bindings so that pages keep their stored answers when
+  `commonfabric/infra` switches the hosts to `services`. Only `services` supplies
+  connectors. The field `sinks` goes with change 2a.
 - For 5 to 7, whoever runs a harness changes `configuration.json` and
   `profiles.json`. Startup names the fields. A stored request with a grant can
   still be read. No deployed `HarnessRequests` instance should have requests;

@@ -278,7 +278,7 @@ impl Fixture {
         self.receive_as(id, time, None);
     }
 
-    fn receive_as(&mut self, id: RequestId, time: i64, instead: Option<OutboxResponse>) {
+    fn receive_as(&mut self, id: RequestId, time: i64, instead: Option<LostAnswer>) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -290,9 +290,25 @@ impl Fixture {
         .encode();
         let report = self
             .site
-            .receive(&mut self.outbox, event, &[], instead.as_ref())
+            .receive(&mut self.outbox, event, &[], instead)
             .unwrap();
         assert_eq!(report.accepted, 1);
+        if let Some(error) = instead {
+            let mut answer = self.outbox.response(id).unwrap().unwrap();
+            if matches!(answer.response, OutboxResponse::Ok(_)) {
+                answer.response = error.response();
+            }
+            let head = report.durable;
+            let batch = self
+                .outbox
+                .store()
+                .read(|snapshot| {
+                    commonfabric_core_store::log::read_batch(snapshot, head.generation, head.batch)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.events[0].arguments, [answer.argument().unwrap()]);
+        }
     }
 }
 
@@ -422,11 +438,8 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
 #[test]
 fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
     for (instead, failure) in [
-        (
-            OutboxResponse::Error(Failure::Expired),
-            DerivedFailure::Sink(Failure::Expired),
-        ),
-        (OutboxResponse::Unknown, DerivedFailure::Unknown),
+        (LostAnswer::Expired, DerivedFailure::Sink(Failure::Expired)),
+        (LostAnswer::Unknown, DerivedFailure::Unknown),
     ] {
         let mut f = Fixture::new();
         f.ask(1, 0, b"first", 1);
@@ -475,7 +488,7 @@ fn a_lost_failure_stays_the_failure_it_is() {
         f.ask(1, 0, b"first", 1);
         let id = f.fire(1).outbox[0].idempotency_key;
         f.answer(id, response, 2, false);
-        f.receive_as(id, 3, Some(OutboxResponse::Error(Failure::Expired)));
+        f.receive_as(id, 3, Some(LostAnswer::Expired));
         assert_eq!(
             f.read(1, 0, 3),
             Some(DerivedState::Failed {

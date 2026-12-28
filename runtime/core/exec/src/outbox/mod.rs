@@ -24,13 +24,13 @@ use commonfabric_core_store::{
     },
 };
 
-use crate::roles::{Role, SpaceRoles, role};
+use crate::roles::{Role, SpaceMembers, SpaceRoles, role};
 
 pub use commonfabric_core_store::outbox::{
     Failure, OutboxResponse, RequestId, ResponseEvent, SinkId, State,
 };
 
-/// An installed destination. A different endpoint needs a different ID.
+/// An installed service. Its name, kind and response headers determine its ID.
 /// Only the response label is interned, never the sink ceiling (LABEL-8).
 #[derive(Clone, Debug)]
 pub struct SinkSpec {

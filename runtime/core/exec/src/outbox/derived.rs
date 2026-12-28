@@ -48,6 +48,11 @@ pub fn embedding_parameters(model: [u8; 32], dimension: usize) -> Vec<u8> {
     [&model[..], &(dimension as u64).to_be_bytes()].concat()
 }
 
+/// A demand rule pays for one response row and each byte of the request.
+pub fn request_fuel(payload: &[u8]) -> u64 {
+    1 + payload.len() as u64
+}
+
 /// The binding includes canonical model parameters, including vector dimension.
 /// Length framing separates the parameters from the connector's payload.
 pub fn request_digest(sink: SinkId, parameters: &[u8], payload: &[u8]) -> [u8; 32] {
@@ -72,6 +77,14 @@ pub struct DerivedRequestKey {
 }
 
 impl DerivedRequestKey {
+    /// Names the response that the same request stored under another sink.
+    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+        Self {
+            digest: request_digest(sink, &[], payload),
+            ..self
+        }
+    }
+
     pub fn row_id(&self, space: &SpaceIdentity) -> [u8; 32] {
         *mint(
             space,
@@ -86,6 +99,22 @@ impl DerivedRequestKey {
             },
         )
         .as_bytes()
+    }
+}
+
+/// Why a value from the service cannot settle the row.
+#[derive(Clone, Copy, Debug)]
+pub enum LostAnswer {
+    Expired,
+    Unknown,
+}
+
+impl LostAnswer {
+    pub fn response(self) -> OutboxResponse {
+        match self {
+            Self::Expired => OutboxResponse::Error(Failure::Expired),
+            Self::Unknown => OutboxResponse::Unknown,
+        }
     }
 }
 
@@ -461,7 +490,7 @@ impl DerivedRequests {
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
-        let fuel = 1 + payload.len() as u64;
+        let fuel = request_fuel(&payload);
         self.track(
             demand,
             Input {
@@ -816,9 +845,9 @@ impl Site {
         outbox: &mut Outbox,
         mut event: QueuedEvent,
         firings: &[commonfabric_core_store::sequencer::RuleFiring],
-        instead: Option<&OutboxResponse>,
+        instead: Option<LostAnswer>,
     ) -> Result<BatchReport> {
-        let response = outbox
+        let mut response = outbox
             .response_for_ingress(event.ingress)?
             .ok_or_else(invalid_row)?;
         let request = outbox
@@ -838,11 +867,14 @@ impl Site {
         {
             return Err(invalid_row());
         }
+        // Replay needs the answer that settled the row, with the service's label.
+        if matches!(response.response, OutboxResponse::Ok(_))
+            && let Some(error) = instead
+        {
+            response.response = error.response();
+        }
         event.arguments = vec![response.argument()?];
-        let answer = match &response.response {
-            value @ OutboxResponse::Ok(_) => instead.unwrap_or(value),
-            failure => failure,
-        };
+        let answer = &response.response;
         let time = event.admitted_at_ms;
         let relation = self.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;

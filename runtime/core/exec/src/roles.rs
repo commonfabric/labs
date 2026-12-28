@@ -46,13 +46,6 @@ impl SpaceRoles {
         };
         self.0.snapshot()?.into_iter().filter_map(owner).min()
     }
-
-    /// Whether everybody may read the space.
-    pub fn everyone_reads(&self) -> bool {
-        self.0
-            .get(Subject::Everyone)
-            .is_some_and(|member| member.role.can_read())
-    }
 }
 
 /// Resolves both entries under the same read lock. An empty or fenced
@@ -62,12 +55,26 @@ pub fn role(principal: PrincipalId, space: &SpaceRoles) -> Option<Role> {
     own.max(everyone.map(|r| r.min(Role::Writer)))
 }
 
-/// Whether every principal may read the space. A fenced relation admits none.
-pub fn everyone_reads(space: &SpaceRoles) -> bool {
-    matches!(
-        space.0.entries(PrincipalId([0; 32])),
-        Ok(Some((_, Some(role)))) if role.can_read()
-    )
+/// Answers who has which role in a space, from the live relation or from a snapshot.
+pub trait SpaceMembers {
+    /// The role of a principal, also through the entry for everyone.
+    fn role_of(&self, principal: PrincipalId) -> Option<Role>;
+
+    /// Whether every principal may read the space. A fenced relation admits none.
+    fn everyone_reads(&self) -> bool;
+}
+
+impl SpaceMembers for SpaceRoles {
+    fn role_of(&self, principal: PrincipalId) -> Option<Role> {
+        role(principal, self)
+    }
+
+    fn everyone_reads(&self) -> bool {
+        matches!(
+            self.0.entries(PrincipalId([0; 32])),
+            Ok(Some((_, Some(role)))) if role.can_read()
+        )
+    }
 }
 
 /// Checks the actor before both a new designation and a retry. The exclusive

@@ -3,6 +3,7 @@
 // Reserved internal destinations for the Home handoff, never exported verbs.
 pub(crate) const NOTICE: u32 = u32::MAX - 1;
 pub(crate) const CANCEL_NOTICE: u32 = u32::MAX - 2;
+pub(crate) mod answers;
 mod harness;
 pub use harness::{AgentPayload, Harness, agent_bytes};
 pub(crate) use harness::{RequestWrite, ends_request, requests};
@@ -141,6 +142,8 @@ pub struct Service<'a> {
 /// come from the space's own store.
 #[derive(Default)]
 pub struct Registry {
+    pub(crate) answers: answers::Answers,
+    migrated: BTreeSet<([u8; 32], SinkId)>,
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
@@ -154,8 +157,12 @@ pub struct Registry {
 #[derive(Clone, Default)]
 pub(crate) struct UnsentRequests(Arc<Mutex<BTreeMap<[u8; 32], Unsent>>>);
 
+/// The number of a label without a committed class belongs to one evaluation.
+/// A later evaluation can give the same response ID to a different label.
+pub(crate) type UnsentKey = ([u8; 32], commonfabric_core_kernel::Label);
+
 /// The unsent requests of one instance, with the time of the first try.
-type Unsent = BTreeMap<[u8; 32], Instant>;
+type Unsent = BTreeMap<UnsentKey, Instant>;
 
 impl UnsentRequests {
     /// Past this number for one instance, a request that is not sent reads as
@@ -163,20 +170,20 @@ impl UnsentRequests {
     const LIMIT: usize = 256;
     const KEPT: Duration = Duration::from_secs(60 * 60);
 
-    pub(crate) fn contains(&self, instance: &[u8; 32], response: &[u8; 32]) -> bool {
+    pub(crate) fn contains(&self, instance: &[u8; 32], response: &UnsentKey) -> bool {
         let instances = self.instances();
         let at = instances.get(instance).and_then(|u| u.get(response));
         at.is_some_and(|at| at.elapsed() < Self::KEPT)
     }
 
-    pub(crate) fn remove(&self, instance: &[u8; 32], response: &[u8; 32]) {
+    pub(crate) fn remove(&self, instance: &[u8; 32], response: &UnsentKey) {
         if let Some(unsent) = self.instances().get_mut(instance) {
             unsent.remove(response);
         }
     }
 
     /// Returns whether the request was not known as unsent.
-    pub(crate) fn insert(&self, instance: [u8; 32], response: [u8; 32]) -> bool {
+    pub(crate) fn insert(&self, instance: [u8; 32], response: UnsentKey) -> bool {
         fn forget(unsent: &mut Unsent) {
             unsent.retain(|_, at| at.elapsed() < UnsentRequests::KEPT);
         }
@@ -204,6 +211,40 @@ impl UnsentRequests {
     fn instances(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Unsent>> {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
+}
+
+#[test]
+fn unsent_requests_are_bounded_separately_for_each_instance() {
+    let unsent = UnsentRequests::default();
+    let instance = [1; 32];
+    for n in 0..UnsentRequests::LIMIT {
+        let mut response = [0; 32];
+        response[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        assert!(unsent.insert(instance, (response, Default::default())));
+    }
+    let next = ([1; 32], Default::default());
+    assert!(!unsent.insert(instance, next.clone()));
+    assert!(!unsent.contains(&instance, &next));
+    assert!(unsent.insert([2; 32], next.clone()));
+    unsent.remove(&instance, &([0; 32], Default::default()));
+    assert!(unsent.insert(instance, next.clone()));
+    assert!(unsent.contains(&instance, &next));
+}
+
+#[test]
+fn an_unsent_request_is_known_only_under_its_own_label() {
+    let unsent = UnsentRequests::default();
+    let instance = [1; 32];
+    let response = [2; 32];
+    let public = (response, commonfabric_core_kernel::Label::default());
+    let mut private = public.clone();
+    private.1.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User("alice".into())]];
+    assert!(unsent.insert(instance, private.clone()));
+    assert!(!unsent.contains(&instance, &public));
+    assert!(unsent.insert(instance, public.clone()));
+    unsent.remove(&instance, &public);
+    assert!(unsent.contains(&instance, &private));
+    assert!(!unsent.contains(&instance, &public));
 }
 
 /// Names in the log why a service gets no request.
@@ -240,6 +281,13 @@ pub(crate) fn note(line: String) {
 }
 
 impl Registry {
+    /// Records which stored answers a page can use and which sinks have
+    /// a named service for every binding.
+    pub(crate) fn set_answers(&mut self, answers: answers::Answers) {
+        self.migrated = answers.migrated(|id| self.specs.get(&id).is_some_and(|s| s.repeatable));
+        self.answers = answers;
+    }
+
     /// Adds a service under the `name` that effects state.
     pub fn register(
         &mut self,
@@ -630,6 +678,7 @@ impl OutboxDispatcher {
     /// (EFFECT-83).
     pub fn drive(
         &mut self,
+        space: [u8; 32],
         registry: &Registry,
         now: i64,
         wake: &Waker,
@@ -678,7 +727,12 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
-                    None => self.without_service(&request, now)?,
+                    None => {
+                        let migrated = request.repeatable
+                            && request.binding.owning_row.is_some()
+                            && registry.migrated.contains(&(space, sink));
+                        self.without_service(&request, now, migrated)?
+                    }
                 },
                 None => true,
             };
@@ -689,9 +743,11 @@ impl OutboxDispatcher {
 
     /// Leaves a request whose service is gone until it expires, because the
     /// operator can bring the service back. Returns whether the request ended.
-    fn without_service(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+    fn without_service(&mut self, request: &Request, now: i64, migrated: bool) -> HostResult<bool> {
         if now < request.expires_at_ms && !request.canceled {
-            note("Stored requests wait for a service that this server no longer has".into());
+            if !migrated {
+                note("Stored requests wait for a service that this server no longer has".into());
+            }
             return Ok(false);
         }
         // The page of a request that was never sent asks again. Nothing here
