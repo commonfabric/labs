@@ -307,7 +307,16 @@ impl SpaceSlot {
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
-        match apply(*live) {
+        // Any publication can end a subscription. Send the departed
+        // editors' carets after that turn has released its subscriber locks.
+        let updated = apply(*live).and_then(|live| {
+            if !live.core.deleted() && live.owes_carets() {
+                live.send_carets()
+            } else {
+                Ok(live)
+            }
+        });
+        match updated {
             Ok(mut live) => {
                 if let Some(engine) = &mut live.engine {
                     engine.queue_missing_requests(&mut live.application);
