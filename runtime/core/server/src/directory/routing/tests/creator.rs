@@ -281,7 +281,9 @@ fn a_call_drops_the_rows_of_a_sealed_space() {
             reader,
         };
         shelves.add(&creator, 1).await?;
-        shelves.link(&creator, 9, (&shelves.reader, &shelves.shelf)).await?;
+        shelves
+            .link(&creator, 9, (&shelves.reader, &shelves.shelf))
+            .await?;
         shelves.next(&creator, 1).await?;
         assert_eq!(shelves.kept().await?, 1);
         let name = crate::auth::did(&shelves.shelf.id);

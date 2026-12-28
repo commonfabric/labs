@@ -1045,10 +1045,9 @@ impl Live {
                 && source.current(Some(&head))
                 && source.answers()
                 && directory.admit_local(address.space).is_ok()
-                && source
-                    .exports
-                    .as_ref()
-                    .is_none_or(|exports| !exports.crosses(worker, trail) && exports.current(worker))
+                && source.exports.as_ref().is_none_or(|exports| {
+                    !exports.crosses(worker, trail) && exports.current(worker)
+                })
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
