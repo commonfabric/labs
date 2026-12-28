@@ -250,7 +250,7 @@ impl Store {
         }));
         let store = Self {
             members: self.members.frozen()?,
-            db,
+            db: Box::new(db),
             checkpointer: None,
             catalog: self.catalog.clone(),
             path: self.path.clone(),

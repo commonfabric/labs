@@ -304,9 +304,7 @@ pub(super) struct Engine {
     upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
-    // A space moves on every step. Only an administrative change needs
-    // a pending frame for its author.
-    administrative_reply: Option<(SpaceId, Box<FrameDelivery>)>,
+    administrative_reply: Option<(SpaceId, FrameDelivery)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -1904,7 +1902,7 @@ impl Live {
             && let Some((_, pending)) = engine.administrative_reply.take()
             && !pending.deltas.is_empty()
         {
-            frames.insert(author, *pending);
+            frames.insert(author, pending);
         }
     }
 

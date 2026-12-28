@@ -617,7 +617,9 @@ pub(crate) fn counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Resul
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     pub(crate) members: crate::members::Members,
-    db: Database,
+    // A directory evaluation moves the store at each step. Its stack need
+    // not hold a copy of the connection and its caches at every depth.
+    db: Box<Database>,
     checkpointer: Option<Checkpointer>,
     catalog: Catalog,
     path: PathBuf,
@@ -737,7 +739,7 @@ impl Store {
         let catalog = Catalog::load(&db)?;
         let store = Self {
             members: Default::default(),
-            db,
+            db: Box::new(db),
             catalog,
             path,
             page_size,
@@ -853,7 +855,7 @@ impl Store {
         let text_merges = TextMerges::recover(&db)?;
         let mut store = Self {
             members: Default::default(),
-            db,
+            db: Box::new(db),
             checkpointer,
             catalog,
             path,
@@ -1030,7 +1032,10 @@ impl Store {
             synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
-            let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut db = Box::new(Database::connect(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?);
             db.blob_work = self.db.blob_work.clone();
             db.keep_wal_on_close()?;
             db.include_work(self.db.take_work());
@@ -2085,7 +2090,7 @@ impl Store {
             owner: std::marker::PhantomData,
             store: Self {
                 members: self.members.clone(),
-                db,
+                db: Box::new(db),
                 checkpointer: None,
                 catalog: self.catalog.clone(),
                 path: self.path.clone(),
@@ -3554,7 +3559,7 @@ mod tests {
             let mut reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
             let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-            for db in [&store.db, reader.db.as_ref(), &checkpoint] {
+            for db in [store.db.as_ref(), reader.db.as_ref(), &checkpoint] {
                 let mode = db
                     .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
                     .unwrap();
