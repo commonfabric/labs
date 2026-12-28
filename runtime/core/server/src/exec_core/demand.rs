@@ -38,6 +38,9 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
+    /// The labels of the policies in the last projection. They change with the
+    /// people of a role, and that changes no position.
+    pub policies: PlanTable<PolicyId, u32>,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
     pub links: links::LinkWindow,
@@ -443,15 +446,11 @@ impl Demand {
                 ) {
                     display_views.insert(template.view);
                 }
-                if let Some(input) = plan
-                    .interface
-                    .text_editors
-                    .get(&template.view)
-                    .and_then(|map| map.get(&hole_id))
-                    && let Some(field) = policy.inputs.get(input)
+                if let Some(input) = plan.shared_editor(id, hole_id)
+                    && let Some(field) = policy.inputs.get(&input)
                 {
                     projected_editors
-                        .entry(*input)
+                        .entry(input)
                         .or_insert_with(|| ProjectedEditor {
                             field: field.clone(),
                             copies: Default::default(),
@@ -703,9 +702,9 @@ impl Demand {
         }
         let join_responses = mounted.iter().any(|&id| window::needs_responses(plan, id));
         if join_responses
-            || mounted
-                .iter()
-                .any(|v| plan.interface.text_editors.contains_key(v))
+            || plan
+                .shared_editors()
+                .any(|(template, ..)| mounted.contains(&plan.templates[&template].view))
         {
             // The server joins responses for the viewer and delivers editor
             // columns as version steps. Every mounted reader uses that image.
@@ -774,6 +773,7 @@ impl Demand {
             controls: Default::default(),
             waiting: Default::default(),
             position: policy.position,
+            policies: policy.bindings.clone(),
             viewer_role: policy.viewer_role,
             role_revision: 0,
             links: Default::default(),

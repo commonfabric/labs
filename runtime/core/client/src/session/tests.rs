@@ -607,6 +607,66 @@ async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<
 }
 
 #[tokio::test]
+async fn canceling_a_description_sends_no_unsubscribe_before_the_next_request() -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let space = client.principal().digest();
+    let address = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let canceled = tokio::select! {
+        _ = client.describe_labeled(&address) => panic!("The peer has not replied"),
+        bytes = binary(&mut peer) => Resolve::decode(&bytes?).unwrap(),
+    };
+    let respond = async {
+        // The next message must be the new resolution, even though the first
+        // request ended without an answer.
+        describe_target(&mut peer, space).await?;
+        let next = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(next.request_id, canceled.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(3, canceled.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let found = Resolved::Found {
+            kind: Kind::Instance {
+                lineage: LineageId([4; 32]),
+                plan: PlanHash([5; 32]),
+            },
+            space,
+            entity: [6; 32],
+            canonical: next.address,
+        };
+        send(&mut peer, 0, reply(4, next.request_id, found)).await
+    };
+    let receive = async {
+        let described = client.describe(&address).await?;
+        assert_eq!(described["exports"][0]["name"], "items");
+        assert_eq!(described["exports"][1]["name"], "reset");
+        // A late miss for the canceled request leaves the cached description
+        // available after the server confirms the same plan.
+        let cached = client.describe_labeled(&address).await?;
+        assert_eq!(cached.plan_hash, PlanHash([5; 32]));
+        assert_eq!(cached.exports[0].name, "items");
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_late_reply_cannot_complete_another_request() -> Result<()> {
     use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
     let (socket, mut peer) = pair().await?;

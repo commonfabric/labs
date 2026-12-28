@@ -641,6 +641,9 @@ impl<'a> Lower<'a, '_> {
                     return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
                 }
                 let relation = self.state[&source].relation;
+                if self.plan.relations[&relation].scope == Scope::PerSession {
+                    self.notice(&f.file, e.span(), TAB_LIST, &empty_tab_list(&source));
+                }
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -720,6 +723,19 @@ impl<'a> Lower<'a, '_> {
                         );
                     }
                     v
+                }
+                // A value that can be absent leaves the input to the child's own
+                // default, as it does for a column of a new row.
+                ArgumentValue::Expression(e)
+                    if let Some(default) = schema::attribute(field, "Default")
+                        && let Ok(Ty::Optional(_)) =
+                            self.graph.checked(&f.file, e.get_inner_expression().span()) =>
+                {
+                    let default = self.default_value(ty, default)?;
+                    let default = self.constant(ty, default);
+                    let optional = self.optional(ty);
+                    let value = self.expected(f, e, optional)?;
+                    self.present_or(f, value, Some(default))?
                 }
                 ArgumentValue::Expression(e) => self.expected(f, e, ty)?,
                 ArgumentValue::True => {

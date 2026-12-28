@@ -1296,7 +1296,11 @@ fn save_over(
             compiler_version: "v1",
             lock: &names,
             previous_lock: previous,
-            recompiled: recompiled.as_ref().map(|(bundle, plan)| (*bundle, plan)),
+            recompiled: recompiled.as_ref().map(|(bundle, plan)| Recompiled {
+                bundle: *bundle,
+                plan,
+                imports: &[],
+            }),
             consumers: &[],
             diagnostics: vec![],
         })
@@ -1362,6 +1366,106 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     versions(&s);
     drop(s);
     versions(&f.open());
+}
+
+/// T-LIFE-32. An owner states that no runtime update loosens a pattern. That holds
+/// until an owner withdraws it, also while the pattern has no instance.
+#[test]
+fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
+    let f = Fixture::new("never-relax");
+    let mut s = f.create();
+    let owner = session(OWNER);
+    let writer = session(WRITER);
+    grant(&mut s, WRITER, Role::Writer);
+    let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
+    let first = request(&[1; 16], SaveCondition::Absent);
+    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
+        panic!()
+    };
+    let bundle = saved.bundle_id.unwrap();
+    let refusal = |s: &mut SpaceInstance, next: &ExecutablePlan, again: &ExecutablePlan| {
+        let check = SaveRequest {
+            check: true,
+            ..request(&[2; 16], SaveCondition::Revision(1))
+        };
+        let result = save_over(s, check, next, Some((bundle, again))).unwrap();
+        let SaveResult::Checked(result) = result else {
+            panic!()
+        };
+        result.refusal
+    };
+    let held = |s: &mut SpaceInstance| match refusal(s, &loose, &loose) {
+        None => false,
+        Some(SaveRefusal::HeldBack {
+            difference,
+            by_owner: true,
+            by_source: false,
+        }) => {
+            assert_eq!(difference.kind.name(), "confidentiality relaxed");
+            true
+        }
+        Some(other) => panic!("{other:?}"),
+    };
+    let listed = |s: &SpaceInstance| {
+        let all = s.lineages(OWNER).unwrap().into_iter();
+        all.map(|v| v.never_relax).collect::<Vec<_>>()
+    };
+    let created = s.instantiate(writer, LINEAGE, &BTreeMap::new(), false, 100);
+    let instance = created.unwrap().instance_id;
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    needs(
+        Role::Owner,
+        s.set_runtime_updates(writer, LINEAGE, true, 100),
+    );
+    assert!(!held(&mut s));
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
+    assert!(held(&mut s));
+    assert_eq!(listed(&s), [true]);
+    needs(
+        Role::Owner,
+        s.set_runtime_updates(writer, LINEAGE, false, 100),
+    );
+
+    // The source can take back what the compiler loosened. What the source loosens
+    // itself is refused as such.
+    assert_eq!(refusal(&mut s, &strict, &loose), None);
+    assert!(matches!(
+        refusal(&mut s, &loose, &strict),
+        Some(SaveRefusal::Upgrade(
+            UpgradeRejection::LoosenedConfidentiality(_)
+        ))
+    ));
+
+    // Whoever made an instance can remove it, and ends no statement of an owner.
+    s.remove(writer, instance, 100).unwrap();
+    assert!(held(&mut s));
+    drop(s);
+
+    let mut s = f.open();
+    assert!(held(&mut s), "after the server opens the space again");
+    s.set_runtime_updates(owner, LINEAGE, false, 100).unwrap();
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    // The statement ends with the lineage, and it is about this lineage alone.
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
+    let mut unrelated = strict.clone();
+    unrelated.header.lineage = LineageId([7; 32]);
+    let unknown = s.set_runtime_updates(owner, unrelated.header.lineage, true, 100);
+    assert!(matches!(
+        unknown,
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
+    assert!(s.never_relaxes(&strict).unwrap());
+    assert!(!s.never_relaxes(&unrelated).unwrap());
+    unrelated.interface.never_relax = true;
+    assert!(s.never_relaxes(&unrelated).unwrap());
+    s.forget(owner, LINEAGE, 100).unwrap();
+    assert!(!s.never_relaxes(&strict).unwrap());
+    drop(s);
+    assert!(!f.open().never_relaxes(&strict).unwrap());
 }
 
 #[test]
@@ -1667,6 +1771,7 @@ fn event(ingress: u64, actor: PrincipalId) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 110,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -2460,7 +2565,7 @@ fn recompiled(
     running: Saved,
     p: &ExecutablePlan,
     text: &str,
-) -> Result<Saved, String> {
+) -> Result<Saved, Declined> {
     let files = SourceFiles {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
@@ -2488,7 +2593,7 @@ fn recompiled(
             diagnostics: vec![],
         },
     );
-    installed.unwrap().map_err(|declined| declined.reason)
+    installed.unwrap()
 }
 
 #[test]
@@ -2498,7 +2603,7 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
     let first = install(&mut space, 1, &handler(1), "main");
 
     let other = recompiled(&mut space, first, &handler(2), "other").unwrap_err();
-    assert!(other.contains("Invalid"), "{other}");
+    assert!(other.reason.contains("Invalid"), "{other:?}");
     assert_eq!(space.running(LINEAGE), Some(first));
     assert!(!space.replaced_by_host(&first));
 
@@ -2510,7 +2615,10 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
 
     // Another version was installed while the server compiled.
     let late = recompiled(&mut space, first, &handler(3), "main").unwrap_err();
-    assert!(late.contains("present_revision: Some(2)"), "{late}");
+    assert!(
+        late.reason.contains("present_revision: Some(2)"),
+        "{late:?}"
+    );
     drop(space);
     let space = f.open();
     assert_eq!(space.running(LINEAGE), Some(second));
@@ -2533,10 +2641,28 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
         panic!()
     };
     let late = save_from_first(4, &handler(3)).unwrap_err();
-    assert!(late.contains("present_revision: Some(3)"), "{late}");
+    assert!(late.contains("present_revision: Some(3)"), "{late:?}");
     assert_eq!(third.plan_hash, first.plan_hash);
     assert!(space.replaced_by_host(&third));
     assert!(!space.replaced_by_host(&second));
+}
+
+/// T-LIFE-32. A server cannot withdraw a statement made in the source.
+#[test]
+fn a_server_keeps_the_statement_in_the_source() {
+    let f = Fixture::new("recompiled-source-statement");
+    let mut space = f.create();
+    let mut stated = handler(1);
+    stated.interface.never_relax = true;
+    let running = install(&mut space, 1, &stated, "main");
+    let refused = recompiled(&mut space, running, &handler(2), "main").unwrap_err();
+    assert!(!refused.for_now);
+    assert!(refused.reason.contains("HeldBack"), "{refused:?}");
+    assert_eq!(space.running(LINEAGE), Some(running));
+
+    let mut edited = handler(2);
+    edited.interface.never_relax = true;
+    recompiled(&mut space, running, &edited, "main").unwrap();
 }
 
 #[test]
@@ -2580,6 +2706,14 @@ fn a_plan_that_the_server_compiled_can_have_other_writers() {
     let mut space = f.create();
     let first = install(&mut space, 1, &written_by(&[HandlerId(7)]), "main");
     let wider = written_by(&[HandlerId(7), other]);
+    // An owner can hold back this change and then let the same build try again.
+    let owner = session(OWNER);
+    space.set_runtime_updates(owner, LINEAGE, true, 1).unwrap();
+    let held = recompiled(&mut space, first, &wider, "main").unwrap_err();
+    assert!(held.for_now);
+    assert!(held.reason.contains("HeldBack"), "{held:?}");
+    assert_eq!(space.running(LINEAGE), Some(first));
+    space.set_runtime_updates(owner, LINEAGE, false, 2).unwrap();
     let second = recompiled(&mut space, first, &wider, "main").unwrap();
     // Owners can read what changed.
     let record = space.save_approval(OWNER, second).unwrap().unwrap();
@@ -2598,7 +2732,7 @@ fn a_plan_that_the_server_compiled_can_have_other_writers() {
         .unwrap()
         .authorized_writers = None;
     let refused = recompiled(&mut space, second, &open, "main").unwrap_err();
-    assert!(refused.contains("LoosenedIntegrity"), "{refused}");
+    assert!(refused.reason.contains("LoosenedIntegrity"), "{refused:?}");
     assert_eq!(space.running(LINEAGE), Some(second));
 }
 
