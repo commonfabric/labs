@@ -252,12 +252,10 @@ impl Run<'_, '_, '_> {
                 of(reads(value))
             }
             RowResolve { row, .. } => of(reads(row)),
-            BoolEq { left, right } | EnumEq { left, right } => of(both(left, right)),
-            NumberCompare { left, right, .. } | IntCompare { left, right, .. } => {
-                let reads = both(left, right);
-                self.branch_on(&reads);
-                of(reads)
-            }
+            BoolEq { left, right }
+            | EnumEq { left, right }
+            | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. } => of(both(left, right)),
             OptionalIsSome { value } | OptionalGet { value } | Convert { value, .. } => {
                 let label = at(values, *value);
                 self.branch_on(&label.reads);

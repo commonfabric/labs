@@ -377,6 +377,42 @@ async fn an_element_goes_and_comes_back_with_the_label_of_its_condition() {
     }
 }
 
+/// A text field that may not show its text is blank, and the page around it stays.
+/// Here it edits another field than the one that it shows. A plan from before has
+/// the text field and the element in one template.
+#[tokio::test]
+async fn a_blank_text_field_leaves_the_element_beside_it() {
+    let body = format!(
+        r#"{{s.title !== "" && <p><b>open</b><cf-textarea value={{s.other ? s.note : s.words}} oncf-input={{type(s)}} />{PLAIN}</p>}}"#
+    );
+    let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+    let source = modules.get_mut("main.tsx").unwrap();
+    *source = source
+        .replace(
+            "  absent: ",
+            "  words: PerSession<Default<string, \"\">>;\n  other: PerSession<Default<boolean, true>>;\n  absent: ",
+        )
+        .replace(
+            "const clear = ",
+            "const type = handler<{ detail: { value: string } }, State>((event, s) => { s.words = event.detail.value; });\nconst clear = ",
+        );
+    let plan = compile_modules(modules);
+    for plan in [plan.clone(), with_elements_in_place(plan)] {
+        let mut app = Harness::install(plan, &[1]).await;
+        for step in ["", "Write"] {
+            if !step.is_empty() {
+                app.fire(0, click(step)).await;
+            }
+            let view = app.view(0);
+            assert_eq!(texts(view, "b"), ["open"], "{step}");
+            assert_eq!(view.all("cf-textarea").count(), 1, "{step}");
+            assert_eq!(handed(view), 1, "{step}");
+            assert!(!app.commands_hold(0, "secret"), "{step}");
+        }
+        app.shutdown().await;
+    }
+}
+
 /// The label of a value decides, not the value: a value that fails, or that its
 /// place could not take, brings no other answer.
 #[tokio::test]

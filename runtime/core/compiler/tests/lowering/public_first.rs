@@ -12,6 +12,7 @@ type Names = Default<string[], []>;
 interface Item { name: string; rank: number }
 interface State {
   note: PerUser<Confidential<Default<string, "">, Own>>;
+  size: PerUser<Confidential<Default<number, 0>, Own>>;
   names: PerSpace<Names>;
   others: PerSpace<Names>;
   limited: PerSpace<MaxConfidentiality<Names, Own>>;
@@ -201,7 +202,9 @@ fn the_author_learns_that_an_element_can_be_missing() {
             .replace("</main>", &format!("{NOTE}</main>"));
         assert_ne!(before, after);
         assert_eq!(notices(&before), [], "{body}");
-        // There is no private value before it.
-        assert_eq!(notices(&after.replace(NOTE, "")), [], "{body}");
+        // There is no private value before it, or nothing chooses by one.
+        for other in ["", "<button disabled={s.size > 1}>Send</button>"] {
+            assert_eq!(notices(&after.replace(NOTE, other)), [], "{body} {other}");
+        }
     }
 }

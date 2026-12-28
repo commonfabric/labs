@@ -776,6 +776,10 @@ fn evaluate(
                     .all(|label| labels.can_write_ids(label, &public) == Ok(true))
             },
             fits: &mut |template, id, target, datum| {
+                // The control is blank instead.
+                if target.text_control(plan, &plan.templates[&template].holes[&id]) {
+                    return Ok(true);
+                }
                 let labels = &mut *frame.borrow_mut().labels;
                 let admits = |datum: &Datum, labels: &mut LabelDictionary| {
                     let display = &request.display;
