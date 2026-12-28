@@ -19,6 +19,8 @@ mod bundle;
 mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/hidden_fields.rs"]
+mod hidden_fields;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
@@ -95,6 +97,93 @@ async fn check_counter(source: &str, public: bool) {
     assert_eq!(result.broadcasts, 1);
     assert_eq!(live, ["1", "1"]);
     assert_eq!(reloaded, "1");
+}
+
+/// The page can show a static child before and after it obtains a list.
+/// The child's button needs no output row to supply its arguments.
+#[tokio::test]
+async fn an_applied_handler_on_a_static_button_needs_no_output_row() {
+    let source = r#"
+import {handler, pattern, UI, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+const press = handler<void, {}>(() => { return "pressed"; });
+const Card = pattern((s: PatternState<{}>) => ({
+  [UI]: <button onClick={press(s)}>Static</button>
+}));
+interface State { labels?: PerSpace<string[]> }
+const fill = handler<void, State>((_, s) => { s.labels = ["Fig"]; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={fill(s)}>Fill</button>
+    <Card />
+    {s.labels ? <ul>{s.labels.map(label => <li>{label}</li>)}</ul> : <p>none</p>}
+  </main>
+}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    let mut app = Harness::start(dir, compiled, &[1]).await;
+    assert_eq!(texts(app.view(0), "p"), ["none"]);
+    for button in ["Static", "Fill", "Static"] {
+        let reply = app.fire(0, click(button)).await;
+        assert!(
+            matches!(reply.outcome, Some(Outcome::Committed { .. })),
+            "{button}: {:?}",
+            reply.outcome
+        );
+    }
+    assert_eq!(texts(app.view(0), "li"), ["Fig"]);
+    app.shutdown().await;
+}
+
+/// The handler belongs to the card. Its plan differs from the one installed
+/// for the page even when the page has not changed.
+#[tokio::test]
+async fn an_applied_handler_uses_the_row_in_the_review_path() {
+    let source = r#"
+import {pattern,handler,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Input = {title:string};
+const open = handler<{title:string},{}>(({title})=>{return title;});
+const Card = pattern((s:PatternState<Input>)=>{
+  const show = open(s);
+  return {[UI]:<button onClick={()=>show({title:s.title})}>{s.title}</button>};
+});
+type State = {rows:Default<{title:string}[],[]>};
+const populate = handler<void,State>((_,s)=>{
+  s.rows.push({title:"One"});
+  s.rows.push({title:"Two"});
+  s.rows.push({title:"Three"});
+});
+export default pattern((s:PatternState<State>)=>({[UI]:<main><button onClick={populate(s)}>Populate</button>{s.rows.map(r=><Card title={r.title}/>)}</main>}));
+"#;
+    let compiled = compile(source);
+    let child = compiled.links[0].plan_hash;
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    let mut app = Harness::start(dir, compiled, &[1]).await;
+    let populated = app.fire(0, click("Populate")).await;
+    assert!(
+        matches!(populated.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        populated.outcome
+    );
+    let mut submission = app.submit(0, click("Three"));
+    let event = submission.event.as_mut().unwrap();
+    assert_eq!(event.plan, Some(child));
+    let mut statement =
+        commonfabric_core_protocol::statement::Statement::decode(&event.statement).unwrap();
+    let path = &mut statement.control.as_mut().unwrap().at.path;
+    assert_eq!(path.len(), 1);
+    path[0].row = [0; 32];
+    event.statement = statement.encode().unwrap();
+    let stale = app.settle(submission).await;
+    assert!(!matches!(stale.outcome, Some(Outcome::Committed { .. })));
+    let press = app.fire(0, click("Three")).await;
+    app.shutdown().await;
+    assert!(
+        matches!(press.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        press.outcome
+    );
 }
 
 #[tokio::test]
@@ -3200,17 +3289,30 @@ fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan)
         modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
         lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
     };
+    let links: Vec<_> = compiled
+        .links
+        .iter()
+        .map(|link| decode_executable(&link.plan_bytes).unwrap())
+        .collect();
+    let mut plans: Vec<_> = compiled
+        .links
+        .iter()
+        .zip(&links)
+        .map(|(link, plan)| SourcePlan {
+            plan,
+            entry: &files.entry,
+            export: &link.root,
+            debug: None,
+        })
+        .collect();
+    plans.push(SourcePlan {
+        plan: &plan,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    });
     store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan: &plan,
-                entry: &files.entry,
-                export: "default",
-                debug: None,
-            }],
-            &files.record("compiler-1").unwrap(),
-            Some(&files),
-        )
+        .install_plans_with_source(&plans, &files.record("compiler-1").unwrap(), Some(&files))
         .unwrap();
     store.park().unwrap();
 }

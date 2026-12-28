@@ -1432,6 +1432,7 @@ impl<'a> Lower<'a, '_> {
             target: app.target,
             bindings: captures.clone(),
             element: None,
+            stored: vec![],
         });
         // Several places in a handler can share the entry. If their inputs
         // differ, it has none, as for an instance that a handler creates.
@@ -1711,6 +1712,7 @@ impl<'a> Lower<'a, '_> {
                 bindings: Map::new(),
                 mode: SubPlanMode::Once,
                 element: None,
+                stored: vec![],
             },
         );
         if let Some(remaining) = remaining {
