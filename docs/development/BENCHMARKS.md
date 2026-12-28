@@ -296,7 +296,11 @@ It then searches for the cause. It builds and times versions between the baselin
 and `main`, starting at the last version that passed, and halves the range each
 time. The search ends at one commit, or when a version cannot be timed, or when
 no time is left for another version, which takes about 25 minutes on the CI
-machine. `--finding FILE` receives the slow actions with the commits that remain.
+machine. A single commit must be confirmed: the task builds and times it and the
+version before it once more. If the commit is not slow again, or the version
+before it is not fast again, or either cannot be timed, the cause is not known,
+and all commits since the baseline remain. `--finding FILE` receives the slow
+actions with the commits that remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
@@ -360,7 +364,7 @@ replaced baseline does not fail a run.
 
 A nightly comparison that fails because of a slowdown lists the slow actions in
 its run's summary, with the commits that can be the cause. When the search ended
-at one commit, the Pull Request Comments workflow also comments on the pull
+at one commit and confirmed it, the Pull Request Comments workflow also comments on the pull
 request that merged as that commit. When several commits are left, or the commit
 has no pull request, it comments nowhere. `tasks/benchmark-comment.ts` writes both
 texts. A comparison that runs with `--report-only` searches for no cause, so it
@@ -372,6 +376,12 @@ not the version in the file when the run had to replace it.
 A pull request gets one comment for each benchmark. A later run that finds the
 same cause edits the comment, and GitHub notifies nobody of an edit. The comment
 stays when the slowdown is repaired.
+
+When runs find the same cause on three nights in a row, the workflow posts one
+reminder, so that GitHub notifies the author again. Later runs edit the reminder.
+A night on which the run passes, or finds no single cause, starts the count again.
+The count is per pull request and benchmark, so the slow actions can differ
+between nights. A hidden line in the first comment holds it.
 
 If your pull request got such a comment, do one of these:
 

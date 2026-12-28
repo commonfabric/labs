@@ -13,6 +13,8 @@
  * nowhere, because all but one of them are innocent. A pull request gets one
  * comment for each benchmark, which lists all of its slowdowns. A later run that
  * finds the same cause edits that comment, and GitHub notifies nobody of an edit.
+ * On the third night in a row it also posts a reminder, so that GitHub notifies
+ * the author once more. Later nights edit the reminder too.
  *
  * `comment` needs `GITHUB_TOKEN`, with permission to read the repository's
  * Actions and to write to its pull requests, and `GITHUB_REPOSITORY`.
@@ -41,6 +43,9 @@ const GUIDE = `${REPOSITORY}/blob/main/docs/development/BENCHMARKS.md` +
 /** The artifact that a comparison uploads, and the file in it. */
 const ARTIFACT = "benchmark-finding";
 const FILE = "finding.json";
+
+/** The number of nights in a row after which a reminder is posted. */
+const REMINDER_NIGHTS = 3;
 
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
 
@@ -175,15 +180,47 @@ export function markOf({ benchmark }: Pick<Finding, "benchmark">) {
   return `<!-- benchmark-slowdown: ${benchmark} -->`;
 }
 
+/** The hidden first line of the reminder. */
+export function reminderMarkOf({ benchmark }: Pick<Finding, "benchmark">) {
+  return `<!-- benchmark-slowdown-reminder: ${benchmark} -->`;
+}
+
+/** The nights in a row in which a comment's slowdown was found. */
+interface Streak {
+  nights: number;
+
+  /** The date of the last of them, such as `2026-01-31`. */
+  last: string;
+}
+
+/** The hidden second line of a comment, from which a later run counts on. */
+function streakLine({ nights, last }: Streak) {
+  return `<!-- nights in a row: ${nights}, last: ${last} -->`;
+}
+
+/** The streak after a run on the date `night`, given the comment so far. */
+function streakOn(night: string, body = ""): Streak {
+  const [, count, last] = body.split("\n", 2)[1]?.match(
+    /^<!-- nights in a row: (\d+), last: (\d{4}-\d\d-\d\d) -->$/,
+  ) ?? [];
+  if (!last) return { nights: 1, last: night };
+  const nights = Number(count);
+  const days = (Date.parse(night) - Date.parse(last)) / 86_400_000;
+  // A second run on one date, or an old run started again, adds no night.
+  if (days <= 0) return { nights, last };
+  return { nights: days === 1 ? nights + 1 : 1, last: night };
+}
+
 /** The comment on the pull request that merged as `sha`. */
-export function commentOf(
+function commentOf(
   finding: Finding,
   sha: string,
   slowdowns: Slowdown[],
+  streak: Streak,
 ) {
   const { benchmark, accepted, tested, run } = finding;
   return [
-    markOf(finding),
+    markOf(finding) + "\n" + streakLine(streak),
     `**The nightly benchmark "${benchmark}" went over its limit with this pull request.**`,
     `The run timed \`main\` at ${link(tested)} beside the accepted version ` +
     `${
@@ -209,13 +246,34 @@ export function commentOf(
   ].join("\n\n");
 }
 
+/** The reminder that the slowdown in the comment `first` is still there. */
+function reminderOf(
+  finding: Finding,
+  { nights, last }: Streak,
+  pull: number,
+  first: number,
+) {
+  return [
+    reminderMarkOf(finding),
+    `**The slowdown of the nightly benchmark "${finding.benchmark}" is still ` +
+    `there after ${nights} nights in a row.**`,
+    `The last of these nights is ${last}. The latest timings, and what you ` +
+    `can do, are in [the first comment]` +
+    `(${REPOSITORY}/pull/${pull}#issuecomment-${first}).`,
+    `Run: ${finding.run}`,
+    "This is the only reminder. Later runs edit it.",
+  ].join("\n\n");
+}
+
 /**
  * Comments on the pull request behind each slowdown whose cause is one commit.
- * `report` receives what was done for each slowdown.
+ * `night` is the date on which the run started. `report` receives what was done
+ * for each slowdown.
  */
 export async function comment(
   pulls: PullRequests,
   finding: Finding,
+  night: string,
   report: (message: string) => void,
 ) {
   for (const [sha, slowdowns] of Map.groupBy(finding.slowdowns, culprit)) {
@@ -229,17 +287,27 @@ export async function comment(
       report(`No pull request merged as ${sha}, which slowed ${actions}.`);
       continue;
     }
-    const body = commentOf(finding, sha, slowdowns);
+    const comments = await pulls.comments(pull);
     // Another author's comment can quote the mark.
-    const known = (await pulls.comments(pull)).find((c) =>
-      c.author === WORKFLOW_AUTHOR && c.body.startsWith(markOf(finding))
-    );
+    const find = (mark: string) =>
+      comments.find((c) =>
+        c.author === WORKFLOW_AUTHOR && c.body.startsWith(mark)
+      );
+    const known = find(markOf(finding));
+    const streak = streakOn(night, known?.body);
+    const body = commentOf(finding, sha, slowdowns, streak);
     if (known) await pulls.edit(known.id, body);
     else await pulls.post(pull, body);
     report(
       `${known ? "Edited the" : "Posted a"} comment on #${pull}, ` +
         `which slowed ${actions}.`,
     );
+    if (!known || streak.nights < REMINDER_NIGHTS) continue;
+    const text = reminderOf(finding, streak, pull, known.id);
+    const reminder = find(reminderMarkOf(finding));
+    if (reminder) await pulls.edit(reminder.id, text);
+    else await pulls.post(pull, text);
+    report(`${reminder ? "Edited the" : "Posted a"} reminder on #${pull}.`);
   }
 }
 
@@ -300,7 +368,11 @@ async function main([command, source, ...rest]: string[]) {
     console.log(`Run ${source} uploaded no slowdowns.`);
     return;
   }
-  await comment(pullRequestsOf(repo), finding, console.log);
+  const { created_at } = await githubGet<{ created_at: string }>(
+    `/repos/${repo}/actions/runs/${source}`,
+  );
+  const night = created_at.slice(0, "2026-01-31".length);
+  await comment(pullRequestsOf(repo), finding, night, console.log);
 }
 
 if (import.meta.main) await main(Deno.args);

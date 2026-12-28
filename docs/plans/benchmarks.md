@@ -151,14 +151,17 @@ After a failed comparison, the workflow does these steps:
    for its data, all built from the version that it times. Only `cf` is published,
    and not for every commit. When it cannot narrow the range further,
    for example because the time for the search has run out, the run's
-   summary says why and gives the range that remains.
+   summary says why and gives the range that remains. When one commit is left, it
+   times that commit and the version before it once more. If the result differs,
+   the whole range remains.
 3. It comments on the pull request that merged as that commit. The comment names
    the action, the timings before and after, the limit and the run, and says what
    the author can do. When more than one commit is left, it comments nowhere,
    because all but one of them are innocent. The run's summary holds the finding in
    both cases.
 
-A slowdown that lasts for several nights has one comment, which later runs edit. A
+A slowdown that lasts for several nights has one comment, which later runs edit,
+and one reminder, which is posted on the third night in a row. A
 pull request that slows several actions of one benchmark also has one comment.
 
 The job that comments does not run the measured programs. It reads their results as
