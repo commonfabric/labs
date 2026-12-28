@@ -1,6 +1,6 @@
-//! What a press on something personal costs the open pages of other people. Each
-//! page reads an instance that can be absent, so the directory computes it. One
-//! that is always there reaches the page like its own values, through the queue.
+//! What a press on something personal costs the open pages of other people. A
+//! page that reads an instance that can be absent runs in the directory.
+//! A page with only its own values runs in the queue.
 
 use super::{
     instance_bindings::{
@@ -300,6 +300,57 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
         |r| Ok((r.get(0)?, r.get(1)?)),
     ).unwrap();
     assert_eq!(changes, (6, 6));
+}
+
+/// The space queue computes this page directly. A shared edit reaches both
+/// people, including when the same event also changes a personal value.
+#[tokio::test]
+async fn a_queued_page_keeps_each_persons_counter_beside_the_shared_votes() {
+    if !plan_loads::alone() {
+        return;
+    }
+    static VISITOR: AtomicUsize = AtomicUsize::new(0);
+    let set = OBSERVER.set(|event| {
+        if let Observation::QueuedProjection(person) = event
+            && person == id(3)
+        {
+            VISITOR.fetch_add(1, SeqCst);
+        }
+    });
+    assert!(set.is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(3), Role::Writer);
+    commit(&mut owner, space, 10, grant).await;
+    let source = POLL
+        .replace("topic?:InstanceRef<{title:string}>;", "")
+        .replace(r#"<p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p>"#, "");
+    let lock = pattern(&mut owner, space, &source, 11).await;
+    let app = instance(&mut owner, space, &lock, 12, &[]).await;
+    let mut first = Tab::open(&server, 1, app, &lock).await;
+    let mut other = Tab::open(&server, 3, app, &lock).await;
+    first.shows("mine 0").await;
+    other.shows("mine 0").await;
+    let before = VISITOR.load(SeqCst);
+    invoke_unit(&mut owner, app, "count", 13).await;
+    first.shows("mine 1").await;
+    invoke_unit(&mut owner, app, "both", 14).await;
+    first.painted("mine 2").await;
+    first.shows("1 votes").await;
+    other.painted("1 votes").await;
+    // Only the second press concerns the visitor.
+    assert_eq!(VISITOR.load(SeqCst) - before, 1);
+    assert!(!paints(&other.painted, "mine 1"));
+    assert!(!paints(&other.painted, "mine 2"));
+    let mut writer = server.connect(3).await;
+    invoke_unit(&mut writer, app, "count", 15).await;
+    other.shows("mine 1").await;
+    Tab::open(&server, 1, app, &lock)
+        .await
+        .shows("mine 2")
+        .await;
+    server.stop().await;
 }
 
 /// The first answer can hold the server's drawing of the page. Changes that come

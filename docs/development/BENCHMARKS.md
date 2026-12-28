@@ -180,9 +180,9 @@ tab. The table lists these presses again, with the number of visitors.
 change. Compare "server" and "rows" with those of the same press without
 visitors: they show what a change costs the server for each open page. The page
 `long-list` shows 20 of 2,000 rows. Its press "Count for me" changes only a
-number of the person who presses. The visitors receive no update, but the server
-still computes their pages again. So the difference between this press with and
-without visitors is the cost of pages that do not change.
+number of the person who presses. The server skips the other visitors' pages
+when only that person's rows change. Compare this with "Mark 1.3", which
+changes a shared row and refreshes each visitor's window.
 
 "Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
 covers the time and the store reads from the start of the request until the
@@ -276,6 +276,9 @@ The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times
 table to the run's summary. `deno task bench-topics-guard` runs the same
 comparison locally. It builds both versions, discards one run of each and times
 each version twice. It compares each version's lowest time and lowest byte count.
+The summary names the machine's processor, because CI machines differ in speed.
+Compare the times of two nights only when both name the same processor and the
+same number of logical processors.
 
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over

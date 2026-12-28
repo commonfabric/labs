@@ -596,13 +596,7 @@ impl<'a> Checker<'a, '_> {
         Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            span.start as usize,
-            "EFFECT-21",
-            message,
-        )
+        self.source().error(&self.file, span, "EFFECT-21", message)
     }
 
     /// The type of `get` in `response?.headers.get(name)` and of `at` in

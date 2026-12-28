@@ -437,6 +437,7 @@ impl<'a> Library<'a> {
         request: &'a Subscription,
         evaluator: &Evaluator<'a>,
         snapshot: &'a super::Snapshot,
+        references: &crate::runtime::RowTable<Row>,
     ) -> Result<Self, Refusal> {
         let image = &snapshot.views;
         let mut bases = PlanTable::new();
@@ -493,13 +494,20 @@ impl<'a> Library<'a> {
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
+        // `references` has the rows that this page's rows refer to. The page
+        // itself does not see them, so that they extend no list.
+        for (key, row) in references {
+            // The server's copy has the declared labels. It is never older, because
+            // the tab changes only rows that the server never sends as references.
+            if !support.contains_key(key) {
+                support.insert(key.clone(), row.clone());
+            }
+        }
         for (key, row) in &evaluator.world.rows {
             if !evaluator.in_scope(key) {
                 continue;
             }
-            if parent.relations[&key.relation].scope == Scope::PerSpace
-                && !support.contains_key(key)
-            {
+            if !support.contains_key(key) {
                 support.insert(key.clone(), row.clone());
             }
             if !row
@@ -723,8 +731,12 @@ impl render::Snapshot for Library<'_> {
                 && !world.rows.contains_key(key)
                 && let Some(row) = self.support.get(key)
                 && let Some(relation) = plan.relations.get(&key.relation)
-                && relation.scope == Scope::PerSpace
             {
+                if relation.scope != Scope::PerSpace {
+                    world
+                        .partitions
+                        .insert(key.clone(), self.policy.partition.to_le_bytes().to_vec());
+                }
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
                     // A value that the row lacks fails only where it is used.

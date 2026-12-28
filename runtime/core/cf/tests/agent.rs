@@ -21,11 +21,10 @@ use commonfabric_core_client::{
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_ir::plan::{ExecutablePlan, executable_hash};
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::{
         Directory,
         system::{HOME_ROOT, Pattern},
@@ -126,10 +125,9 @@ struct Asking {
 }
 
 impl Asking {
-    async fn start(dir: &Path, plan: &ExecutablePlan, queue: [u8; 32]) -> Self {
+    async fn start(dir: &Path, queue: [u8; 32]) -> Self {
         fs::create_dir_all(dir.join("public")).unwrap();
         let spec = SinkSpec {
-            repeatable: false,
             integrity: vec![IntegrityAtom::PolicyCertified {
                 policy_id: "harness".into(),
                 enforcer: None,
@@ -137,20 +135,9 @@ impl Asking {
             ..spec()
         };
         let mut registry = Registry::default();
+        let harness = Harness::new(queue, [installed::id(2)].into());
         registry
-            .register_harness(
-                spec,
-                Harness::new(queue, [installed::id(2)].into()),
-                vec![SinkBinding {
-                    plan: executable_hash(plan).unwrap(),
-                    effect: *plan.effects.keys().next().unwrap(),
-                    name: "harness".into(),
-                    site: SITE,
-                    grant: GRANT,
-                    lifetime: Duration::from_secs(600),
-                    demand_installer: None,
-                }],
-            )
+            .register_harness("harness", Duration::from_secs(600), spec, harness)
             .unwrap();
         let directory =
             Directory::with_effects(&dir.join("spaces"), Default::default(), Arc::new(registry))
@@ -358,11 +345,11 @@ async fn listed(runs: &mut FollowHandle, expected: &[&str]) {
 async fn agent_commands_list_show_cancel_and_remove_requests() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
+    let (_, lineage) = install_work(dir, SOURCE);
     let instance = install_queue(dir);
     home(dir);
     installed::create(dir, 4, &key(4), &HOME_ROOT.plan);
-    let asking = Asking::start(dir, &plan, instance).await;
+    let asking = Asking::start(dir, instance).await;
     let cli = &asking.cli;
     let mut owner = connect(dir, &cli.server, 1).await;
     let base = owner.home_address().unwrap();
@@ -507,14 +494,14 @@ fn agent_runs(owner: &Client) -> Address {
 async fn a_home_of_another_version_takes_the_notices() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
+    let (_, lineage) = install_work(dir, SOURCE);
     let queue = install_queue(dir);
     let arguments = "{ requestId: string; space: string; queue: string; status: string }";
     // The first argument moves the numbers of the others.
     let longer = arguments.replace("{ ", "{ about?: string; ");
     let version = home_version(&[(arguments, &longer)]);
     home_of(dir, &version);
-    let asking = Asking::start(dir, &plan, queue).await;
+    let asking = Asking::start(dir, queue).await;
     let mut owner = connect(dir, &asking.cli.server, 1).await;
     asking.create(&mut owner, &version, &lineage).await;
     let runs = agent_runs(&owner);
@@ -534,11 +521,11 @@ async fn a_home_of_another_version_takes_the_notices() {
 async fn a_request_waits_where_the_home_takes_no_notices() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
+    let (_, lineage) = install_work(dir, SOURCE);
     let queue = install_queue(dir);
     let version = home_version(&[("    announceAgent: announceAgent(state),\n", "")]);
     home_of(dir, &version);
-    let asking = Asking::start(dir, &plan, queue).await;
+    let asking = Asking::start(dir, queue).await;
     let mut owner = connect(dir, &asking.cli.server, 1).await;
     asking.create(&mut owner, &version, &lineage).await;
     let asked = asking.follow(&mut owner).await;
@@ -557,19 +544,19 @@ async fn a_request_waits_where_the_home_takes_no_notices() {
 async fn a_notice_waits_while_the_server_refuses_the_home() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (plan, lineage) = install_work(dir, SOURCE);
+    let (_, lineage) = install_work(dir, SOURCE);
     let queue = install_queue(dir);
     // Only this test uses the version, so it can have it refused.
     let version = home_version(&[("Agent runs", "Runs of agents")]);
     home_of(dir, &version);
-    let asking = Asking::start(dir, &plan, queue).await;
+    let asking = Asking::start(dir, queue).await;
     let mut owner = connect(dir, &asking.cli.server, 1).await;
     asking.create(&mut owner, &version, &lineage).await;
     drop(owner);
     asking.stop().await;
 
     REFUSED.lock().unwrap().insert(version.hash());
-    let asking = Asking::start(dir, &plan, queue).await;
+    let asking = Asking::start(dir, queue).await;
     let mut owner = connect(dir, &asking.cli.server, 1).await;
     let asked = asking.follow(&mut owner).await;
     asking.ask(&mut owner, "first").await;
@@ -578,7 +565,7 @@ async fn a_notice_waits_while_the_server_refuses_the_home() {
     asking.stop().await;
 
     REFUSED.lock().unwrap().remove(&version.hash());
-    let asking = Asking::start(dir, &plan, queue).await;
+    let asking = Asking::start(dir, queue).await;
     let mut owner = connect(dir, &asking.cli.server, 1).await;
     let runs = agent_runs(&owner);
     let mut listing = owner.follow_handle(&runs, Read::default()).await.unwrap();

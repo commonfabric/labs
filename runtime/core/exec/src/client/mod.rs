@@ -2718,7 +2718,15 @@ impl BrowserCore {
             {
                 // The mount owners must see the same pending entries as the scene.
                 let visible = &mut world;
-                visible.rows.retain(|key, _| !support.contains(&key.id));
+                let mut references = crate::runtime::RowTable::default();
+                if !support.is_empty() {
+                    for (key, row) in &visible.rows {
+                        if support.contains(&key.id) {
+                            references.insert(key.clone(), row.clone());
+                        }
+                    }
+                    visible.rows.retain(|key, _| !support.contains(&key.id));
+                }
                 let mut evaluator = Evaluator::new(
                     &verified, visible, &session, &identity, &bindings, &authority,
                 );
@@ -2759,25 +2767,33 @@ impl BrowserCore {
                         &mut counters,
                     )
                 } else {
-                    slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, snapshot)
-                        .and_then(|library| {
-                            trees.refresh(
-                                slots::Paint {
-                                    id: request.id,
-                                    sub: &sub,
-                                    evaluator: &evaluator,
-                                    library,
-                                    root: subscriptions.root(request.id),
-                                    remaining: BUDGET
-                                        .checked_sub(counters.fuel_used - start)
-                                        .ok_or(Refusal::Limit)?,
-                                    labels: &mut labels,
-                                    counters: &mut counters,
-                                },
-                                &mut roots,
-                                &mut batch.children,
-                            )
-                        })
+                    slots::Library::new(
+                        self,
+                        &mut labels,
+                        &policy,
+                        &sub,
+                        &evaluator,
+                        snapshot,
+                        &references,
+                    )
+                    .and_then(|library| {
+                        trees.refresh(
+                            slots::Paint {
+                                id: request.id,
+                                sub: &sub,
+                                evaluator: &evaluator,
+                                library,
+                                root: subscriptions.root(request.id),
+                                remaining: BUDGET
+                                    .checked_sub(counters.fuel_used - start)
+                                    .ok_or(Refusal::Limit)?,
+                                labels: &mut labels,
+                                counters: &mut counters,
+                            },
+                            &mut roots,
+                            &mut batch.children,
+                        )
+                    })
                 };
                 self.labels = labels;
                 self.counters = counters;
