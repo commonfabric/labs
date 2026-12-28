@@ -932,7 +932,10 @@ fn people_in(
         }
         // An instance has one shared row of a relation that holds inputs.
         let rows = snapshot.collection_ids(key, instance.as_bytes())?;
-        let row = rows.first().map(|id| snapshot.get(key, id)).transpose()?;
+        let row = rows
+            .first()
+            .map(|(id, _)| snapshot.get(key, id))
+            .transpose()?;
         let row = row.flatten().map(commonfabric_core_store::image::Row::from);
         if let Some(found) = row.and_then(|row| stored_people(&row, place.field)) {
             values.insert(input, Some(found));

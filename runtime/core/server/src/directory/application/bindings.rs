@@ -12,7 +12,7 @@ use crate::{
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
-    cfc::integrity_floor,
+    cfc::{self, integrity_floor},
     client::{
         BrowserSubscription, RowEdit,
         release::{CheckedFrame, Recipient, Release},
@@ -807,6 +807,7 @@ pub(super) fn apply_controls(
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
     let mut saved = BTreeMap::new();
+    let mut kept = std::mem::take(&mut world.gone);
     let (session, _) = policy.session(session, 0, labels).ok()?;
     for (field, packed) in &controls.lock().ok()?.controls {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
@@ -814,15 +815,21 @@ pub(super) fn apply_controls(
         let mut value = packed.restore(plan, ty, labels).ok()?;
         // A tab can name a row that somebody has removed since.
         let gone = |row: &commonfabric_core_exec::RowKey, labels: &mut LabelDictionary| {
-            looked_for.has(row.relation, row.id.as_bytes())
-                && world.rows.get(row).is_none_or(|row| {
-                    labels.can_access_id(session.clearance(), &row.existence) == Ok(false)
-                })
+            if !looked_for.has(row.relation, row.id.as_bytes()) {
+                return Ok(false);
+            }
+            let Some(found) = world.rows.get(row) else {
+                return Ok(true);
+            };
+            let clearance = session.clearance();
+            cfc::knows_row(world, row.relation, &found.existence, clearance, labels)
+                .map(|known| !known)
         };
-        client::forget_gone(plan, ty, &mut value, gone, &mut world.gone, labels).ok()?;
+        client::forget_gone(plan, ty, &mut value, gone, &mut kept, labels).ok()?;
         let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
         saved.insert(field.clone(), (packed.clone(), default));
     }
+    world.gone = kept;
     Some(saved)
 }
 

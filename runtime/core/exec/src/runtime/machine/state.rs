@@ -115,10 +115,31 @@ impl Machine<'_, '_, '_> {
             .map_err(|_| Failure::policy_unavailable())
     }
 
+    /// Whether the person does not have this row (DATA-15). Whether there is one,
+    /// and which label it has, changes nothing in the answer.
+    fn absent(&mut self, key: &RowKey, link: &Datum) -> Step<bool> {
+        let world = self.environment.world;
+        if !world.gone.contains_key(key) {
+            return Ok(false);
+        }
+        let declared = crate::cfc::membership_bound(world, key.relation, self.labels)
+            .map_err(|_| Failure::policy_unavailable())?;
+        let label = Self::join(self.labels, &declared, &link.label)?;
+        self.use_read_label(&label)?;
+        Ok(true)
+    }
+
     /// Records the row dependency before resolving its membership label.
     fn link_label(&mut self, key: &RowKey, link: &Datum) -> Step<TimedLabel> {
         if self.trace_reads {
             self.overlay.reads.rows.insert(key.clone());
+        }
+        if self.absent(key, link)? {
+            return Err(if self.isolated {
+                Failure::unavailable()
+            } else {
+                RunFault::MissingRow.into()
+            });
         }
         let row = self.row_existence(key)?;
         Self::join(self.labels, &row, &link.label)
@@ -163,15 +184,7 @@ impl Machine<'_, '_, '_> {
         self.observe_existence(key, link)?;
         // Updating the observation leaves the overlay and snapshot unchanged.
         // Borrow the authenticated row so field reads copy only that field.
-        let Some(row) = self.row(key) else {
-            let gone = self.isolated && self.environment.world.gone.contains_key(key);
-            return Err(if gone {
-                Failure::unavailable()
-            } else {
-                RunFault::MissingRow.into()
-            });
-        };
-        Ok(row)
+        self.row(key).ok_or_else(|| RunFault::MissingRow.into())
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -303,6 +316,9 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
+        if self.absent(key, link)? {
+            return Ok(false);
+        }
         self.observe_existence(key, link)?;
         Ok(self.row(key).is_some())
     }

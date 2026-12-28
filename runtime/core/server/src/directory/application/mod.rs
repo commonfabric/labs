@@ -2427,18 +2427,33 @@ impl Execution<'_> {
             rows: followed,
             unlent: crate::exec_core::demand::unlent(plan, &borrowed),
         };
+        // A row can be there for the check of a whole list, and the person may
+        // still not know of it.
+        let restrict = |world: &mut World, labels: &mut LabelDictionary| {
+            let mut readers = restricted.iter();
+            readers.try_for_each(|(&relation, readers)| readers.restrict(relation, world, labels))
+        };
+        let person = delegated.unwrap_or(actor);
+        let knows = crate::exec_core::Knows::new(plan, &policy, person, &store);
+        let knows = if restricted.is_empty() {
+            knows
+        } else {
+            knows.restricted(&restrict)
+        };
         let held = rows
             .iter()
-            .map(|entry| (entry.relation, entry.row.id))
-            .collect::<std::collections::BTreeSet<_>>();
+            .map(|entry| ((entry.relation, entry.row.id), entry.row.labels.existence))
+            .collect::<BTreeMap<_, _>>();
         for entry in &mut rows {
             client::mark_gone(plan, entry, |ty, id| {
-                crate::exec_core::gone(plan, ty, |relation| {
-                    let found = held.contains(&(relation, *id));
-                    (found || looked_for.has(relation, id)).then_some(found)
+                crate::exec_core::gone(plan, ty, |relation| match held.get(&(relation, *id)) {
+                    Some(&existence) => knows.row(relation, existence).map(Some),
+                    None => Ok(looked_for.has(relation, id).then_some(false)),
                 })
-            });
+            })
+            .ok()?;
         }
+        drop(knows);
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
             // The choice of rows for prediction knows only the labels of `plan`.
             bindings::local_rows(plan, &policy, &rows, |entry| {

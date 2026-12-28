@@ -157,6 +157,8 @@ pub(super) struct Projection {
     unlent: BTreeSet<RelationId>,
     pub(super) inspected: BTreeMap<RelationId, usize>,
     references: BTreeMap<[u8; 32], RelationId>,
+    /// The rows of `references` that this reader may not know of.
+    hidden: BTreeSet<[u8; 32]>,
     /// The rows that a loaded row names and this reader does not have. If one
     /// comes back, the rows that name it have to be decoded again.
     lost: BTreeSet<[u8; 32]>,
@@ -458,7 +460,7 @@ fn collect_targets(refs: &std::sync::Mutex<RowTargets>, batch: &binding::ScanBat
 }
 
 enum Batch {
-    Ids(RelationId, Vec<[u8; 32]>),
+    Ids(RelationId, Vec<([u8; 32], u32)>),
     Rows(Vec<ConfirmedRow>),
 }
 
@@ -473,7 +475,8 @@ impl Batch {
             binding::ScanBatch::Headers(headers) => Self::Ids(
                 relation,
                 headers
-                    .filter_map(|(id, part, owner)| visible_to(scope, part, owner, p).then_some(id))
+                    .filter(|row| visible_to(scope, row.partition, row.owner, p))
+                    .map(|row| (row.id, row.existence))
                     .collect(),
             ),
             binding::ScanBatch::Rows(rows) => Self::Rows(
@@ -489,6 +492,7 @@ impl Batch {
 struct ProjectionScan<'a> {
     plan: &'a ExecutablePlan,
     query: &'a projection::Read<'a>,
+    knows: Knows<'a>,
     projection: Projection,
     pending: usize,
     remaining: usize,
@@ -513,6 +517,7 @@ impl<'a> Hydration<'a, '_> {
         projection
             .dictionary
             .advance_positions(self.query.policy.position)?;
+        let knows = self.query.knows(plan);
         projection.load(
             plan,
             self.query.policy,
@@ -529,6 +534,7 @@ impl<'a> Hydration<'a, '_> {
         Ok(ProjectionScan {
             plan,
             query: self.query,
+            knows,
             projection,
             pending,
             remaining: 0,
@@ -549,11 +555,9 @@ impl ProjectionScan<'_> {
                     .ok_or("Unexpected relation headers")?;
                 self.projection.loaded.insert(relation);
                 self.remaining += ids.len();
-                let references = &mut self.projection.references;
-                let expected = references.len() + ids.len();
-                references.extend(ids.into_iter().map(|id| (id, relation)));
-                if references.len() != expected {
-                    return Err("Duplicate row identity".into());
+                for (id, existence) in ids {
+                    self.projection
+                        .refer(id, relation, existence, &self.knows)?;
                 }
                 if self.pending == 0 {
                     for rows in std::mem::take(&mut self.queued) {
@@ -637,6 +641,7 @@ pub(super) fn rows(
     root: &image::Root,
     plan: &ExecutablePlan,
     reader: impl Into<Reader>,
+    knows: &Knows,
     relations: impl IntoIterator<Item = RelationId>,
 ) -> HostResult<Vec<ConfirmedRow>> {
     let reader = reader.into();
@@ -645,8 +650,9 @@ pub(super) fn rows(
         let source = root
             .relation(key(plan, relation))
             .ok_or("Unloaded relation")?;
-        let read = |slot| row(root, plan, &reader, relation, source.unindexed_row(slot)?);
-        rows.extend(source.slots().filter_map(read));
+        for current in source.slots().filter_map(|slot| source.unindexed_row(slot)) {
+            rows.extend(row(root, plan, &reader, knows, relation, current)?);
+        }
     }
     Ok(rows)
 }
@@ -657,37 +663,44 @@ pub(super) fn row(
     root: &image::Root,
     plan: &ExecutablePlan,
     reader: &Reader,
+    knows: &Knows,
     relation: RelationId,
     row: image::Row,
-) -> Option<ConfirmedRow> {
+) -> HostResult<Option<ConfirmedRow>> {
     if !reader.visible(plan, relation, &row) {
-        return None;
+        return Ok(None);
     }
     let mut row = confirmed_row(relation, row);
     client::mark_gone(plan, &mut row, |ty, id| {
         gone(plan, ty, |relation| {
-            Some(header(root, plan, reader, relation, id)?.is_some())
+            has(root, plan, reader, knows, relation, id)
         })
-    });
-    Some(row)
+    })?;
+    Ok(Some(row))
 }
 
-/// The labels of a row that the reader has, or `None` if `root` cannot say
-/// whether there is one.
-pub(super) fn header(
+/// Whether the reader has the row and may know of it, or `None` if `root` cannot
+/// say whether there is one. A stored field and a value of a tab ask this.
+pub(super) fn has(
     root: &image::Root,
     plan: &ExecutablePlan,
     reader: &Reader,
+    knows: &Knows,
     relation: RelationId,
     id: &[u8; 32],
-) -> Option<Option<image::RowLabels>> {
+) -> HostResult<Option<bool>> {
     let unlent = reader.selection.unlent();
     if unlent.is_some_and(|unlent| unlent.contains(&relation)) {
-        return None;
+        return Ok(None);
     }
-    let source = root.relation(key(plan, relation))?;
+    let Some(source) = root.relation(key(plan, relation)) else {
+        return Ok(None);
+    };
     let row = source.slot(id).and_then(|slot| source.row_header(slot));
-    Some(row.and_then(|row| reader.visible(plan, relation, &row).then_some(row.labels)))
+    match row.filter(|row| reader.visible(plan, relation, row)) {
+        Some(row) => knows.row(relation, row.labels.existence).map(Some),
+        None => Ok(Some(false)),
+    }
 }
 
 /// The rows of `relations` that name one of `targets`.
@@ -744,20 +757,23 @@ pub(super) fn naming<'a>(
 /// Whether no relation of the type has the row. `has` is `None` for a relation
 /// that was not read, which decides nothing. A stored field cannot name a row
 /// of a tab's own list.
-pub(crate) fn gone(
+pub(crate) fn gone<E>(
     plan: &ExecutablePlan,
     ty: TypeId,
-    mut has: impl FnMut(RelationId) -> Option<bool>,
-) -> bool {
-    let mut relations = plan
+    mut has: impl FnMut(RelationId) -> Result<Option<bool>, E>,
+) -> Result<bool, E> {
+    let relations = plan
         .relations
         .iter()
         .filter(|(_, def)| def.row_type == ty && def.scope != Scope::PerSession);
     let mut read = false;
-    relations.all(|(&relation, _)| {
+    for (&relation, _) in relations {
         read = true;
-        has(relation) == Some(false)
-    }) && read
+        if has(relation)? != Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(read)
 }
 
 /// Return a projection to the cache only after the read has finished
@@ -909,16 +925,18 @@ impl Projected<'_> {
         let (shared, relations): (BTreeSet<_>, BTreeSet<_>) = relations
             .into_iter()
             .partition(|&r| query.root.relation(key(plan, r)).is_some());
-        let ranges = projection.share(plan, &reader, query.root, &shared)?;
+        let knows = query.knows(plan);
+        let ranges = projection.share(plan, &reader, &knows, query.root, &shared)?;
         let mut failure = None;
         // The headers of all their rows come before the first field.
         projection.activated.extend(&relations);
         let result = query.store.read_accounted(|s| {
             for &r in &relations {
                 let owner = directory.collection_instance(r);
-                for id in s.collection_ids(key(plan, r), &owner)? {
-                    if projection.references.insert(id, r).is_some() {
-                        return Err(binding::Error::Format("Duplicate row identity"));
+                for (id, existence) in s.collection_ids(key(plan, r), &owner)? {
+                    if let Err(error) = projection.refer(id, r, existence, &knows) {
+                        failure = Some(error);
+                        return Err(binding::Error::Format("Invalid collection"));
                     }
                 }
             }
@@ -1034,7 +1052,7 @@ impl Worlds {
             // Expired rows are still reference targets even though they
             // have no decoded row in the world.
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
-            + projection.lost.len() * size_of::<[u8; 32]>()
+            + (projection.lost.len() + projection.hidden.len()) * size_of::<[u8; 32]>()
             + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
             + projection.local_classes.len() * 128;
@@ -1233,6 +1251,7 @@ impl Worlds {
             .remove(&(cache_key, session))
             .unwrap_or_default();
         let entry = &mut *projection;
+        let knows = Knows::new(plan, policy, reader.principal, labels);
         // A list from the store is the same in the root, which has its changes.
         let moved = entry.activated.extract_if(.., |r| loaded.contains(r));
         entry.loaded.extend(moved);
@@ -1302,6 +1321,7 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
+            let was_hidden = entry.hidden.remove(&id);
             entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
@@ -1337,7 +1357,8 @@ impl Worlds {
                 rebuild = true;
             }
             if let Some(row) = current {
-                rebuild |= entry.lost.contains(&id);
+                let hidden = !knows.row(k.relation, row.labels.existence)?;
+                rebuild |= entry.lost.contains(&id) || was_visible && was_hidden != hidden;
                 if reader.selection.directory.is_some()
                     && policy.inputs.values().any(|f| f.relation == k.relation)
                 {
@@ -1398,8 +1419,8 @@ impl Worlds {
                 changed.truncate(count);
             }
             viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
-            let ranges = entry.share(plan, reader, root, &missing)?;
-            entry.register(&changed)?;
+            let ranges = entry.share(plan, reader, &knows, root, &missing)?;
+            entry.register(&changed, &knows)?;
             entry.update(plan, policy, labels, changed, true)?;
             entry.decode(plan, policy, labels, ranges)?;
             if let Some(directory) = directory {
@@ -1469,11 +1490,26 @@ impl Projection {
         self.time = policy.time;
     }
 
-    fn register(&mut self, rows: &[ConfirmedRow]) -> HostResult<()> {
-        for row in rows {
-            if self.references.insert(row.row.id, row.relation).is_some() {
-                return Err("Duplicate row identity".into());
-            }
+    /// Lets rows refer to a row before its fields are decoded.
+    fn refer(
+        &mut self,
+        id: [u8; 32],
+        relation: RelationId,
+        existence: u32,
+        knows: &Knows,
+    ) -> HostResult<()> {
+        if self.references.insert(id, relation).is_some() {
+            return Err("Duplicate row identity".into());
+        }
+        if !knows.row(relation, existence)? {
+            self.hidden.insert(id);
+        }
+        Ok(())
+    }
+
+    fn register(&mut self, rows: &[ConfirmedRow], knows: &Knows) -> HostResult<()> {
+        for ConfirmedRow { relation, row } in rows {
+            self.refer(row.id, *relation, row.labels.existence, knows)?;
         }
         Ok(())
     }
@@ -1484,6 +1520,7 @@ impl Projection {
         &mut self,
         plan: &ExecutablePlan,
         reader: &Reader,
+        knows: &Knows,
         root: &'r image::Root,
         relations: &BTreeSet<RelationId>,
     ) -> HostResult<Vec<Range<'r>>> {
@@ -1497,9 +1534,7 @@ impl Projection {
                 let row = source.row_header(slot).ok_or("Missing live row")?;
                 let key = (key(plan, relation), row.id);
                 if reader.visible(plan, relation, &row) && !self.dirty.contains(&key) {
-                    if self.references.insert(row.id, relation).is_some() {
-                        return Err("Duplicate row identity".into());
-                    }
+                    self.refer(row.id, relation, row.labels.existence, knows)?;
                     slots.push(slot);
                 }
             }
@@ -1544,6 +1579,7 @@ impl Projection {
         #[cfg(test)]
         LOADS.set(LOADS.get() + 1);
         let reader = &viewer.reader;
+        let knows = &Knows::new(plan, policy, reader.principal, labels);
         let hash = self.plan;
         let restore = |rows: &mut [ConfirmedRow]| viewer.restore(plan, hash, policy.instance, rows);
         restore(&mut changed)?;
@@ -1555,7 +1591,7 @@ impl Projection {
             .collect::<BTreeSet<_>>();
         let mut headers = vec![];
         let mut ranges = vec![];
-        for &relation in &self.loaded {
+        for relation in self.loaded.clone() {
             let key = key(plan, relation);
             let source = root.relation(key).ok_or("Missing loaded relation")?;
             let mut slots = vec![];
@@ -1565,9 +1601,7 @@ impl Projection {
                 if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
                     continue;
                 }
-                if self.references.insert(row.id, relation).is_some() {
-                    return Err("Duplicate row identity".into());
-                }
+                self.refer(row.id, relation, row.labels.existence, knows)?;
                 if input {
                     if reader.selection.directory.is_some() {
                         headers.push(ConfirmedRow {
@@ -1582,7 +1616,7 @@ impl Projection {
             }
             ranges.push((relation, source, slots));
         }
-        self.register(&changed)?;
+        self.register(&changed, knows)?;
         let header = |r: &ConfirmedRow| ConfirmedRow {
             relation: r.relation,
             row: image::Row {
@@ -1624,7 +1658,7 @@ impl Projection {
                 !self.loaded.contains(&r) || headers.iter().any(|row| row.relation == r)
             })?;
             restore(&mut defaults)?;
-            self.register(&defaults)?;
+            self.register(&defaults, knows)?;
             headers.extend(defaults.iter().map(header));
             changed.extend(defaults);
             restore(&mut headers)?;
@@ -1668,14 +1702,14 @@ impl Projection {
                 let gone = gone(plan, ty, |relation| {
                     let whole =
                         self.loaded.contains(&relation) || self.activated.contains(&relation);
-                    (whole && !self.unlent.contains(&relation))
-                        .then(|| self.references.contains_key(id))
-                });
-                if gone {
+                    let found = || self.references.contains_key(id) && !self.hidden.contains(id);
+                    HostResult::Ok((whole && !self.unlent.contains(&relation)).then(found))
+                })?;
+                if gone && !self.hidden.contains(id) {
                     self.lost.insert(*id);
                 }
-                gone
-            });
+                HostResult::Ok(gone)
+            })?;
         }
         for row in &changed {
             if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
@@ -2246,18 +2280,19 @@ mod tests {
         source
     }
 
-    /// One link, and the row that it names if that is `there`.
+    /// One link, and the row that it names if there is a label for its existence.
     fn linked_image(
         source: &ExecutablePlan,
         batch: u64,
-        there: bool,
+        existence: Option<u32>,
     ) -> HostResult<(MemoryImage, StoredKey)> {
         let head = image::Positions {
             batch,
             ..Default::default()
         };
         let mut image = MemoryImage::new(head.clone());
-        let target = fixture::confirmed(1, 1).row;
+        let mut target = fixture::confirmed(1, 1).row;
+        target.labels.existence = existence.unwrap_or_default();
         let name = (key(source, fixture::REL), target.id);
         let link = image::Row {
             id: [2; 32],
@@ -2265,7 +2300,7 @@ mod tests {
             ..Default::default()
         };
         for (r, row) in [
-            (fixture::REL, there.then_some(target)),
+            (fixture::REL, existence.map(|_| target)),
             (NAMING, Some(link)),
         ] {
             let columns = client::storage_columns(source, r).unwrap();
@@ -2289,7 +2324,7 @@ mod tests {
         };
         let mut cache = Worlds::default();
         for batch in [1, 2, 3] {
-            let (image, target) = linked_image(&source, batch, batch != 2)?;
+            let (image, target) = linked_image(&source, batch, (batch != 2).then_some(0))?;
             if batch > 1 {
                 cache.mark_changed([target].into_iter());
                 cache.advance(0, batch);
@@ -2329,6 +2364,60 @@ mod tests {
         Ok(())
     }
 
+    /// A row that this person may not know of is there for the check of its list, and
+    /// a link to it is absent.
+    #[test]
+    fn a_link_to_a_row_that_the_reader_may_not_know_is_absent() -> HostResult<()> {
+        const READER: PrincipalId = PrincipalId([9; 32]);
+        const MISSING: u32 = 99;
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let user = |person| vec![Atom::User(subject(person))];
+        let of = |confidentiality| Label {
+            confidentiality,
+            ..Default::default()
+        };
+        let fact = user(PrincipalId([8; 32]));
+        let classes = [of(vec![user(READER)]), of(vec![fact.clone()])];
+        let [own, other] = labels.intern_labels(&mut store, &classes)?[..] else {
+            panic!()
+        };
+        let source = linked();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let mut cache = Worlds::default();
+        // Whether the reader also reads for the other person, and the count of the rows
+        // and of the absent links.
+        for (batch, existence, both, expected) in [
+            (1, 0, false, Some((2, 0))),
+            (2, other, false, Some((2, 1))),
+            (2, other, true, Some((2, 0))),
+            (2, other, false, Some((2, 1))),
+            (3, own, false, Some((2, 0))),
+            // The class cannot be read, so the read says neither.
+            (4, MISSING, false, None),
+            (5, other, false, Some((2, 1))),
+        ] {
+            let (image, target) = linked_image(&source, batch, Some(existence))?;
+            cache.mark_changed([target].into_iter());
+            cache.advance(0, batch);
+            let mut policy = BrowserPolicy {
+                position: labels.position(),
+                ..Default::default()
+            };
+            policy.access.facts = if both { fact.clone() } else { vec![] };
+            let read = |worlds: &mut Worlds| {
+                let image = image.sequenced();
+                let found = worlds.project(&plan, READER, &policy, &labels, image, None);
+                found.map(|p| (p.world.rows.len(), p.world.gone.len())).ok()
+            };
+            let when = format!("{batch} for {}", 1 + usize::from(both));
+            assert_eq!(read(&mut Worlds::default()), expected, "{when}, cold");
+            assert_eq!(read(&mut cache), expected, "{when}, kept");
+        }
+        Ok(())
+    }
+
     /// The page lends the links. The card knows of a removed row only if the page
     /// lends that list too.
     #[test]
@@ -2343,7 +2432,7 @@ mod tests {
             ..Default::default()
         };
         for there in [true, false] {
-            let (image, _) = linked_image(&source, 1, there)?;
+            let (image, _) = linked_image(&source, 1, there.then_some(0))?;
             for lender in [Some(PAGE), Some(OTHER), None] {
                 let person = PrincipalId([9; 32]);
                 let mut directory =
@@ -2361,7 +2450,8 @@ mod tests {
                 let expected = (lender == Some(PAGE)).then_some(known);
                 assert_eq!(found.ok(), expected, "{there} {lender:?}");
                 // The rows that a tab gets beside the page say the same.
-                let links = rows(image.sequenced(), &source, reader, [NAMING])?;
+                let knows = Knows::new(&source, &policy, person, &labels);
+                let links = rows(image.sequenced(), &source, reader, &knows, [NAMING])?;
                 let link = &links[0].row.fields[&fixture::KEY.0];
                 let marked = matches!(link, Stored::Opaque(_));
                 assert_eq!(marked, expected == Some((1, 1)), "{there} {lender:?}");
@@ -2412,6 +2502,7 @@ mod tests {
                 .dictionary
                 .advance_positions(policy.position)
                 .unwrap();
+            let knows = Knows::new(&plan, &policy, principal, &labels);
             let result = projection.load(
                 &plan,
                 &policy,
@@ -2426,11 +2517,11 @@ mod tests {
                 assert_eq!((world.rows.len(), world.gone.len()), (512, 1));
                 continue;
             }
-            let all = super::rows(image.sequenced(), &plan, principal, [fixture::REL]).unwrap();
+            let all = super::rows(image.sequenced(), &plan, principal, &knows, [fixture::REL]);
             let expected = client::materialize(
                 &policy,
                 &plan,
-                all,
+                all.unwrap(),
                 &mut projection.dictionary,
                 &projection.classes,
             )

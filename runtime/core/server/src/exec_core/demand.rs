@@ -306,7 +306,9 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(root, plan, viewer.reader.clone(), relations.iter().copied())?;
+        let knows = Knows::new(plan, policy, viewer.reader.principal, labels);
+        let reader = viewer.reader.clone();
+        let mut rows = world::rows(root, plan, reader, &knows, relations.iter().copied())?;
         let defaults = viewer.user_defaults(plan, policy, labels, |r| {
             !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
         })?;
@@ -995,6 +997,7 @@ impl Demand {
         root: &image::Root,
         plan: &ExecutablePlan,
         reader: Reader,
+        knows: &Knows,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.targets.is_empty() {
@@ -1020,11 +1023,10 @@ impl Demand {
                 let source = root
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
-                if let Some(row) = source
-                    .slot(&id)
-                    .and_then(|slot| source.unindexed_row(slot))
-                    .and_then(|row| world::row(root, plan, &reader, relation, row))
-                {
+                let row = source.slot(&id);
+                let row = row.and_then(|slot| source.unindexed_row(slot));
+                let row = row.map(|row| world::row(root, plan, &reader, knows, relation, row));
+                if let Some(row) = row.transpose()?.flatten() {
                     for value in row.row.fields.values() {
                         collect(value, &mut pending)
                     }

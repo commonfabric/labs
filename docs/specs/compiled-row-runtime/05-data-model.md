@@ -183,6 +183,9 @@ A _reference_ is a value that names something. There are seven kinds:
   not fault, and it does not read as a row of defaults. A row of another
   person's own collection reads the same, so nobody learns from the reference
   that it exists.
+  - A row that a person may not know of reads the same for them, whether the list
+    or the row has the label. A press can hand over a reference to such a row, and
+    the field that stores it reads as absent for that person.
   - An optional value is `undefined`, and a list leaves the element out. A
     required value has no form for that. It equals no row that the reader has,
     a view loses only what it reads through it (VIEW-79), and a handler that

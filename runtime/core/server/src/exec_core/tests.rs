@@ -2354,8 +2354,11 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
         let stored = row.clone();
         client::mark_gone(&plan, &mut row, |ty, id| {
             assert_eq!(ty, ROW);
-            world::gone(&plan, ty, |_| if *id == THERE { Some(true) } else { has })
-        });
+            world::gone(&plan, ty, |_| {
+                HostResult::Ok(if *id == THERE { Some(true) } else { has })
+            })
+        })
+        .unwrap();
         assert_eq!(row.row != stored.row, has == Some(false), "{has:?}");
         let mut world = commonfabric_core_exec::World::default();
         let references = if has == Some(false) {
@@ -2412,10 +2415,19 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
         plan.relations.insert(second, def);
         for (first, other) in answers.map(|a| answers.map(|b| (a, b))).concat() {
             let absent = first == Some(false) && (scope == Scope::PerSession || other == first);
-            let found = |relation| if relation == second { other } else { first };
-            assert_eq!(world::gone(&plan, ROW, found), absent, "{scope:?}");
+            let found = |relation| Ok::<_, ()>(if relation == second { other } else { first });
+            assert_eq!(world::gone(&plan, ROW, found), Ok(absent), "{scope:?}");
         }
     }
+    // Who cannot say whether there is a row says neither.
+    assert_eq!(world::gone(&plan, ROW, |_| Err("unread")), Err("unread"));
+    let mut entry = client::ConfirmedRow {
+        relation: source,
+        row: row(&gone),
+    };
+    let failed = client::mark_gone(&plan, &mut entry, |_, _| Err("unread"));
+    assert_eq!(failed, Err("unread"));
     plan.relations.remove(&REL);
-    assert!(!world::gone(&plan, ROW, |_| unreachable!()));
+    let none = world::gone(&plan, ROW, |_| -> Result<_, ()> { unreachable!() });
+    assert_eq!(none, Ok(false));
 }

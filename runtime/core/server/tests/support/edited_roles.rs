@@ -3,8 +3,14 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::{Datum, Reference, RowKey};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{PlanHash, RelationId},
+};
+use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_protocol::describe::Type;
-use commonfabric_core_store::{binding::Store, labels::LabelStore};
+use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::RelationKey};
 
 use super::{
     cross_space_verbs::{described, holds},
@@ -225,13 +231,18 @@ async fn press(tab: &mut Socket, event: &EventMessage) {
 
 /// What became of an event that an open page sent.
 async fn answer(tab: &mut Socket, event: &EventMessage) -> Outcome {
+    answer_frame(tab, event).await.0
+}
+
+/// What became of an event, and the message that says so.
+async fn answer_frame(tab: &mut Socket, event: &EventMessage) -> (Outcome, Vec<u8>) {
     while let Ok(Some(Ok(message))) = timeout(LIMIT, tab.next()).await {
         if let Message::Binary(bytes) = message
             && let Ok((frame, _)) = FrameMessage::decode_batch(&bytes)
         {
             let mut outcomes = frame.outcomes.into_iter();
             if let Some(found) = outcomes.find(|o| o.client_event_id == event.client_event_id) {
-                return found.kind;
+                return (found.kind, bytes.to_vec());
             }
         }
     }
@@ -1011,4 +1022,156 @@ export const Page = pattern((s: PatternState<{name?: Wish<string, "space", "titl
         assert_eq!(holds(&first.rows, "withheld"), who != ANA, "person {who}");
     }
     server.stop().await;
+}
+
+/// Only the bakers may know of a note. A public field names it, and a tab can hold it.
+const NAMED: &str = r#"
+import {generateText, handler, pattern, UI, type Confidential, type PatternState,
+    type PerSession, type Principal, type UserRole} from "@commonfabric/pattern-language";
+interface Note { text: string }
+type State = {
+    bakers: Principal[];
+    notes: Confidential<Note[], readonly [UserRole<"bakers">]>;
+    named: {note?: Note}[];
+    held?: PerSession<Note>;
+};
+const first = handler<void, State>((_, s) => { s.notes.push({text: "the first note"}); });
+const name = handler<{note: Note}, State>(({note}, s) => { s.named.push({note}); });
+const hold = handler<{note: Note}, State>(({note}, s) => { s.held = note; });
+const join = handler<void, State>((_, s, {issuer}) => { s.bakers = [...s.bakers, issuer]; });
+const alone = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
+export const Page = pattern((s: PatternState<State>) => {
+  const send = name(s);
+  const keep = hold(s);
+  return { first: first(s), join: join(s), alone: alone(s),
+    [UI]: <div>ANSWER{s.named.length > 0 ? null
+            : s.notes.map(note => <button onClick={() => send({note})}>Name</button>)}
+      {s.named.map(({note}) => <p>{`${note === undefined ? "names none" : "names one"}, ${
+        s.held === undefined ? "holds none" : "holds one"}`}
+        {note?.text}
+        {note !== undefined && <button onClick={() => keep({note: note})}>Hold</button>}</p>)}</div> };
+});
+"#;
+
+/// Lets a button of an open page hand a note to a handler. Returns the message that
+/// says so.
+async fn hand(
+    tab: &mut Socket,
+    person: &mut Socket,
+    app: Space,
+    page: &PlanLock,
+    (handler, note): (&str, &Datum),
+    nonce: u8,
+) -> Vec<u8> {
+    let mut event = unit_event(person, app, "first", nonce).await;
+    event.handler = page.handlers.active[handler];
+    let plan = PlanHash(event.plan.unwrap());
+    let mut input = socket::browser_event(person, nonce, plan, &[nonce; 32]);
+    input.arguments = [(0, note.clone())].into();
+    let input = commonfabric_core_abi::Core::encode_event(&input).unwrap();
+    let ClientMessage::Event(input) = ClientMessage::decode(&input).unwrap() else {
+        panic!()
+    };
+    event.arguments = input.arguments;
+    press(tab, &event).await;
+    let (answer, frame) = answer_frame(tab, &event).await;
+    assert!(committed(&answer), "{handler}: {answer:?}");
+    frame
+}
+
+/// The first row of the notes, which only the store names for a test.
+fn first_note(dir: &Path, space: Space, app: Space, page: &PlanLock) -> Datum {
+    let relation = RelationId(page.relations.active["entry#Page.notes"]);
+    let store = Store::open(database(dir, space.0)).unwrap();
+    let head = store.read(|s| s.instance(Id::from_bytes(app.1)));
+    let notes = RelationKey {
+        lineage: head.unwrap().unwrap().lineage,
+        relation,
+    };
+    let rows = store.read(|s| s.scan_relation(notes)).unwrap();
+    let note = RowKey {
+        relation,
+        id: Id::from_bytes(rows[0].id),
+    };
+    let note = commonfabric_core_exec::Value::Reference(Reference::Row(note));
+    Datum::new(note, LabelDictionary::new().public())
+}
+
+/// Whoever becomes a baker sees in an open page what the field names. Whoever stops
+/// being one sees there what a new page shows, and their tab no longer has the note. The same holds for a field of
+/// another instance that shows the notes and that names more people.
+#[tokio::test]
+async fn a_field_names_a_row_for_the_people_of_its_role() {
+    for lookup in [
+        "",
+        r#"<i>{generateText({prompt: ""}).result ?? "idle"}</i>"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut ana, space) = setup(&server).await;
+        admit(&mut ana, space).await;
+        let source = NAMED.replace("ANSWER", lookup);
+        let page = pattern(&mut ana, space, &source, 20).await;
+        let empty = || Value::Array(vec![]);
+        let given = [
+            ("bakers", people(&[ANA])),
+            ("notes", empty()),
+            ("named", empty()),
+        ];
+        let app = instance(&mut ana, space, &page, 21, &given).await;
+        invoke_unit(&mut ana, app, "first", 22).await;
+        drop(ana);
+        server.stop().await;
+        let note = first_note(dir.path(), space, app, &page);
+        let server = Server::start(dir.path(), 99).await;
+        let mut ana = server.connect(ANA).await;
+        let given = [
+            ("bakers", people(&[ANA, BEN, CARL])),
+            ("notes", Value::Ref(app.1)),
+            ("named", empty()),
+        ];
+        let borrower = instance(&mut ana, space, &page, 26, &given).await;
+        for (nonce, app) in [(23, app), (27, borrower)] {
+            let mut tab = stay(&server, ANA, app, &page).await;
+            hand(&mut tab, &mut ana, app, &page, ("entry#name", &note), nonce).await;
+        }
+        let mut ben = server.connect(BEN).await;
+        let mut bens_page = stay(&server, BEN, app, &page).await;
+        for (nonce, change, shown) in [
+            (0, None, "names none"),
+            (24, Some("join"), "names one"),
+            (25, Some("alone"), "names none"),
+        ] {
+            if let Some(change) = change {
+                let by = if change == "join" { &mut ben } else { &mut ana };
+                invoke_unit(by, app, change, nonce).await;
+                let shown = format!("{shown}, holds none");
+                assert!(gets_words(&mut bens_page, &shown).await, "{change}");
+                if change == "join" {
+                    let frame = hand(
+                        &mut bens_page,
+                        &mut ben,
+                        app,
+                        &page,
+                        ("entry#hold", &note),
+                        28,
+                    )
+                    .await;
+                    assert!(holds(&frame, "names one, holds one"));
+                }
+            }
+            for (who, app, shown) in [
+                (ANA, app, "names one"),
+                (ANA, borrower, "names one"),
+                (BEN, app, shown),
+                (BEN, borrower, shown),
+            ] {
+                let new = open(&server, who, app, &page).await.encode().unwrap();
+                let when = format!("{who} {change:?}, borrows {}", app == borrower);
+                assert!(holds(&new, shown), "{when}");
+                assert_eq!(holds(&new, FIRST), shown == "names one", "{when}");
+            }
+        }
+        server.stop().await;
+    }
 }

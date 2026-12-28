@@ -651,9 +651,14 @@ fn class_counts(
         return Ok(counts);
     }
     let mut counts = BTreeMap::new();
-    for row in world::rows(image, plan, reader.clone(), relations.iter().copied())? {
-        for id in row_classes(&row.row) {
-            *counts.entry(id).or_default() += 1;
+    for &relation in relations {
+        let source = image.relation(key(plan, relation));
+        let source = source.ok_or("Unloaded relation")?;
+        let rows = source.slots().filter_map(|slot| source.unindexed_row(slot));
+        for row in rows.filter(|row| reader.visible(plan, relation, row)) {
+            for id in row_classes(&row) {
+                *counts.entry(id).or_default() += 1;
+            }
         }
     }
     Ok(counts)
@@ -1154,7 +1159,11 @@ impl Snapshot {
                 defaults,
                 ..
             } => {
-                let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
+                let classes = |id| Ok(self.classes.get(&id).ok_or("Missing class")?.clone());
+                let knows =
+                    Knows::with_classes(&plan, &policy, reader.principal, Box::new(classes));
+                let relations = relations.iter().copied();
+                let mut rows = world::rows(root, &plan, reader.clone(), &knows, relations)
                     .map_err(|_| Refusal::Refused)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {

@@ -2,7 +2,7 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Datum, Refusal, cfc,
+    Datum, Refusal,
     demand::{Cached, Consumer, Key},
     eval::{
         EvalCounters, QueryOutput, indexed,
@@ -129,6 +129,13 @@ fn a_departure_invalidates_both_loads_of_a_refresh() {
     // Without an interrupted read the comparison sees both original values.
     let pair = for_recipient(|| false, || (Some(1), Some(2)));
     assert_eq!(pair, (Some(1), Some(2)));
+}
+
+impl<'a> Read<'a> {
+    /// Which rows the person of this read may know of.
+    pub(super) fn knows(&self, plan: &'a ExecutablePlan) -> Knows<'a> {
+        Knows::new(plan, self.policy, self.actor.principal, self.labels)
+    }
 }
 
 impl Read<'_> {
@@ -816,20 +823,12 @@ impl Read<'_> {
         let result = (|| -> HostResult<world::Output> {
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             let reader = self.host.reader(self.actor.principal, self.policy.instance);
+            let knows = Knows::new(plan, self.policy, self.actor.principal, self.labels);
             // A tab can name a row that somebody has removed since.
-            let gone = |row: &commonfabric_core_exec::RowKey, dictionary: &mut LabelDictionary| {
+            let gone = |row: &commonfabric_core_exec::RowKey, _: &mut LabelDictionary| {
                 let id = row.id.as_bytes();
-                let found = world::header(self.root, plan, &reader, row.relation, id);
-                found.is_some_and(|labels| {
-                    labels.is_none_or(|labels| {
-                        let label = portable_class(self.labels, labels.existence).ok();
-                        label
-                            .and_then(|label| dictionary.intern(label).ok())
-                            .is_some_and(|label| {
-                                dictionary.can_access_id(session.clearance(), &label) == Ok(false)
-                            })
-                    })
-                })
+                let found = world::has(self.root, plan, &reader, &knows, row.relation, id);
+                Ok(found.map_err(|_| Refusal::Refused)? == Some(false))
             };
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
@@ -1771,11 +1770,12 @@ impl ExecSpaceCore {
         )?;
         mounts::Places::deliver(mounts, &mut policy);
         let inputs = policy.inputs.clone();
+        let knows = Knows::new(plan, &policy, actor.principal, read.labels);
         let mut rows = host.reader_rows(
             old.sequenced(),
             plan,
             &policy,
-            actor.principal,
+            &knows,
             read.labels,
             &demand.relations,
         )?;
@@ -1790,13 +1790,10 @@ impl ExecSpaceCore {
             read.labels,
             &views,
         )?);
+        let reader = host.reader(actor.principal, policy.instance);
+        let support = demand.support(old.sequenced(), plan, reader, &knows, &rows)?;
+        drop(knows);
         host.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
-            old.sequenced(),
-            plan,
-            host.reader(actor.principal, policy.instance),
-            &rows,
-        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         // Positions carry no record of the old reads-for delegation. Only
@@ -1856,14 +1853,10 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &current.relations,
-        )?;
+        let knows = Knows::new(plan, &policy, actor.principal, read.labels);
+        let mut rows =
+            host.reader_rows(root, plan, &policy, &knows, read.labels, &current.relations)?;
+        drop(knows);
         rows.extend(with_release_reader(reader.clone(), || {
             current.prediction_rows(
                 Release {

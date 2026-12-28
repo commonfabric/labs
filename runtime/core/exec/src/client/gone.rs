@@ -13,30 +13,32 @@ use std::rc::Rc;
 /// sent, so that every reader of the row finds the same value. `gone` gets the
 /// type of the row and its identifier. It must be true only if all the relations
 /// of that type were read and none has the row for this reader. A row that was
-/// not loaded is not an absent one. The decoder refuses such a reference.
-pub fn mark_gone(
+/// not loaded is not an absent one. The decoder refuses such a reference. An
+/// error of `gone` ends the read, because it says neither.
+pub fn mark_gone<E>(
     plan: &ExecutablePlan,
     entry: &mut ConfirmedRow,
-    mut gone: impl FnMut(TypeId, &[u8; 32]) -> bool,
-) {
+    mut gone: impl FnMut(TypeId, &[u8; 32]) -> Result<bool, E>,
+) -> Result<(), E> {
     let Some(definition) = plan.relations.get(&entry.relation) else {
-        return;
+        return Ok(());
     };
     for (id, value) in entry.row.fields.iter_mut() {
         if let Some(field) = definition.fields.get(&FieldId(*id)) {
-            mark(plan, field.ty.ty, value, &mut gone);
+            mark(plan, field.ty.ty, value, &mut gone)?;
         }
     }
+    Ok(())
 }
 
-fn mark(
+fn mark<E>(
     plan: &ExecutablePlan,
     ty: TypeId,
     value: &mut Stored,
-    gone: &mut impl FnMut(TypeId, &[u8; 32]) -> bool,
-) {
+    gone: &mut impl FnMut(TypeId, &[u8; 32]) -> Result<bool, E>,
+) -> Result<(), E> {
     match (plan.types.get(ty.0 as usize), value) {
-        (Some(TypeDef::Optional { value: ty }), value) => mark(plan, *ty, value, gone),
+        (Some(TypeDef::Optional { value: ty }), value) => return mark(plan, *ty, value, gone),
         (
             Some(TypeDef::Reference {
                 kind:
@@ -47,40 +49,49 @@ fn mark(
             value,
         ) => {
             if let Stored::Ref(id) = *value
-                && gone(*row_type, &id)
+                && gone(*row_type, &id)?
             {
                 *value = Stored::Opaque(id.to_vec());
             }
         }
         (Some(TypeDef::Array { element }), Stored::Array(items)) => {
             for item in items.iter_mut().flatten() {
-                mark(plan, *element, item, gone);
+                mark(plan, *element, item, gone)?;
             }
         }
         (Some(TypeDef::Record { fields }), Stored::Record(values)) => {
             for (id, value) in values.iter_mut() {
                 if let Some(field) = fields.get(id) {
-                    mark(plan, field.ty, value, gone);
+                    mark(plan, field.ty, value, gone)?;
                 }
             }
         }
         (Some(TypeDef::Union { cases }), Stored::Union(tag, Some(payload))) => {
             if let Some(ty) = cases.get(tag) {
-                mark(plan, *ty, payload, gone);
+                mark(plan, *ty, payload, gone)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
-/// Whether a stored value can have a reference that `mark_gone` marked.
-pub(super) fn marked(value: &Stored) -> bool {
+/// Adds the rows of a stored value that `mark_gone` marked.
+pub(super) fn marked(value: &Stored, found: &mut Vec<Vec<u8>>) {
     match value {
-        Stored::Opaque(_) => true,
-        Stored::Array(items) => items.iter().flatten().any(marked),
-        Stored::Record(values) => values.values().any(marked),
-        Stored::Union(_, Some(payload)) => marked(payload),
-        _ => false,
+        Stored::Opaque(id) => found.push(id.clone()),
+        Stored::Array(items) => {
+            for item in items.iter().flatten() {
+                marked(item, found);
+            }
+        }
+        Stored::Record(values) => {
+            for value in values.values() {
+                marked(value, found);
+            }
+        }
+        Stored::Union(_, Some(payload)) => marked(payload, found),
+        _ => {}
     }
 }
 
@@ -188,12 +199,13 @@ impl<F: FnMut(&RowKey) -> bool> Walk<'_, F> {
 
 /// Applies DATA-15 to a value that a tab holds. `gone` must be true only for a
 /// row that was looked for and that the reader may not name, also if the reason
-/// is its label (DATA-61). `kept` gets the rows that required fields name.
+/// is its label (DATA-61). If it cannot say, the whole read fails. `kept` gets the
+/// rows that required fields name.
 pub fn forget_gone(
     plan: &ExecutablePlan,
     ty: &FieldType,
     value: &mut Datum,
-    mut gone: impl FnMut(&RowKey, &mut LabelDictionary) -> bool,
+    mut gone: impl FnMut(&RowKey, &mut LabelDictionary) -> Result<bool, Refusal>,
     kept: &mut RowTable<()>,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -202,11 +214,20 @@ pub fn forget_gone(
     }
     let label = super::views::joined(value, labels)?;
     // The tab knows which rows its own lists have.
+    let mut failed = None;
     let mut shared = |key: &RowKey| {
         let relation = plan.relations.get(&key.relation);
-        relation.is_some_and(|def| def.scope != Scope::PerSession) && gone(key, labels)
+        relation.is_some_and(|def| def.scope != Scope::PerSession)
+            && gone(key, labels).unwrap_or_else(|error| {
+                failed = Some(error);
+                false
+            })
     };
-    if forget(plan, ty, value, &mut shared, kept) {
+    let found = forget(plan, ty, value, &mut shared, kept);
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    if found {
         // What is absent now depends on the label of each part.
         value.label = labels.intern(label).map_err(|_| Refusal::Refused)?;
     }
@@ -233,7 +254,7 @@ impl TabValues {
         for (relation, field, value) in own.chain(listed) {
             let ty = &plan.relations[&relation].fields[&field].ty;
             let gone = |key: &RowKey, labels: &mut LabelDictionary| {
-                looked_for(key) && evaluator.has_row(key, labels) == Ok(false)
+                Ok(looked_for(key) && !evaluator.has_row(key, labels)?)
             };
             forget_gone(plan, ty, value, gone, &mut kept, labels)?;
         }

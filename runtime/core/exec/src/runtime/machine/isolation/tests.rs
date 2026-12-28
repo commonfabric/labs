@@ -1,7 +1,7 @@
 use super::*;
 use crate::{World, cfc::Session};
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
-use commonfabric_core_ir::identity::SpaceIdentity;
+use commonfabric_core_ir::identity::{Id, SpaceIdentity};
 use commonfabric_core_kernel::{Atom, Clearance, Label, MemoPosition, make_principal};
 
 /// Compiles the functions of a pattern that shows `whole(state.text)`.
@@ -18,6 +18,10 @@ const first = (text: string): string => {{
 export const Work = pattern((s: PatternState<{{ text: string }}>) => ({{ shown: whole(s.text) }}));
 "#
     );
+    compiled_source(source)
+}
+
+fn compiled_source(source: String) -> ExecutablePlan {
     let response = compile_in_process(&CompileRequest {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), source)].into(),
@@ -49,14 +53,8 @@ const PUBLIC: Label = Label {
     integrity: vec![],
 };
 
-/// The result of `whole` for a text with this label, and the public label.
-fn run_whole(functions: &str, text: &str, label: Label) -> (Datum, TimedLabel) {
-    let plan = compiled(functions);
-    let whole = plan.functions.iter().position(|f| !f.locals.is_empty());
-    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
-    let mut labels = LabelDictionary::new();
-    let public = labels.public();
-    let session = Session::authenticated(
+fn reader(public: &TimedLabel) -> Session {
+    Session::authenticated(
         "reader".into(),
         public.clone(),
         Clearance::new(
@@ -67,7 +65,17 @@ fn run_whole(functions: &str, text: &str, label: Label) -> (Datum, TimedLabel) {
         vec![1],
         vec![],
         0,
-    );
+    )
+}
+
+/// The result of `whole` for a text with this label, and the public label.
+fn run_whole(functions: &str, text: &str, label: Label) -> (Datum, TimedLabel) {
+    let plan = compiled(functions);
+    let whole = plan.functions.iter().position(|f| !f.locals.is_empty());
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let session = reader(&public);
     let (world, identity) = (World::default(), SpaceIdentity::new(&[7; 32]));
     let (bindings, authority) = Default::default();
     let evaluator = Evaluator::new(
@@ -693,4 +701,64 @@ fn a_run_with_many_constants_reads_each_as_it_is_declared() {
         run(&body, "text"),
         crate::runtime::numeric::number(f64::from(expected))
     );
+}
+
+/// DATA-15. That a row is absent tells who can read it about the list of the row. So a value that
+/// a person gets instead has the label that the plan declares for the list.
+#[test]
+fn a_read_through_an_absent_row_has_the_label_of_its_list() {
+    let source = r#"
+import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Note { text: string }
+const read = (note: Note): string => {
+  let text = "start";
+  text = note.text;
+  return text;
+};
+export const Work = pattern((s: PatternState<{
+  notes: Default<Note[], []>; pins: Default<{ note: Note }[], []>;
+}>) => ({ shown: s.pins.map((pin) => ({ text: read(pin.note) })) }));
+"#;
+    let plan = compiled_source(source.into());
+    let read = plan.functions.iter().position(|f| !f.locals.is_empty());
+    let (&relation, _) = (plan.relations.iter())
+        .find(|(_, def)| {
+            def.fields
+                .values()
+                .any(|f| !matches!(plan.types[f.ty.ty.0 as usize], TypeDef::Reference { .. }))
+        })
+        .unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let session = reader(&public);
+    let key = crate::RowKey {
+        relation,
+        id: Id::from_bytes([3; 32]),
+    };
+    let note = Datum::new(
+        Value::Reference(crate::Reference::Row(key.clone())),
+        public.clone(),
+    );
+    for declared in [&public, &private] {
+        let mut world = World::default();
+        world.existence.insert(relation, declared.clone());
+        world.gone.insert(key.clone(), ());
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let function = FunctionId(read.unwrap() as u32);
+        let run = evaluator.capture_function(function, vec![note.clone()], &mut labels, 100_000);
+        let value = run.unwrap().result.unwrap();
+        assert!(matches!(*value.value, Value::Reason(_)), "{value:?}");
+        assert_eq!(&value.label, declared);
+    }
 }

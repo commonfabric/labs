@@ -684,10 +684,12 @@ pub fn update_rows(
                     .copied()
                     .unwrap_or(row.labels.derived),
             )?;
-            let marked = super::gone::marked(&value);
+            let mut marked = vec![];
+            super::gone::marked(&value, &mut marked);
             let mut value = decode(plan, field.ty.ty, value, &field_label, references, 0)?;
-            if marked {
-                let mut gone = |key: &RowKey| !references.contains_key(key.id.as_bytes());
+            if !marked.is_empty() {
+                // The image can have the row and the reader may still not know it.
+                let mut gone = |key: &RowKey| marked.iter().any(|id| id == key.id.as_bytes());
                 super::gone::forget(plan, &field.ty, &mut value, &mut gone, &mut world.gone);
             }
             fields.push((id, value));

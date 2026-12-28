@@ -818,3 +818,81 @@ async fn a_field_that_names_a_withheld_row_is_withheld() {
         }
     }
 }
+
+/// A page and its card both show which line a field names. A later version of the page
+/// keeps the lines for one person.
+const PICKS: &str = r#"
+import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Line {text:string}
+interface Pick {line?:Line}
+interface Shown {[UI]:JSX.Element}
+type Lists = {lines:Line[];picks:Pick[]};
+const Card = pattern((s:PatternState<Lists>)=>({texts:s.picks.map(p=>({text:SAID})), [UI]:<ul>{s.picks.map(p=><li>{SAID}</li>)}</ul>}));
+type State = {lines:LINES;picks:Pick[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const pick = handler<{text:string},State>(({text},s)=>{
+    s.lines.push({text});
+    NAME
+});
+const drop = handler<{text:string},State>((_,s)=>{
+    const line = s.lines.at(0);
+    if (line!==undefined) s.lines.remove(line);
+});
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({lines:s.lines,picks:s.picks});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({pick:pick(s),drop:drop(s),make:make(s),texts:s.picks.map(p=>({text:SAID})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+"#;
+
+/// DATA-15, LABEL-46. A card keeps its version when its page makes the lines private. A
+/// field that names a line then reads in the card as it does in the page: absent for a
+/// person who may not know of the line, as if the line was removed.
+#[tokio::test]
+async fn a_card_reads_a_field_as_absent_where_its_page_hides_the_row() {
+    let source = PICKS.replace(
+        "SAID",
+        r#"`${p.line===undefined?"names none":"names one"}`"#,
+    );
+    let named = "s.picks.push({line:s.lines.at(-1)});";
+    let first = source.replace("LINES", "Line[]").replace("NAME", named);
+    let empty = || Value::Array(vec![]);
+    let given = [("lines", empty()), ("picks", empty())];
+    let mut desk = Desk::with(&first, &given).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    assert_eq!(desk.press(1, page, "pick", "Milk").await, None);
+    let words = ["names none", "names one"];
+    for person in [1, 2] {
+        assert_eq!(desk.read(person, card, words).await, [0, 1], "{person}");
+    }
+
+    let user = "https://commonfabric.org/cfc/atom/User";
+    let private = format!(
+        "Confidential<Line[],readonly [{{type:{user:?};subject:{:?}}}]>",
+        did(&id(1))
+    );
+    let next = source.replace("LINES", &private).replace("NAME", "");
+    let saved = upgrade(&mut desk.owner, page, &next, &desk.lock, 3, 1).await;
+    let SaveResult::Accepted { .. } = saved else {
+        panic!("{saved:?}")
+    };
+    for (removed, person, shown) in [
+        (false, 1, [0, 1]),
+        (false, 2, [1, 0]),
+        (true, 1, [1, 0]),
+        (true, 2, [1, 0]),
+    ] {
+        if removed && person == 1 {
+            assert_eq!(desk.press(1, page, "drop", "").await, None);
+        }
+        for target in [page, card] {
+            let read = desk.read(person, target, words).await;
+            assert_eq!(
+                read,
+                shown,
+                "{} for {person}, removed: {removed}",
+                if target == page { "page" } else { "card" }
+            );
+        }
+    }
+}

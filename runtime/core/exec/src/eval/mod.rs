@@ -8,7 +8,7 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -354,15 +354,17 @@ impl<'a> Evaluator<'a> {
         self.has_row(key, labels) == Ok(true)
     }
 
-    /// Whether the person has the row. An unreadable label does not say so.
+    /// Whether the person has the row and may know of it. A label that cannot be
+    /// read is an error, because it says neither.
     pub(crate) fn has_row(
         &self,
         key: &RowKey,
         labels: &mut LabelDictionary,
-    ) -> Result<bool, KernelFault> {
+    ) -> Result<bool, Refusal> {
         let row = self.world.rows.get(key).filter(|_| self.in_scope(key));
         row.map_or(Ok(false), |row| {
-            labels.can_access_id(self.session.clearance(), &row.existence)
+            let clearance = self.session.clearance();
+            cfc::knows_row(self.world, key.relation, &row.existence, clearance, labels)
         })
     }
 

@@ -384,8 +384,27 @@ pub(crate) fn row_membership(
     membership_bound(world, key.relation, labels)
 }
 
+/// Whether a person may know of a row with this label on its existence. The label
+/// that the plan now declares for the collection counts as well.
+pub fn knows_row(
+    world: &World,
+    relation: ir::RelationId,
+    existence: &TimedLabel,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, Refusal> {
+    let declared = membership_bound(world, relation, labels)?;
+    for label in [&declared, existence] {
+        let readable = labels.can_access_id(clearance, label);
+        if !readable.map_err(|_| Refusal::Refused)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Reads of present and absent rows use the same authenticated bound.
-fn membership_bound(
+pub(crate) fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,

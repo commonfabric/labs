@@ -1085,3 +1085,272 @@ async fn a_tab_gets_one_answer_for_a_hidden_and_for_an_absent_row() {
         }
     }
 }
+
+/// The page draws the notes, or only rows that name them.
+const LISTS: [&str; 2] = [
+    "{listWithSkip(s.notes).map((note) => <p>
+      <button onClick={() => opened({ note })}>Open</button>
+      <button onClick={() => dropped({ note })}>Drop</button>
+      <button onClick={() => pinned({ note })}>Pin</button>
+    </p>)}",
+    "{s.pins.map(({ note }) => note === undefined ? null : <p>
+      <button onClick={() => opened({ note })}>Open</button>
+      <button onClick={() => dropped({ note })}>Drop</button>
+    </p>)}",
+];
+
+const ANSWER: &str = r#"<h2>{generateText({ prompt: "" }).result ?? "idle"}</h2>"#;
+
+const OPEN: &str = r#"
+import {
+  type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, generateText,
+  handler, listWithSkip, pattern, type PatternState, type PerUser, UI,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}];
+interface Note { text: string }
+interface Open { FIELD }
+interface State {
+  opens: Default<Open[], []>;
+  kept: Default<Open[], []>;
+  words: Default<{ word: string }[], []>;
+  notes: AllowListingSkip<Confidential<Default<Note[], []>, Own>>;
+  pins: PerUser<Confidential<Default<{ note?: Note }[], []>, Own>>;
+}
+const write = handler<{ text: Confidential<string, Own> }, State>(({ text }, s) => {
+  s.notes.push({ text });
+});
+const pin = handler<{ note: Note }, State>(({ note }, s) => { s.pins.push({ note }); });
+const open = handler<{ note: Note }, State>(({ note }, s) => { s.opens.push({ GIVEN }); });
+const drop = handler<{ note: Note }, State>(({ note }, s) => { s.notes.remove(note); });
+const keep = handler<{ FIELD }, State>(({ NAME }, s) => { s.kept.push({ NAME }); });
+const look = handler<void, State>((_, s) => {
+  s.words.push({ word: s.opens.map((open) => LOOK).join() });
+});
+LINE
+export default pattern((s: PatternState<State>) => {
+  const send = write(s); const opened = open(s); const dropped = drop(s); const again = keep(s); const pinned = pin(s);
+  return { [UI]: <main>
+    <button onClick={() => send({ text: "milk" })}>Write</button>
+    <button onClick={look(s)}>Look</button>
+    LIST
+    {s.opens.map((open) => <section>SHOWN
+      <button onClick={() => again({ NAME: open.NAME })}>Keep</button></section>)}
+    {s.words.map((entry) => <i>{entry.word}</i>)}
+    <h3>{s.kept.length}</h3>
+    ANSWER
+  </main> };
+});"#;
+
+/// Presses the first button with this text, which has to work.
+async fn press(app: &mut Harness, person: usize, text: &str) {
+    let outcome = app.fire(person, click(text).nth(0)).await.outcome;
+    assert!(
+        matches!(outcome, Some(Outcome::Committed { .. })),
+        "{text}: {outcome:?}"
+    );
+}
+
+/// A button hands the reference to a private row to a handler, and the handler can
+/// store it in a public field. Whoever may not know the row reads the field like one
+/// whose row was removed: in a new page, in an open one, through a drawn pattern, in
+/// a handler, and when they hand it on. Whoever has the row sees it.
+#[tokio::test]
+async fn a_field_that_names_a_hidden_row_reads_like_one_whose_row_was_removed() {
+    let line = |field: &str, shown: &str| {
+        format!(
+            "const Line = pattern((s: PatternState<{{ {field} }}>) => ({{ [UI]: <b>{shown}</b> }}));"
+        )
+    };
+    let word = |note: &str| format!(r#"{note} === undefined ? "none" : "some""#);
+    // The field, what the button puts there, what the page draws and what it shows
+    // for a row that the person has and for one that they do not have.
+    let forms = [
+        (
+            "note?: Note",
+            "note",
+            format!("<b>{{{}}}</b>", word("open.note")),
+            ["some", "none"],
+        ),
+        (
+            "note?: Note",
+            "note",
+            r#"<b>{open.note?.text ?? "none"}</b>"#.into(),
+            ["milk", "none"],
+        ),
+        (
+            "note?: Note",
+            "note",
+            "<Line note={open.note} />".into(),
+            ["some", "none"],
+        ),
+        (
+            "note: Note",
+            "note",
+            "<b>{open.note.text}</b>".into(),
+            ["milk", ""],
+        ),
+        (
+            "note: Note",
+            "note",
+            "<Line note={open.note} />".into(),
+            ["milk", ""],
+        ),
+        (
+            "note: Note",
+            "note",
+            r#"<b>{s.opens.some((o) => o.note === open.note) ? "one" : "none"}</b>"#.into(),
+            ["one", "one"],
+        ),
+        (
+            "notes: Note[]",
+            "notes: [note]",
+            "<b>{open.notes.length}</b>".into(),
+            ["1", "0"],
+        ),
+        (
+            "notes: Note[]",
+            "notes: [note]",
+            "<b>{open.notes.map((n) => n.text).join()}</b>".into(),
+            ["milk", ""],
+        ),
+    ];
+    let mut wrong = vec![];
+    for (field, given, shown, [has, not]) in forms {
+        let name = field.split([':', '?']).next().unwrap();
+        let line = match (shown.contains("<Line"), field) {
+            (false, _) => String::new(),
+            (_, "note: Note") => line(field, "{s.note.text}"),
+            _ => line(field, &format!("{{{}}}", word("s.note"))),
+        };
+        let look = match field {
+            "note?: Note" => word("open.note"),
+            "note: Note" => r#"s.opens.some((o) => o.note === open.note) ? "one" : "none""#.into(),
+            _ => "`${open.notes.length}`".into(),
+        };
+        let source = OPEN
+            .replace("SHOWN", &shown)
+            .replace("LINE", &line)
+            .replace("LOOK", &look)
+            .replace("GIVEN", given)
+            .replace("FIELD", field)
+            .replace("NAME", name);
+        let servers = [("", "engine"), (ANSWER, "directory")];
+        for ((answer, server), list) in servers.into_iter().flat_map(|s| LISTS.map(|l| (s, l))) {
+            let when = format!("{server}, {field}, {shown}, {list}");
+            let source = source.replace("ANSWER", answer);
+            let [first, source] = [LISTS[0], list].map(|list| source.replace("LIST", list));
+            let local = tokio::task::LocalSet::new();
+            let run = local.spawn_local(async move {
+                let plan = compile(&first);
+                let lock = plan.updated_lock.clone();
+                let app = Harness::everyone_writes(plan, &[1, 2]).await;
+                // The edit is compared with the saved source.
+                let space = installed::id(7);
+                let (revision, lock) =
+                    socket::save_pattern(app.addr, space, &lock, 1, &first).await;
+                let mut app = app.restart(compile(&first), &[1, 2]).await;
+                for person in [0, 1] {
+                    for step in ["Write", "Pin", "Open"] {
+                        press(&mut app, person, step).await;
+                    }
+                }
+                if source != first {
+                    app.edit(&source, lock, revision).await;
+                }
+                sees(&app, 0, "b", &[has, not], "both are there");
+                sees(&app, 1, "b", &[not, has], "both are there");
+                app.reload(1).await;
+                sees(&app, 1, "b", &[not, has], "a new page");
+                let before = new_page(&app).await;
+                let mut answers = vec![];
+                for removed in [false, true] {
+                    if removed {
+                        let drop = app.fire(0, click("Drop").nth(0)).await;
+                        assert!(matches!(drop.outcome, Some(Outcome::Committed { .. })));
+                        assert_eq!(drop.broadcasts, 0, "a frame says that a row was removed");
+                        sees(&app, 0, "b", &[not, not], "one was removed");
+                        sees(&app, 1, "b", &[not, has], "one was removed");
+                    }
+                    let seen = (texts(app.view(1), "b"), texts(app.view(1), "section"));
+                    let page = new_page(&app).await;
+                    let keep = app.fire(1, click("Keep").nth(0)).await;
+                    let event = keep.submission.event.unwrap();
+                    let event = (event.arguments, event.session_values, event.evidence);
+                    let refused = match keep.outcome.unwrap() {
+                        Outcome::Refused { reason } => Some(reason),
+                        _ => None,
+                    };
+                    press(&mut app, 1, "Look").await;
+                    let word = texts(app.view(1), "i").pop();
+                    answers.push((seen, page, event, refused, word));
+                }
+                assert_eq!(answers[0].1, before);
+                assert_eq!(answers[0].0, answers[1].0, "the open page");
+                assert_eq!(answers[0].2, answers[1].2, "the event");
+                assert_eq!(answers[0].3, answers[1].3, "the answer");
+                assert_eq!(answers[0].4, answers[1].4, "the handler");
+                app.shutdown().await;
+            });
+            if let Err(error) = local.run_until(run).await {
+                let error = error.into_panic();
+                let text = error.downcast_ref::<String>().cloned().unwrap_or_default();
+                wrong.push(format!("{when}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The text of a note can be private although everybody may know of the note. The
+/// field then names it for everybody.
+#[tokio::test]
+async fn a_field_names_a_row_whose_text_is_private() {
+    const LIST: &str = "notes: AllowListingSkip<Confidential<Default<Note[], []>, Own>>;";
+    let owner = socket::key(1).did().to_string();
+    let source = OPEN
+        .replace(
+            "interface Note { text: string }",
+            "interface Note { text: Confidential<string, Own> }",
+        )
+        .replace(
+            "handler<{ text: Confidential<string, Own> }",
+            "handler<{ text: string }",
+        )
+        .replace(LIST, "notes: Default<Note[], []>;")
+        .replace("subject: CurrentPrincipal", &format!("subject: {owner:?}"))
+        .replace("type CurrentPrincipal, ", "")
+        .replace("listWithSkip(s.notes)", "s.notes")
+        .replace(
+            "LIST",
+            &LISTS[0].replace("listWithSkip(s.notes)", "s.notes"),
+        )
+        .replace(
+            "SHOWN",
+            r#"<b>{open.note === undefined ? "none" : "some"}</b>"#,
+        )
+        .replace("LOOK", r#"open.note === undefined ? "none" : "some""#)
+        .replace("LINE", "")
+        .replace("GIVEN", "note")
+        .replace("FIELD", "note?: Note")
+        .replace("NAME", "note");
+    for answer in ["", ANSWER] {
+        let source = source.replace("ANSWER", answer);
+        let mut app = Harness::everyone_writes(compile(&source), &[1, 2]).await;
+        for (step, shown) in [
+            ("Write", None),
+            ("Open", Some("some")),
+            ("Drop", Some("none")),
+        ] {
+            press(&mut app, 0, step).await;
+            for person in [0, 1] {
+                let shown = shown.as_slice();
+                sees(&app, person, "b", shown, step);
+                app.reload(person).await;
+                sees(&app, person, "b", shown, step);
+            }
+        }
+        app.shutdown().await;
+    }
+}
