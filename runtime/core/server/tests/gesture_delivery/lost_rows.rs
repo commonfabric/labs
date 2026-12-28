@@ -212,7 +212,7 @@ async fn a_required_reference_loses_only_what_is_read_through_it() {
           {s.maybe !== undefined && <div><h3>{s.maybe.word}</h3><b>{s.maybe.note?.text ?? "nothing"}</b></div>}
           {s.group !== undefined && <div><h3>{s.group.word}</h3><b>{s.group.notes.length}</b></div>}
           {s.picks.map((pick) => <div><h3>{pick.word}</h3><b>{pick.note.text}</b><Line note={pick.note} /></div>)}
-          {s.picks.map((pick) => s.notes.some((note) => note === pick.note) ? <h4>here</h4> : <h4>away</h4>)}"#,
+          {s.picks.map((pick) => s.notes.some((note) => note === pick.note) ? <span>here</span> : <h4>away</h4>)}"#,
     };
     let words = ["pair", "maybe", "group", "pick"];
     for (plan, served) in page.plans().into_iter().zip(["engine", "directory"]) {
@@ -480,6 +480,74 @@ async fn a_field_shows_its_row_again_after_an_undo() {
     }
 }
 
+/// The text and the field are in one row. A person types while the field names a
+/// removed row, and the field names it again after the undo.
+#[tokio::test]
+async fn typing_keeps_the_field_beside_the_text() {
+    use commonfabric_core_abi::collaborative::{EDIT, Editor, Occurrence, Submission};
+    let page = Page {
+        list: SHARED,
+        field: "text: Default<Text, \"\">; chosen?: PerSpace<Note>",
+        choose: "s.chosen = first;",
+        using: "",
+        body: r#"<cf-code-editor $value={s.text} /><h3>{s.text.length}</h3>
+          <b>{s.chosen === undefined ? "none" : s.chosen.text}</b>"#,
+    };
+    for (source, served) in page.sources().into_iter().zip(["engine", "directory"]) {
+        let plan = compile(&source.replacen("import {", "import { type Text,", 1));
+        let mut app = Harness::everyone_writes(plan.clone(), &[1, 2]).await;
+        for step in ["one", "two", "Choose"] {
+            fire(&mut app, 0, step).await;
+        }
+        let drop = fire(&mut app, 0, "Drop").await.submission.event.unwrap();
+        let (space, mut app) = again(app, plan.clone()).await;
+        let shown = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
+        assert_eq!(
+            commonfabric_core_ir::plan::executable_hash(&shown)
+                .unwrap()
+                .0,
+            plan.plan_hash
+        );
+        let hash = plan.plan_hash;
+        let (template, hole, _) = shown.shared_editors().next().unwrap();
+        let instance = drop.instance.as_slice().try_into().unwrap();
+        let edit = Submission {
+            editor: Editor {
+                sub_id: 1,
+                view: shown.templates[&template].view.0,
+                hole: hole.0,
+                at: Some(Occurrence {
+                    space: installed::id(7),
+                    instance,
+                    path: vec![],
+                    plan: hash,
+                    template: template.0,
+                    row: None,
+                    mount: 1,
+                }),
+            },
+            base: 0,
+            changes: vec![commonfabric_core_ir::collaborative::Change {
+                from: 0,
+                to: 0,
+                insert: "typed".encode_utf16().collect(),
+            }],
+        };
+        owner_sends(&app, &instance, EDIT, Some(hash), edit.encode().unwrap()).await;
+        for (undone, chosen) in [(false, "none"), (true, "one")] {
+            if undone {
+                undo(&app, &space, &drop.client_event_id).await;
+            }
+            for person in [0, 1] {
+                app.reload(person).await;
+                sees(&app, person, "h3", &["5"], served);
+                sees(&app, person, "b", &[chosen], served);
+            }
+        }
+        app.shutdown().await;
+    }
+}
+
 /// A handler that writes a whole record back writes what it read. The other field
 /// of the same row, which it did not write, still names its row after the undo.
 #[tokio::test]
@@ -576,23 +644,35 @@ async fn again(app: Harness, plan: CompiledPlan) -> ([u8; 32], Harness) {
 
 /// Undoes an event as the owner of the space.
 async fn undo(app: &Harness, instance: &[u8; 32], event: &[u8]) {
-    use commonfabric_core_abi::session::ClientKind;
     use commonfabric_core_exec::space_instance::SpaceVerbId;
-    use commonfabric_core_server::protocol::{ClientMessage, EventMessage, call};
+    let argument = commonfabric_core_server::protocol::call::Value::Bytes(event.to_vec());
+    let arguments = commonfabric_core_abi::space::arguments(&[(1, argument)].into()).unwrap();
+    owner_sends(app, instance, SpaceVerbId::Undo as u32, None, arguments).await;
+}
+
+/// Sends an event as the owner of the space, from a page if it names a plan.
+async fn owner_sends(
+    app: &Harness,
+    instance: &[u8; 32],
+    handler: u32,
+    plan: Option<[u8; 32]>,
+    arguments: Vec<u8>,
+) {
+    use commonfabric_core_abi::session::ClientKind;
+    use commonfabric_core_server::protocol::{ClientMessage, EventMessage};
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let url = format!("ws://{}/ws", app.addr);
-    let (mut owner, _) = socket::open_kind(url, 1, ClientKind::Row).await;
-    let space = installed::id(7);
-    let argument = call::Value::Bytes(event.to_vec());
-    let undo = ClientMessage::Event(EventMessage {
+    let kind = plan.map_or(ClientKind::Row, |_| socket::browser());
+    let (mut owner, _) = socket::open_kind(url, 1, kind).await;
+    let event = ClientMessage::Event(EventMessage {
         instance: instance.to_vec(),
-        space: space.to_vec(),
-        handler: SpaceVerbId::Undo as u32,
-        client_event_id: vec![77; 32],
-        plan: None,
+        space: installed::id(7).to_vec(),
+        handler,
+        client_event_id: vec![handler as u8; 32],
+        plan,
         created_at_ms: std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as f64,
-        arguments: commonfabric_core_abi::space::arguments(&[(1, argument)].into()).unwrap(),
+        arguments,
         evidence: None,
         session_values: vec![],
         owning_row: None,
@@ -600,10 +680,10 @@ async fn undo(app: &Harness, instance: &[u8; 32], event: &[u8]) {
         statement: vec![],
     });
     owner
-        .send(Message::Binary(undo.encode().unwrap().into()))
+        .send(Message::Binary(event.encode().unwrap().into()))
         .await
         .unwrap();
-    let outcome = socket::outcome(&mut owner, &[77; 32]).await;
+    let outcome = socket::outcome(&mut owner, &[handler as u8; 32]).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
 }
 
