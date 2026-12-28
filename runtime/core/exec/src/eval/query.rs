@@ -1562,14 +1562,15 @@ impl Read<'_, '_> {
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;
-                self.charge(list.rows.len())?;
+                let members = list.for_plan(self.evaluator.plan(), node.row_type);
+                self.charge(members.len())?;
                 let mut rows = vec![];
-                for (i, (id, row)) in list.rows.iter().enumerate() {
+                for (i, (id, record)) in members.enumerate() {
                     self.push_row(
                         &mut rows,
                         OutputRow {
-                            id: *id,
-                            record: row.clone(),
+                            id,
+                            record,
                             order: ordinal(i),
                         },
                     )?;

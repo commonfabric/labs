@@ -301,6 +301,10 @@ export declare function myRole(
  */
 export declare function members(ref?: object): readonly {
   readonly subject: Principal | undefined;
+
+  /** The group identifier. Only `everyone` has neither a subject nor a group. */
+  readonly group?: string;
+
   readonly role: ReturnType<typeof myRole>;
 }[];
 

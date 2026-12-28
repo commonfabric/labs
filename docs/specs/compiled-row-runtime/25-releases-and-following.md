@@ -58,6 +58,10 @@ following space has none in the publisher's.
 - **FOLLOW-2.** The publisher is the principal of the session that sent
   the first `publish` for the lineage, and stays that principal until a
   hand-over (FOLLOW-6). The audience is `everyone` or `members`. With
+  `everyone`, a following space can read the publication even when its
+  owner has no role in the source. This exception to
+  [SPACE-11](21-spaces-and-membership.md#members-and-roles) covers only
+  the publication. With
   `members`, the principals that hold a role of `reader` or higher in the
   source read the publication, and no other principal does.
 - **FOLLOW-3.** A _release_ is one published version, and it is stated by a

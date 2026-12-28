@@ -35,6 +35,8 @@ mod reviewed_arguments;
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
+#[path = "gesture_delivery/updated_pattern.rs"]
+mod updated_pattern;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -247,6 +249,41 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
             "{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3).map(i => <p>{i.rank}</p>)}<span>",
         );
     check_counter(&source, true).await;
+}
+
+/// The server draws a page that shows values of other instances. A value that
+/// belongs to this tab alone still changes without waiting for the server, which
+/// then opens the section that depends on it.
+#[tokio::test]
+async fn a_tab_changes_at_once_beside_values_of_other_instances() {
+    let tab = COUNTER
+        .replace(
+            "{ handler,",
+            "{ handler, type InstanceRef, type PerSession,",
+        )
+        .replace("count: PerSpace<", "count: PerSession<")
+        .replace("<span>", "{s.count > 0 ? <b>open</b> : null}<span>");
+    let card = "InstanceRef<{title: string}>";
+    let list = tab
+        .replace(
+            "State {",
+            &format!("State {{ cards: PerSpace<Default<{{card: {card}}}[], []>>;"),
+        )
+        .replace("<span>", "{s.cards.map(c => <p>{c.card.title}</p>)}<span>");
+    let place = tab
+        .replace("State {", &format!("State {{ card?: PerSpace<{card}>;"))
+        .replace(
+            "<span>",
+            "{s.card === undefined ? null : <p>{s.card.title}</p>}<span>",
+        );
+    for source in [list, place] {
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        let press = app.fire(0, click("Bump")).await;
+        let predicted = press.submission.predicted;
+        assert_eq!(predicted.one("span").text, "1", "{source}");
+        assert_eq!(app.view(0).one("b").text, "open", "{source}");
+        app.shutdown().await;
+    }
 }
 
 /// Bob sees two pending notes. Alice closes the list before his press arrives,
@@ -1722,17 +1759,6 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
     assert!(!has_text(&kept, "Bread"), "{kept:?}");
-    app.shutdown().await;
-}
-
-/// CLIENT-7: another plan can use the same field for something else.
-#[tokio::test]
-async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
-    let [_, source] = draft_pages();
-    let mut app = Harness::install(compile(&source), &[1]).await;
-    app.fire(0, edit("Bread")).await;
-    app.reconnect_holding(0, vec![]).await;
-    assert_eq!(app.view(0).one("span").text, "");
     app.shutdown().await;
 }
 

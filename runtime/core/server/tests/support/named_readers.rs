@@ -312,3 +312,97 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert!(holds(&[first.rows, first.support_rows].concat(), "Board"));
     server.stop().await;
 }
+
+/// The same person can read both fields. Only one of them lives in Cabin.
+#[tokio::test]
+async fn a_named_reader_keeps_a_copy_at_home_after_leaving_the_space() {
+    use super::instance_bindings::address;
+
+    let note = r#"
+import {handler, pattern, UI, type Confidential, type Default, type PatternState, type Verb, type JSX}
+    from "@commonfabric/pattern-language";
+type Dan = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"DAN"}];
+type State = {note:Confidential<Default<string,"">,Dan>};
+const write = handler<{},State>((_,s)=>{s.note="private note";});
+type Outputs = {write:Verb<{}>; note:Confidential<string,Dan>; [UI]:JSX.Element};
+export const Page = pattern((s:PatternState<State>):Outputs=>({
+    write:write(s), note:s.note, [UI]:<p>{s.note}</p>
+}));
+"#
+    .replace("DAN", &did(&id(1)));
+    let home = r#"
+import {handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState, type Verb, type JSX}
+    from "@commonfabric/pattern-language";
+type Dan = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"DAN"}];
+type State = {source:InstanceRef<{note:string}>; saved:Confidential<Default<string,"">,Dan>};
+const copy = handler<{},State>((_,s)=>{s.saved=s.source.note;});
+type Outputs = {copy:Verb<{}>; saved:Confidential<string,Dan>; [UI]:JSX.Element};
+export const Page = pattern((s:PatternState<State>):Outputs=>({
+    copy:copy(s), saved:s.saved, [UI]:<p>{s.source.note}</p>
+}));
+"#
+    .replace("DAN", &did(&id(1)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut dan, cabin) = setup(&server).await;
+    commit(&mut dan, cabin, 1, SpaceVerb::Grant(person(3), Role::Owner)).await;
+    let mut ana = server.connect(3).await;
+    let lock = pattern(&mut dan, cabin, &note, 2).await;
+    let source = instance(&mut dan, cabin, &lock, 3, &[]).await;
+    invoke_unit(&mut dan, source, "write", 4).await;
+    let page = lock.views.active["entry#Page.[UI]"];
+    assert_hidden(&mut ana, source, lock.views.active["entry#Page.note"]).await;
+    let space = (id(1), create(&mut dan, &genesis(1, 1, 8)).await);
+    let lock = pattern(&mut dan, space, &home, 5).await;
+    let link = [("source", address(&server, source))];
+    let local = instance(&mut dan, space, &lock, 6, &link).await;
+    let linked = lock.views.active["entry#Page.[UI]"];
+    let saved = lock.views.active["entry#Page.saved"];
+    let (link, _) = observations::agent_credentials();
+    let (mut agent, welcome) = server.open(2, vec![link.encode().unwrap()]).await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    let secret = text("private note");
+    for tab in [&mut dan, &mut agent] {
+        assert_value(&rows(tab, source, page, None).await, secret.clone());
+    }
+    assert_value(&rows(&mut dan, local, linked, None).await, secret.clone());
+    invoke_unit(&mut dan, local, "copy", 7).await;
+    commit(&mut dan, cabin, 8, SpaceVerb::Leave).await;
+    // First replies on fresh sessions have the same sequence number.
+    let missing = (id(42), source.1);
+    for (signer, chain) in [(1, vec![]), (2, vec![link.encode().unwrap()])] {
+        let (mut present, _) = server.open(signer, chain.clone()).await;
+        let (mut absent, _) = server.open(signer, chain).await;
+        let reply = read_bytes(&mut present, source, page, vec![], None).await;
+        assert_eq!(
+            reply,
+            read_bytes(&mut absent, missing, page, vec![], None).await
+        );
+        assert_hidden(&mut present, source, page).await;
+    }
+    assert_value(&rows(&mut dan, local, saved, None).await, secret.clone());
+    let closed = read_bytes(&mut server.connect(1).await, local, linked, vec![], None).await;
+    assert!(!holds(&closed, "private note"));
+
+    let grant = SpaceVerb::Grant(person(1), Role::Reader);
+    let request = signed(&mut ana, cabin, 9, grant, 3).await;
+    assert!(matches!(
+        invoke(&mut ana, request).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    assert_value(&rows(&mut dan, source, page, None).await, secret);
+
+    // Keep the reference and every identifier on the page identical.
+    commit(&mut dan, cabin, 10, SpaceVerb::Leave).await;
+    let request = signed(&mut ana, cabin, 11, SpaceVerb::Delete(cabin.0), 3).await;
+    assert!(matches!(
+        invoke(&mut ana, request).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    assert_eq!(
+        closed,
+        read_bytes(&mut server.connect(1).await, local, linked, vec![], None).await
+    );
+    server.stop().await;
+}

@@ -10,7 +10,7 @@ pub use lent::{Lent, Requirement, Unmet};
 mod lent;
 mod machine;
 mod membership;
-pub use membership::{MemberSnapshot, SpaceMember};
+pub use membership::{MemberSnapshot, MemberSubject, SpaceMember};
 mod observe;
 pub use observe::{Projected, Visible, VisibleRun};
 pub(crate) mod numeric;

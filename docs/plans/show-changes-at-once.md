@@ -64,16 +64,18 @@ The server first decides which views it must compute (`Demand::new` in
 `runtime/core/server/src/exec_core/demand.rs`). The count below measures that
 decision before choosing input holds. An instance added to a space begins
 with finished views for the whole page. So does a root with a field private
-to one person, a computed link, title or image, or a reviewed control.
-`exec_core/holds.rs` then tests which individual views can use rows.
+to one person, a computed link, title or image, a reviewed control, or a value
+of another instance. `exec_core/holds.rs` then tests which individual views can
+use rows.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
 
 | Reason | Pages | Pages with only this reason |
 | --- | ---: | ---: |
-| None | 80 | |
-| A link, title or image address that the server checks | 49 | 36 |
+| None | 78 | |
+| A link, title or image address that the server checks | 49 | 22 |
+| A value of another instance, which the server reads | 27 | 2 |
 | A field with fewer readers than the space | 7 | 5 |
 | A form that names its reviewed writers | 7 | 3 |
 | Embedded patterns that the server puts together | 10 | 1 |
@@ -298,8 +300,10 @@ lookup, including on replay. A complete empty list counts as zero. An empty
 finished view can hide rows, so the page waits for the server and shows none
 of the handler's writes, including those before the read.
 
-A tab has its own lists. Personal lists arrive as finished views, so a
-handler that scans one waits for the answer. A following press can still
+A tab has its own lists. When a handler scans one and writes stored rows,
+the server checks the rows that the event can state (CLIENT-53). Personal
+lists arrive as finished views, so a handler that scans one waits for
+the answer. A following press can still
 name a personal row that the first press created and chose (CLIENT-46).
 
 ### 5. Long lists
@@ -370,14 +374,13 @@ d446443222 opens it with 300. More were not tried.
 | --- | --- |
 | 0 | 0, and about 2,300 bytes of script before compression |
 | 1 | Below 1 KB |
-| 2 | Measured growth of 7,918 bytes with gzip, to 649,736 bytes |
-| 3 | Measured growth of 1,468 bytes with gzip, to 672,030 bytes |
-| 4 | Measured growth of 1,414 bytes with gzip, to 673,444 bytes |
+| 2 | Measured size of 673,498 bytes with gzip at `ad94a243b7` |
+| 3 | Measured growth of 765 bytes with gzip, to 674,263 bytes |
+| 4 | Measured growth of 1,647 bytes with gzip, to 675,910 bytes |
 | 5 | Unknown |
 
-The measurements for steps 3 and 4 use the same build as the 670,562-byte
-step 2 module at `b0f0a62365`. The temporary limit of the module is
-1,048,576 compressed bytes
+The builds for steps 2 through 4 share the same base, `0a2c166b97`.
+The temporary limit of the module is 1,048,576 compressed bytes
 (`runtime/core/wasm-size-ceiling.txt`), giving ample headroom for steps 1, 2
 and 4 before a later pass shrinks the module back down. The
 page's script may have 750,000 bytes before compression, and has about 740,000.

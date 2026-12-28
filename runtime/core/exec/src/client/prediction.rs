@@ -640,11 +640,7 @@ fn creations<'a>(
 impl Pending {
     fn superseded(&self, edit: &Staged, local: &[SessionOverlay]) -> bool {
         local.iter().any(|state| {
-            state.ordinal > self.ordinal
-                && state.space == self.space
-                && state.plan == self.plan
-                && state.instance == self.instance
-                && state.replaces(edit)
+            state.ordinal > self.ordinal && state.reaches(self) && state.replaces(edit)
         })
     }
 

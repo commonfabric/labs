@@ -201,7 +201,7 @@ pub fn page(
         }
     }
     Ok(Page {
-        finished: finished(plan, demand.project_children, false).collect(),
+        finished: finished(plan, demand.project_children, demand.reads_members, false).collect(),
         joined: demand.join_responses
             || demand
                 .mounted
