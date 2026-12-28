@@ -998,10 +998,7 @@ impl<'a> Lower<'a, '_> {
             let ParameterSource::Input { input } = p.source else {
                 return true;
             };
-            let Some(&relation) = collections
-                .get(&input)
-                .filter(|_| self.plan.inputs[&input].wish.is_none())
-            else {
+            let Some(&relation) = collections.get(&input) else {
                 return true;
             };
             let node = NodeId(nodes.len() as u32);
@@ -1030,25 +1027,36 @@ impl<'a> Lower<'a, '_> {
         scans
     }
 
+    /// Whether the input is a wish for a list that cannot be `undefined`. A
+    /// view reads one only where it handles its refusal.
+    pub(super) fn is_wished_list(&self, input: InputId) -> bool {
+        let input = &self.plan.inputs[&input];
+        let ty = &self.plan.types[input.ty.0 as usize];
+        input.wish.is_some() && matches!(ty, TypeDef::Array { .. })
+    }
+
     /// Refuses a function that reads a wished collection and does not handle
     /// its refusal.
     pub(super) fn wishes_guarded(
         &self,
         f: &Frame,
-        collections: &Map<InputId, RelationId>,
         parameters: &[Parameter],
         guard_slots: &Map<InputId, ValueId>,
         live: &Map<ValueId, ValueId>,
+        guards: &[GuardedInput],
     ) -> Result<()> {
         if parameters.iter().any(|p| {
             let ParameterSource::Input { input } = p.source else {
                 return false;
             };
-            collections.contains_key(&input)
-                && self.plan.inputs[&input].wish.is_some()
-                && guard_slots
-                    .get(&input)
-                    .is_none_or(|slot| !live.contains_key(slot))
+            self.is_wished_list(input)
+                && guard_slots.get(&input).is_none_or(|slot| {
+                    // A list stage can guard its input before it calls the function.
+                    !live.contains_key(slot)
+                        && !guards
+                            .iter()
+                            .any(|guard| ValueId(guard.parameter.0) == *slot)
+                })
         }) {
             return Err(f.fail("handle refusal before reading a wished collection"));
         }
@@ -2421,25 +2429,19 @@ impl<'a> Lower<'a, '_> {
             handles.insert(ParameterId(array.id.0), (sub_plan, element));
             self.instances.insert(start, array);
         }
-        // Apply receives source arrays before its other arguments. A stored
-        // collection is a source, and a wished one is an argument.
-        let mut lists: Vec<_> = self
+        // Apply receives source arrays before its other arguments.
+        let lists: Vec<_> = self
             .state
             .iter()
             .filter(|(_, s)| s.field.is_none())
             .map(|(n, s)| (n.clone(), s.input, s.relation))
             .collect();
-        lists.sort_by_key(|(_, input, _)| self.plan.inputs[input].wish.is_some());
         for (name, input, relation) in lists {
             let row_type = self.plan.relations[&relation].row_type;
             let element = self.ty(TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
             });
-            let ty = if self.plan.inputs[&input].wish.is_some() {
-                self.plan.inputs[&input].ty
-            } else {
-                self.ty(TypeDef::Array { element })
-            };
+            let ty = self.ty(TypeDef::Array { element });
             let v = f.param(ty);
             parameters.push(Parameter {
                 id: ParameterId(v.id.0),
@@ -3123,15 +3125,7 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            // A stage of a list that asks whether a wish has a value handles its refusal.
-            let mut unguarded = collections.clone();
-            unguarded.retain(|input, _| {
-                let test = guard_slots.get(input);
-                !guards
-                    .iter()
-                    .any(|guard| Some(&ValueId(guard.parameter.0)) == test)
-            });
-            self.wishes_guarded(&base, &unguarded, &parameters, &guard_slots, &live)?;
+            self.wishes_guarded(&base, &parameters, &guard_slots, &live, &guards)?;
             let prefix = bound.len();
             let scans = self.scan_collections(
                 query,

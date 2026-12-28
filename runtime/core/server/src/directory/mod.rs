@@ -321,7 +321,7 @@ pub(crate) mod application;
 #[doc(hidden)]
 #[cfg(feature = "measure")]
 pub use application::COMPOSITIONS;
-pub use application::{Child, attach};
+pub use application::{Child, attach, label_absent, wish_columns};
 mod calls;
 pub mod catalog;
 pub mod catchup;
