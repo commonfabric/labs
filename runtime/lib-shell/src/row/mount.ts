@@ -9,7 +9,6 @@ import {
   decodeClientMessage,
   DeploymentUnavailable,
   type EndSession,
-  type FileSession,
   fileSession,
   FrameReader,
   isUnseenReview,
@@ -51,6 +50,7 @@ import {
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import { pageNotice } from "./notice.ts";
+import { unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -227,7 +227,10 @@ export async function mountPattern(
     input: Readonly<Record<string, unknown>>,
     planHash: string,
   ) => Promise<void>,
-  callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
+  callbacks: MountCallbacks & {
+    onWithdrawn?: () => void;
+    unsaved?: ReturnType<typeof unsavedNotices>;
+  } = {},
 ) {
   // The events that this view has issued, on any of its connections.
   const issued = new Set<string>();
@@ -277,23 +280,18 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string): FileSession => {
-      const files = () =>
-        fileSession(
-          server.base,
-          current.welcome.token.toHex(),
-          sub.space,
-          instance,
-        );
-      return {
-        upload: (file, signal) => files().upload(file, signal),
-        read: (location, signal) => files().read(location, signal),
-      };
-    };
+    const currentFiles = (instance: string) =>
+      fileSession(
+        server.base,
+        () => current.welcome.token.toHex(),
+        sub.space,
+        instance,
+      );
     const notice = new RefusalNotice(pageNotice(root));
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
+    const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
       sub.space,
@@ -352,6 +350,7 @@ export async function mountPattern(
             }
           },
         },
+        onPress: () => notice.hide(),
         onSpaceAct,
         components: componentBindings,
         guests,
@@ -377,7 +376,7 @@ export async function mountPattern(
         get welcome() {
           return current.welcome;
         },
-        send(bytes) {
+        send(bytes, _createdAtMs, independentOf) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return live.send(bytes);
           // The journal owns retransmission after a busy reply.
@@ -396,6 +395,7 @@ export async function mountPattern(
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",
+              independentOf,
             );
           }
           return true;
@@ -421,10 +421,15 @@ export async function mountPattern(
           console.error("Cannot update saved actions", error)
         );
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
-          refused(outcome.reason);
+          if (!session.discarded(outcome.clientEventId)) {
+            refused(outcome.reason);
+          }
         } else if (outcome.kind === "committed") {
           callbacks.onCommit?.();
         }
+      },
+      onUnsavedText(notice) {
+        unsaved.show(notice);
       },
       onError: session.errors(
         assets.wasm,
@@ -445,8 +450,9 @@ export async function mountPattern(
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
+    const detach = session.attach((outcome) => drawing.settle(outcome));
     drawing.subscribe(sub);
-    root.replaceChildren(provider);
+    unsaved.replaceView(provider);
     return {
       /** The socket of the session the view is on now. */
       get socket() {
@@ -465,7 +471,9 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
+        detach();
         notice.hide();
+        if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;
       },
@@ -670,6 +678,7 @@ export async function mountAddress(
     ? address
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
+  const unsaved = unsavedNotices(element);
   let pattern: Mounted | undefined;
   let current: { connection: DeviceConnection; retire(): void } | undefined;
   let theme = options.theme;
@@ -704,6 +713,7 @@ export async function mountAddress(
     stopRenewals();
     session.close();
     const closing = release();
+    unsaved.close();
     element.replaceChildren();
     ended.resolve(end);
     return closing;
@@ -916,7 +926,7 @@ export async function mountAddress(
             connection,
             report,
             undefined,
-            { ...options, theme, onWithdrawn: reopen },
+            { ...options, theme, onWithdrawn: reopen, unsaved },
           );
           if (!active) {
             // A fresh subscription the session asked for mounted instead,
@@ -949,12 +959,12 @@ export async function mountAddress(
       report,
       queryOutcome(event) {
         if (!current) throw new Error("Missing active pattern");
-        return current.connection.driver.queryOutcome(event);
+        return current.connection.driver.askOutcome(event);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {
         release();
-        element.replaceChildren();
+        unsaved.replaceView();
       },
       replace(build) {
         finish({ kind: "update", build, journal, unconfirmed });

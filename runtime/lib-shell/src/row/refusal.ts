@@ -1,4 +1,4 @@
-/** Tells a person that an action did nothing, until a later one succeeds. */
+/** Tells a person that an action did nothing, until the next press or a later success. */
 
 import type { EventOutcome } from "@commonfabric/client/protocol";
 

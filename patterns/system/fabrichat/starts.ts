@@ -57,6 +57,9 @@ interface Created {
 
   /** Grants in addition to the creator's ownership. */
   subjects: { role: string; subject: Principal }[];
+
+  /** Text that the run gave the room's inputs, by input number. */
+  texts?: { id: number; value: string }[];
 }
 
 /** Personal and session records for completed starts. */
@@ -76,17 +79,13 @@ export interface Starts {
   startSession: PerSession<Default<number, 0>>;
 }
 
-/** Checks that the shell granted precisely the reviewed direct counterpart. */
-function checkGrants(proposal: Proposal, subjects: Created["subjects"]) {
-  const peer = proposal.direct ? proposal.recipient : undefined;
-  if (
-    proposal.direct
-      ? peer === undefined || subjects.length !== 1 ||
-        subjects.at(0)?.subject !== peer ||
-        subjects.at(0)?.role !== "writer"
-      : subjects.length !== 0
-  ) throw new Error("Invitation differs from the reviewed proposal.");
-  return peer;
+/** Whether the shell granted precisely the reviewed direct counterpart. */
+function grantsMatch(proposal: Proposal, subjects: Created["subjects"]) {
+  return proposal.direct
+    ? proposal.recipient !== undefined && subjects.length === 1 &&
+      subjects.at(0)?.subject === proposal.recipient &&
+      subjects.at(0)?.role === "writer"
+    : subjects.length === 0;
 }
 
 /** Associates a session with its starts before handing off to the shell. */
@@ -100,6 +99,20 @@ export function beginStart(
   }
   s.selected = undefined;
   return s.startSession;
+}
+
+/** Begins the start of a new proposal and leaves room for it among the last
+ * sixteen. The shell can still finish a creation whose proposal was discarded.
+ */
+export function reserveProposal(
+  s: PatternState<
+    Pick<Starts, "startSession" | "sessions" | "selected"> & {
+      proposals: Proposal[];
+    }
+  >,
+) {
+  for (const old of s.proposals.slice(0, -15)) s.proposals.remove(old);
+  return beginStart(s);
 }
 
 /** Returns this tab's latest sixteen results, newest first. */
@@ -129,29 +142,48 @@ export function reserveStart(s: PatternState<Starts>, time: number) {
 
 /** The manager owns proposal review. Completion only reads the proposal. */
 type Completion = Starts & {
+  /** Whether the manager still shows the latest proposal. */
   prepared: boolean;
+
+  /** Proposals in the order of their review. */
   proposals: Proposal[];
+
+  /** Number of the room's input that takes the title. */
+  titleInput: number;
 };
 
-/** A callback stores a navigation address. It confers no authority on the target. */
+/** A callback stores a navigation address. It confers no authority on the target.
+ * The shell can finish a run after its proposal was discarded and another one
+ * was prepared, so the title and the grants select the proposal.
+ */
 export const created = handler<RequiresOwner<Created>, Completion>(
-  ({ root, subjects, target }, s, { time }) => {
+  ({ root, subjects, target, texts }, s, { time }) => {
     if (s.rooms.some((r) => r.address === root)) return;
-    const proposal = s.prepared ? s.proposals.at(0) : undefined;
-    if (
-      proposal === undefined || !root.startsWith("cf://") ||
-      !root.endsWith("/~root")
-    ) throw new Error("Expected a room address.");
-    const peer = checkGrants(proposal, subjects);
+    if (!root.startsWith("cf://") || !root.endsWith("/~root")) {
+      throw new Error("Expected a room address.");
+    }
+    const input = (texts ?? []).find((b) => b.id === s.titleInput);
+    const latest = s.prepared ? s.proposals.at(-1) : undefined;
+    // An older shell does not say which title it gave the room.
+    const proposal = input === undefined
+      ? latest
+      : s.proposals.findLast((p) =>
+        p.title === input.value && grantsMatch(p, subjects)
+      );
+    if (proposal === undefined || !grantsMatch(proposal, subjects)) {
+      throw new Error("Invitation differs from the reviewed proposal.");
+    }
     s.rooms.push({
       address: root,
       target,
       title: proposal.title,
-      peer,
+      peer: proposal.direct ? proposal.recipient : undefined,
       deleted: false,
     });
-    s.prepared = false;
-    s.recipient = undefined;
+    if (proposal === latest) {
+      s.prepared = false;
+      s.recipient = undefined;
+    }
     reserveStart(s, time);
     s.requests.push({ root, at: time, session: proposal.session });
   },

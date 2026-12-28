@@ -120,7 +120,6 @@ const clear = handler<void, Input>((_, s) => {
 /** Extracts candidate values without committing them to the ranking. */
 export const Extraction = pattern((s: PatternState<Input>) => {
   const reply = generateObject<QuickAddResponse>({
-    model: "anthropic:claude-haiku-4-5",
     context: { attempt: s.attempt },
     system: s.system,
     prompt: s.submitted,

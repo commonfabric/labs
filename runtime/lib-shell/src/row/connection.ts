@@ -488,15 +488,63 @@ async function followRelease(
   throw new Error("Follows unavailable");
 }
 
-/** A review follow stages the deployment's release without enabling automatic upgrades. */
-function stagedHome(
-  driver: RowDriver,
-  instance: string,
-  follow: string,
-) {
-  return stagedFollowRelease(driver, instance, { kind: "id", follow });
+const bytes = (hex: string): ResultValue => ({
+  kind: "bytes",
+  value: Uint8Array.fromHex(hex),
+});
+
+/** Returns a function that calls a verb of a space instance. */
+function spaceCaller(driver: RowDriver, instance: string, failure: string) {
+  return (handler: number, ...args: [number, ResultValue][]) =>
+    commitSettled(driver, instance, handler, new Map(args), failure);
 }
 
+/** Calls a verb on the space being set up. */
+type SpaceCall = ReturnType<typeof spaceCaller>;
+
+/**
+ * Follows the deployment's releases of `lineage`, without a hold and with
+ * their sources. In `review`, a release waits until an owner applies it. In
+ * `auto`, the server installs it.
+ */
+function followSystem(
+  call: SpaceCall,
+  lineage: string,
+  publisher: string,
+  mode: "auto" | "review",
+) {
+  return call(
+    25,
+    [1, bytes(lineage)],
+    [2, bytes(publisher)],
+    [3, bytes(publisher)],
+    [4, { kind: "enum", value: mode === "auto" ? 0 : 1 }],
+    [5, bytes("00".repeat(8))],
+    [6, { kind: "bool", value: true }],
+  );
+}
+
+/** Applies the staged release and enables later automatic updates. */
+async function installSystem(
+  driver: RowDriver,
+  instance: string,
+  call: SpaceCall,
+  lineage: string,
+  publisher: string,
+) {
+  const follow = await followSystem(call, lineage, publisher, "review");
+  if (follow.kind !== "value" || follow.value.kind !== "bytes") {
+    throw new Error("Missing system follow");
+  }
+  const number = await stagedFollowRelease(driver, instance, {
+    kind: "id",
+    follow: follow.value.value.toHex(),
+  });
+  await call(27, [1, bytes(lineage)], [2, number]);
+  await followSystem(call, lineage, publisher, "auto");
+}
+
+/** Installs a new Home or creates the missing root of an installed Home. */
 async function installHome(
   driver: RowDriver,
   instance: string,
@@ -504,18 +552,8 @@ async function installHome(
   identity: string,
   profileRoot?: string,
 ) {
-  const bytes = (hex: string): ResultValue => ({
-    kind: "bytes",
-    value: Uint8Array.fromHex(hex),
-  });
-  const call = (handler: number, ...args: [number, ResultValue][]) =>
-    commitSettled(
-      driver,
-      instance,
-      handler,
-      new Map(args),
-      "Home setup refused",
-    );
+  const call = spaceCaller(driver, instance, "Home setup refused");
+  const publisher = spaceDigest(identity);
   const installed = async () => {
     const rows = await lookupSettled(() => driver.read(8, { instance }));
     if (rows.hasMore) throw new Error("Incomplete Home catalog");
@@ -529,26 +567,10 @@ async function installHome(
     }
   };
   let plan = await installed();
+  // Preserve the owner's follow settings. If setup stopped between applying
+  // the release and enabling automatic updates, this leaves the Home in review.
   if (!plan) {
-    const publisher = spaceDigest(identity);
-    const follow = await call(
-      25,
-      [1, bytes(lineage)],
-      [2, bytes(publisher)],
-      [3, bytes(publisher)],
-      [4, { kind: "enum", value: 1 }],
-      [5, bytes("00".repeat(8))],
-      [6, { kind: "bool", value: true }],
-    );
-    if (follow.kind !== "value" || follow.value.kind !== "bytes") {
-      throw new Error("Missing Home follow");
-    }
-    const number = await stagedHome(
-      driver,
-      instance,
-      follow.value.value.toHex(),
-    );
-    await call(27, [1, bytes(lineage)], [2, number]);
+    await installSystem(driver, instance, call, lineage, publisher);
     plan = await installed();
   }
   if (!plan) throw new Error("Missing Home installation");
@@ -586,33 +608,9 @@ async function installSystemRoot(
   lineage: string,
   identity: string,
 ) {
-  const bytes = (hex: string): ResultValue => ({
-    kind: "bytes",
-    value: Uint8Array.fromHex(hex),
-  });
-  const call = (handler: number, ...args: [number, ResultValue][]) =>
-    commitSettled(
-      driver,
-      instance,
-      handler,
-      new Map(args),
-      "System root setup refused",
-    );
+  const call = spaceCaller(driver, instance, "System root setup refused");
   const publisher = spaceDigest(identity);
-  const follow = await call(
-    25,
-    [1, bytes(lineage)],
-    [2, bytes(publisher)],
-    [3, bytes(publisher)],
-    [4, { kind: "enum", value: 1 }],
-    [5, bytes("00".repeat(8))],
-    [6, { kind: "bool", value: true }],
-  );
-  if (follow.kind !== "value" || follow.value.kind !== "bytes") {
-    throw new Error("Missing system follow");
-  }
-  const number = await stagedHome(driver, instance, follow.value.value.toHex());
-  await call(27, [1, bytes(lineage)], [2, number]);
+  await installSystem(driver, instance, call, lineage, publisher);
   await call(
     spaceVerbs.instantiate,
     [1, bytes(lineage)],

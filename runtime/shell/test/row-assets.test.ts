@@ -23,6 +23,7 @@ import {
   packagedAssets,
   root,
   run,
+  type WebSocketRoute,
   withServer,
 } from "../../client/integration/browser.ts";
 import { buildFixture } from "../../client/scripts/native-fixture.ts";
@@ -40,6 +41,9 @@ import { publishFiles } from "./row-shell-directory.ts";
 const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
 const chatManager = "patterns/system/fabrichat/manager.tsx";
+const sharedTexts = fromFileUrl(
+  new URL("./shared-texts.fixture.tsx", import.meta.url),
+);
 const plainFields = fromFileUrl(
   new URL("./plain-text-fields.fixture.tsx", import.meta.url),
 );
@@ -940,6 +944,7 @@ for (const restart of [false, true]) {
       `,
             );
             const source = await install(file, "root", "{}", restart);
+            const title = input("title");
             const [a, b, c] =
               (await Promise.all([recipient(), recipient(), recipient()])).map((
                 person,
@@ -948,17 +953,16 @@ for (const restart of [false, true]) {
               file,
               `
         import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
-        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, ""> }
-        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]}, List>((event, state) => {
+        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];texts?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
+          state.given = (event.texts ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
           [UI]: <div>
-            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
-                input("title")
-              },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
-            <span>{myRole()}</span><strong>{s.address}</strong>
+            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${title},value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
+            <span>{myRole()}</span><strong>{s.address}</strong><em>{s.given}</em>
           </div>
         }));
       `,
@@ -1025,6 +1029,9 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
+            await page.getByText(`${title}=Design club`, {
+              exact: true,
+            }).waitFor();
             expect(preflights).toBe(0);
             expect(room).not.toBe(source);
             if (restart) {
@@ -1408,7 +1415,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="11"><rect width="13" height="11" fill="green"/></svg>';
         try {
           await Deno.writeTextFile(file, picture);
-          await ada.locator("cf-file input").setInputFiles(file);
+          await ada.locator("cf-file input[type=file]").setInputFiles(file);
           await ada.getByRole("button", { name: /Download .*\.svg/ }).waitFor();
         } finally {
           await Deno.remove(file);
@@ -2906,7 +2913,7 @@ it("shows a refusal in the window from the end of a long page, an embedded page 
     const main = page.locator("main");
     const own = main.locator("cf-theme section").first();
     await own.waitFor();
-    await main.evaluate((root, address) => {
+    await main.locator("cf-theme").first().evaluate((root, address) => {
       const slot = document.createElement("div");
       slot.className = "cf-inline-space";
       slot.setAttribute("aria-label", address);
@@ -2916,13 +2923,22 @@ it("shows a refusal in the window from the end of a long page, an embedded page 
     await buy(inline, "two");
     await shown(1);
 
-    // Each view keeps its own message until one of its actions commits.
+    // A press clears the message of its own view.
     await buy(own, "two");
     await shown(2);
     await buy(own, "one");
-    // The count shows a prediction. The receipt removes the message.
     await settled(page);
     await own.getByText("Sold 2", { exact: true }).waitFor();
+    await shown(1);
+    await buy(own, "two");
+    await shown(2);
+    await buy(inline, "one");
+    await settled(page);
+    await shown(1);
+    await buy(inline, "two");
+    await shown(2);
+    await buy(own, "one");
+    await settled(page);
     await shown(1);
     await inline.evaluate((slot) => slot.remove());
     await alerts.waitFor({ state: "detached" });
@@ -3038,6 +3054,82 @@ it("does not report the text of another person when the field is left", () =>
     }
   }));
 
+/** Types at the end of the shared editor with this number. */
+async function typeInEditor(page: Page, index: number, text: string) {
+  const editor = page.locator("cf-code-editor textarea:not([readonly])");
+  await editor.nth(index).evaluate((area: HTMLTextAreaElement) => {
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  });
+  await page.keyboard.type(text);
+}
+
+it("keeps two people in one shared text when one of them reconnects", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(sharedTexts, "root");
+    await writer(address);
+    const sockets: WebSocketRoute[] = [];
+    let online = Promise.resolve();
+    await page.routeWebSocket("**/*", async (route) => {
+      await online;
+      route.connectToServer();
+      sockets.push(route);
+    });
+    await open(address);
+    await page.getByRole("button", { name: "Notes" }).click();
+    const other = await secondDevice(address);
+    const people = [page, other];
+    for (const each of people) {
+      const editors = each.locator("cf-code-editor textarea:not([readonly])");
+      await editors.nth(1).waitFor();
+    }
+    /** Waits until both pages show this text in the editor. */
+    const shows = async (index: number, text: string) => {
+      for (const each of people) {
+        await each.waitForFunction(
+          ([index, text]) => {
+            const areas = document.querySelectorAll("cf-code-editor");
+            const editor = areas[index as number];
+            const area = editor?.querySelector("textarea") ??
+              editor?.shadowRoot?.querySelector("textarea");
+            return area?.value === text;
+          },
+          [index, text] as const,
+        );
+      }
+    };
+    await typeInEditor(page, 0, "Milk");
+    await shows(0, "Milk");
+    await typeInEditor(other, 0, " and tea");
+    await shows(0, "Milk and tea");
+    await typeInEditor(other, 1, "Bring");
+    await shows(1, "Bring");
+
+    const back = Promise.withResolvers<void>();
+    online = back.promise;
+    const lost = sockets.splice(0);
+    expect(lost.length).toBeGreaterThan(0);
+    await Promise.all(lost.map((socket) => socket.close()));
+    const interruption = page.getByText("Connection interrupted.");
+    await interruption.first().waitFor();
+    // The other person goes on without the first one.
+    await typeInEditor(other, 0, " for two");
+    await typeInEditor(other, 1, " cups");
+    await settled(other);
+    back.resolve();
+    await shows(0, "Milk and tea for two");
+    await shows(1, "Bring cups");
+    await interruption.first().waitFor({ state: "detached" });
+
+    await typeInEditor(page, 0, ".");
+    await shows(0, "Milk and tea for two.");
+    await typeInEditor(other, 1, "!");
+    await shows(1, "Bring cups!");
+    await page.reload();
+    await shows(0, "Milk and tea for two.");
+    await shows(1, "Bring cups!");
+  }));
+
 const LETTER = "runtime/shell/test/message-press.fixture.tsx";
 
 /**
@@ -3138,7 +3230,10 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
       expect(await f.sent.innerText()).toBe("");
       expect(await f.message.inputValue()).toBe("See you at ten!");
 
-      await f.send.click();
+      await f.send.hover();
+      await page.mouse.down();
+      expect(await f.alert.count()).toBe(0);
+      await page.mouse.up();
       await settled(page);
       expect(await f.sent.innerText()).toBe("See you at ten! / Harbor");
       expect(await f.alert.count()).toBe(0);
@@ -3176,7 +3271,7 @@ it("refuses a reviewed press if a value that it sends has changed", () =>
       await alert.waitFor();
       expect(await sent.innerText()).toBe("");
 
-      await send.click();
+      await send.press("Enter");
       await settled(page);
       expect(await sent.innerText()).toBe("2 Tea");
       expect(await alert.count()).toBe(0);

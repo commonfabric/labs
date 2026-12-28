@@ -391,6 +391,7 @@ fn event(hash: PlanHash, ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 fn writes(rows: impl IntoIterator<Item = Row>) -> EventOverlay {
@@ -735,9 +736,8 @@ fn three_versions_project_defaults_and_retire_fields_without_touching_old_rows()
     assert_eq!(physical(space.home()), first);
     let old = space.row(R, id(1)).unwrap().unwrap();
     assert_eq!(old.fields[&FLAG.0], Stored::Bool(true));
-    let label = space.label(old.field_labels[&FLAG.0]).unwrap();
-    assert_eq!(label.confidentiality(), &[vec![Atom::User("Ada".into())]]);
-    assert!(label.integrity().is_empty());
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&FLAG.0], 0);
     let mut second = row(2, 22);
     second.fields.insert(FLAG.0, Stored::Bool(false));
     commit(&mut space, 3, second);
@@ -1594,14 +1594,12 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     store
         .set_member(Subject::Principal(WRITER), Some(Role::Owner))
         .unwrap();
-    let grant = grant(1);
-    let sink_id = grant.resource;
+    let sink_id = [8; 32];
     let binding = Binding {
         sink_id,
         parameters: embedding_parameters([7; 32], 256),
         allow_demand: true,
-        payer: Some(PayerConfig::Viewer),
-        grant: grant.id,
+        payer: PayerConfig::Viewer,
         expires_at_ms: 150,
         debounce_ms: 0,
         max_requests: 10,
@@ -1609,9 +1607,10 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         charge_limit: 10,
         interval_ms: 1000.try_into().unwrap(),
     };
+    // The class of the public request, which a server records before it asks.
     LabelStore::open(&store)
         .unwrap()
-        .write(&mut store, |tx| tx.record_grant(grant))
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
         .unwrap();
     drop(store);
     let sink = SinkSpec {
@@ -1623,10 +1622,10 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         idempotent: true,
         max_retries: 0,
         max_response_bytes: 1024,
+        recipient: Default::default(),
     };
     let check = OutboxCheck {
         sinks: &[(sink_id, sink)].into(),
-        subject: |_| "Ada".into(),
     };
     let mut pending = None;
     for i in 1..=2 {

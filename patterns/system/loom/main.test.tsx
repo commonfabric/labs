@@ -94,6 +94,30 @@ export const membership =
     ];
   });
 
+export const rosterOrder =
+  test("the roster has owners first and then sorts by name", (t) => {
+    const cy = t.reader("Cy");
+    const eve = t.writer("Eve");
+    const ben = t.writer("Ben");
+    const abe = t.writer("Abe");
+    const ada = t.owner("Ada");
+    const loom = Loom({});
+    return [
+      cy.sends(loom.join, { displayName: "Cy" }),
+      ben.sends(loom.join, { displayName: "Ben" }),
+      abe.sends(loom.join, { displayName: "Abe" }),
+      ada.sends(loom.join, { displayName: "Ada" }),
+      // Eve has not joined yet, so the list has no name for this member.
+      eve.sees(loom.roster, [
+        { role: "owner", name: "Ada" },
+        { role: "writer", name: "Abe" },
+        { role: "writer", name: "Ben" },
+        { role: "writer", name: "", joined: false },
+        { role: "reader", name: "Cy" },
+      ]),
+    ];
+  });
+
 export const namedPanel =
   test("a reader sees a panel without a title export", (t) => {
     const ada = t.owner("Ada");
