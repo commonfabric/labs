@@ -1141,20 +1141,18 @@ pub(super) struct Follow {
     pub changed: bool,
     /// A superseded cause can send only the creator's events.
     pub personal: bool,
+    /// The depth of the next event, also when a retry keeps only some rules.
+    pub depth: u32,
     /// Other changes that happened while this scan waited. Only a call
     /// that reads such a change follows it in the chain (VIEW-70).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<[u8; 32], u32>,
-    /// The depth of the next event, also when a retry keeps only some rules.
-    pub depth: u32,
 }
 
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
 pub(super) struct DeferredScan {
-    #[serde(default)]
-    pub follow: Option<Follow>,
     pub writer: super::routing::RuleWriter,
     pub deadline: u64,
     pub targets: BTreeSet<Vec<u8>>,
@@ -1176,6 +1174,10 @@ pub(super) struct DeferredScan {
     /// The rule firings that a scan follows which runs as a whole (VIEW-70).
     #[serde(default)]
     pub depth: u32,
+    /// The change that queued this scan. Positional records must keep
+    /// the writer, deadline and targets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -2426,6 +2428,7 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        assert!(scan.follow.is_none());
         Ok(())
     }
 
