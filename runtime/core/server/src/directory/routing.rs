@@ -28,6 +28,7 @@ use super::{
     application::RuleRetry,
     catalog::{PendingRule, RuleCut},
     create::{Live, Shared, SpaceSlot, Turn},
+    left::Left,
     views::{self, Demand, target_of},
 };
 use crate::{
@@ -1945,6 +1946,8 @@ impl Drop for StageGuard {
 }
 
 fn undo_subscribe(slot: &mut SpaceSlot, peer: &Peer, id: SpaceId, sub_id: u32) -> HostResult<()> {
+    // Once the route is gone, a queued unsubscribe cannot reach this space.
+    peer.ids.lock().unwrap().end(id, sub_id);
     let Some(live) = slot.live.as_mut() else {
         return Ok(());
     };
@@ -2927,6 +2930,10 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         };
+        // The session can leave while its read waits for the turn.
+        if admission.left.as_ref().is_some_and(Left::is_set) {
+            return Ok(());
+        }
         let id = turn.id;
         let slot = &mut turn.slot;
         if !peer.verified.covers(&id) {
@@ -2964,6 +2971,7 @@ impl Shared {
             };
             Admission {
                 aside: admission.aside,
+                left: admission.left,
                 ..admitted
             }
         } else {
@@ -5466,14 +5474,23 @@ impl Shared {
                         }
                     }
                 };
-                if !available {
-                    None
-                } else if let Some(mut demand) =
-                    Demand::new(live, peer, m, options, branch, presented)
-                {
-                    let mut dictionaries = frame().dictionaries;
-                    let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
-                    else {
+                let mut dictionaries = frame().dictionaries;
+                let left = admission.left.as_ref();
+                let evaluated = Left::during(left.filter(|_| available), || {
+                    let mut demand = available
+                        .then(|| Demand::new(live, peer, m, options, branch, presented))??;
+                    let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
+                    Some((demand, rows))
+                });
+                if left.is_some_and(Left::is_set) {
+                    // A statement that ended early can leave a gap in what the
+                    // read has gathered, so that all of it is dropped.
+                    drop(evaluated);
+                    live.application.forget_reads();
+                    return Ok(());
+                }
+                if let Some((mut demand, rows)) = evaluated {
+                    let Some(rows) = rows else {
                         // A view that needs the closed Home for all that it
                         // shows opens when the Home does.
                         let homes = [Some(actor), peer.verified.read_home()];
@@ -5635,10 +5652,18 @@ impl Shared {
                 let mut batch = frame();
                 let branch = subscriber.demands.get(&m.sub_id).and_then(|d| d.branch);
                 let mut deferred = false;
+                let left = admission.left.as_ref();
+                let mut ended = false;
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let was_deferred = d.application.as_ref().is_some_and(|read| read.deferred);
-                    let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
+                    let bytes = Left::during(left, || {
+                        d.release(live, peer, m.sub_id, &mut batch.dictionaries, true)
+                    });
+                    ended = left.is_some_and(Left::is_set);
+                    if ended {
+                        return None;
+                    }
                     if bytes.is_none() {
                         // The view keeps its earlier window and state.
                         d.window = old;
@@ -5651,6 +5676,14 @@ impl Shared {
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
+                if ended {
+                    // The view has taken over a part of the new window, and its
+                    // session is about to end the subscription.
+                    live.subscribers.insert(peer.id, subscriber);
+                    live.application.forget_reads();
+                    undo_subscribe(slot, peer, id, m.sub_id)?;
+                    return Ok(());
+                }
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
@@ -7046,6 +7079,9 @@ pub(crate) struct Admission {
     /// Receives the event if it lacks remote images. A caller that sets none
     /// has the event answered as unavailable.
     pub(super) aside: Option<Arc<Mutex<Option<SetAside>>>>,
+    /// Set while a view is read if its session stops waiting. Only a request
+    /// that opens a view or moves its window has one, never a save or a rule.
+    pub(crate) left: Option<Left>,
 }
 
 impl Shared {
@@ -13947,6 +13983,261 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         Ok(())
     }
 
+    const NEWEST_NOTES: &str = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Note { body: string; at: number; open: boolean }
+interface State { notes: Default<Note[],[]> }
+const add = handler<{body: string},State>(({body},s)=>{
+    for (const at of [3,1,2,5,4]) s.notes.push({body, at, open: at !== 2});
+});
+export const Notes = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    notes: s.notes.filter((n) => n.open).toSorted((a, b) => b.at - a.at),
+}));
+"#;
+
+    /// A read can end at each of its statements. It then sends nothing and
+    /// leaves nothing, and the next read of the view is complete.
+    #[test]
+    fn a_read_whose_session_left_ends_and_leaves_nothing() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
+        let event = |n: u8| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        for n in 0..6 {
+            assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(n))?);
+        }
+        let window = |count| ViewWindow {
+            cursor: vec![],
+            count,
+        };
+        let subscribe = || {
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: window(20),
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            })
+        };
+        let serve = |turn: &mut Turn, message, once, left: Option<Left>| {
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(
+                    message,
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
+                Default::default(),
+                Default::default(),
+                Admission {
+                    left,
+                    ..Default::default()
+                },
+                &mut false,
+            )
+        };
+        // Nothing that an earlier read left in memory helps the next one.
+        let wake = |turn: &mut Turn| {
+            turn.slot.live = None;
+            peer.subs.lock().unwrap().clear();
+            turn.slot.wake(shared, id)
+        };
+        for once in [true, false] {
+            wake(&mut turn)?;
+            serve(&mut turn, subscribe(), once, None)?;
+            let whole = inbox.try_recv()?.0.to_vec();
+            let ServerMessage::First(first) = ServerMessage::decode(&whole)? else {
+                panic!("expected a baseline")
+            };
+            // Each row has at least its identifier of 32 bytes.
+            assert!(first.rows.len() > 20 * 32);
+            for questions in 0.. {
+                wake(&mut turn)?;
+                let left = Left::after(questions);
+                serve(&mut turn, subscribe(), once, Some(left))?;
+                if let Ok(packet) = inbox.try_recv() {
+                    assert_eq!(packet.0.to_vec(), whole);
+                    assert!(questions > 3, "the read asked {questions} times");
+                    break;
+                }
+                assert!(peer.subs.lock().unwrap().is_empty());
+                let live = turn.slot.live.as_mut().expect("the space stays open");
+                assert_eq!(live.active_subscriptions(), 0);
+                serve(&mut turn, subscribe(), once, None)?;
+                assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "{questions} questions");
+            }
+        }
+        // A window that does not move leaves the view as it was.
+        let scroll = || {
+            ClientMessage::Window(crate::protocol::WindowMessage {
+                sub_id: 1,
+                request_id: 2,
+                window: window(24),
+            })
+        };
+        let open = |turn: &mut Turn, inbox: &mut DeliveryQueue| -> HostResult<()> {
+            wake(turn)?;
+            serve(turn, subscribe(), false, None)?;
+            drop(inbox.try_recv()?);
+            Ok(())
+        };
+        open(&mut turn, &mut inbox)?;
+        serve(&mut turn, scroll(), false, None)?;
+        let whole = inbox.try_recv()?.0.to_vec();
+        for questions in 0.. {
+            open(&mut turn, &mut inbox)?;
+            serve(&mut turn, scroll(), false, Some(Left::after(questions)))?;
+            if let Ok(packet) = inbox.try_recv() {
+                assert_eq!(packet.0.to_vec(), whole);
+                break;
+            }
+            assert!(peer.subs.lock().unwrap().is_empty());
+            let live = turn.slot.live.as_mut().expect("the space stays open");
+            assert_eq!(live.active_subscriptions(), 0);
+            if questions == 0 {
+                let mut ids = peer.ids.lock().unwrap();
+                // Evict the first delivery from the recent history. A live
+                // window would still let the session name the instance.
+                for n in 0..65_536_u32 {
+                    let mut other = [0; 32];
+                    other[..4].copy_from_slice(&n.to_le_bytes());
+                    ids.sent(id, other);
+                }
+                assert!(!ids.contains(id, instance));
+            }
+            open(&mut turn, &mut inbox)?;
+            serve(&mut turn, scroll(), false, None)?;
+            assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "{questions} questions");
+        }
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(9))?);
+        Ok(())
+    }
+
+    /// A save waits for the turn that a read holds. It commits when the
+    /// session of the read leaves, and another session still gets the view.
+    #[test]
+    fn a_save_does_not_wait_for_a_read_that_nobody_waits_for() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let (_other_lease, other, mut other_inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
+        let event = |n: u8| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(1))?);
+        let (running, started) = std::sync::mpsc::channel();
+        let left = Left::held(running);
+        let request = Request::View(
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 100,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }),
+            Default::default(),
+        );
+        std::thread::scope(|scope| -> HostResult<()> {
+            let reader = scope.spawn(|| {
+                let mut turn = turn;
+                shared
+                    .serve(
+                        &mut turn.slot,
+                        &peer,
+                        request,
+                        Default::default(),
+                        Default::default(),
+                        Admission {
+                            left: Some(left.clone()),
+                            ..Default::default()
+                        },
+                        &mut false,
+                    )
+                    .map_err(|error| error.to_string())
+            });
+            started.recv()?;
+            assert!(shared.available(id).is_err(), "the read holds the turn");
+            left.set();
+            reader.join().expect("the read ends")?;
+            Ok(())
+        })?;
+        assert!(inbox.try_recv().is_err(), "nobody waits for an answer");
+        let mut turn = shared.available(id).unwrap();
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(2))?);
+        let first = open_view(
+            shared,
+            &mut turn,
+            &other,
+            &mut other_inbox,
+            instance,
+            view,
+            1,
+        )?;
+        let ServerMessage::First(first) = ServerMessage::decode(&first)? else {
+            panic!("expected a baseline")
+        };
+        // Four rows of each event pass the filter.
+        assert!(first.rows.len() > 8 * 32);
+        Ok(())
+    }
+
     const MOUNTED_EDITOR: &str = r#"
 import {handler,members,pattern,UI,type PatternState,type Default,type Text} from "@commonfabric/pattern-language";
 const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
@@ -20726,6 +21017,119 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// A view can open another space for what it shows from there, and the rules
+    /// that wait in that space then run in the same read.
+    #[tokio::test]
+    async fn a_reader_who_leaves_does_not_end_the_rules_of_a_space_that_opens() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &peer, code, |_| {}).await?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        for tasks in 1..=30 {
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.leaves_rules = true;
+            space.submit(shared, &mut turn, tasks, &peer, "add")?;
+            turn.slot.live = None;
+            let left = Left::after(usize::from(tasks) - 1);
+            let opened = Left::during(Some(&left), || turn.slot.wake(shared, space.id));
+            if opened.is_err() {
+                turn.slot.wake(shared, space.id)?;
+            }
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let sent = core.store().read(|s| s.scan_relation(marker))?.len();
+            assert_eq!(sent, usize::from(tasks));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_who_leaves_a_view_over_three_spaces_leaves_no_gap_in_it() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let outer = RuleSpace::install(&directory, &peer, RELAY, |_| {}).await?;
+        let inner = RuleSpace::install_seeded(&directory, &peer, 9, RELAY, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 10, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        for (n, space, verb, to) in [
+            (1, &board, "add", None),
+            (2, &inner, "connect", Some(&board)),
+            (3, &outer, "connect", Some(&inner)),
+        ] {
+            let mut turn = shared.turn(space.id).await.unwrap();
+            space.act(shared, &mut turn, (n, &peer), verb, to)?;
+        }
+        let view = outer.plan.interface.outputs.keys().next().unwrap().0;
+        let mut turn = shared.turn(outer.id).await.unwrap();
+        let wake = |turn: &mut Turn| {
+            turn.slot.live = None;
+            peer.subs.lock().unwrap().clear();
+            turn.slot.wake(shared, outer.id)
+        };
+        wake(&mut turn)?;
+        while inbox.try_recv().is_ok() {}
+        let open = |turn: &mut Turn, inbox: &mut DeliveryQueue| {
+            open_view(shared, turn, &peer, inbox, outer.instance, view, 1)
+        };
+        let whole = open(&mut turn, &mut inbox)?;
+        for questions in 0.. {
+            wake(&mut turn)?;
+            crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+            let request = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: outer.id.to_vec(),
+                instance: outer.instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(request, Default::default()),
+                Default::default(),
+                Default::default(),
+                Admission {
+                    left: Some(Left::after(questions)),
+                    ..Default::default()
+                },
+                &mut false,
+            )?;
+            if let Ok(packet) = inbox.try_recv() {
+                assert_eq!(packet.0.to_vec(), whole);
+                assert!(questions > 3, "the read asked {questions} times");
+                break;
+            }
+            let logged = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            assert_eq!(logged, Vec::<String>::new(), "{questions} questions");
+            assert_eq!(open(&mut turn, &mut inbox)?, whole, "{questions} questions");
+        }
+        Ok(())
+    }
+
     /// What happens to a space right after a change.
     #[derive(Clone, Copy, PartialEq)]
     enum AfterChange {
@@ -21851,10 +22255,28 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// A test that evaluates a deeply nested query itself needs the stack of a
+    /// directory worker.
+    fn on_directory_stack(test: impl AsyncFnOnce() -> HostResult<()> + Send) {
+        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let run = || runtime.unwrap().block_on(test()).unwrap();
+            let run = thread.spawn_scoped(scope, run).unwrap();
+            run.join().unwrap();
+        });
+    }
+
     /// The model is asked about a card whose page has a later version by now. All
     /// lines are in one table, which has the fields of that version.
-    #[tokio::test]
-    async fn a_rule_asks_a_model_about_a_card_from_before_a_save() -> HostResult<()> {
+    #[test]
+    fn a_rule_asks_a_model_about_a_card_from_before_a_save() {
+        on_directory_stack(check_card_from_before_a_save);
+    }
+
+    async fn check_card_from_before_a_save() -> HostResult<()> {
         let page = |field: &str| {
             r#"
 import {pattern,handler,type PatternState,type Default,type InstanceRef,type JSX,UI} from "@commonfabric/pattern-language";
@@ -22840,7 +23262,7 @@ export const Listener=pattern((s:PatternState<State>)=>{
         Ok((listener, board))
     }
 
-    /// T-VIEW-31: a change in another space causes the events of two instances,
+    /// T-VIEW-32: a change in another space causes the events of two instances,
     /// with three rows each. Every round sends one event, and both spaces are free
     /// after it. The server stops after three rounds, and the next one sends the
     /// rest.
@@ -22951,7 +23373,7 @@ export const Listener=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// T-VIEW-31: a person's own commit sends what its allowance permits, however
+    /// T-VIEW-32: a person's own commit sends what its allowance permits, however
     /// long that takes. The events that it leaves are sent in rounds, one in each
     /// here.
     #[tokio::test]
@@ -23012,7 +23434,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// T-VIEW-31: a second person makes a change while the events of the first
+    /// T-VIEW-32: a second person makes a change while the events of the first
     /// one's are sent in rounds. The last of these events makes an agent's run
     /// due, which works for the second person. Nothing is refused for the first.
     #[tokio::test]
@@ -23339,9 +23761,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let test = async {
+        on_directory_stack(async || {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.
@@ -23355,14 +23775,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             check_agent_after_answers(&writers, false, true).await?;
             check_agent_after_answers(&[writer], true, false).await
-        };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
         });
     }
 

@@ -118,6 +118,10 @@ pub(super) struct Worker {
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Leaves the rules of a commit to the next opening of the space, as a stop
+    /// of the server does.
+    #[cfg(test)]
+    pub(super) leaves_rules: bool,
     /// Asks for the comparison of `CF_CHECK_LOADS` for one trigger query, and
     /// runs between its two evaluations.
     #[cfg(test)]
@@ -721,6 +725,8 @@ impl Worker {
             trim_time: None,
             #[cfg(test)]
             after_rule_read: None,
+            #[cfg(test)]
+            leaves_rules: false,
             #[cfg(test)]
             between_rule_reads: None,
             changed: None,
