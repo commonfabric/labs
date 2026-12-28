@@ -53,6 +53,7 @@ pub use commonfabric_core_kernel::Label;
 pub use commonfabric_core_protocol::admin::Surface;
 pub use commonfabric_core_protocol::administration::LockEdit;
 pub use commonfabric_core_protocol::describe::Described;
+pub use commonfabric_core_protocol::lifecycle::verify_description;
 pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
 pub use error::{ClientError, ClientResult};
@@ -62,7 +63,7 @@ pub use list::{Items, ListHandle};
 pub use read::{Delivery, FollowHandle, Read};
 pub use retry::{BusyKind, BusyNotice, BusyRetry};
 pub use session::{Client, ClientConfig, Credentials};
-pub use source::{Condition, Save, invalid_bundle};
+pub use source::{Condition, EarlierSave, Save, invalid_bundle};
 pub use typed::{TypedDelivery, TypedEdit, TypedField, TypedRow, TypedValue};
 pub use values::reference_paths;
 

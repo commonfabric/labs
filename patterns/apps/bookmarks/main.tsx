@@ -1,7 +1,7 @@
 /** @jsxImportSource @commonfabric/pattern-language */
 /** @jsxImportSourceTypes @commonfabric/pattern-language */
 
-/** Collects shared links and filters their preview cards for each session. */
+/** Collects shared links and filters their cards for each session. */
 
 import {
   type Default,
@@ -70,8 +70,7 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
           placeholder="Add a URL..."
           aria-label="Add a URL..."
           buttonText="Add"
-          oncf-send={(event: { detail: { message: string } }) =>
-            submit(event.detail)}
+          oncf-send={submit}
         />
         <cf-input
           aria-label="Search bookmarks..."
@@ -86,8 +85,9 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
             (b.title ?? "").toLowerCase().includes(needle) ||
             (b.description ?? "").toLowerCase().includes(needle)
           ).map((b) => (
-            <div style="position:relative;border-radius:8px;overflow:hidden">
-              <cf-link-preview url={b.url} />
+            <div style="position:relative;border-radius:8px;border:1px solid var(--cf-theme-color-border);padding:12px 36px 12px 12px;overflow-wrap:anywhere">
+              <a href={b.url}>{b.title === "" ? b.url : b.title ?? b.url}</a>
+              {(b.description ?? "") !== "" && <p>{b.description}</p>}
               <button
                 type="button"
                 title="Remove bookmark"

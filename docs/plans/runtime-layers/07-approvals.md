@@ -31,9 +31,9 @@ in `server/src/directory/gesture.rs`). `approve` stores the status, and no code
 sends the target verb. The harness reports "unknown effect"
 (`harness/fabric/src/proposals.rs`).
 
-**An approval in a dialog changes who wrote a text.** `dispatch` in
-`exec/src/outbox/dialog.rs` replaces the integrity of the arguments that a model
-wrote by that of the person who approved. Today only tests reach this branch.
+**A dialog keeps the source of a text.** In `exec/src/outbox/dialog.rs`,
+`dispatch` passes the verified approval to the tool separately from the
+model's arguments. The approval names the call and retains its limits.
 
 **A trusted control works only on the page of its own instance,** and not where
 it is embedded. Plan 12, change 1 repairs this.
@@ -48,7 +48,7 @@ it is embedded. Plan 12, change 1 repairs this.
 | `event.rs` (three places), `directory/engine.rs`: `supplied.contains`, `harness_target` | both | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
 | `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | both | hash | delete (4) |
 | `server/src/connectors/harness.rs`; `stage_notice`, `progress_marker`, `finish_agent` in `event/issues.rs` | agent queue | hash, field and verb names of `HarnessRequests` | plan 6, the change of the queue |
-| `announce` in `event/issues.rs`; `announced` and `home` in `harness/cf-harness/src/worker.rs` | Home, agent queue | hash, `announceAgent`, `agentNotices` | plan 6, the change of the queue |
+| `announce` in `event/issues.rs`; `announced`, `home` and `is_request_pattern` in `harness/cf-harness/src/worker.rs` | Home, agent queue | the root of a requester's home, `announceAgent`, `agentNotices`; the plan that the server signs as its request pattern | plan 6, the change of the queue |
 | `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
@@ -161,7 +161,7 @@ it cannot be reached. The other questions work.
 | 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
-| 5. An approval in a dialog is evidence | nothing; before plan 4, change 5 | +40, −5 | `exec/tests/dialogs_agents.rs`, where `proposal_needs_evidence_for_that_call_and_carries_person_integrity` expects the opposite today: after an approval, a field that asks for the person's own words refuses the model's text, and a field that asks for a press accepts it | nothing |
+| 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
 | 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
@@ -185,11 +185,10 @@ it cannot be reached. The other questions work.
 4. **Remove the rest of the recognition:** the rows (4) and
    `harness_requests_plan`. The queue is then the outbox of a service of kind
    `agent` (plan 6), and not a pattern.
-5. **An approval in a dialog is evidence.** In `dispatch`, remove
-   `value.integrity = person.integrity`. The text keeps the label of the call's
-   row, so the model stays its source. The verified approval goes to `stage` as
-   evidence of its own, bound to that row. The limits that the approval adds
-   stay.
+5. **An approval in a dialog is evidence.** The text keeps the label of the
+   call's row. The model stays its source. The verified approval goes to
+   `stage` as evidence of its own, bound to that row. Its limits apply to
+   the call.
 6. **Default roots are data.** The signed description lists, for each purpose
    ("home", "profile"), a source, a lineage and the inputs to bind, each to a
    constant or to "the creator" (`principal_input` in the lock marks inputs that

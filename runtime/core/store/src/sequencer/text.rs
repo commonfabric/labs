@@ -5,7 +5,7 @@ use super::*;
 use crate::{binding::Database, schema::Value};
 use commonfabric_core_ir::{
     collaborative::{Change, Edit, Error as Invalid},
-    plan::Text,
+    plan::{LineageId, RelationId, Text},
 };
 use commonfabric_core_kernel::text::{self as spans, Span, SpanToken, Unit};
 use rusqlite::params;
@@ -200,6 +200,76 @@ fn positions(db: &Database, field: Field, from: u32) -> Result<Vec<Anchor>> {
     .into_iter()
     .map(|bytes| rmp_serde::from_slice(&bytes).map_err(|_| Error::Format("Invalid stored anchor")))
     .collect()
+}
+
+/// Finds the relations whose rows can be either end of a live position.
+/// The source and owner indexes answer each probe without reading the
+/// positions. A lineage without positions needs just one probe.
+pub fn position_relations(
+    snapshot: &Snapshot<'_>,
+    lineage: LineageId,
+    relations: impl Iterator<Item = RelationId>,
+) -> Result<std::collections::BTreeSet<RelationId>> {
+    let bound = |relation, byte| row_key(RelationKey { lineage, relation }, [byte; 32]);
+    let db = snapshot.db();
+    let mut found = std::collections::BTreeSet::new();
+    if db
+        .query(
+            "SELECT 1 FROM text_anchors WHERE source BETWEEN ? AND ? LIMIT 1",
+            params![
+                bound(RelationId(0), 0),
+                bound(RelationId(u32::MAX), u8::MAX)
+            ],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Ok(found);
+    }
+    for relation in relations {
+        if !db
+            .query(
+                "SELECT 1 FROM text_anchors WHERE source BETWEEN ?1 AND ?2
+             UNION ALL SELECT 1 FROM text_anchors WHERE owner BETWEEN ?1 AND ?2 LIMIT 1",
+                params![bound(relation, 0), bound(relation, u8::MAX)],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            found.insert(relation);
+        }
+    }
+    Ok(found)
+}
+
+/// The rows holding positions in this row's text and the rows supplying
+/// text for positions in this row. A range has two slots but one holder.
+pub fn position_neighbors(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    row: RowId,
+) -> Result<Vec<(RelationId, RowId)>> {
+    let invalid = || Error::Format("Invalid position row key");
+    snapshot
+        .db()
+        .query(
+            "SELECT owner FROM text_anchors WHERE source=?1
+         UNION SELECT source FROM text_anchors WHERE owner=?1",
+            [row_key(relation, row)],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .into_iter()
+        .map(|key| {
+            let suffix = key
+                .strip_prefix(relation.lineage.0.as_slice())
+                .ok_or_else(invalid)?;
+            let (id, row) = suffix.split_at_checked(4).ok_or_else(invalid)?;
+            Ok((
+                RelationId(u32::from_be_bytes(id.try_into().map_err(|_| invalid())?)),
+                row.try_into().map_err(|_| invalid())?,
+            ))
+        })
+        .collect()
 }
 
 /// Returns the live positions in field order, with both label components.

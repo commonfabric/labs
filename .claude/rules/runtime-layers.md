@@ -1,7 +1,10 @@
 ---
 paths:
+  - "docs/specs/compiled-row-runtime/**"
+  - "base/pattern-language/**"
   - "runtime/core/**/*.rs"
   - "runtime/client/src/**"
+  - "runtime/fuse/**"
   - "runtime/shell/src/**"
   - "runtime/lib-shell/src/**"
   - "runtime/ui/src/**"

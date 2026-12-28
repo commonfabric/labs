@@ -89,8 +89,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             }
         }
         let runner = Runner::new(&input, space.home)?;
-        let mut classes = space.classes.clone();
-        classes.defaults(input.candidate)?;
+        let classes = space.classes.clone();
         let mut work = BTreeMap::<RelationId, Work>::new();
         for change in &plan.changes {
             let r = match change.target {
@@ -319,6 +318,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             evidence: Some(self.input.current.hash().0.to_vec()),
             admitted_at_ms: self.event.now_ms,
             random_seed: [0; 32],
+            provenance: None,
         };
         self.stage.enqueue(event, overlay)?;
         self.turns += 1;
@@ -348,7 +348,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
                 }
             };
             if let Some(mut row) = row {
-                self.classes.project(self.input.current, source, &mut row)?;
+                labels::project(self.input.current, source, &mut row)?;
                 sources.insert(source, row);
             }
         }

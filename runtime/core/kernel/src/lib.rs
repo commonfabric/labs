@@ -24,9 +24,10 @@ pub mod links;
 mod order;
 #[cfg(not(target_arch = "wasm32"))]
 mod prompt_slot;
+mod provenance;
+pub use provenance::Stated;
 pub mod ref_writes;
 use ref_writes::Writer;
-pub mod succession;
 pub mod text;
 pub mod trusted;
 
@@ -39,6 +40,7 @@ pub use decisions::{
 pub use denied::{Access, Check, Checked, Denied};
 pub use dictionary::{
     KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
+    Trace,
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};

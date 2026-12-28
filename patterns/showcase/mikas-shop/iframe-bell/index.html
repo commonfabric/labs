@@ -1,0 +1,56 @@
+<style>
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+button {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 22%;
+  background: #fffdf6;
+  cursor: pointer;
+}
+button:focus-visible {
+  outline: 4px solid #27c;
+  outline-offset: -4px;
+}
+button.sounding {
+  background: #ffe9a3;
+}
+svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+[hidden] {
+  display: none;
+}
+</style>
+<button type="button">
+  <svg id="ear" viewBox="0 0 200 200" fill="none" stroke-linecap="round"
+    stroke-linejoin="round" aria-hidden="true" hidden>
+    <path
+      d="M62 92c-4-38 18-62 46-61 30 1 46 27 40 56-5 23-26 30-28 52-2 20-16 32-32 28-10-3-16-11-17-20"
+      stroke="#863" stroke-width="13" />
+    <path d="M84 92c-2-22 8-37 25-36 16 1 23 15 18 30-4 12-17 15-20 30"
+      stroke="#f83" stroke-width="9" />
+    <path d="M36 66c-9 18-9 40 0 58M18 52c-14 28-14 60 0 88" stroke="#27c"
+      stroke-width="8" />
+  </svg>
+  <svg id="bell" viewBox="0 0 200 200" fill="none" stroke-linecap="round"
+    stroke-linejoin="round" aria-hidden="true">
+    <path d="M44 138c2-44 26-72 57-71 32 1 54 30 55 70z" fill="#fc2"
+      stroke="#863" stroke-width="7" />
+    <path d="M26 148c48-5 100-4 148 1" stroke="#863" stroke-width="12" />
+    <path d="M100 64c-1-6 0-10 1-16" stroke="#863" stroke-width="7" />
+    <path d="M91 43c4-8 17-8 20 0 1 8-19 9-20 0z" fill="#d43" stroke="#d43"
+      stroke-width="7" />
+    <path d="M70 118c2-16 9-26 18-31" stroke="#fff" stroke-width="8" />
+  </svg>
+</button>
