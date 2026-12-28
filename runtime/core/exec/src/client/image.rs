@@ -353,6 +353,7 @@ pub(super) struct Decoded {
     rows: SnapshotTable<Row>,
     order: SnapshotTable<(u64, TimedLabel)>,
     partitions: RowTable<Vec<u8>>,
+    gone: crate::runtime::Versioned<RowTable<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -508,6 +509,7 @@ impl Decoded {
         world.rows = self.rows.clone();
         world.row_order = self.order.clone();
         world.partitions = self.partitions.clone();
+        world.gone = self.gone.clone();
     }
 
     pub fn world(
@@ -593,6 +595,7 @@ impl Refresh<'_> {
             rows: world.rows.clone(),
             order: world.row_order.clone(),
             partitions: world.partitions.clone(),
+            gone: world.gone.clone(),
         };
         // Default session singletons belong to this invocation only.
         bind_inputs(&mut world, policy, plan, &public)?;
@@ -681,10 +684,13 @@ pub fn update_rows(
                     .copied()
                     .unwrap_or(row.labels.derived),
             )?;
-            fields.push((
-                id,
-                decode(plan, field.ty.ty, value, &field_label, references, 0)?,
-            ));
+            let marked = super::gone::marked(&value);
+            let mut value = decode(plan, field.ty.ty, value, &field_label, references, 0)?;
+            if marked {
+                let mut gone = |key: &RowKey| !references.contains_key(key.id.as_bytes());
+                super::gone::forget(plan, &field.ty, &mut value, &mut gone, &mut world.gone);
+            }
+            fields.push((id, value));
         }
         // The populated prefix is in field order. Append absent slots and
         // merge once, even when all of their IDs precede the populated ones.
@@ -988,6 +994,33 @@ pub(super) fn decode(
                 relation,
                 id: parse_id(&id),
             }))
+        }
+        // The host found no row for this reference (`mark_gone`). It still
+        // equals only itself, and nothing can be read through it.
+        (
+            TypeDef::Reference {
+                kind:
+                    kind @ (RefKind::RowRef { row_type }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::FieldRef { row_type, .. }),
+            },
+            S::Opaque(id),
+        ) => {
+            let id = id.try_into().map_err(|_| Refusal::InvalidInput)?;
+            let row = RowKey {
+                relation: super::gone::relation(plan, *row_type).ok_or(Refusal::InvalidInput)?,
+                id: Id::from_bytes(id),
+            };
+            Value::Reference(match kind {
+                RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. } => {
+                    Reference::Field {
+                        row,
+                        field: *field,
+                        writable: matches!(kind, RefKind::Writable { .. }),
+                    }
+                }
+                _ => Reference::Row(row),
+            })
         }
         (
             TypeDef::Reference {

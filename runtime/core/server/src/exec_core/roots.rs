@@ -1657,7 +1657,7 @@ impl BrowserBindings {
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
         reads
             .iter()
-            .filter_map(|&r| self.revisions.get(&key(plan, r)))
+            .filter_map(|&r| self.revisions.rows.get(&key(plan, r)))
             .copied()
             .max()
             .unwrap_or_default()
@@ -1928,7 +1928,8 @@ pub(crate) fn check_local_shapes<'a>(
     let admits = local_admission(auth, direct, reader, labels.position(), time);
     for shape in shapes {
         if !admits(shape.ok_or("Missing label class")?)? {
-            return Err("Read outside delegation scope".into());
+            let refused = commonfabric_core_exec::Refusal::Refused;
+            return Err(super::diagnostics::Failure::new("delegation_scope", refused).into());
         }
     }
     Ok(())

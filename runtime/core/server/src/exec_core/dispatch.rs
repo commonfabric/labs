@@ -103,6 +103,8 @@ pub(super) struct Edits {
     /// Whether a change is a request to a service.
     requests: bool,
     text: Vec<Staged>,
+    /// The texts that the first edits found, by the field that holds them.
+    before: BTreeMap<(commonfabric_core_exec::RowKey, FieldId), commonfabric_core_exec::Datum>,
 }
 
 impl Edits {
@@ -143,12 +145,10 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
-            if !world.scoped_fields.is_empty() {
-                if let Change::Set(row, field, _) = &entry.change {
-                    self.written.insert((row.clone(), *field));
-                } else {
-                    self.structural = true;
-                }
+            if let Change::Set(row, field, _) = &entry.change {
+                self.written.insert((row.clone(), *field));
+            } else {
+                self.structural = true;
             }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
@@ -168,7 +168,13 @@ impl Edits {
                     }
                     self.edited.insert(row.clone());
                 }
-                Change::Set(..) if matches!(entry.text, Some(TextWrite::Edit(_))) => {}
+                Change::Set(row, field, _) if matches!(entry.text, Some(TextWrite::Edit(_))) => {
+                    let fields = world.rows.get(row).map(|row| &row.fields);
+                    if let Some(text) = fields.and_then(|fields| fields.get(field)) {
+                        let address = (row.clone(), *field);
+                        self.before.entry(address).or_insert_with(|| text.clone());
+                    }
+                }
                 Change::Remove(row) | Change::Set(row, ..) => {
                     self.edited.insert(row.clone());
                 }
@@ -225,7 +231,7 @@ impl Edits {
     }
 
     fn persist_rows(
-        self,
+        mut self,
         context: &RowContext,
         plan: &ExecutablePlan,
         projection: &world::Projection,
@@ -265,6 +271,20 @@ impl Edits {
                     field: *field,
                 }) == Some(&Scope::PerSession)
             });
+        // The first edit of a text also stores its row, and so does the first
+        // position in it. Until then a reader gets the declared defaults of a
+        // row that does not exist.
+        let sources = self.text.iter().flat_map(|entry| match &entry.text {
+            Some(TextWrite::Position { source, .. }) => vec![source],
+            Some(TextWrite::Created(created)) => created.iter().map(|(_, s, _)| s).collect(),
+            _ => vec![],
+        });
+        for (row, _) in self.before.keys().chain(sources) {
+            let stored = overlay.get(key(plan, row.relation), row.id.as_bytes())?;
+            if stored.is_none() {
+                self.edited.insert(row.clone());
+            }
+        }
         for row_key in self.edited {
             let r = row_key.relation;
             let k = key(plan, r);
@@ -408,14 +428,23 @@ impl Edits {
                 }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
-                let value = if edits.contains(&(&row_key, *field)) {
-                    if let Some(previous) = prior.remove(&field.0) {
-                        row.fields.insert(field.0, previous);
-                        continue;
+                let edited = edits.contains(&(&row_key, *field));
+                // A field that the handler did not write keeps what is stored.
+                // The handler can have read a reference in it as absent.
+                if (edited || !self.written.contains(&(row_key.clone(), *field)))
+                    && let Some(previous) = prior.remove(&field.0)
+                {
+                    if !edited {
+                        row.field_labels.insert(field.0, resolve(&value.label)?);
                     }
+                    row.fields.insert(field.0, previous);
+                    continue;
+                }
+                let value = if edited {
                     initial
                         .get(&row_key)
                         .and_then(|row| row.fields.get(field))
+                        .or_else(|| self.before.get(&(row_key.clone(), *field)))
                         .ok_or("Missing initial text")?
                 } else {
                     value

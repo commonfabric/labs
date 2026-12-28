@@ -8,7 +8,7 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -334,14 +334,36 @@ impl<'a> Evaluator<'a> {
         match &*value.value {
             Value::Reference(
                 crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
-            ) => {
-                self.in_scope(key)
-                    && self.world.rows.get(key).is_some_and(|row| {
-                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-                    })
-            }
+            ) => self.may_name_row(key, labels),
             _ => value.children().all(|value| self.may_name(value, labels)),
         }
+    }
+
+    /// As `may_name`, for a value that the tab holds. It can keep the name of a
+    /// row that is gone (DATA-15), and only a read through it fails.
+    pub fn may_hold(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        match &*value.value {
+            Value::Reference(
+                crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
+            ) => self.world.gone.contains_key(key) || self.may_name_row(key, labels),
+            _ => value.children().all(|value| self.may_hold(value, labels)),
+        }
+    }
+
+    pub(crate) fn may_name_row(&self, key: &RowKey, labels: &mut LabelDictionary) -> bool {
+        self.has_row(key, labels) == Ok(true)
+    }
+
+    /// Whether the person has the row. An unreadable label does not say so.
+    pub(crate) fn has_row(
+        &self,
+        key: &RowKey,
+        labels: &mut LabelDictionary,
+    ) -> Result<bool, KernelFault> {
+        let row = self.world.rows.get(key).filter(|_| self.in_scope(key));
+        row.map_or(Ok(false), |row| {
+            labels.can_access_id(self.session.clearance(), &row.existence)
+        })
     }
 
     /// Returns the verified executable used for this snapshot.

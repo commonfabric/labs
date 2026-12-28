@@ -643,6 +643,8 @@ impl Live {
             &controls,
             plan,
             &projection.policy,
+            &projection.session,
+            &projection.looked_for,
             &mut projection.world,
             labels,
         )?;

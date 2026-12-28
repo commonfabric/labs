@@ -2910,6 +2910,7 @@ impl Execution<'_> {
             ));
         }
         let Projection {
+            looked_for,
             seeks,
             configured,
             mut origins,
@@ -3111,6 +3112,19 @@ impl Execution<'_> {
                         interface,
                     )
             });
+            let gone = values.forget_gone(
+                &Evaluator::new(
+                    &verified,
+                    &world,
+                    &caller,
+                    &self.application.identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                |row| looked_for.has(row.relation, row.id.as_bytes()),
+                &mut labels,
+            )?;
+            world.gone.extend(gone);
             Some(supplied)
         } else {
             None
@@ -3530,7 +3544,7 @@ impl Execution<'_> {
                     client::tab_lists::has_row(&values.lists, id)
                         || !evaluator.may_name_owner(id, &mut labels)
                 })
-                || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
+                || !client::tab_lists::may_hold(&evaluator, &values.lists, &mut labels)
             {
                 return Err(ReasonClass::NotFound);
             }
@@ -4558,6 +4572,11 @@ impl Execution<'_> {
             }
         }
         let wished = super::wish_columns(plan, installed.lock.as_deref());
+        let written = run.changes.iter().filter_map(|entry| match &entry.change {
+            Change::Set(row, field, _) => Some((row, *field)),
+            _ => None,
+        });
+        let written = written.collect::<std::collections::BTreeSet<_>>();
         let mut tables = BTreeMap::new();
         let refused = |relation, field, missing| {
             let what = lent::Lack::Own(missing);
@@ -4590,10 +4609,7 @@ impl Execution<'_> {
             // the types of the plan that ran.
             let known = &plan.relations[&k.relation];
             let holder = lender.map_or(&**plan, |lender| &*lender.installed.plan);
-            let set = |field: FieldId| {
-                let sets = |s: &commonfabric_core_exec::runtime::Staged| matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field);
-                run.changes.iter().any(sets)
-            };
+            let set = |field: FieldId| written.contains(&(&k, field));
             let relation = relation_key(k.relation);
             let def = &holder.relations[&k.relation];
             let partition = match def.scope {
@@ -4816,20 +4832,20 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
+                // A field that the event did not write keeps what is stored. The
+                // handler can have read a reference in it as absent, or the
+                // pattern that it names cannot be used.
+                if !set(field)
+                    && let Some(value) = before.remove(&field.0)
+                {
+                    stored.fields.insert(field.0, value);
+                    continue;
+                }
                 if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
                     use_id,
                     bindings,
                 }) = &*v.value
                 {
-                    let written = run.changes.iter().any(|entry| {
-                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
-                    });
-                    // An event that writes another field of the row keeps the
-                    // reference, whether or not its pattern can be used.
-                    if !written && let Some(reference) = before.remove(&field.0) {
-                        stored.fields.insert(field.0, reference);
-                        continue;
-                    }
                     let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
                     if let Some(digest) = reference.digest
                         && reference.bindings == *bindings

@@ -710,7 +710,7 @@ fn an_event_states_the_rows_of_the_list_that_its_handler_reads() {
 fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
     use commonfabric_core_exec::{
         Reference,
-        client::tab_lists::{TabRow, TabValues, knew_reads, leaves_row, may_name},
+        client::tab_lists::{TabRow, TabValues, knew_reads, leaves_row, may_hold},
         runtime::{Change, Destination, Observations, Run, Staged},
     };
 
@@ -840,9 +840,9 @@ fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
     let identity = SpaceIdentity::new(&[7; 32]);
     let (world, inputs, authority) = Default::default();
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &inputs, &authority);
-    assert!(may_name(&evaluator, &values.lists, &mut labels));
+    assert!(may_hold(&evaluator, &values.lists, &mut labels));
     let values = stated(&reference(row(kept, 2)));
-    assert!(!may_name(&evaluator, &values.lists, &mut labels));
+    assert!(!may_hold(&evaluator, &values.lists, &mut labels));
 }
 
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value

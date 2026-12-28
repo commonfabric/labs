@@ -44,6 +44,11 @@ impl Selection {
         self.directory.is_some() || !self.excluded.is_empty()
     }
 
+    /// See `demand::unlent`.
+    pub(super) fn unlent(&self) -> Option<&BTreeSet<RelationId>> {
+        self.directory.as_ref().map(|directory| &directory.unlent)
+    }
+
     /// The sole owner whose rows the selection can include. A configured
     /// collection can contain shared rows from many owners.
     pub(super) fn owner(
@@ -99,6 +104,8 @@ pub(super) struct DirectoryInputs {
     /// The instances of the same pattern that lend this one a collection.
     lenders: BTreeSet<Id>,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
+    /// See `demand::unlent`.
+    pub(super) unlent: BTreeSet<RelationId>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
 }
@@ -127,6 +134,7 @@ impl DirectoryInputs {
             plan,
             bindings: Some(Default::default()),
             borrowed: Default::default(),
+            unlent: Default::default(),
             lock: None,
             references: Some(Default::default()),
             present: Default::default(),
@@ -891,6 +899,7 @@ impl BrowserBindings {
                 instance: owner,
                 creator: view.created_by,
                 bindings,
+                unlent: super::demand::unlent(&plan, &borrowed),
                 borrowed,
                 lock: lock.clone(),
                 plan: instance.plan,

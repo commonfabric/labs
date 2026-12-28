@@ -1106,6 +1106,30 @@ fn application_fields(plan: &ExecutablePlan, id: ViewId) -> PlanSet<FieldId> {
     fields
 }
 
+/// The rows that a drawn pattern gets a reference to and that the server left
+/// out, because this reader cannot read them.
+pub(super) fn unsupported(plan: &ExecutablePlan, image: &Image) -> crate::runtime::RowTable<()> {
+    let mut rows = crate::runtime::RowTable::default();
+    for (&(id, _), output) in image {
+        let captured = application_fields(plan, id);
+        if captured.is_empty() {
+            continue;
+        }
+        let shown = output.rows.iter();
+        let shown = shown.flat_map(|row| captured.iter().filter_map(|f| row.fields.get(&f.0)));
+        let support = output.support.values();
+        let support = support.flat_map(|row| row.fields.values());
+        for (id, &relation) in shown.chain(support).flat_map(|field| &field.references) {
+            let id = image::parse_id(id);
+            let key = RowKey { relation, id };
+            if !output.support.contains_key(&key) {
+                rows.insert(key, ());
+            }
+        }
+    }
+    rows
+}
+
 /// Validate support separately from the projection. These rows may satisfy
 /// captured references but must never extend a parent scan or handler image.
 pub(super) fn restore_support(

@@ -163,7 +163,15 @@ impl Machine<'_, '_, '_> {
         self.observe_existence(key, link)?;
         // Updating the observation leaves the overlay and snapshot unchanged.
         // Borrow the authenticated row so field reads copy only that field.
-        Ok(self.row(key).ok_or(RunFault::MissingRow)?)
+        let Some(row) = self.row(key) else {
+            let gone = self.isolated && self.environment.world.gone.contains_key(key);
+            return Err(if gone {
+                Failure::unavailable()
+            } else {
+                RunFault::MissingRow.into()
+            });
+        };
+        Ok(row)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]

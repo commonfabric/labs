@@ -558,6 +558,9 @@ pub struct World {
     /// not see them. A listing omits such a row. A read of the row itself, or of
     /// the whole collection, is refused.
     pub omitted: Versioned<RowTable<()>>,
+    /// The rows that a required field names and this reader does not have. A
+    /// view that reads one through the field loses the value that it computes.
+    pub gone: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that

@@ -836,7 +836,24 @@ struct HistoricalRender {
     state: commonfabric_core_store::log::RenderState,
 }
 
+/// The rows that a projection has if they are there.
+#[derive(Default)]
+struct LookedFor {
+    whole: std::collections::BTreeSet<RelationId>,
+    rows: std::collections::BTreeSet<(RelationId, [u8; 32])>,
+    /// See `demand::unlent`.
+    unlent: std::collections::BTreeSet<RelationId>,
+}
+
+impl LookedFor {
+    fn has(&self, relation: RelationId, id: &[u8; 32]) -> bool {
+        !self.unlent.contains(&relation)
+            && (self.whole.contains(&relation) || self.rows.contains(&(relation, *id)))
+    }
+}
+
 struct Projection {
+    looked_for: LookedFor,
     /// Collects the requests that views of this projection compute.
     requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
@@ -2315,10 +2332,12 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        // The rows that a point read looked for. It has each that it found.
+        let mut followed = std::collections::BTreeSet::new();
         if let Some(loaded) = &loaded
             && !loaded.referenced.is_empty()
         {
-            let complete = reader
+            let found = reader
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
@@ -2357,12 +2376,13 @@ impl Execution<'_> {
                     })
                 })
                 .ok()?;
-            if !complete {
+            let Some(found) = found else {
                 // A long chain is cheaper to scan. Retry the full projection
                 // with every normal admission check.
                 drop(reader);
                 return self.project_with(actor, peer, instance, installed, skip, labels, None);
-            }
+            };
+            followed = found;
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &mut rows))
@@ -2395,6 +2415,35 @@ impl Execution<'_> {
                     }
                 }
             }
+        }
+        let looked_for = LookedFor {
+            // A request can name rows of a relation that it does not read.
+            whole: if self.request.is_some() {
+                Default::default()
+            } else {
+                let relations = plan.relations.keys().copied();
+                relations
+                    .filter(|relation| {
+                        loaded
+                            .as_ref()
+                            .is_none_or(|l| l.scan(*relation, borrowed.contains_key(relation)))
+                    })
+                    .collect()
+            },
+            rows: followed,
+            unlent: crate::exec_core::demand::unlent(plan, &borrowed),
+        };
+        let held = rows
+            .iter()
+            .map(|entry| (entry.relation, entry.row.id))
+            .collect::<std::collections::BTreeSet<_>>();
+        for entry in &mut rows {
+            client::mark_gone(plan, entry, |ty, id| {
+                crate::exec_core::gone(plan, ty, |relation| {
+                    let found = held.contains(&(relation, *id));
+                    (found || looked_for.has(relation, id)).then_some(found)
+                })
+            });
         }
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
             // The choice of rows for prediction knows only the labels of `plan`.
@@ -2864,6 +2913,7 @@ impl Execution<'_> {
             mounted.classes = classes;
         }
         Some(Projection {
+            looked_for,
             requests,
             page,
             mount_members,

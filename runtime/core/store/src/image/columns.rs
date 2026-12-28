@@ -349,10 +349,57 @@ impl VarChunk {
     }
 }
 
+/// What a reference names in this image.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Target {
+    /// The image does not have the row.
+    #[default]
+    Missing,
+    At(Slot),
+    /// The sender marked the reference, because its row was removed.
+    Gone,
+}
+
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Reference {
     pub(super) id: RowId,
-    pub(super) slot: Option<Slot>,
+    target: Target,
+}
+
+impl Reference {
+    pub(super) fn slot(self) -> Option<Slot> {
+        match self.target {
+            Target::At(slot) => Some(slot),
+            Target::Missing | Target::Gone => None,
+        }
+    }
+
+    pub(super) fn gone(self) -> bool {
+        self.target == Target::Gone
+    }
+
+    fn value(self) -> Value {
+        match self.target {
+            Target::Gone => Value::Opaque(self.id.to_vec()),
+            Target::Missing | Target::At(_) => Value::Ref(self.id),
+        }
+    }
+}
+
+/// Reads the value of a reference. A mark that its row was removed is an opaque
+/// value with the identifier.
+fn reference(value: &Value) -> Result<Reference> {
+    match value {
+        Value::Ref(id) => Ok(Reference {
+            id: *id,
+            target: Target::Missing,
+        }),
+        Value::Opaque(id) => Ok(Reference {
+            id: id.as_slice().try_into().map_err(|_| Error::InvalidValue)?,
+            target: Target::Gone,
+        }),
+        _ => Err(Error::InvalidValue),
+    }
 }
 
 #[derive(Clone)]
@@ -367,19 +414,24 @@ impl RefColumn {
         self.values.get(slot)
     }
 
-    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, id: Option<RowId>, was_live: bool) {
+    fn set(
+        &mut self,
+        arena: &MemoryAccounting,
+        slot: Slot,
+        value: Option<Reference>,
+        was_live: bool,
+    ) {
         let previous = was_live.then(|| self.get(slot)).flatten();
-        if previous.map(|reference| reference.id) == id {
+        if previous.map(Reference::value) == value.map(Reference::value) {
             return;
         }
         if let Some(previous) = previous {
             self.by_target.remove(&(previous.id, slot));
         }
-        if let Some(id) = id {
-            self.by_target.insert(arena, (id, slot), ());
+        if let Some(value) = value {
+            self.by_target.insert(arena, (value.id, slot), ());
         }
-        self.values
-            .set(arena, slot, id.map(|id| Reference { id, slot: None }));
+        self.values.set(arena, slot, value);
     }
 
     pub(super) fn unlist(&mut self, slot: Slot) {
@@ -390,19 +442,23 @@ impl RefColumn {
 
     pub(super) fn resolve(&mut self, arena: &MemoryAccounting, source: Slot, target: Option<Slot>) {
         if let Some(reference) = self.get(source) {
-            self.values.set(
-                arena,
-                source,
-                Some(Reference {
-                    slot: target,
-                    ..reference
-                }),
-            );
+            let target = target.map_or(Target::Missing, Target::At);
+            let id = reference.id;
+            self.values
+                .set(arena, source, Some(Reference { id, target }));
         }
     }
 
     pub(super) fn references(&self) -> impl Iterator<Item = (RowId, Slot)> + '_ {
         self.by_target.iter().map(|(key, ())| *key)
+    }
+
+    /// The slots whose reference names the row.
+    pub(super) fn sources(&self, target: RowId) -> impl Iterator<Item = Slot> + '_ {
+        let from = self.by_target.range_from(&(target, Slot(0)));
+        from.map(|(key, ())| *key)
+            .take_while(move |(id, _)| *id == target)
+            .map(|(_, slot)| slot)
     }
 
     fn bytes(&self) -> usize {
@@ -427,8 +483,11 @@ impl Column {
             }),
             FieldKind::Handle => Self::new(FieldKind::Value(Kind::Ref)),
             FieldKind::Value(kind) => {
+                // Each has one byte more, for the sign of a zero and for the
+                // mark that the row was removed.
                 let width = match kind {
                     Kind::Number => Some(9),
+                    Kind::Ref => Some(33),
                     _ => kind.fixed_width(),
                 };
                 match width {
@@ -462,16 +521,18 @@ impl Column {
                 *kind
             }
             Self::Ref(column) => {
-                let id = match value {
-                    Some(Value::Ref(id)) => Some(*id),
-                    None => None,
-                    _ => return Err(Error::InvalidValue),
-                };
-                column.set(arena, slot, id, was_live);
+                column.set(arena, slot, value.map(reference).transpose()?, was_live);
                 return Ok(());
             }
         };
-        let bytes = value.map(|v| kind.store(v)).transpose()?;
+        let bytes = match value {
+            Some(value) if kind == Kind::Ref => {
+                let reference = reference(value)?;
+                let mark = u8::from(reference.gone());
+                Some([&reference.id[..], &[mark]].concat())
+            }
+            _ => value.map(|v| kind.store(v)).transpose()?,
+        };
         match self {
             Self::Fixed(column) => column.set(arena, slot, bytes.as_deref()),
             Self::Var(_, column) => column.set(arena, slot, bytes.as_deref())?,
@@ -505,6 +566,16 @@ impl Column {
 
     pub(super) fn value(&self, slot: Slot) -> Option<Value> {
         let (kind, bytes) = match self {
+            Self::Fixed(column) if column.kind == Kind::Ref => {
+                let (id, mark) = column.get(slot)?.split_at(32);
+                let id = id.try_into().expect("Validated column bytes");
+                let target = if mark == [0] {
+                    Target::Missing
+                } else {
+                    Target::Gone
+                };
+                return Some(Reference { id, target }.value());
+            }
             Self::Fixed(column) => (column.kind, column.get(slot)?),
             // Writes validate canonical text with Kind::store. VarColumn
             // preserves those exact bytes, including unpaired surrogates.
@@ -520,7 +591,7 @@ impl Column {
                 });
             }
             Self::Var(kind, column) => (*kind, column.get(slot)?),
-            Self::Ref(column) => return column.get(slot).map(|reference| Value::Ref(reference.id)),
+            Self::Ref(column) => return column.get(slot).map(Reference::value),
         };
         Some(kind.load(bytes).expect("Validated column bytes"))
     }

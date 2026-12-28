@@ -455,6 +455,8 @@ pub(super) struct Library<'a> {
     state: &'a [SessionOverlay],
     bases: PlanTable<PlanHash, Result<World, Refusal>>,
     support: crate::runtime::RowTable<Row>,
+    /// The rows that a reference names and this reader does not have.
+    gone: crate::runtime::RowTable<()>,
     members: crate::runtime::RowTable<Row>,
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
@@ -574,6 +576,10 @@ impl<'a> Library<'a> {
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
+        let mut gone = views::unsupported(parent, image);
+        for key in evaluator.world.gone.keys() {
+            gone.insert(key.clone(), ());
+        }
         // `references` has the rows that this page's rows refer to. The page
         // itself does not see them, so that they extend no list.
         for (key, row) in references {
@@ -646,6 +652,7 @@ impl<'a> Library<'a> {
         }
         Ok(Self {
             support,
+            gone,
             members,
             plans: &core.plans,
             policy,
@@ -787,6 +794,12 @@ impl render::Snapshot for Library<'_> {
         }
         while let Some(value) = pending.pop() {
             if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
+                &*value.value
+                && !self.support.contains_key(key)
+                && self.gone.contains_key(key)
+            {
+                world.gone.insert(key.clone(), ());
+            } else if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
                 &*value.value
                 && !world.rows.contains_key(key)
                 && let Some(row) = self.support.get(key)

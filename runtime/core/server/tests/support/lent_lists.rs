@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::refused,
-    instance_bindings::{database, instance, pattern, upgrade},
+    instance_bindings::{bind_input, database, instance, open_view, pattern, upgrade},
     part_lookups::{Tab, call, outcome, times},
     *,
 };
@@ -66,6 +66,7 @@ struct Desk {
     server: Server,
     owner: Socket,
     page: Space,
+    admin: Space,
     lock: PlanLock,
     events: u8,
 }
@@ -110,6 +111,7 @@ impl Desk {
             server,
             owner,
             page,
+            admin: space,
             lock,
             events: 20,
         }
@@ -675,4 +677,167 @@ async fn a_card_writes_to_the_list_that_it_got_and_to_no_other() {
     let others = desk.lock.views.active["entry#Page.others"];
     let others = rows(&mut desk.owner, page, others, None).await;
     assert_eq!(times(&others, "Milk"), 0);
+}
+
+/// A page whose lines name notes. A card gets the lines, and the notes if `Lines` has
+/// them.
+const NOTES: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Note {title:string}
+interface Line {text:string;note?:Note}
+type Lines = {GOT};
+interface Shown {[UI]:JSX.Element}
+const Card = pattern((s:PatternState<Lines>)=>{
+    const texts = s.lines.map(l=>({text:SAID}));
+    return {texts,[UI]:<ul>{s.lines.map(l=><li>{SAID}</li>)}</ul>};
+});
+type State = {lines:Line[];notes:Note[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const own = handler<{text:string},State>(({text},s)=>{
+    s.notes.push({title:text});
+    s.lines.push({text,note:s.notes.at(-1)});
+});
+const drop = handler<{text:string},State>(({text},s)=>{
+    for (const note of s.notes) if (note.title===text) s.notes.remove(note);
+});
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({GIVEN});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({own:own(s),drop:drop(s),make:make(s),
+    texts:s.lines.map(l=>({text:SAID})),
+    [UI]:<main>{s.lines.map(l=><p>{SAID}</p>)}{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+"#;
+
+fn notes(got: &str, given: &str) -> String {
+    let said = "`${l.text} ${l.note===undefined?\"alone\":\"noted\"}`";
+    let source = NOTES.replace("{GOT}", got).replace("{GIVEN}", given);
+    source.replace("SAID", said)
+}
+
+/// DATA-15. A card that shares the notes finds a removed one absent, as its page does. If
+/// it got the lines alone, it does not take a note that it was not given for a removed one.
+#[tokio::test]
+async fn a_card_takes_only_a_row_that_it_would_have_for_a_removed_one() {
+    let words = ["Milk alone", "Milk noted"];
+    let lines = notes("{lines:Line[]}", "{lines:s.lines}");
+    let both = notes(
+        "{lines:Line[];notes:Note[]}",
+        "{lines:s.lines,notes:s.notes}",
+    );
+    for (source, there, removed) in [(both, [0, 1], [1, 0]), (lines, [0, 0], [0, 0])] {
+        let mut desk = Desk::install(&source).await;
+        let page = desk.page;
+        let card = desk.make(page, "make").await;
+        assert_eq!(desk.press(1, page, "own", "Milk").await, None);
+        for (on_page, on_card) in [([0, 1], there), ([1, 0], removed)] {
+            assert_eq!(desk.read(1, page, words).await, on_page);
+            for (word, times) in words.into_iter().zip(on_card) {
+                assert_eq!(desk.shown(1, card, word).await, times, "{word}");
+            }
+            assert_eq!(desk.press(1, page, "drop", "Milk").await, None);
+        }
+    }
+}
+
+/// A card that cannot read a line, because the line names a note that the card was not
+/// given, has its own press refused. Another person's connection goes on.
+#[tokio::test]
+async fn a_card_without_a_row_that_it_needs_refuses_only_its_own_press() {
+    let say = "const say = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});";
+    let source = notes("{lines:Line[]}", "{lines:s.lines}")
+        .replace("const Card = ", &format!("{say}\nconst Card = "))
+        .replace("return {texts,", "return {texts,say:say(s),");
+    let mut desk = Desk::install(&source).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    assert_eq!(desk.press(1, card, "say", "One").await, None);
+    let mut other = desk.server.connect(2).await;
+    assert_eq!(desk.press(1, page, "own", "Milk").await, None);
+    let refused = Some(ReasonClass::NotFound);
+    assert_eq!(desk.press(1, card, "say", "Two").await, refused);
+    let view = desk.lock.views.active["entry#Page.texts"];
+    let lines = rows(&mut other, page, view, None).await;
+    let shown = ["One alone", "Milk noted", "Two alone"].map(|text| times(&lines, text));
+    assert_eq!(shown, [1, 1, 0]);
+    assert_eq!(desk.press(2, page, "own", "Tea").await, None);
+}
+
+const CHOICE: &str = r#"
+import {
+  type AllowListingSkip, type Confidential, type Default, handler, listWithSkip, pattern,
+  type PatternState, type PerSpace, type Principal, UI, type UserRole,
+} from "@commonfabric/pattern-language";
+type Team = readonly [UserRole<"team">];
+interface Note { text: string }
+type State = {
+  team: Principal[];
+  notes: AllowListingSkip<Confidential<Default<Note[], []>, Team>>;
+  chosen?: PerSpace<CHOSEN>;
+};
+const write = handler<{ text: Confidential<string, Team> }, State>(({ text }, s) => {
+  s.notes.push({ text });
+});
+const choose = handler<{ text: string }, State>((_, s) => {
+  const note = s.notes.at(0);
+  if (note !== undefined) s.chosen = GIVEN;
+});
+const drop = handler<{ text: string }, State>((_, s) => {
+  const note = s.notes.at(0);
+  if (note !== undefined) s.notes.remove(note);
+});
+export const Page = pattern((s: PatternState<State>) => ({
+  write: write(s), choose: choose(s), drop: drop(s),
+  texts: [{ text: `The choice: ${s.chosen === undefined ? "none" : "some"}` }],
+  [UI]: <ul>{listWithSkip(s.notes).map((note) => <li>{note.text}</li>)}</ul>,
+}));
+"#;
+
+/// DATA-12. A field that names a row is for those who may know of the row. So a
+/// person whom the server does not show the row gets no field that names it, and does not
+/// learn whether the row is there.
+#[tokio::test]
+async fn a_field_that_names_a_withheld_row_is_withheld() {
+    let team = |people: &[u8]| {
+        let people = people.iter().map(|&n| did(&id(n)).into());
+        Value::Array(people.map(|name| Some(Value::Text(name))).collect())
+    };
+    for (chosen, given) in [
+        ("Note", "note"),
+        ("{ word: string; note: Note }", "{ word: \"one\", note }"),
+    ] {
+        for open in [true, false] {
+            let chosen = if open {
+                chosen.into()
+            } else {
+                format!("Confidential<{chosen}, Team>")
+            };
+            let source = CHOICE.replace("CHOSEN", &chosen).replace("GIVEN", given);
+            let mut desk = Desk::with(&source, &[("team", team(&[1, 2]))]).await;
+            let page = desk.page;
+            assert_eq!(desk.press(1, page, "write", "Milk").await, None);
+            // The label does not fit into a field that everyone may read.
+            let refused = open.then_some(ReasonClass::Policy);
+            assert_eq!(desk.press(2, page, "choose", "").await, refused);
+            let shown = if open { [1, 0] } else { [0, 1] };
+            let words = ["The choice: none", "The choice: some"];
+            assert_eq!(desk.read(2, page, words).await, shown);
+
+            let roster = desk.lock.exports.active["input:entry#Page.team"];
+            bind_input(&mut desk.owner, desk.admin, page.1, roster, 200, team(&[1])).await;
+            for removed in [false, true] {
+                let view = desk.lock.views.active["entry#Page.texts"];
+                let mut left = desk.server.connect(2).await;
+                let reply = open_view(&mut left, subscription(page.0, page.1, view)).await;
+                assert_eq!(
+                    matches!(reply, ServerMessage::First(_)),
+                    open,
+                    "{chosen}, {removed}: {reply:?}"
+                );
+                if !removed {
+                    assert_eq!(desk.read(1, page, words).await, shown);
+                    assert_eq!(desk.press(1, page, "drop", "").await, None);
+                }
+            }
+        }
+    }
 }
