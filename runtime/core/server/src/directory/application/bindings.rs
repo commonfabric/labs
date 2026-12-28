@@ -849,6 +849,34 @@ pub(super) fn restore_controls(
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Mounted>>>);
 
 impl Live {
+    /// Returns the answer only through a subscription that still shows the
+    /// instance. Two views can share a mount but have separate pending events.
+    pub(in crate::directory) fn return_again(
+        &self,
+        peer: &Peer,
+        kept: &crate::exec_core::answers::Kept,
+    ) -> bool {
+        let Some(subscriber) = self.subscribers.get(&peer.id) else {
+            return false;
+        };
+        for (&id, demand) in &subscriber.demands {
+            if demand.branch.unwrap_or(0) != 0 || kept.subscription.is_some_and(|sub| sub != id) {
+                continue;
+            }
+            // A save can have replaced the plan while the page was away. The
+            // pending event still names the plan that produced its answer.
+            if let Some(app) = &demand.application
+                && let Some(browser) = &app.browser
+                && (app.instance() == kept.instance
+                    || browser.providers.contains_key(&kept.instance))
+            {
+                *browser.recovered.lock().expect("recovered event") = Some(kept.result.clone());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the controls for an active mount in this exact signing session.
     pub(super) fn mounted_controls(
         &self,
@@ -1221,6 +1249,7 @@ pub(super) struct Browser {
     controls: State,
     // The values of the subscription's message, until the first projection.
     resumed: Mutex<Vec<u8>>,
+    recovered: Mutex<Option<client::SessionResult>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1261,6 +1290,7 @@ impl Browser {
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
             resumed: Mutex::new(request.session_values.clone()),
+            recovered: Mutex::default(),
             detached,
             rows: Default::default(),
             window: None,
@@ -1678,14 +1708,17 @@ impl Browser {
 
     /// Whether an event left values that no frame has brought to the tab.
     pub(super) fn has_results(&self) -> bool {
-        self.mounts()
-            .any(|mount| mount.lock().is_ok_and(|mount| !mount.returned.is_empty()))
+        self.recovered.lock().is_ok_and(|result| result.is_some())
+            || self
+                .mounts()
+                .any(|mount| mount.lock().is_ok_and(|mount| !mount.returned.is_empty()))
     }
 
     /// Takes the results that the session may hold. Each settles one event of
     /// this connection. A browser without a result replays the handler.
     fn take_results(&self, release: &Release<'_>) -> Option<Vec<client::SessionResult>> {
         let mut results = vec![];
+        results.extend(self.recovered.lock().ok()?.take());
         for mount in self.mounts() {
             results.append(&mut mount.lock().ok()?.returned);
         }

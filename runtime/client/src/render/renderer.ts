@@ -672,6 +672,7 @@ export class Renderer {
         this.#options.onRefused?.(change);
         return;
       case "Baseline":
+      case "Unreturned":
         return;
       case "Unmount":
       case "SetHole":

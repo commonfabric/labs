@@ -366,7 +366,10 @@ may read is not withheld because another part is confidential.
   an earlier backup was rolled back by the restore); when `created_at_ms <
   trimmed_before_ms`, or when `journal_gap_gen` is set and `sent_generation`
   is `None` or `< journal_gap_gen`, non-execution cannot be proven and the
-  uncertain key is treated as `Unknowable` (CALL-10).
+  uncertain key is treated as `Unknowable` (CALL-10). A page that shows the
+  instance of a settled event can first get a `frame` with the same outcome and
+  what the event changed in the tab
+  ([CLIENT-144](09-client-and-rendering.md)).
 - **CALL-20.** The retry key is scoped to the acting principal and the
   target (STORE-15), and not to a session or a connection. A redelivery or
   a query from another session of the same principal finds the event,

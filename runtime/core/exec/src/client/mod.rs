@@ -463,6 +463,11 @@ struct Pending {
     remote_reset: Option<(crate::RowKey, FieldId)>,
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
+    /// Whether the handler can change anything in the tab, also only its lists.
+    changes_tab: bool,
+    /// Whether this browser knows what the handler does to the tab. It ran the
+    /// handler to its end, and the run read nothing that the space stores.
+    known: bool,
     args: Vec<Datum>,
     session_values: SessionFields,
     lists: TabLists,
@@ -888,6 +893,18 @@ impl BrowserCore {
         classes: Vec<(u32, commonfabric_core_kernel::Label)>,
         views: views::Frames,
     ) -> Result<(), Refusal> {
+        self.frame_from_host(frame, classes, views, None)
+    }
+
+    /// A frame that answers an outcome query can follow a baseline with
+    /// the press's writes already in it. A retry of the press is a live frame.
+    pub fn frame_from_host(
+        &mut self,
+        frame: Frame,
+        classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+        views: views::Frames,
+        queried: Option<&[bool]>,
+    ) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
         self.with_labels(false, |core| {
             for (id, label) in classes {
@@ -905,7 +922,7 @@ impl BrowserCore {
                     }
                 }
             }
-            core.advance_frame(frame, views)
+            core.advance_frame(frame, views, queried)
         })
     }
 
@@ -1104,11 +1121,20 @@ impl BrowserCore {
 
     /// Applies a frame atomically and replays remaining pending events.
     pub fn frame(&mut self, frame: Frame) -> Result<(), Refusal> {
-        self.advance_frame(frame, Default::default())
+        self.advance_frame(frame, Default::default(), None)
     }
 
-    fn advance_frame(&mut self, frame: Frame, mut changes: views::Frames) -> Result<(), Refusal> {
+    fn advance_frame(
+        &mut self,
+        frame: Frame,
+        mut changes: views::Frames,
+        queried: Option<&[bool]>,
+    ) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
+        if queried.is_some_and(|flags| flags.len() != frame.settlements.len()) {
+            return Err(Refusal::InvalidInput);
+        }
+        let mut answers = PlanSet::new();
         let mut plans = self.plans.clone();
         self.install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
@@ -1214,7 +1240,7 @@ impl BrowserCore {
         let mut differing = PlanSet::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
-        for settlement in frame.settlements {
+        for (position, settlement) in frame.settlements.into_iter().enumerate() {
             if !seen.insert(settlement.id.clone()) {
                 return Err(Refusal::InvalidInput);
             }
@@ -1227,6 +1253,10 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
+                    let queried = queried.is_some_and(|flags| flags[position]);
+                    if queried {
+                        answers.insert(settlement.id.clone());
+                    }
                     let unresolved = self.pending[index].unresolved(&completed, &rekeys);
                     let mut mapped = PlanMap::new();
                     let mut confirmed = PlanSet::new();
@@ -1248,7 +1278,7 @@ impl BrowserCore {
                     } else if let Some(handler) = event.confirmed_mixed
                         && event.edits.is_empty()
                     {
-                        self.committed_session(index, handler).ok()
+                        self.committed_session(index, handler, queried).ok()
                     } else {
                         None
                     };
@@ -1285,8 +1315,11 @@ impl BrowserCore {
                             None if unresolved => vec![],
                             None => event.edits.clone(),
                         };
-                        let lost = self.replace_session(index, result, &allocations, &mut edits);
-                        recovered.insert(settlement.id.clone(), (edits, lost));
+                        if let Some(lost) =
+                            self.replace_session(index, result, &allocations, &mut edits)
+                        {
+                            recovered.insert(settlement.id.clone(), (edits, lost));
+                        }
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), (edits, PlanSet::new()));
                     }
@@ -1332,6 +1365,7 @@ impl BrowserCore {
                 // Its answer decides whether the event counts (CLIENT-46).
                 entry.handler = None;
                 entry.confirmed_mixed = None;
+                entry.known = false;
                 entry.edits.clear();
                 entry.allocations.clear();
             }
@@ -1350,6 +1384,8 @@ impl BrowserCore {
                     }
                     self.session_local.retain(|state| !state.edits.is_empty());
                 }
+                let verified = plans[&entry.plan].verified();
+                let plan = verified.executable();
                 let mut lost = entry.varied.take().unwrap_or_default();
                 if let Some((edits, missing)) = recovered.remove(&entry.id) {
                     lost.extend(missing);
@@ -1358,9 +1394,25 @@ impl BrowserCore {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
                     }
+                    let changes_tab = entry.changes_tab || !entry.session_writes.is_empty();
+                    if !entry.known && changes_tab {
+                        if answers.contains(&entry.id) {
+                            // Replaying on the new baseline can count this press
+                            // twice. Keep the tab as it was before it (CLIENT-144).
+                            entry.edits.retain(|edit| {
+                                if !edit.is_session(plan) {
+                                    return true;
+                                }
+                                if let RowChange::Create(key, _) = &edit.change {
+                                    lost.insert(key.id);
+                                }
+                                false
+                            });
+                        }
+                        let event = entry.id.clone();
+                        self.staged.push(Change::Unreturned { event });
+                    }
                 }
-                let verified = plans[&entry.plan].verified();
-                let plan = verified.executable();
                 let public = self.labels.public();
                 if differing.contains(&entry.id) {
                     lost.extend(matching::created_ids(plan, &entry.edits));
@@ -1962,6 +2014,7 @@ impl BrowserCore {
         if event_id.len() + 4 + 32 + 8 > MAX_IDENTIFIER_BYTES {
             return Err(Refusal::Limit);
         }
+        let mut known = false;
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
         let mut handler = None;
@@ -2025,6 +2078,8 @@ impl BrowserCore {
                         if run.result.is_ok()
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
+                        known = run.result.is_ok()
+                            && !tab_lists::reads_space(verified.executable(), &run, &world);
                         observed.allocations = observed.extend_reads(run.observations);
                         prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
@@ -2240,6 +2295,7 @@ impl BrowserCore {
             let stated =
                 tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
+                let own = handler.or(remote.filter(|_| !projected));
                 self.pending.push(Pending {
                     footprint,
                     id: event_id.clone(),
@@ -2255,10 +2311,13 @@ impl BrowserCore {
                     remote_reset: remote
                         .filter(|_| !projected)
                         .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
-                    session_writes: handler
-                        .or(remote.filter(|_| !projected))
+                    session_writes: own
                         .map(|id| session_writes(&verified, &verified.handlers[&id]))
                         .unwrap_or_default(),
+                    changes_tab: own.is_some_and(|id| {
+                        writes_session(&verified, &verified.handlers[&id], &world)
+                    }),
+                    known,
                     args,
                     session_values,
                     lists,
@@ -2669,6 +2728,7 @@ impl BrowserCore {
         &mut self,
         index: usize,
         handler: HandlerId,
+        queried: bool,
     ) -> Result<crate::runtime::Run, Refusal> {
         let id = self.pending[index].subscription;
         let policy = self.delivery_policy(id)?;
@@ -2730,7 +2790,7 @@ impl BrowserCore {
             &mut self.labels,
             HANDLER_BASE_FUEL,
         )?;
-        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
+        if (event.handler.is_none() || queried) && tab_lists::reads_space(&verified, &run, &world) {
             return Err(Refusal::Missing);
         }
         Ok(run)
@@ -2738,22 +2798,21 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    /// `allocations` has the rows that this browser's run created.
+    /// Returns the predicted rows that lost their place, or `None` if the
+    /// values do not fit the plan. The edits then stay as they are.
     fn replace_session(
         &mut self,
         index: usize,
         result: &SessionResult,
         allocations: &PlanTable<Id, Creation>,
         edits: &mut Vec<Staged>,
-    ) -> PlanSet<Id> {
+    ) -> Option<PlanSet<Id>> {
         let event = &self.pending[index];
         let Snapshot {
             policy, request, ..
         } = &self.snapshots[&event.subscription];
         let plan = self.plans[&event.plan].verified();
-        let Ok(instance) = event.instance.as_slice().try_into() else {
-            return PlanSet::new();
-        };
+        let instance = event.instance.as_slice().try_into().ok()?;
         // The view can show a newer version of the pattern than the event.
         let owner = if request.space == event.space
             && request.instance == event.instance
@@ -2764,9 +2823,9 @@ impl BrowserCore {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
         let own = (owner, policy.partition);
-        let Ok(values) = result.restore(&plan, own, allocations, edits, &mut self.labels) else {
-            return PlanSet::new();
-        };
+        let values = result
+            .restore(&plan, own, allocations, edits, &mut self.labels)
+            .ok()?;
         // A kept field or a later local press can still name a row of this
         // prediction. Only a matching creation restores it under that name.
         let mut lost = PlanSet::new();
@@ -2783,7 +2842,7 @@ impl BrowserCore {
             }
         }
         edits.extend(values);
-        lost
+        Some(lost)
     }
 
     // A finalized session owns current row state, independent of pending capacity.
@@ -2839,6 +2898,7 @@ impl BrowserCore {
             } else {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
                     let plan = self.plans[&event.plan].clone();
+                    event.known = false;
                     event.record(plan.verified().executable(), None);
                 }
             }
@@ -3154,6 +3214,10 @@ impl Replay<'_> {
         {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
+                event.known = run.as_ref().is_some_and(|run| {
+                    run.result.is_ok()
+                        && !tab_lists::reads_space(self.plan.executable(), run, world)
+                });
                 event.record(self.plan.executable(), run);
             }
         }

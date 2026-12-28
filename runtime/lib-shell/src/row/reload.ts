@@ -223,6 +223,11 @@ export class RowSession {
   readonly #watchers = new Set<() => void>();
   readonly #views = new Set<(outcome: EventOutcome) => void>();
   readonly #discarded = new Set<string>();
+
+  /** One promise for each view that has to subscribe on the new connection. */
+  readonly #subscribing = new Set<Promise<void>>();
+  #joining?: Promise<void>;
+
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
@@ -255,6 +260,11 @@ export class RowSession {
         this.#notify({ kind: "rejected", clientEventId, reason });
       },
     );
+  }
+
+  /** Whether the journal is asking for the outcome of this event. */
+  awaitingOutcome(id: string): boolean {
+    return this.#store.isHeld(id);
   }
 
   /** Actions still waiting for terminal receipts, in submission order. */
@@ -354,12 +364,33 @@ export class RowSession {
   /**
    * Checks uncertain events against the replacement connection. Several views
    * can move to it at once. The last check covers all of them, so each result
-   * goes to every view that has asked and is not released.
+   * goes to every view that has asked and is not released. It waits until each
+   * view has `subscribed`, since the answer can be for any of them.
    */
-  async reconnected(recovered?: Recovered) {
+  reconnected(recovered?: Recovered, subscribed?: Promise<void>) {
     if (recovered) this.#recovered.add(recovered);
+    if (subscribed) this.#subscribing.add(subscribed);
+    if (this.#joining) return this.#joining;
+    if (!subscribed) return this.#resumeViews();
+    this.#joining = this.#resumeViews();
+    return this.#joining;
+  }
+
+  async #resumeViews() {
+    // A retry from the last connection must not ask while the views open.
+    this.#store.stopRecovery();
     this.#connecting = true;
     try {
+      try {
+        while (this.#subscribing.size) {
+          const views = [...this.#subscribing];
+          this.#subscribing.clear();
+          await Promise.all(views);
+        }
+      } finally {
+        this.#joining = undefined;
+      }
+      if (this.#paused) return;
       await this.#resume();
     } finally {
       this.#connecting = false;

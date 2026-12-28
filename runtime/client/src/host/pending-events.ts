@@ -432,6 +432,11 @@ export class PendingEvents {
     transmission.sent = false;
   }
 
+  /** Whether the page waits for the stored outcome of an event that it sent. */
+  isHeld(id: string): boolean {
+    return this.#events.get(id)?.transmission?.held ?? false;
+  }
+
   /** Fences old gestures and leaves journaled attempts to their recovery owner. */
   uncertain(journaled = false) {
     const events: EventMessage[] = [];
@@ -725,6 +730,11 @@ export class PendingEventsStore {
     this.#key = "cf.pending." + JSON.stringify([deployment, principal, tab]);
     this.#storage = storage;
     this.#dropped = dropped;
+  }
+
+  /** Whether recovery still holds this event instead of sending it again. */
+  isHeld(id: string): boolean {
+    return this.#queue.isHeld(id);
   }
 
   /** Returns the exact ordered list for a storage failure prompt. */

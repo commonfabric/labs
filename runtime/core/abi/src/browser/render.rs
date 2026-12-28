@@ -90,6 +90,7 @@ enum Tag {
     Baseline = 13,
     ListReason = 14,
     TextLost = 15,
+    Unreturned = 16,
 }
 
 pub(super) fn commands(
@@ -233,6 +234,10 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
                 super::blob_out(write, event)?;
             }
             Ok(())
+        }
+        Change::Unreturned { event } => {
+            write.byte(Tag::Unreturned as u8)?;
+            super::blob_out(write, event)
         }
         Change::Threw { text } => {
             write.byte(Tag::Threw as u8)?;
@@ -554,6 +559,19 @@ mod tests {
         let mut expected = Writer::payload();
         expected.byte(11).unwrap();
         expected.text(&text.to_utf16()).unwrap();
+        assert_eq!(output.finish(), expected.finish());
+    }
+
+    #[test]
+    fn an_unreturned_answer_names_the_event_that_lost_it() {
+        let event = vec![2, 7, 3];
+        let mut output = Writer::payload();
+        change(&mut output, &Change::Unreturned { event }).unwrap();
+
+        let mut expected = Writer::payload();
+        expected.byte(16).unwrap();
+        expected.u32(3).unwrap();
+        expected.bytes(&[2, 7, 3]).unwrap();
         assert_eq!(output.finish(), expected.finish());
     }
 

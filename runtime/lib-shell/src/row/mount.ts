@@ -90,6 +90,10 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
+/** Says why the page does not show what an action did to it. */
+const UNRETURNED = "Your action was saved. The connection ended before this " +
+  "page learned what the action changed here. You do not need to repeat it.";
+
 /**
  * Says why an action was refused. From the server, only the public text of a
  * handler and the name of a limit are shown. The message is drawn outside the
@@ -409,17 +413,19 @@ export async function mountPattern(
           return true;
         },
       },
-      recoverEvents(recovered) {
+      recoverEvents(recovered, subscribed) {
         settleRecovered = recovered;
-        recovery = session.reconnected(forwardRecovered);
+        recovery = session.reconnected(forwardRecovered, subscribed);
         const { socket } = current;
         return recovery.catch((error) => {
           // The next connection checks the actions again.
           if (socket.readyState === WebSocket.OPEN) throw error;
         });
       },
+      awaitingOutcome: (id) => session.awaitingOutcome(id),
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onInvocation: notice.made.bind(notice),
+      onUnreturned: () => notice.show(UNRETURNED),
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
@@ -497,7 +503,7 @@ export async function mountPattern(
           throw new Error("Row session closed");
         }
         next.engine.continueAfter(current.engine);
-        view = next.engine.mount(sub.subId, settleDetached);
+        view = next.engine.mount(sub.subId, settleDetached, issued);
         guests.retire();
         current = next;
         live.connect(next.socket, view);

@@ -326,6 +326,8 @@ function change(read: FrameReader): Change {
     }
     case 15:
       return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return { kind: "Unreturned", event: read.identifier() };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -751,17 +753,20 @@ export const browserCoreCodec: HostCoreCodec = {
     return publications({ ...render, deadlineMs }, deadline.rest());
   },
 
-  encodeDelivery(bytes, ordinal, mode) {
+  encodeDelivery(bytes, ordinal, mode, recovered) {
     return deliveryFragment(
       bytes,
       ({
         live: 0,
+        answer: 0x60,
+        answerWithMounts: 0x70,
         mountReuse: 0x50,
         replacement: 0x10,
         replay: 0x20,
         windowRefusal: 0x30,
       })[mode],
       ordinal,
+      recovered,
     );
   },
 

@@ -1437,6 +1437,55 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  it("does not restart recovery after the last view closes", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    await original.boot();
+    original.submit(events[0], "Edit");
+    const view = Promise.withResolvers<void>();
+    const moved = original.reconnected(() => {}, view.promise);
+    original.close();
+    view.resolve();
+    await moved;
+    expect(asked).toBe(0);
+  });
+
+  it("asks for outcomes only after every view that moves has subscribed", async () => {
+    const { original, peer, events } = run(disk());
+    let asked = 0;
+    peer.queryOutcome = ({ clientEventId }) => {
+      asked++;
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    const views = [0, 1].map(() => Promise.withResolvers<void>());
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const moved = Promise.all(
+        views.map((view) => original.reconnected(() => {}, view.promise)),
+      );
+      views[0].resolve();
+      await Promise.all([views[0].promise]);
+      expect(asked).toBe(0);
+      views[1].resolve();
+      await moved;
+      expect(asked).toBe(1);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
   for (const problem of ["fresh-gesture-required", "unknowable"]) {
     it(
       "reports " + problem + " without re-signing a reviewed action",

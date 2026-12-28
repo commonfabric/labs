@@ -15,6 +15,7 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_protocol::session::TAB_LIST_CHANGES;
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -201,7 +202,7 @@ pub(super) async fn open_with_reader(
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
         understands.push("list-reason".into());
-        understands.push(commonfabric_core_protocol::session::TAB_LIST_CHANGES.into());
+        understands.push(TAB_LIST_CHANGES.into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }
@@ -243,6 +244,24 @@ pub(super) async fn open_with_scope(
     let base = vec!["base".into()];
     let open = open_session(url, signer, ClientKind::Row, &[], reads_for, base, scope);
     open.await.0
+}
+
+/// Opens the session of a page whose signer acts through the delegations.
+#[allow(dead_code)]
+pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -> Socket {
+    let understands = ["base", "list-reason", TAB_LIST_CHANGES].map(String::from);
+    let url = format!("ws://{addr}/ws");
+    open_session(
+        url,
+        signer,
+        browser(),
+        chain,
+        None,
+        understands.into(),
+        None,
+    )
+    .await
+    .0
 }
 
 async fn open_session(

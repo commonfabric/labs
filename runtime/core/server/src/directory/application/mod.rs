@@ -423,6 +423,26 @@ impl Worker {
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
+
+    /// Keeps what `message` left in its tab, for a page that asks again.
+    fn keep_answer(
+        &self,
+        peer: &super::Peer,
+        message: &crate::protocol::EventMessage,
+        instance: [u8; 32],
+        result: &client::SessionResult,
+    ) {
+        use crate::exec_core::answers::{Asked, Kept};
+        if let Some(directory) = self.directory.upgrade()
+            && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
+        {
+            let result = result.clone();
+            directory
+                .answers
+                .keep(asked, Kept::new(message, instance, result));
+        }
+    }
+
     pub(super) fn directory_mount(
         &self,
         peer: &super::Peer,

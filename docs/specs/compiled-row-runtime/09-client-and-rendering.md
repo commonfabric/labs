@@ -1095,7 +1095,7 @@ server's durable store (DATA-24).
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
-    the receipt of an earlier run.
+    the receipt of an earlier run. CLIENT-144 has an exception.
 
   A value of the client's own run can name a row that this run created. It
   becomes the server's row if two conditions hold. Every run of the event on
@@ -1136,6 +1136,24 @@ server's durable store (DATA-24).
   outcome whose changes exceed a budget of 262,144 bytes states no lists,
   and the client keeps what its own run did. Each step costs 36 bytes plus
   the memory allocated for its values.
+- **CLIENT-144.** A connection can end between the commit of an event and its
+  answer. The server therefore keeps in memory for a while what CLIENT-54
+  returns, with no copy in the store of the space (DATA-24). It gives this only
+  to a session with the signing key of the one that sent the event, when that
+  session asks for the outcome of the same event (CALL-18) and shows its
+  instance. The session must also learn as much of the lists of its tab as the
+  first one (CLIENT-143). The values then come in a frame together with the
+  outcome, before the answer to the question, and the client applies them as it
+  does with the first answer. The server checks what the session may read when it
+  sends the values. A right that the person lost meanwhile withholds them like
+  any other value of CLIENT-54. The server keeps the values for ten minutes at
+  most, up to 1 MiB for each signing key and 16 MiB in all, counted in the form
+  in which they are sent. It drops the oldest ones first, and a restart drops all
+  of them. If a client had to ask for the outcome, gets it without the values, and
+  cannot tell itself what the event changed in the tab, it keeps what the tab
+  contains. It says that the action was saved and that the page did not learn
+  what it changed there, so that the person does not repeat the action. A client
+  asks only after it subscribed again.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the

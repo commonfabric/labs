@@ -979,6 +979,8 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    /// What the last events left in their tabs.
+    pub(super) answers: Arc<crate::exec_core::answers::Answers>,
     pub(super) plans: Arc<VerifiedPlans>,
     pub(super) weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
@@ -1376,6 +1378,7 @@ impl Directory {
             followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            answers: Default::default(),
             plans: Default::default(),
             withdrawal: Default::default(),
             authority: Default::default(),
@@ -2576,6 +2579,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.answers.sweep();
         self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;

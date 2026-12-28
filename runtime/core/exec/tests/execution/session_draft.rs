@@ -1181,6 +1181,46 @@ fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_pub
     }
 }
 
+/// An answer in memory keeps its labels. The viewer and the display must
+/// both still have their rights when the answer is released (CLIENT-144).
+#[test]
+fn a_lost_session_answer_is_checked_with_current_access() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    let reader = Atom::User("other".into());
+    let label = Label {
+        confidentiality: vec![vec![reader.clone()]],
+        ..Default::default()
+    };
+    let slot = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    let mut labels = LabelDictionary::new();
+    let value = Datum::new(Value::Int(3), labels.intern(label).unwrap());
+    let ty = &plan.relations[&REL].fields[&KEY].ty;
+    let packed = views::Field::pack(&plan, ty, &value, &labels).unwrap();
+    let result = SessionResult {
+        event: vec![1],
+        plan: first.subscription.plan,
+        changes: TabChanges {
+            fields: Some(vec![(slot, packed)]),
+            ..Default::default()
+        },
+    };
+    for (viewer, display) in [(true, true), (false, true), (true, false)] {
+        first.policy.access.facts = Vec::from_iter(viewer.then_some(reader.clone()));
+        first.policy.access.display = Vec::from_iter(display.then_some(reader.clone()));
+        let release = release::Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &first.session,
+        };
+        assert_eq!(release.may_hold(&result).unwrap(), viewer && display);
+    }
+}
+
 /// CLIENT-54: a later event carries the value without its label, so a value
 /// goes to the tab only if every read of its field adds the same clauses again.
 #[test]
