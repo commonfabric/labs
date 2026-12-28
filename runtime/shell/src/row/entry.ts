@@ -556,7 +556,7 @@ async function browserRuntime(
         showEnd("Session ended (" + message.reason + ").");
       }
     } catch {
-      showMessage(
+      showEnd(
         "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
       );
     }
@@ -567,9 +567,20 @@ async function browserRuntime(
     document.body.replaceChildren(element("p", why));
     // The tab keeps an open invitation, so a join page shows it again.
     if (current || hasPendingInvitation()) {
-      action(document.body, "Reconnect", () => {
-        location.reload();
-        return Promise.resolve();
+      action(document.body, "Reconnect", async () => {
+        // The next page sends the actions that still wait on this one.
+        if (!current || !session?.pending.length) return location.reload();
+        let replaced;
+        try {
+          replaced = await session.reload();
+        } catch (cause) {
+          throw new Error(
+            (cause instanceof Error ? cause.message : "Action failed") +
+              " To open the page without these changes, reload it in the browser.",
+            { cause },
+          );
+        }
+        if (!replaced) location.reload();
       });
     } else {
       document.body.append(

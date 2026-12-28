@@ -1012,6 +1012,8 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) rounds: Mutex<Option<Arc<super::routing::TestRounds>>>,
     /// How many refreshes of each space for a source have started. The gate
     /// can still refuse one of them.
     #[cfg(test)]
@@ -1364,6 +1366,8 @@ impl Directory {
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
+            #[cfg(test)]
+            rounds: Default::default(),
             #[cfg(test)]
             refreshes: Default::default(),
             #[cfg(test)]

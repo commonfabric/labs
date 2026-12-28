@@ -1437,8 +1437,8 @@ impl RuleCause {
     }
 }
 
-/// What caused the events that wait for their rule's allowance, or for a Home
-/// that cannot be read.
+/// What caused the events waiting for a rule's allowance, a Home, or the next
+/// round (VIEW-112).
 #[derive(Clone, Copy)]
 pub(super) enum HeldBy {
     /// The commit whose scan has this ingress. The scan is stored.
@@ -1453,6 +1453,17 @@ pub(super) enum HeldBy {
 
 /// The space, the instance and the view that a session read.
 pub(super) type HeldRead = (SpaceId, SpaceId, u32, SpaceId);
+
+/// What a test decides about the rounds in which rules send events (VIEW-112).
+#[cfg(test)]
+pub(super) struct TestRounds {
+    /// How long a round sends events for which nobody waits.
+    pub(super) limit: std::time::Duration,
+    /// How often a run or wave reached its next round.
+    pub(super) due: tokio::sync::watch::Sender<usize>,
+    /// Each of these rounds needs a permit.
+    pub(super) permits: tokio::sync::Semaphore,
+}
 
 enum HeldRetry {
     Done,
@@ -1482,6 +1493,11 @@ pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool 
 pub(super) struct Waves {
     pub epoch: u64,
     pub reserved: BTreeMap<SpaceId, Arc<CancellationToken>>,
+    /// The last wave or run that needs each space. A wave that is waiting for
+    /// a predecessor or a pause has its place here but does not block writers.
+    tails: BTreeMap<SpaceId, Arc<CancellationToken>>,
+    /// Until when another round has to leave each space free (VIEW-112).
+    pauses: BTreeMap<SpaceId, tokio::time::Instant>,
     /// The queued rules that a wave runs, retries later, or failed to run.
     owned: BTreeSet<i64>,
     /// The writer's session for each rule that a fenced space or a refused plan
@@ -1494,18 +1510,75 @@ pub(super) struct Waves {
 }
 
 impl Waves {
+    /// Records the pause before giving up the turns or the reservation. A later
+    /// change can have a different task even when it needs the same space.
+    fn pause(&mut self, spaces: &BTreeSet<SpaceId>, elapsed: std::time::Duration) {
+        let now = tokio::time::Instant::now();
+        self.pauses.retain(|_, until| *until > now);
+        let until = now + elapsed;
+        for &space in spaces {
+            let end = self.pauses.entry(space).or_insert(until);
+            *end = (*end).max(until);
+        }
+    }
+
+    fn paused_until(&self, spaces: &BTreeSet<SpaceId>) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        spaces
+            .iter()
+            .filter_map(|id| self.pauses.get(id).copied())
+            .max()
+            .filter(|until| *until > now)
+    }
+
+    fn enqueue(
+        &mut self,
+        spaces: &BTreeSet<SpaceId>,
+        token: &Arc<CancellationToken>,
+    ) -> Vec<Arc<CancellationToken>> {
+        spaces
+            .iter()
+            .filter_map(|id| self.tails.insert(*id, token.clone()))
+            .collect()
+    }
+
+    fn release(&mut self, spaces: &BTreeSet<SpaceId>, token: &Arc<CancellationToken>) {
+        for id in spaces {
+            if self.reserved.get(id).is_some_and(|t| Arc::ptr_eq(t, token)) {
+                self.reserved.remove(id);
+            }
+            if self.tails.get(id).is_some_and(|t| Arc::ptr_eq(t, token)) {
+                self.tails.remove(id);
+            }
+        }
+        token.cancel();
+    }
+
+    /// Reserves the turns only when the wave can start. No run or earlier
+    /// wave can start between the deadline check and this reservation.
+    fn admit_wave(
+        &mut self,
+        spaces: &BTreeSet<SpaceId>,
+        token: &Arc<CancellationToken>,
+    ) -> Option<tokio::time::Instant> {
+        let until = self.paused_until(spaces);
+        if until.is_none() {
+            self.reserve(spaces, token);
+        }
+        until
+    }
+
     pub(super) fn reserve(
         &mut self,
         participants: &BTreeSet<SpaceId>,
         token: &Arc<CancellationToken>,
-    ) -> Vec<Arc<CancellationToken>> {
+    ) {
         if !participants.is_empty() {
             self.epoch += 1;
         }
-        participants
-            .iter()
-            .filter_map(|id| self.reserved.insert(*id, token.clone()))
-            .collect()
+        for id in participants {
+            self.reserved.insert(*id, token.clone());
+        }
     }
 
     /// Leaves `rule` in the durable queue for when its spaces reopen.
@@ -1517,6 +1590,17 @@ impl Waves {
 }
 
 type Ranks = Vec<BTreeMap<SpaceId, BTreeSet<SpaceId>>>;
+
+/// Which part of the wave for a change runs again.
+#[derive(Clone, Copy, PartialEq)]
+enum Resumed {
+    All,
+    /// The rules that no wave runs at the moment.
+    Stalled,
+    /// The next round of the rules that left events (VIEW-112). The other
+    /// readers of the change have seen it.
+    Held,
+}
 
 pub(super) struct EnginePublication {
     directory: Arc<Shared>,
@@ -3574,7 +3658,7 @@ impl Shared {
             }
         }
         for (cut, peer) in cuts {
-            self.resume(cut, peer, true)?;
+            self.resume(cut, peer, Resumed::Stalled)?;
         }
         Ok(())
     }
@@ -3584,24 +3668,28 @@ impl Shared {
         cut: RuleCut,
         peer: Option<Arc<Peer>>,
     ) -> HostResult<()> {
-        self.resume(cut, peer, false)
+        self.resume(cut, peer, Resumed::All)
     }
 
     fn resume(
         self: &Arc<Self>,
         cut: RuleCut,
         peer: Option<Arc<Peer>>,
-        stalled: bool,
+        resumed: Resumed,
     ) -> HostResult<()> {
-        let (ranks, targets) = self.delivery_graph(cut.source, true)?;
+        let (mut ranks, targets) = self.delivery_graph(cut.source, true)?;
         let mounted = self.rule_consumers(&ranks)?;
         let mut waves = self.waves.lock().unwrap();
         let mut pending = self.catalog.pending_rules(Some(cut))?;
-        if stalled {
+        if resumed == Resumed::Stalled {
             pending.retain(|item| !waves.owned.contains(&item.id));
         }
         let pending = self.start_runs(&mut waves, pending, &mounted, &peer);
         if !pending.is_empty() {
+            if resumed == Resumed::Held {
+                let consumers = pending.iter().map(|item| item.consumer).collect();
+                super::wave::WaveCoordinator::keep_related(&mut ranks, &consumers);
+            }
             self.start_wave(&mut waves, cut.source, ranks, targets, pending, peer);
         }
         Ok(())
@@ -3651,10 +3739,11 @@ impl Shared {
             }
             participants.extend(ranks.iter().flat_map(|g| g.keys().copied()));
         }
-        // Reserve the whole wave before its first rank. A later overlapping
-        // wave inherits the fence and waits without owning a writer turn.
+        // Establish the order during publication. An uncontended wave reserves
+        // its spaces before the writer of the source gives up its turn.
         let token = Arc::new(CancellationToken::new());
-        let prior = waves.reserve(&participants, &token);
+        let prior = waves.enqueue(&participants, &token);
+        let reserved = prior.is_empty() && waves.admit_wave(&participants, &token).is_none();
         let owned: Vec<_> = pending.iter().map(|item| item.id).collect();
         for id in &owned {
             waves.owned.insert(*id);
@@ -3665,7 +3754,20 @@ impl Shared {
             for predecessor in prior {
                 predecessor.cancelled().await;
             }
+            if !reserved {
+                loop {
+                    let until = directory
+                        .waves
+                        .lock()
+                        .unwrap()
+                        .admit_wave(&participants, &token);
+                    let Some(until) = until else { break };
+                    tokio::time::sleep_until(until).await;
+                }
+            }
+            // A writer can have changed the source during the pause.
             let cut = pending.first().map(|item| item.cut);
+            let round = std::time::Instant::now();
             // A space the gate refuses defers the wave rather than failing
             // it: its rules stay queued until the gate's answer changes, and
             // `current_cut` never opens a space's database outside the gate.
@@ -3810,6 +3912,7 @@ impl Shared {
                     }
                 }
             }
+            let round = round.elapsed();
             let blocked = directory.settlement_blocked(blocked, ancestors);
             let mut finished = Vec::new();
             let deadline = {
@@ -3863,14 +3966,8 @@ impl Shared {
             }
             {
                 let mut waves = directory.waves.lock().unwrap();
-                for id in &participants {
-                    if waves
-                        .reserved
-                        .get(id)
-                        .is_some_and(|t| Arc::ptr_eq(t, &token))
-                    {
-                        waves.reserved.remove(id);
-                    }
+                if deadline.is_some() && !failed && refused.is_none() {
+                    waves.pause(&participants, round);
                 }
                 // A failed wave keeps its rules until a restart. A refused or
                 // deferred one keeps those that no fence and no refused plan
@@ -3888,7 +3985,7 @@ impl Shared {
                         waves.stall(id, peer.as_ref());
                     }
                 }
-                token.cancel();
+                waves.release(&participants, &token);
             }
             if failed {
                 return;
@@ -3922,18 +4019,33 @@ impl Shared {
                 }
             }
             if let (Some(at), Some(cut)) = (deadline, cut) {
-                let delay =
-                    std::time::Duration::from_millis(at.saturating_sub(crate::lifecycle::now()));
+                let due = at.saturating_sub(crate::lifecycle::now());
+                // The wave had every participant reserved. They are free now for
+                // as long, before the next round of events (VIEW-112).
+                let delay = std::time::Duration::from_millis(due).max(round);
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
-                    _ = tokio::time::sleep(delay) => {
-                        if let Err(e) = directory.resume_cut(cut, peer) {
+                    _ = directory.next_round(delay) => {
+                        if let Err(e) = directory.resume(cut, peer, Resumed::Held) {
                             crate::auth::log_error("Cannot resume deferred rule", e);
                         }
                     }
                 }
             }
         });
+    }
+
+    /// Waits until a run or wave may send the events that it left (VIEW-112).
+    async fn next_round(&self, delay: std::time::Duration) {
+        tokio::time::sleep(delay).await;
+        #[cfg(test)]
+        {
+            let rounds = self.rounds.lock().unwrap().clone();
+            if let Some(rounds) = rounds {
+                rounds.due.send_modify(|due| *due += 1);
+                rounds.permits.acquire().await.unwrap().forget();
+            }
+        }
     }
 
     /// Waits until the gate can admit the space that it `refused`: which space,
@@ -4118,7 +4230,7 @@ impl Shared {
         let acquire = async {
             let (turns, place) = loop {
                 let mut turns = BTreeMap::new();
-                let (mut ready, place) = match runs {
+                let (mut ready, mut place) = match runs {
                     true => directory.run_place(&held).await,
                     false => Default::default(),
                 };
@@ -4164,16 +4276,37 @@ impl Shared {
                     }
                     turns.insert(space, turn);
                 }
-                let wave = {
-                    let waves = directory.waves.lock().unwrap();
-                    let mut reserved = held.iter().filter_map(|id| waves.reserved.get(id));
-                    reserved.next().filter(|_| runs).cloned()
-                };
-                let Some(wave) = wave else {
+                if !runs {
                     break (turns, place);
+                }
+                let (wave, pause) = {
+                    let mut waves = directory.waves.lock().unwrap();
+                    // A background run waits behind queued waves even during
+                    // their pause. An ordinary writer enters through turn_holding
+                    // and waits only for an active reservation (VIEW-112).
+                    let wave = held
+                        .iter()
+                        .find_map(|id| waves.tails.get(id).or_else(|| waves.reserved.get(id)))
+                        .cloned();
+                    let pause = waves.paused_until(&held);
+                    if wave.is_none() && pause.is_none() {
+                        place.begin(&directory, &mut waves, &held);
+                    }
+                    (wave, pause)
                 };
-                drop((turns, place));
-                wave.cancelled().await;
+                // Another run can have finished while this one waited for a
+                // turn. Give up the turns and the worker during its pause.
+                match (wave, pause) {
+                    (Some(wave), _) => {
+                        drop((turns, place));
+                        wave.cancelled().await;
+                    }
+                    (None, Some(until)) => {
+                        drop((turns, place));
+                        tokio::time::sleep_until(until).await;
+                    }
+                    (None, None) => break (turns, place),
+                }
             };
             if runs {
                 return Ok((turns, place));
@@ -4524,7 +4657,7 @@ impl Shared {
         slot.update(|mut live| {
             live.application.writer = Arc::downgrade(peer);
             let (mut live, changed, at) =
-                live.fire_read_issues(peer, (instance, &installed, view), &self.policy)?;
+                live.fire_read_issues(peer, (instance, &installed, view), false, &self.policy)?;
             held = at;
             live.application.writer = Weak::new();
             self.finish_sources(&mut live)?;
@@ -4538,7 +4671,7 @@ impl Shared {
         Ok(held)
     }
 
-    /// Sends the events of a read when their allowance renews. A session has
+    /// Sends the events of a read that were held, at `at`. A session has
     /// one timer for a view, which goes on until nothing is held.
     fn schedule_read(
         self: &Arc<Self>,
@@ -4594,8 +4727,8 @@ impl Shared {
         })
     }
 
-    /// Tries at `at` to send the events that wait for their allowance or for a
-    /// Home.
+    /// Tries at `at` to send the events that wait for their allowance, for a
+    /// Home or for the next round.
     pub(super) fn schedule_issue(
         self: &Arc<Self>,
         id: SpaceId,
@@ -5176,6 +5309,7 @@ impl Shared {
                             let (live, changed, at) = live.fire_read_issues(
                                 peer,
                                 (instance, &installed, view),
+                                true,
                                 &self.policy,
                             )?;
                             held = at;
@@ -5568,6 +5702,7 @@ impl Shared {
                             let (live, changed, at) = live.fire_read_issues(
                                 peer,
                                 (instance, &installed, view),
+                                true,
                                 &self.policy,
                             )?;
                             held = at;
@@ -7309,6 +7444,39 @@ pub(super) mod tests {
     use commonfabric_core_exec::space_instance::{Genesis, PublishedRoles, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::{binding::Store, members::Subject};
+
+    #[tokio::test]
+    async fn overlapping_rounds_leave_their_shared_spaces_free() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let [first, common, last, other] = [1, 2, 3, 4].map(|n| [n; 32]);
+        let earlier = BTreeSet::from([first, common]);
+        let later = BTreeSet::from([common, last]);
+        let token = Arc::new(CancellationToken::new());
+        let next = Arc::new(CancellationToken::new());
+        {
+            let mut waves = shared.waves.lock().unwrap();
+            assert!(waves.enqueue(&earlier, &token).is_empty());
+            assert!(waves.admit_wave(&earlier, &token).is_none());
+            let prior = waves.enqueue(&later, &next);
+            waves.pause(&earlier, std::time::Duration::from_secs(60));
+            waves.release(&earlier, &token);
+            assert!(prior[0].is_cancelled());
+            let until = waves.admit_wave(&later, &next).unwrap();
+            waves.pause(&later, std::time::Duration::from_secs(1));
+            assert_eq!(waves.paused_until(&later), Some(until));
+            assert_eq!(waves.paused_until(&BTreeSet::from([other])), None);
+        }
+        let turn = shared.turn_holding(common, None);
+        drop(tokio::time::timeout(std::time::Duration::from_secs(10), turn).await?);
+        let mut waves = shared.waves.lock().unwrap();
+        waves.pauses.clear();
+        assert!(waves.admit_wave(&later, &next).is_none());
+        assert!(waves.reserved.contains_key(&common));
+        waves.release(&later, &next);
+        Ok(())
+    }
 
     pub(in crate::directory) fn connect(
         host: &Deployment,
@@ -23522,6 +23690,315 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Installs a list whose rows each send an event once the board of another
+    /// space is open.
+    async fn install_listener(
+        directory: &super::super::Directory,
+        peer: &Arc<Peer>,
+    ) -> HostResult<(RuleSpace, RuleSpace)> {
+        let board = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {n:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
+        let listener = r#"
+import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const fill=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Listener=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=tell(s);
+ const open=board!==undefined&&board.n>0;
+ return {connect:connect(s),fill:fill(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,open?{text:task.text}:undefined,"open").pending}))};
+});"#;
+        let listener = RuleSpace::install(directory, peer, listener, |_| {}).await?;
+        let board = RuleSpace::install_seeded(directory, peer, 9, board, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(board.id).await?;
+        turn.slot.wake(shared, board.id)?;
+        board.edit(shared, &mut turn, |store| {
+            use commonfabric_core_store::members::Subject;
+            store.set_member(Subject::Everyone, Some(Role::Reader))?;
+            Ok(())
+        })?;
+        Ok((listener, board))
+    }
+
+    /// T-VIEW-32: a change in another space causes the events of two instances,
+    /// with three rows each. Every round sends one event, and both spaces are free
+    /// after it. The server stops after three rounds, and the next one sends the
+    /// rest.
+    #[tokio::test]
+    async fn both_spaces_are_free_between_two_rounds_of_events() -> HostResult<()> {
+        let limit = std::time::Duration::from_secs(60);
+        tokio::time::timeout(limit, check_rounds()).await?
+    }
+
+    async fn check_rounds() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = || super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy())?;
+        let shared = &directory.shared;
+        let (listener, board) = install_listener(&directory, &peer).await?;
+        let mut turn = shared.turn(listener.id).await.unwrap();
+        turn.slot.wake(shared, listener.id)?;
+        let mut second = [0; 32];
+        turn.slot.update(|mut live| {
+            let made = live.core.instantiate_event(
+                peer.session,
+                listener.plan.header.lineage,
+                &Default::default(),
+                false,
+                listener.created as i64,
+                Some((&[34; 32], live.position + 1)),
+            );
+            second = *made.unwrap().instance_id.as_bytes();
+            Ok(live)
+        })?;
+        let mut steps = 1..;
+        for instance in [listener.instance, second] {
+            let listener = RuleSpace {
+                instance,
+                plan: listener.plan.clone(),
+                lock: listener.lock.clone(),
+                ..listener
+            };
+            let mut step = || (steps.next().unwrap(), &peer);
+            listener.act(shared, &mut turn, step(), "connect", Some(&board))?;
+            listener.act(shared, &mut turn, step(), "fill", None)?;
+        }
+        drop(turn);
+        // The events that each instance has sent. A read of the space waits for
+        // the same turn.
+        let told = async |shared: &Arc<Shared>| -> HostResult<Vec<usize>> {
+            let mut turn = shared.turn(listener.id).await?;
+            turn.slot.wake(shared, listener.id)?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(listener.relation("note")))?;
+            let sent = |id: [u8; 32]| rows.iter().filter(|row| row.owner == id).count();
+            Ok([listener.instance, second].map(sent).to_vec())
+        };
+        assert_eq!(told(shared).await?, [0, 0]);
+        assert!(
+            shared
+                .catalog
+                .watching_rules(board.id)?
+                .contains(&listener.id)
+        );
+
+        let rounds = Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        });
+        *shared.rounds.lock().unwrap() = Some(rounds.clone());
+        let mut due = rounds.due.subscribe();
+        // The run sees both changes in its first turn. The second change
+        // must not let it skip the pause after that turn.
+        let held = shared.turn(listener.id).await?;
+        let mut turn = shared.turn(board.id).await?;
+        for _ in 0..2 {
+            board.act(
+                shared,
+                &mut turn,
+                (steps.next().unwrap(), &peer),
+                "add",
+                None,
+            )?;
+        }
+        drop(turn);
+        drop(held);
+        for round in 1..=3 {
+            due.wait_for(|due| *due == round).await?;
+            let sent = told(shared).await?;
+            assert_eq!(sent.iter().sum::<usize>(), round);
+            assert!(sent[0].abs_diff(sent[1]) <= 1, "{sent:?}");
+            drop(shared.turn(board.id).await?);
+            if round < 3 {
+                rounds.permits.add_permits(1);
+            }
+        }
+        directory.shutdown().await;
+        drop(directory);
+
+        let directory = super::super::Directory::open(dir.path(), policy())?;
+        let shared = &directory.shared;
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        assert_eq!(told(shared).await?, [3, 3]);
+        Ok(())
+    }
+
+    /// T-VIEW-32: a person's own commit sends what its allowance permits, however
+    /// long that takes. The events that it leaves are sent in rounds, one in each
+    /// here.
+    #[tokio::test]
+    async fn held_events_are_sent_in_rounds() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const fill=handler<void,State>((_,s)=>{for(const text of ["a","b","c","d","e"]) s.tasks.push({text});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {fill:fill(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &peer, code, |plan| {
+            plan.rules.values_mut().next().unwrap().budget.effects = 2;
+        })
+        .await?;
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let application = &mut turn.slot.live.as_mut().unwrap().application;
+        application.issue_time = Some(crate::lifecycle::now());
+        // Every pass takes longer than the interval of the allowance.
+        application.issue_step = 1_000;
+        space.submit(shared, &mut turn, 1, &peer, "fill")?;
+        let told = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(space.relation("note")))?;
+            Ok(rows.len())
+        };
+        assert_eq!(told(&turn)?, 2);
+        for sent in 3..=5 {
+            let live = turn.slot.live.as_ref().unwrap();
+            let deadlines = &live.application.issue_deadlines;
+            let (&ingress, _) = deadlines.first_key_value().unwrap();
+            turn.slot.update(|live| {
+                let scan = live.drain_issue_scan(Some(ingress), Some(&peer), &shared.policy)?;
+                Ok(scan.0)
+            })?;
+            assert_eq!(told(&turn)?, sent);
+        }
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.issue_deadlines.is_empty());
+        Ok(())
+    }
+
+    /// T-VIEW-32: a second person makes a change while the events of the first
+    /// one's are sent in rounds. The last of these events makes an agent's run
+    /// due, which works for the second person. Nothing is refused for the first.
+    #[tokio::test]
+    async fn the_last_events_of_a_change_can_make_an_agent_work_for_a_later_one() -> HostResult<()>
+    {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {agent,pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {add:add(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending})),
+ summary:agent<string>(s.told.length===4?{prompt:"Sum up",key:"told"}:undefined).pending};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &first, "add")?;
+        space.edit(shared, &mut turn, |store| {
+            let person = Subject::Principal(second.session.principal);
+            Ok(store.set_member(person, Some(Role::Writer))?)
+        })?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        let file = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let database = rusqlite::Connection::open(file.join("space.sqlite"))?;
+        let personal = commonfabric_core_exec::firing::personal;
+        let mut rules = space.plan.rules.iter();
+        let (agent, _) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+        let person = Value::Bytes(second.session.principal.0.to_vec());
+        let cause = |id: i64, peer: &Peer| PendingRule {
+            id,
+            consumer: space.id,
+            cut: RuleCut {
+                source: [9; 32],
+                generation: 0,
+                position: id as u64,
+            },
+            writer: RuleWriter::new(peer.session.principal, Some(peer)),
+            depth: 0,
+        };
+        let earlier = cause(7, &first);
+        let later = cause(8, &second);
+        for (cause, peer, sent, runs, waits) in [
+            (&earlier, &first, 2, 0, true),
+            (&later, &second, 3, 0, true),
+            (&later, &second, 4, 1, false),
+        ] {
+            let id = cause.id;
+            let mut waited = None;
+            turn.slot.update(|live| {
+                let live = if sent == 3 {
+                    live.replace_causes(std::slice::from_ref(&earlier), &later)?
+                } else {
+                    live
+                };
+                let held = BTreeSet::from([cause.cut.source]);
+                let live =
+                    live.fire_space_issues(cause, Some(peer), true, &held, &shared.policy)?;
+                waited = Some(live.1.is_some());
+                Ok(live.0)
+            })?;
+            assert_eq!(waited, Some(waits), "{id} {sent}");
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let told = store.read(|s| s.scan_relation(space.relation("note")))?;
+            assert_eq!(told.len(), sent, "{id}");
+            let asked = store.read(|s| s.scan_relation(space.key(agent.0)))?;
+            assert_eq!(asked.len(), runs, "{id} {sent}");
+            assert!(asked.iter().all(|row| row.fields[&7] == person));
+        }
+        // The refusal of a rule as a whole names no handler of the plan.
+        let refusals: usize = database.query_row(
+            "SELECT count(*) FROM events WHERE substr(target,33)=? AND retry_key NOT NULL",
+            [(u32::MAX - 4).to_le_bytes()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(refusals, 0);
+        Ok(())
+    }
+
     /// A session causes an event over the allowance. It ends, and its person
     /// leaves the space. The retry sends the event as the creator. Another space
     /// learns who caused the change: the session, if it acts for its person, and
@@ -24562,7 +25039,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         live.application.issue_time = None;
         let mut retained = vec![];
         for (&ingress, &at) in &live.application.issue_deadlines {
-            assert_eq!(at, (start / 1000 + 1) * 1000);
+            // The allowance renews then. The round before it can take longer.
+            assert!(at >= (start / 1000 + 1) * 1000);
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             assert_eq!(scan.targets.len(), 1);
             retained.push((scan.writer.actor, scan.targets.into_iter().next().unwrap()));

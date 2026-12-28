@@ -2297,11 +2297,13 @@ fn retained_binding_blocks_followed_release_without_row_work() {
     store.write(|w| create_reader(w, a.hash())).unwrap();
     let input = check(&a, &b, &locks, &locks);
     assert!(matches!(
-        follow::Migration::begin(&mut store, &input),
+        follow::Migration::begin(&mut store, &|_| false, &input),
         Err(Error::Rejected(UpgradeRejection::ConsumerContractBroken(
             LINEAGE
         )))
     ));
+    // The binding of an instance that the space has removed holds nothing back.
+    assert!(follow::Migration::begin(&mut store, &|_| true, &input).is_ok());
 }
 
 #[test]
