@@ -1211,7 +1211,17 @@ impl<'a> Checker<'a, '_> {
             if let Some(w) = target {
                 self.require(&t, w, el.span())?
             }
-            types.push(t.wide());
+            let ty = match t {
+                T::Optional(item) => item.wide().optional(),
+                t => t.wide(),
+            };
+            let written = match el {
+                ArrayExpressionElement::SpreadElement(sp) => {
+                    items_of(self.source(), &in_place(&sp.argument), None)
+                }
+                _ => el.as_expression().map(in_place).unwrap_or_default(),
+            };
+            types.push((ty, written));
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {
@@ -1226,10 +1236,14 @@ impl<'a> Checker<'a, '_> {
         let mut t = ts
             .next()
             .ok_or_else(|| self.bad(a.span, "write an element type for the empty array"))?;
-        for x in ts {
-            t = self.join(t, x, a.span)?
+        for (ty, written) in ts {
+            // Entries of one type are the common case.
+            if t.0 != ty {
+                t.0 = self.join_values((t.0, &t.1), (ty, &written), a.span)?;
+            }
+            t.1 = both(t.1, written);
         }
-        Ok(t.array())
+        Ok(t.0.array())
     }
     fn equality_overlap(&mut self, l: &Ty, r: &Ty) -> Result<bool> {
         for (value, other) in [(l, r), (r, l)] {
@@ -1650,7 +1664,7 @@ impl<'a> Checker<'a, '_> {
                         T::Undefined => b,
                         T::Optional(value) => {
                             let sides = [(&l.left, (*value).clone()), (&l.right, b)];
-                            c.fallback(child, sides, s)?
+                            c.fallback(child, sides, expected, s)?
                         }
                         // The fallback is never used.
                         value => value,
@@ -1678,7 +1692,9 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.fallback(child, [(&l.left, value), (&l.right, b)], s)?,
+                        value => {
+                            c.fallback(child, [(&l.left, value), (&l.right, b)], expected, s)?
+                        }
                     }
                 } else {
                     let joined = c.join(a.wide(), b.wide(), s);
@@ -1722,15 +1738,6 @@ impl<'a> Checker<'a, '_> {
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
                 c.session_guard = guard;
-                // Preserve optional members when the other arm supplies
-                // only the required fields of a wider record.
-                if let (T::Record(left), T::Record(right)) = (&a, &b)
-                    && left.len() > right.len()
-                    && c.assignable(&b, &a)?
-                    && c.assignable(&a, &b)?
-                {
-                    return Ok(a);
-                }
                 c.choice(child, [(&x.consequent, a), (&x.alternate, b)], expected, s)?
             }
             AssignmentExpression(a) => {
