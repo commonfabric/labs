@@ -1306,7 +1306,20 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
+        store
+            .read_accounted(|snapshot| Ok(self.sees_in(actor, snapshot, labels, instance)))
+            .unwrap_or(false)
+    }
+
+    /// Checks the same instance visibility against the snapshot of a writer turn.
+    pub(super) fn sees_in(
+        &self,
+        actor: ActingSession,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        let Ok(class) = snapshot.instance_label(instance) else {
             return false;
         };
         class.is_none_or(|class| {

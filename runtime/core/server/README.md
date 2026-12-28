@@ -244,10 +244,13 @@ booleans, arrays and objects. For example,
 `CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
 `CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
 individual lists. By default, the server requires `base` and offers `base`,
-`acts-for-write-bound`, `lock-edits`, `d52-compact` and `first-view`. Include
-`first-view` in a custom offer list to let an engine request a view during the
-handshake. Use `CF_CREATION_FILE` to select a policy file or `CF_CREATION` to
-supply the policy as JSON.
+`acts-for-write-bound`, `lock-edits`, `d52-compact`, `first-view` and
+`editor-occurrence`. Include `first-view` in a custom offer list to let an
+engine request a view during the handshake, and `editor-occurrence` to let
+people type in shared editors in an instance's own view, including its
+conditions and lists, even when another page shows that instance. Editors in
+patterns that the view applies stay read-only. Use `CF_CREATION_FILE` to select
+a policy file or `CF_CREATION` to supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
