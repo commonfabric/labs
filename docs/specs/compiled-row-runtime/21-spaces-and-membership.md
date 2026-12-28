@@ -134,21 +134,25 @@ enum CreateResult {
 
   | Role | Admits |
   | --- | --- |
-  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and rows whose label names it, and nothing else |
+  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and, by address, individual rows whose label names it and permits the read |
   | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
   | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
-  A role admits a message. It never decides a read or a write that labels
-  decide. The `sender` role is proposed, behind the setting `sender_role`,
+  A role admits a message. A label that names a principal gives that
+  principal no role. Losing the last role closes access to a private note
+  even for its named reader. The role check adds nothing to the label of a
+  copy in another space, which has its own role check. The `sender` role is
+  proposed, behind the setting `sender_role`,
   and is a row of [Rulings needed](#rulings-needed).
 - **SPACE-11.** A principal's role in a space is the greater of the role in
   its own entry and the role in the `everyone` entry. A principal with
   neither has no role, and every message it sends that names the space
   gets the refusal a missing space gets
-  ([DATA-61](05-data-model.md#references)), except a redemption and a
-  preview of an invitation
-  ([SHARE-8](23-sharing-and-invitations.md#redemption)). `everyone` covers
+  ([DATA-61](05-data-model.md#references)), except for redemption,
+  an invitation preview ([SHARE-8](23-sharing-and-invitations.md#redemption))
+  and a read of a publication for `everyone`
+  ([FOLLOW-2](25-releases-and-following.md#publishing)). `everyone` covers
   every authenticated principal, holds at most `writer`, and never holds
   `owner`.
 - **SPACE-12.** Wherever a module of this specification says "the space's
@@ -427,7 +431,7 @@ struct MembershipChange {
   `writer` writes. After `leave` it still writes, and its own entry is
   gone. `everyone` is refused the `owner` role. In two worlds that differ
   only in whether a space exists, a principal with no role receives equal
-  bytes for every message kind.
+  bytes for every message kind outside the exceptions in SPACE-11.
 - **T-SPACE-4. No role from outside the relation.** The operator's
   principal, a principal the configuration names for any purpose, and a
   session authenticated with a retained copy of the key that names a
