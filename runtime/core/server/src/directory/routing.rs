@@ -15637,7 +15637,7 @@ export const Form = pattern((s: PatternState<State>) => ({
         engine
             .writer()
             .observe_commits(move |n, _| sent.send(n).unwrap());
-        for (id_byte, handler) in [(1, save), (3, add), (4, record)] {
+        for (id_byte, handler) in [(1, save), (3, add), (4, record), (5, reset)] {
             let arguments = if handler == save {
                 let detail = call::Value::Record([(0, call::Value::text(&"Room".into()))].into());
                 commonfabric_core_abi::space::arguments(&[(0, detail)].into()).unwrap()
@@ -15699,6 +15699,12 @@ export const Form = pattern((s: PatternState<State>) => ({
                 assert!(wait);
                 peer.verified.invocation.lock().unwrap().take();
                 // The shell awaits the result verb's receipt before leaving.
+                assert!(
+                    matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
+                    "{frame:?}"
+                );
+                assert_eq!(frame.deltas.len(), 1);
+            } else if handler == reset {
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
                     "{frame:?}"

@@ -3852,6 +3852,8 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Unsupported(Unsupported::Call));
             }
+            // The receiver has no gesture. Its field policies apply to the
+            // writes it makes, including when the same verb can do nothing.
             run = frame
                 .run(
                     &destination,
@@ -3862,7 +3864,6 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
-            // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
             let plan = &forwarded.plan;
             if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {

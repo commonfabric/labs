@@ -77,11 +77,93 @@ async fn missing_provider_caller_integrity_rolls_back_the_parent() {
     timeout(LIMIT, exercise(Call::Unproved)).await.unwrap();
 }
 
+// T-LABEL-38. The provider's button needs a press to add a row. Neither
+// the caller nor the member can keep a new row when the call lacks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_call_does_not_skip_the_review_that_a_verb_needs() {
+    timeout(LIMIT, exercise(Call::Unreviewed)).await.unwrap();
+}
+
+fn require_press(plan: &mut ExecutablePlan) {
+    let text = |value: &str| AtomParameter::Text {
+        value: value.into(),
+    };
+    let writer = PolicyAtom {
+        kind: atom_kind::REVIEWED_HANDLER,
+        parameters: vec![
+            AtomParameter::Int {
+                value: HANDLER.0.into(),
+            },
+            text("Add"),
+            text("Board"),
+            AtomParameter::Tuple {
+                values: vec![AtomParameter::certified(text("Board"))],
+            },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = PolicyId(8);
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [writer].into(),
+                }]
+                .into(),
+            }),
+        },
+    );
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .write_ceiling = Some(policy);
+    plan.interface.reviewed_writers.insert(HANDLER);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let TemplateNode::Element {
+        events, attributes, ..
+    } = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    for (name, text) in [
+        ("data-ui-action", "Add"),
+        ("data-ui-pattern", "Board"),
+        ("data-ui-event-integrity", "Board"),
+    ] {
+        let value = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty,
+            value: Literal::String { value: text.into() },
+        });
+        attributes.insert(name.into(), Attribute::Constant { value });
+    }
+    let event = events.values_mut().next().unwrap();
+    event.target = EventBindingTarget::Reviewed {
+        handler: HANDLER,
+        node: 0,
+        discloses: Default::default(),
+    };
+    event.prediction = Prediction::ConfirmedOnly;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Call {
     Admitted,
     /// The verb requires integrity that the caller does not have.
     Unproved,
+    Unreviewed,
 }
 
 async fn exercise(kind: Call) {
@@ -123,6 +205,9 @@ async fn exercise(kind: Call) {
             .get_mut(&VerbId(0))
             .unwrap()
             .caller_requirements = Some(policy);
+    }
+    if kind == Call::Unreviewed {
+        require_press(&mut plans[1]);
     }
     let [parent, child] = plans.each_ref().map(|p| executable_hash(p).unwrap());
     let paths = plans.each_ref().map(|p| {
@@ -188,8 +273,11 @@ async fn exercise(kind: Call) {
         Outcome::Refused { .. }
     ));
     let receipt = call(&mut sender, parent, 42, child_id).await;
-    if kind == Call::Unproved {
-        assert!(matches!(receipt, Outcome::Refused { .. }), "{receipt:?}");
+    if kind != Call::Admitted {
+        assert!(
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            "{receipt:?}"
+        );
     } else {
         assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
         let ServerMessage::Frame(update) = receive(&mut peer).await else {

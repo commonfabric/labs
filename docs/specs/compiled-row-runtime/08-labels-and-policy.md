@@ -1152,8 +1152,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   refusal for a hash the space does not hold are equal in bytes, in
   counts, and in fuel. After the first session's subscription ends, its
   next `source` request is refused.
-- **T-LABEL-32. Endorsement after a change of source.** The review state
-  endorses the installed plan by hash (CLIENT-70). After an edit changes that
+- **T-LABEL-32. A gesture after a change of source.** The signed gesture
+  names the installed plan by hash (CLIENT-70). After an edit changes that
   hash and the server restarts, a press for the earlier plan fails. A fresh
   press on the same control in the new plan works.
 - **T-LABEL-34. An event no session sent.** A rule's firing and an

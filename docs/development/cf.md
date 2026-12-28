@@ -933,8 +933,10 @@ for the authoring limits and the checks to run.
 
 Calling an exported verb with `cf call` cannot supply a mounted control's
 gesture. Calls from other instances and rules that run when a member joins
-also carry no gesture. A handler that has to run this way must accept an event
-without a gesture and write only fields that allow such a write. If the rule
+also carry no gesture. The installed plan must admit the caller and the
+handler for that event. The runtime checks each write against the field's
+policy. A call can take a branch that leaves a protected field alone, but it
+cannot supply the press needed to write that field. If a rule for new members
 fails, the person still joins and the space records the refused event.
 
 The shell asks for a signed decision on a proposal in Home. The server

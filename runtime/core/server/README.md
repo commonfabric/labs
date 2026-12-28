@@ -82,6 +82,9 @@ Set `invitation_lifetime_ms` to a positive bound for invitations.
 A pattern declares
 [reviewed actions](../../../docs/development/cf.md#reviewed-pattern-actions) in
 its verified template. Each action requires the person's signed confirmation.
+Before deploying, remove `require_plan_endorsement`, `endorsed_plans` and
+`reviewed_actions` from `data/creation.json`. The server cannot start with
+unknown keys in that file.
 
 The `record_delegate_authors` flag in `creation.json` defaults to false. An
 agent's session acts for a person, and what it writes never carries that

@@ -1345,9 +1345,8 @@ an outcome, a retry key, and a place in the batch log
   the compile stays, and a save on the revision before the server's version
   is accepted. A page that reads a response through an input opens before and
   after its plan is replaced, and an owner who goes back to the old plan
-  keeps it. A server whose settings name plans by their hashes replaces none,
-  and the next server without them does. A server also keeps a plan of the
-  Proposals pattern and an outdated or unfixed plan of which the space
+  keeps it. The server keeps the plans it recognizes as supplied releases of
+  the Proposals pattern and an outdated or unfixed plan of which the space
   offers a release. A plan from before a fix for installed patterns is
   compiled once when a page uses it, and runs until then. If the result is
   the same plan, or one that the space refuses, the plan goes on running,

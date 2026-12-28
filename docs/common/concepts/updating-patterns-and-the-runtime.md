@@ -57,9 +57,10 @@ specification first
 where a relaxation is argued. It does not happen again in each space.
 
 The recompiled plan keeps write access because the lock keeps the identifiers
-of the handlers that may write each field. A press on a control covers the
-plan hash it names. If recompilation changes that hash, a person must press
-the control on the new plan.
+of the handlers that may write each field. A signed gesture on a reviewed
+control (`data-ui-action`) covers the plan hash it names. If recompilation
+changes that hash, a person must press the control on the new plan. An
+ordinary press supplies no such proof.
 
 A looser label would also apply to stored rows. Suppose the source says that
 members may read a note, and a compiler wrongly made that "only the author".

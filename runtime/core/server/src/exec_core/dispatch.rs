@@ -583,8 +583,8 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses because a called verb needs an
-    /// owner or a reviewed press, or for a file of another space.
+    /// disposition if a called verb needs an owner or sends a file of another
+    /// space. The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
