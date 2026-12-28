@@ -255,7 +255,8 @@ impl SpaceInstance {
         &mut self,
         input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
     ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
-        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+        let removed = |id| self.admin.removed_instance(id);
+        crate::upgrade::follow::Migration::begin(&mut self.store, &removed, input)
     }
 
     pub fn migrate_release(
@@ -583,13 +584,19 @@ impl SpaceInstance {
             None
         };
         let mut links = projection::load(&self.store, RELEASE_LINKS)?;
+        let removed = |id| self.removed_instance(id);
         // The final directory turn holds the writer through settlement.
         let prior = match (self.running(lineage), offer.previous) {
             (None, None) => [0; 32],
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
-                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
-                        .is_none() =>
+                    && crate::upgrade::broken_binding(
+                        &self.store,
+                        &removed,
+                        previous,
+                        offer.plan,
+                    )?
+                    .is_none() =>
             {
                 saved.plan_hash.0
             }
