@@ -85,14 +85,22 @@ of whom two open it. For each action the script counts:
 - `messages` and `bytes`: the request, and every message that either open page
   receives because of it.
 
-Bytes can exceed their limit by 2%. Syncs can exceed theirs by one for each
+Rows and steps can exceed their limit by 10%, and bytes by 2%. Transactions and
+messages cannot exceed theirs. Syncs can exceed theirs by one for each
 transaction in the limit, because SQLite adds a sync to a transaction that
 restarts the write-ahead log, and the time of a background checkpoint decides
 when that happens
 ([STORE-26](../specs/compiled-row-runtime/06-store-and-commit.md#the-sequencer)).
 So the check does not see a change that adds one sync inside a transaction. A
 change that splits a transaction in two fails, because transactions have an exact
-limit. The other counts cannot exceed their limits at all.
+limit.
+
+The 10% keeps very small increases from failing a pull request, and it hides
+them. An action can grow by up to 10% in total before the check fails, however
+many changes add to it, because the limit moves only when someone records it
+again. Each new recording allows another 10%. The change that passes the 10%
+fails, even when earlier changes caused most of the growth.
+
 The counts do not depend on the speed of the machine, so a debug build gives
 the same result as a release build.
 

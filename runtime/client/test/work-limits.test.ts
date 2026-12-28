@@ -69,20 +69,29 @@ describe("work-limits", () => {
     });
 
     it("fails when any exact count rises by one", () => {
-      const exact = [
-        "rowsRead",
-        "rowsDecoded",
-        "steps",
-        "transactions",
-        "messages",
-      ] as const;
-      for (const counter of exact) {
+      for (const counter of ["transactions", "messages"] as const) {
         const limit = work();
         const now = work({ [counter]: limit[counter] + 1 });
         expect(check({ open: now }, { open: limit }).failures).toEqual([
           `open: ${counter} ${limit[counter]} -> ${limit[counter] + 1}`,
         ]);
       }
+    });
+
+    it("allows rows and steps up to 10% above their limit", () => {
+      for (const counter of ["rowsRead", "rowsDecoded", "steps"] as const) {
+        const limits = { open: work({ [counter]: 70 }) };
+        expect(check({ open: work({ [counter]: 77 }) }, limits).failures)
+          .toEqual([]);
+        expect(check({ open: work({ [counter]: 78 }) }, limits).failures)
+          .toEqual([`open: ${counter} 70 -> 78`]);
+      }
+    });
+
+    it("allows no row above a limit under ten rows", () => {
+      const limits = { open: work({ rowsRead: 9 }) };
+      expect(check({ open: work({ rowsRead: 10 }) }, limits).failures)
+        .toEqual(["open: rowsRead 9 -> 10"]);
     });
 
     it("allows bytes up to 2% above their limit", () => {

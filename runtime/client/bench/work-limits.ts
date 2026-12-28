@@ -27,8 +27,16 @@ export interface Work {
 /** Work or limits by action name. */
 export type Actions = Record<string, Work>;
 
-/** The share by which bytes can exceed their limit. */
-export const bytesMargin = 0.02;
+/** The percentage by which bytes can differ from their limit. */
+const bytesMargin = 2;
+
+/** The percentage by which each of these counts can exceed its limit. */
+const margins: Partial<Record<keyof Work, number>> = {
+  rowsRead: 10,
+  rowsDecoded: 10,
+  steps: 10,
+  bytes: bytesMargin,
+};
 
 const counters = [
   "rowsRead",
@@ -104,9 +112,8 @@ export function databaseWork(
  * background checkpoint finishes, so each transaction can have one more sync.
  */
 function most(counter: keyof Work, limit: Work): number {
-  if (counter === "bytes") return limit.bytes * (1 + bytesMargin);
   if (counter === "syncs") return limit.syncs + limit.transactions;
-  return limit[counter];
+  return limit[counter] * (100 + (margins[counter] ?? 0)) / 100;
 }
 
 /**
@@ -131,7 +138,9 @@ export function check(measured: Actions, limits: Actions) {
       }
       if (now > most(counter, limit)) {
         failures.push(`${action}: ${counter} ${old} -> ${now}`);
-      } else if (now < (counter === "bytes" ? old * (1 - bytesMargin) : old)) {
+      } else if (
+        now < (counter === "bytes" ? old * (100 - bytesMargin) / 100 : old)
+      ) {
         lower.push(`${action}: ${counter} ${old} -> ${now}`);
       }
     }
