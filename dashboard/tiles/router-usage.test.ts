@@ -181,6 +181,9 @@ describe("router usage tile", () => {
     expect(queries[0].query).toContain("FROM `p.x_usage.reports`");
     expect(queries[0].query).toContain("INTERVAL 72 HOUR");
     expect(queries[0].query).toContain("TO_JSON_STRING(labels)");
+    expect(queries[0].query).toContain(
+      "'memory-router-(usage|client-settings)'",
+    );
     expect(queries[0].query).toMatch(/ORDER BY timestamp$/);
 
     const { status, html } = await pageOf(tile);

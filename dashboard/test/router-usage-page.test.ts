@@ -4,7 +4,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { routerUsagePage } from "../router-usage-page.ts";
 import { readUsage } from "../router-usage.ts";
-import { ceilingLine, HOUR_MS, report } from "./router-usage-reports.ts";
+import {
+  ceilingLine,
+  HOUR_MS,
+  report,
+  settingsLine,
+} from "./router-usage-reports.ts";
 
 const HOUR = Date.parse("2026-12-22T05:00:00Z");
 const NOW = HOUR + HOUR_MS + 26 * 60_000;
@@ -114,6 +119,13 @@ describe("routerUsagePage()", () => {
     );
     expect(body.match(/&lt;i&gt;/g)).toHaveLength(2);
     expect(body).not.toContain("<i>");
+  });
+
+  it("shows what a router without a report says of its settings file", () => {
+    const { body, status } = page(settingsLine(A, "refused", NOW));
+    expect(status).toBe("warn");
+    expect(body).toContain(`${A}: the settings file is refused</li>`);
+    expect(body).toContain("no hourly report, settings refused</small>");
   });
 
   it("names a table without a report, and is gray", () => {

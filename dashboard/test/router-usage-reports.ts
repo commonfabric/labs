@@ -60,6 +60,19 @@ export function ceilingLine(host: string, hour: number, written: number): Row {
   });
 }
 
+/** The line that says what came of a router's settings file. */
+export function settingsLine(host: string, verdict: string, at: number): Row {
+  return line(host, at, {
+    event: "memory-router-client-settings",
+    verdict,
+    sha256: null,
+    faulty_block: null,
+    in_force: false,
+    connections: null,
+    sessions_ended: 0,
+  });
+}
+
 /** What `jobs.query` answers with `rows`. */
 export function queryResult(rows: readonly Row[]): Response {
   return Response.json({

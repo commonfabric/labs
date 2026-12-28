@@ -176,10 +176,11 @@ function router(one: Router, now: number, end: number): string {
     ? "no hourly report"
     : `last report ${compactSpan(now - last.written)} ago, on the hour from ${
       utc(last.hour)
-    } UTC${last.settings === undefined ? "" : `, settings ${last.settings}`}`;
-  return `<h3>${escapeHtml(one.name)}<small>${escapeHtml(about)}</small></h3>${
-    charts([one], end)
-  }`;
+    } UTC`;
+  const settings = one.settings ? `, settings ${one.settings.result}` : "";
+  return `<h3>${escapeHtml(one.name)}<small>${
+    escapeHtml(about + settings)
+  }</small></h3>${charts([one], end)}`;
 }
 
 function deployment(one: Deployment, now: number, end: number): string {
@@ -236,13 +237,11 @@ export interface ReadFailure {
 const item = (status: Status, text: string) =>
   `<li><span class="dot ${STATUS_DOT[status]}"></span>${escapeHtml(text)}</li>`;
 
-const itemFor = ({ kind, what, router, hour }: Finding) =>
-  item(
-    FINDING_STATUS[kind],
-    router === undefined || hour === undefined
-      ? what
-      : `${router}, hour from ${utc(hour)} UTC: ${what}`,
-  );
+const itemFor = ({ kind, what, router, hour }: Finding) => {
+  const when = hour === undefined ? "" : `, hour from ${utc(hour)} UTC`;
+  const where = router === undefined ? "" : `${router}${when}: `;
+  return item(FINDING_STATUS[kind], where + what);
+};
 
 /** The page for `usage`, or for no reading yet, as it stands at `now`. */
 export function routerUsagePage(

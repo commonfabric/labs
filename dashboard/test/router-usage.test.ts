@@ -12,7 +12,13 @@ import {
   usageKey,
   usageTables,
 } from "../router-usage.ts";
-import { ceilingLine, HOUR_MS, line, report } from "./router-usage-reports.ts";
+import {
+  ceilingLine,
+  HOUR_MS,
+  line,
+  report,
+  settingsLine,
+} from "./router-usage-reports.ts";
 
 const HOUR = Date.parse("2026-12-22T05:00:00Z");
 const NOW = HOUR + HOUR_MS + 30 * 60_000;
@@ -140,9 +146,11 @@ describe("router-usage", () => {
       const [, labels, text] = report(A, HOUR, "everything", "requests", {
         settings: "applied",
       });
-      const [hour] =
-        routersOf(read(first, [String(NOW), labels, text]))[0].hours;
-      expect(hour).toMatchObject({ settings: "applied", written: NOW });
+      const [{ hours, settings }] = routersOf(
+        read(first, [String(NOW), labels, text]),
+      );
+      expect(hours[0].written).toBe(NOW);
+      expect(settings).toMatchObject({ result: "applied", written: NOW });
     });
   });
 
@@ -370,6 +378,35 @@ describe("router-usage", () => {
       expect(found(started("missing", 1800))).toEqual([]);
       expect(found(started("missing", 3599))).toHaveLength(1);
       expect(found(started("refused", 1800))).toHaveLength(1);
+    });
+
+    it("follows what a router last said of its settings file", () => {
+      const said = (verdict: string, hoursAgo: number) =>
+        settingsLine(A, verdict, NOW - hoursAgo * HOUR_MS);
+      const refused = [["fault", "the settings file is refused"]];
+      expect(found(said("refused", 0))).toEqual(refused);
+      expect(found(said("refused", 60))).toEqual(refused);
+      expect(found(said("refused", 60), said("applied", 1))).toEqual([]);
+      expect(found(said("applied", 60), said("refused", 50))).toEqual(refused);
+      // A start, at which the file comes a moment later or not at all.
+      expect(found(said("missing", 1))).toEqual([]);
+    });
+
+    it("keeps a refused file of an idle router, and not of one that stopped", () => {
+      const last = (hoursAgo: number, minutesAfterStart: number) => {
+        const hour = HOUR - hoursAgo * HOUR_MS;
+        const [, labels, text] = report(A, hour, "everything", "requests", {
+          settings: "refused",
+        });
+        return [String(hour + minutesAfterStart * 60_000), labels, text];
+      };
+      expect(found(last(9, 61))).toHaveLength(1);
+      expect(found(last(9, 60))).toHaveLength(1);
+      expect(found(last(9, 59))).toEqual([]);
+      expect(found(last(0, 59))).toHaveLength(1);
+      // It started again, with the same file.
+      const again = settingsLine(A, "refused", HOUR - 8 * HOUR_MS);
+      expect(found(last(9, 59), again)).toHaveLength(1);
     });
 
     it("finds damaged lines of the last two hours", () => {
