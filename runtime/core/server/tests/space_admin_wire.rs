@@ -6758,6 +6758,8 @@ mod named_readers;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/open_again.rs"]
+mod open_again;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]

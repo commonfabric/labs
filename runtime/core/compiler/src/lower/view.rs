@@ -2512,13 +2512,7 @@ impl<'a> Lower<'a, '_> {
             if param.initializer.is_some() {
                 return Err(f.fail("use declared defaults"));
             }
-            f.bind(&param.pattern, Binding::State)?;
-        }
-        if let Some(param) = body.params.items.get(1) {
-            if param.initializer.is_some() {
-                return Err(f.fail("use the supplied pattern context"));
-            }
-            f.bind(&param.pattern, Binding::Context)?;
+            self.bind_fields(&mut f, &param.pattern, Binding::State)?;
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
@@ -2603,6 +2597,12 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
+        if let Some(param) = body.params.items.get(1) {
+            if param.initializer.is_some() {
+                return Err(f.fail("use the supplied pattern context"));
+            }
+            self.bind_fields(&mut f, &param.pattern, Binding::Context)?;
+        }
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             if let Statement::ExpressionStatement(statement) = st
                 && let Expression::CallExpression(call) =
@@ -2793,7 +2793,15 @@ impl<'a> Lower<'a, '_> {
             let caller_slot = queries.get(&name).map(|(_, _, v)| v.id);
             let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
-                self.bind_value(&mut f, &param.pattern, v)?;
+                let value = match (&param.initializer, &self.plan.types[v.ty.0 as usize]) {
+                    (Some(default), &TypeDef::Optional { value: ty }) => {
+                        self.value_or(&mut f, v, (ty, None), param.span, |this, inner| {
+                            this.expected(inner, default, ty)
+                        })?
+                    }
+                    _ => v,
+                };
+                self.bind_value(&mut f, &param.pattern, value)?;
                 let body = Body::arrow(arrow);
                 let returned = body
                     .returned()

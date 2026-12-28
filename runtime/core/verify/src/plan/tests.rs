@@ -943,8 +943,7 @@ fn verifies_scalar_payloads_and_reserves_handles_for_references() {
     });
 }
 
-#[test]
-fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
+fn drop_plan() -> (ExecutablePlan, TypeId, TypeId) {
     let mut plan = query_fixture();
     plan.effects.clear();
     let detail = TypeId(plan.types.len() as u32);
@@ -975,6 +974,12 @@ fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
         children: vec![],
         events: [("cf-drop".into(), event)].into(),
     };
+    (plan, argument, detail)
+}
+
+#[test]
+fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
+    let (mut plan, argument, detail) = drop_plan();
     verify_plan(&plan).unwrap();
 
     mutation(&plan, InvalidEventBinding, |changed| {
@@ -1005,6 +1010,79 @@ fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
         fields: [(FIELD, field(ROW_REF))].into(),
     };
     verify_plan(&plan).unwrap();
+}
+
+/// A drop zone takes a row shown on the page. A guest can name a row
+/// only through a collection the page gave it.
+#[test]
+fn a_guest_verb_cannot_take_the_handle_of_a_drop_zone() {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let mut event = event_mut(&mut plan).clone();
+    let name = "sourceCell";
+    event
+        .arguments
+        .insert(FIELD, EventArgument::Payload { name: name.into() });
+    let file = |path: &str| GuestFile {
+        specifier: path.into(),
+        path: "".into(),
+        hash: [1; 32],
+        size: 1,
+        media_type: guest_media_type(path.as_bytes()).into(),
+    };
+    let guest = |event: EventBinding, kind: &str| {
+        let binding = GuestBinding {
+            name: "move".into(),
+            kind: "verb".into(),
+            hole: None,
+            ty: event.argument_row_type,
+            shape: ValueShape {
+                name: "move".into(),
+                kind: "record".into(),
+                fields: vec![ValueShape {
+                    name: name.into(),
+                    kind: kind.into(),
+                    fields: vec![],
+                }],
+            },
+        };
+        TemplateNode::Guest {
+            frame: Box::new(GuestFrame {
+                version: 1,
+                document: file("index.html"),
+                script: file("guest.js"),
+                assets: vec![],
+                grants: vec![],
+                bindings: vec![binding],
+            }),
+            events: [("move".into(), event)].into(),
+        }
+    };
+    // The guest can send an ordinary value under this name.
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "bigint");
+    verify_plan(&plan).unwrap();
+
+    let (mut plan, argument, _) = drop_plan();
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    let row = EventArgument::GuestRow {
+        name: name.into(),
+        collection: FIELD,
+    };
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(FIELD, row.clone());
+    });
+    // Neither the drop handle nor a guest row without a collection works.
+    for guest_row in [false, true] {
+        mutation(&plan, InvalidEventBinding, |changed| {
+            let mut event = event_mut(changed).clone();
+            if guest_row {
+                event.arguments.insert(FIELD, row.clone());
+            }
+            changed.templates.get_mut(&TEMPLATE).unwrap().root = guest(event, "ref");
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
