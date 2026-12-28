@@ -458,6 +458,12 @@ impl<'a> Checker<'a, '_> {
         if tag.eq_ignore_ascii_case("cf-iframe") {
             return Err(c.error(open.span, "declare a guest<Contract> instead of cf-iframe"));
         }
+        if tag == "cf-link-preview" {
+            return Err(c.error(
+                open.span,
+                "use <a href> instead of cf-link-preview, which draws nothing",
+            ));
+        }
         if let Some(T::Guest(files, contract)) = &target {
             c.guest_attributes(x, contract)?;
             c.facts.guests.insert(
@@ -714,6 +720,9 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }
+                    if tag == "cf-cfc-authorship" && k == "avatar" {
+                        return Err(c.error(a.span, "remove avatar, which draws nothing"));
+                    }
                     if tag == "cf-url-param"
                         && k == "name"
                         && !matches!(&a.value, Some(JSXAttributeValue::StringLiteral(l))
@@ -953,6 +962,10 @@ impl<'a> Checker<'a, '_> {
             if !matches!(f.ty, T::Optional(_)) && !supplied.contains(&k) {
                 return Err(c.error(open.span, &format!("missing attribute {k}")));
             }
+        }
+        let place = (c.file.clone(), open.span.start);
+        if c.facts.applications.contains_key(&place) {
+            c.facts.given.insert(place, supplied.clone());
         }
         if let Some(component) = c.table.components.get(tag) {
             for (k, t) in &component.attributes {

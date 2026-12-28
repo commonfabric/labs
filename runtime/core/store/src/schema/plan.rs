@@ -25,6 +25,9 @@ CREATE INDEX IF NOT EXISTS anchor_owner ON text_anchors(owner);
 CREATE INDEX IF NOT EXISTS anchor_source ON text_anchors(source);
 ";
 
+pub(crate) const PLAN_HEADER_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS plans_header ON plans(substr(executable, 1, 79))";
+
 pub(crate) const METADATA: &str = r"
 CREATE TABLE IF NOT EXISTS file_refs (hash BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds >= 0),
     removed INTEGER) WITHOUT ROWID;

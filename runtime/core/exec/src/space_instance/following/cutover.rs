@@ -11,6 +11,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_store::{
     binding::{Snapshot, SourceFiles, Store, StoredSourceBundle},
     instances::Instance,
+    space::follow::Refusal as ReleaseRefusal,
 };
 use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeMap;
@@ -27,7 +28,6 @@ pub struct Cutover<'a> {
     pub follow: Follow,
     pub ingress: Hash,
     pub number: u64,
-    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
     pub migration: Option<binding::ReleaseMigration>,
     pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
@@ -255,11 +255,22 @@ impl SpaceInstance {
         job.turn(&mut self.store)
     }
 
+    /// The refusal that this comparison or a later one gave to a release.
+    pub fn release_refusal(
+        &self,
+        id: Hash,
+        digest: Hash,
+    ) -> binding::Result<Option<ReleaseRefusal>> {
+        self.store
+            .release_refusal(id, digest, crate::upgrade::COMPARISON)
+    }
+
     pub fn refuse_release(&mut self, id: Hash, digest: Hash, stage: &Stage) -> binding::Result<()> {
         self.store.refuse_release(
             id,
             digest,
-            commonfabric_core_store::space::follow::Refusal {
+            crate::upgrade::COMPARISON,
+            ReleaseRefusal {
                 reason: stage.refusal.clone().ok_or(INVALID)?,
                 changes: stage.changes.clone(),
                 difference: stage.difference.clone(),
@@ -424,6 +435,18 @@ impl SpaceInstance {
             debug: None,
             files: Some(files),
         }))
+    }
+
+    /// The version of the compiler that is known to give the plan of `running`
+    /// from its source. This does not read the source.
+    pub fn compiler_version(&self, running: &Saved) -> binding::Result<Option<String>> {
+        let Some(bundle) = running.bundle_id else {
+            return Ok(None);
+        };
+        match release_compiler(&self.store, running.plan_hash, bundle)? {
+            Some(version) => Ok(Some(version)),
+            None => self.store.compiler_version(running.plan_hash, bundle),
+        }
     }
 
     /// Returns true if `running` is an installed release whose bundle was kept,
@@ -601,7 +624,6 @@ impl SpaceInstance {
                     digest,
                     restored_position: offer.restored_position,
                     migration: offer.migration.as_ref(),
-                    evidence: offer.evidence,
                 },
             )?;
             if let Some(previous) = offer.previous
@@ -783,6 +805,42 @@ mod tests {
         assert_eq!(lock(second), Some(vec![2]));
         // The space holds no lock for this plan.
         assert_eq!(lock(unknown), Some(vec![2]));
+    }
+
+    /// The hash of a plan leaves out the names of the fields of a list, so a
+    /// release that renames one can carry the plan that already runs.
+    /// This reads the names. The test writes the record of each release itself.
+    #[test]
+    fn a_plan_that_comes_again_has_the_names_of_the_later_release() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [page, card, next] = [4, 5, 6].map(|n| PlanHash([n; 32]));
+        for (batch, plan) in [(1, page), (2, page), (3, next)] {
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            row.fields.insert(2, Value::Bytes(vec![batch as u8]));
+            let imports = if plan == page {
+                card.0.to_vec()
+            } else {
+                vec![]
+            };
+            row.fields.insert(3, Value::Bytes(imports));
+            let mut rows = projection::load(&space.store, GENERATIONS).unwrap();
+            rows.insert(plan.0, row);
+            space
+                .store
+                .write(|w| projection::publish(w, GENERATIONS, rows))
+                .unwrap();
+            space.releases.take();
+            space
+                .admin
+                .applied_release(OWNER, lineage, plan, None, batch)
+                .unwrap();
+            // The third release brings neither plan, so both keep their names.
+            let names = Some(vec![batch.min(2) as u8]);
+            for plan in [page, card] {
+                assert_eq!(space.instance_lock(lineage, plan).unwrap(), names);
+            }
+        }
     }
 
     #[test]

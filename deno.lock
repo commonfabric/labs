@@ -1202,6 +1202,7 @@
       },
       "runtime/client": {
         "dependencies": [
+          "npm:esbuild@~0.25.12",
           "npm:playwright-core@1.66.1"
         ]
       },

@@ -200,6 +200,7 @@ fn t_store_27_commit_pages_rolls_back_only_the_excess_event() {
 struct Postings {
     documents: Vec<(search::RowKey, Text)>,
     attempts: usize,
+    retired: Vec<search::RowKey>,
 }
 
 impl DeriveHook for Postings {
@@ -230,6 +231,9 @@ impl DeriveHook for Postings {
 
     fn write_indexes(&mut self, writer: &binding::Writer) -> Result<()> {
         self.attempts += 1;
+        for key in &self.retired {
+            writer.change_text_number(key, true)?;
+        }
         for (key, text) in &self.documents {
             writer.change_text_index(
                 TEXT,
@@ -360,9 +364,68 @@ fn check_rollback(with_hook: bool) {
     assert_eq!(record(&store, 0, 1).events[1].outcome, refusal);
 }
 
+/// The definition of the index, which names the lineage and an executable.
+fn definition() -> Vec<u8> {
+    [&LINEAGE.0[..], &[7; 32], &[0; 4]].concat()
+}
+
+fn publish(store: &mut Store, rows: &[Row]) -> binding::Result<()> {
+    let site = definition();
+    store.write(|w| w.prepare_text_site(TEXT, &site))?;
+    for row in rows {
+        let Value::Text(text) = &row.fields[&4] else {
+            unreachable!()
+        };
+        let key = search::RowKey {
+            relation: RELATION.relation.0,
+            id: row.id.to_vec(),
+        };
+        let document = search::Document {
+            key: &key,
+            position: 1,
+            existence: 2,
+            contribution: 2,
+            equality: &[],
+            fields: &[Text::from_index_key(text).unwrap()],
+            tested: &[],
+        };
+        store.write(|w| w.change_text_index(TEXT, None, Some(&document)))?;
+    }
+    store.write(|w| w.publish_text_site(TEXT, &site))
+}
+
+/// Commits rows with their postings in one event.
+fn commit(store: &mut Store, ingress: u64, rows: &[Row], postings: &mut Postings) -> BatchReport {
+    let mut overlay = accepted();
+    overlay
+        .upserts
+        .extend(rows.iter().map(|row| (RELATION, row.clone())));
+    Sequencer::open(store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(ingress)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone()),
+            BatchOptions {
+                derive: Some(postings),
+                write_plane: Some(Box::new(|_, _| Ok(()))),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+}
+
 /// STORE-76. The copies hold more bytes than a commit can write.
 #[test]
 fn one_event_copies_stored_texts_of_any_size() {
+    copy_texts(false);
+}
+
+#[test]
+fn one_event_copies_texts_stored_with_narrow_counts() {
+    copy_texts(true);
+}
+
+fn copy_texts(older: bool) {
     const TEXTS: u64 = 100;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copies");
@@ -370,40 +433,155 @@ fn one_event_copies_stored_texts_of_any_size() {
     let mut copies = Vec::new();
     for n in 0..TEXTS {
         let mut original = row(n, 0, n as i64);
-        let text = format!("copied {n}{}", " ".repeat(1 << 20));
+        let mut text = format!(
+            "copied {n} {}",
+            " a long note with words to index".repeat(34000)
+        );
+        text.truncate(1 << 20);
         original.fields.insert(4, Value::text(&Text::from(&*text)));
         store.write(|w| w.upsert(RELATION, &original)).unwrap();
         original.id = id(TEXTS + n);
         copies.push(original);
     }
+    if older {
+        store.park().unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE blobs SET refs = 1", [])
+            .unwrap();
+        store = Store::open(&path).unwrap();
+    }
     store.take_work();
-    let mut postings = Postings::default();
-    let mut overlay = accepted();
-    let written = copies.iter().map(|row| (RELATION, row.clone()));
-    overlay.upserts.extend(written);
-    let report = Sequencer::open(&mut store, BatchLimits::default())
-        .unwrap()
-        .submit(
-            vec![event(1)],
-            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone()),
-            BatchOptions {
-                derive: Some(&mut postings),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let report = commit(&mut store, 1, &copies, &mut Postings::default());
     assert_eq!(report.accepted, 1, "{:?}", report.outcomes);
     let written = store.take_work().bytes_written;
-    assert!(written < 4 << 20, "{written}");
+    if !older {
+        assert!(written < 4 << 20, "{written}");
+    }
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.read(|s| s.text_site_reset_pending(TEXT.id)).unwrap());
+    let stored = rows(&store);
+    assert_eq!(stored[&RELATION].len(), 2 * TEXTS as usize);
+    if older {
+        return;
+    }
+    // The site projects the copies, which have the second block of IDs.
+    let persisted: Vec<_> = copies
+        .iter()
+        .map(|row| stored[&RELATION][&row.id].clone())
+        .collect();
+    store.clear_text_site(TEXT.id).unwrap();
+    publish(&mut store, &persisted).unwrap();
     let expected: Vec<_> = copies.iter().map(|row| row.id.to_vec()).collect();
     assert_eq!(found(&store, "copied"), expected);
-    let stored = rows(&store);
     for copy in &copies {
         assert_eq!(stored[&RELATION][&copy.id].fields[&4], copy.fields[&4]);
     }
     let db = Connection::open(&path).unwrap();
     let twice = "blobs WHERE refs % (1 << 40) = 2";
     assert_eq!(count(&db, twice) as u64, TEXTS);
+}
+
+/// The projection budget counts the text of every row, even when all the
+/// rows refer to the same stored value.
+#[test]
+fn repeated_projections_leave_the_index_for_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeated");
+    let mut store = installed(&path);
+    publish(&mut store, &[]).unwrap();
+    let text = Value::text(&Text::from("word ".repeat(110_000).as_str()));
+    let copies: Vec<_> = (0..8)
+        .map(|n| {
+            let mut copy = row(n, 0, n as i64);
+            copy.fields.insert(4, text.clone());
+            copy
+        })
+        .collect();
+    let report = commit(&mut store, 1, &copies, &mut Postings::default());
+    assert_eq!(report.accepted, 1);
+    assert!(store.read(|s| s.text_site_reset_pending(TEXT.id)).unwrap());
+    store.clear_text_site(TEXT.id).unwrap();
+    let persisted: Vec<_> = rows(&store)[&RELATION].values().cloned().collect();
+    publish(&mut store, &persisted).unwrap();
+    assert_eq!(found(&store, "word").len(), copies.len());
+}
+
+/// SEARCH-17. The rows fit in the commit, and the postings do not fit beside them.
+#[test]
+fn an_event_commits_without_the_postings_that_do_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("postings");
+    let mut store = installed(&path);
+    publish(&mut store, &[]).unwrap();
+    let mut seed = 1_u32;
+    let mut written = Vec::new();
+    for n in 0..42 {
+        let mut row = row(n, 0, n as i64);
+        let mut text = String::from("stored");
+        // Each word is new, so that its postings take more room than the word.
+        while n % 10 == 0 && text.len() < 1 << 20 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text.push_str(&format!(" {seed:x}"));
+        }
+        row.fields.insert(4, Value::text(&Text::from(&*text)));
+        if n % 10 != 0 {
+            row.fields
+                .insert(2, Value::Bytes(vec![n as u8; (1 << 20) + (1 << 16)]));
+        }
+        written.push(row);
+    }
+    // A retired search still numbers its rows, in insertion order.
+    let mut postings = Postings::default();
+    for n in [2, 1] {
+        postings.retired.push(search::RowKey {
+            relation: RELATION.relation.0 + 1,
+            id: id(n).to_vec(),
+        });
+    }
+    let report = commit(&mut store, 1, &written, &mut postings);
+    assert_eq!(report.accepted, 1, "{:?}", report.outcomes);
+    assert_eq!(rows(&store)[&RELATION].len(), written.len());
+    assert_eq!(store.read(|s| s.text_site(&definition())).unwrap(), None);
+
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.read(|s| s.text_site(&definition())).unwrap(), None);
+    {
+        let db = Connection::open(&path).unwrap();
+        let mut query = db
+            .prepare("SELECT id FROM search_rows WHERE relation=? ORDER BY n")
+            .unwrap();
+        let ids = query
+            .query_map([RELATION.relation.0 + 1], |row| row.get::<_, [u8; 32]>(0))
+            .unwrap();
+        assert_eq!(
+            ids.map(|id| id.unwrap()).collect::<Vec<_>>(),
+            [id(2), id(1)]
+        );
+    }
+    // One row with all distinct terms exceeds even a rebuild transaction.
+    // The server can still search the stored rows by scanning them (SEARCH-17).
+    assert!(store.read(|s| s.text_site_reset_pending(TEXT.id)).unwrap());
+    store.clear_text_site(TEXT.id).unwrap();
+    let persisted: Vec<_> = rows(&store)[&RELATION].values().cloned().collect();
+    assert!(matches!(
+        publish(&mut store, &persisted),
+        Err(binding::Error::WalBudgetExceeded)
+    ));
+    store.clear_text_site(TEXT.id).unwrap();
+    assert_eq!(store.read(|s| s.text_site(&definition())).unwrap(), None);
+    for row in &written {
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|stored| stored.id == row.id)
+                .unwrap()
+                .fields,
+            row.fields
+        );
+    }
 }
 
 /// STORE-76. A server that counts from zero can run on the store in between.

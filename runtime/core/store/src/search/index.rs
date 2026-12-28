@@ -330,6 +330,20 @@ impl Writer<'_> {
         // Check the current directory inside the row transaction, even when
         // this site has no turn in the shared maintenance budget.
         let state = self.write_op(|db| db.run(|c| index.state(c)))?;
+        if state != State::Inactive
+            && let Some(left) = self.posting_budget.get()
+        {
+            let fields = old.into_iter().chain(new).flat_map(|row| row.fields);
+            let left = fields.fold(left, |n, text| n.saturating_sub(text.index_key().len()));
+            self.posting_budget.set(Some(left));
+            if left == 0 {
+                self.start_text_reset(index)?;
+                if let Some(row) = old.or(new) {
+                    self.change_text_number(row.key, new.is_some())?;
+                }
+                return Ok(());
+            }
+        }
         if state == State::Inactive
             || matches!(
                 self.write_op(|db| db.run(|c| index.structure(c, RETIRE_SEGMENTS)))?,
@@ -596,15 +610,22 @@ impl Index {
                 "Text search row has a mismatched identity or field count",
             ));
         }
-        let number = if old.is_some() {
-            db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
-                .query_row(params![key.relation, key.id], |row| row.get(0))?
-        } else {
-            db.prepare_cached("INSERT OR IGNORE INTO search_rows(relation, id) VALUES (?, ?)")?
+        if old.is_none() {
+            // A rebuild can have numbered the row already. Even an ignored
+            // insert advances SQLite's sequence on each restart.
+            let insert = if state == State::Building {
+                "INSERT INTO search_rows(relation, id)
+                 SELECT ?1, ?2 WHERE NOT EXISTS (
+                     SELECT 1 FROM search_rows WHERE relation = ?1 AND id = ?2)"
+            } else {
+                "INSERT OR IGNORE INTO search_rows(relation, id) VALUES (?, ?)"
+            };
+            db.prepare_cached(insert)?
                 .execute(params![key.relation, key.id])?;
-            db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
-                .query_row(params![key.relation, key.id], |row| row.get(0))?
-        };
+        }
+        let number = db
+            .prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
+            .query_row(params![key.relation, key.id], |row| row.get(0))?;
         if let (Some(old), Some(new)) = (old, new)
             && old.contribution == new.contribution
             && old.existence == new.existence
