@@ -36,6 +36,7 @@ import {
   encodeSpaceMessage,
   encodeTextEdit,
   type EventMessage,
+  eventProvenance,
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
@@ -1201,10 +1202,11 @@ export class RowDriver {
         );
       }
       const requestId = this.#nextRequest();
+      const states = this.#welcome?.offers?.includes(eventProvenance);
       return queue.next(
         (sequence) =>
           signInvocation(
-            request,
+            states ? request : { ...request, statement: undefined },
             spaceKey,
             binding,
             this.#key,

@@ -1029,6 +1029,7 @@ impl BrowserBindings {
             let people = directory.roles.clone();
             let inputs = directory.configure(&plan, Some(labels));
             if directory.roles != people {
+                worlds.roles_changed();
                 changed.insert(owner);
             }
             for (input, _) in directory.external() {

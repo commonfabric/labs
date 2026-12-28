@@ -49,27 +49,43 @@ pub(super) struct BrowserEnds(Vec<BrowserEnd>);
 
 struct BrowserEnd {
     peer: Arc<Peer>,
+    resume_editors: bool,
     requests: Vec<(u32, u32)>,
 }
 
 impl BrowserEnds {
     fn take(&mut self, engine: &mut Engine) {
+        let editors = engine.paused().directory_editor_sessions();
         let core = engine.core.borrow();
         for client in std::mem::take(&mut engine.clients).into_values() {
             if let Some(peer) = client.peer.upgrade() {
-                let requests = core.subscription_requests(client.session.acting.id);
-                self.0.push(BrowserEnd { peer, requests });
+                let session = client.session.acting.id;
+                self.0.push(BrowserEnd {
+                    peer,
+                    requests: core.subscription_requests(session),
+                    resume_editors: editors.contains(&session),
+                });
             }
         }
     }
 
     pub(super) fn release(mut self, live: &Live) {
-        for BrowserEnd { peer, requests } in self.0.drain(..) {
+        for BrowserEnd {
+            peer,
+            requests,
+            resume_editors,
+        } in self.0.drain(..)
+        {
             peer.update_presence(live.core.space_id(), |reads| reads.engine.clear());
             // Queue the end before another space can reuse the same ID.
             let mut subs = peer.subs.lock().unwrap();
             forget_mounts(&peer, &mut subs, &requests);
             live.end_subscriptions(&peer, &requests);
+            // The directory still serves the page, so no end tells its editors
+            // that their stream of changes has gone away.
+            if resume_editors {
+                peer.closed.cancel();
+            }
         }
     }
 }
@@ -79,7 +95,7 @@ impl Drop for BrowserEnds {
         // As in Engine::drop, reconnect clients whose mounts the server lost.
         // No frame from a refused write may reach them.
         for end in &self.0 {
-            if !end.requests.is_empty() {
+            if end.resume_editors || !end.requests.is_empty() {
                 end.peer.closed.cancel();
             }
         }
@@ -298,6 +314,8 @@ pub(super) struct Engine {
     members: Option<super::application::Members>,
     paused: Option<Paused>,
     publication: Option<super::routing::EnginePublication>,
+    /// The directory has changed something that the editor streams lack.
+    editors_behind: bool,
 }
 
 impl Engine {
@@ -1170,6 +1188,10 @@ pub(super) fn invocation(
     if crate::exec_core::is_refresh(event) {
         return directory_mounted.then_some(Invocation::Action);
     }
+    // Only the queue keeps the versions of a shared text.
+    if event.handler == commonfabric_core_abi::collaborative::EDIT {
+        return None;
+    }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
             || plan.handlers.contains_key(&HandlerId(event.handler))
@@ -1365,6 +1387,122 @@ pub(super) fn any_provider(
     false
 }
 
+/// The parts of [`Live`] that connecting a browser session needs while the
+/// rows of the space are taken out of it.
+struct Connecting<'a> {
+    space: SpaceId,
+    engine: &'a mut Option<Engine>,
+    application: &'a mut super::application::Worker,
+    generation: u64,
+    journal_gap_gen: u64,
+}
+
+impl Connecting<'_> {
+    /// Opens the engine of this space, if it is not open, and connects the
+    /// browser session of `peer` to its queue. Returns whether the queue has
+    /// room for the session.
+    fn connect(
+        self,
+        peer: &Arc<Peer>,
+        mut store: Store,
+        root: Option<Instance>,
+        event: bool,
+        writing: bool,
+    ) -> HostResult<(Store, bool)> {
+        let actor = peer.session.principal;
+        if self.engine.is_none() {
+            let directory = self
+                .application
+                .directory
+                .upgrade()
+                .ok_or("Directory stopped")?;
+            let (mut engine, writer) = Engine::open(
+                store,
+                &directory,
+                root,
+                actor,
+                peer.limits.clone(),
+                self.generation,
+                self.application.space.get_mut().take(),
+                &self.application.plans,
+            )?;
+            engine.journal_gap_gen = self.journal_gap_gen;
+            store = writer;
+            *self.engine = Some(engine);
+        }
+        let engine = self.engine.as_mut().unwrap();
+
+        let paused = engine.paused.as_mut().expect("paused engine");
+        // A draft refresh is admitted through the same queue as a write.
+        if event {
+            paused.refresh_admission(&mut store, &engine.queue, |bound| {
+                self.application.return_ingress(bound)
+            })?;
+        }
+        if writing || !engine.clients.contains_key(&peer.id) {
+            engine
+                .core
+                .get_mut()
+                .prepare_writer(&mut store, paused.labels_mut(), actor)?;
+        }
+        let queue = &engine.queue;
+        engine.clients.retain(|_, c| {
+            let live = c
+                .peer
+                .upgrade()
+                .is_some_and(|p| p.active() && !p.closed.is_cancelled());
+            if !live {
+                engine
+                    .core
+                    .get_mut()
+                    .authorities()
+                    .remove(&c.session.acting.id);
+                engine
+                    .core
+                    .get_mut()
+                    .directory_links()
+                    .remove(&c.session.acting.id);
+                queue.disconnect(&c.session);
+            }
+            live
+        });
+        if let std::collections::btree_map::Entry::Vacant(slot) = engine.clients.entry(peer.id) {
+            let Some((session, output)) =
+                queue.connect(actor, PrincipalId(peer.session.session_signing_key))
+            else {
+                return Ok((store, false));
+            };
+            let (_, reader) = crate::exec_core::Receipts::attach(&store, engine.core.get_mut())?;
+            session
+                .delivery
+                .get_or_init(|| (peer.verified.clone(), reader));
+            engine
+                .core
+                .get_mut()
+                .authorities()
+                .insert(session.acting.id, peer.verified.clone());
+            engine.core.get_mut().directory_links().insert(
+                session.acting.id,
+                Arc::new(Destinations {
+                    departed: Default::default(),
+                    columns: peer.columns.clone(),
+                    reads: engine.link_reads.clone(),
+                    peer: Arc::downgrade(peer),
+                    space: self.space,
+                    directory: self.application.directory.clone(),
+                }),
+            );
+            slot.insert(Client {
+                peer: Arc::downgrade(peer),
+                session,
+                output,
+                presence_position: None,
+            });
+        }
+        Ok((store, true))
+    }
+}
+
 impl Live {
     pub(super) fn attach_head(&mut self, directory: &Shared) -> HostResult<()> {
         let id = self.core.space_id();
@@ -1517,107 +1655,32 @@ impl Live {
             return Ok(self);
         }
         let target = target.map(<[u8; 32]>::try_from).transpose()?;
-        let actor = peer.session.principal;
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
         self.retire_replaced_root(root)?;
-        let (mut store, resume) = self.core.pause_rows()?;
+        let (store, resume) = self.core.pause_rows()?;
         let opening = self.engine.is_none();
-        if opening {
-            let directory = self
-                .application
-                .directory
-                .upgrade()
-                .ok_or("Directory stopped")?;
-            let (mut engine, writer) = Engine::open(
-                store,
-                &directory,
-                root,
-                actor,
-                peer.limits.clone(),
-                self.generation,
-                self.application.space.get_mut().take(),
-                &self.application.plans,
-            )?;
-            engine.journal_gap_gen = self.journal_gap_gen;
-            store = writer;
-            self.engine = Some(engine);
+        let event = matches!(message, ClientMessage::Event(_));
+        let connecting = Connecting {
+            space: id,
+            engine: &mut self.engine,
+            application: &mut self.application,
+            generation: self.generation,
+            journal_gap_gen: self.journal_gap_gen,
+        };
+        let (store, connected) = connecting.connect(peer, store, root, event, writing)?;
+        if !connected {
+            peer.refuse(&crate::http::socket::Request::View(
+                message,
+                Default::default(),
+            ));
+            self.core = SpaceInstance::open(store, policy.sender_role)?;
+            policy.configure(&mut self.core);
+            return Ok(self);
         }
         let engine = self.engine.as_mut().unwrap();
-
         let paused = engine.paused.as_mut().expect("paused engine");
-        // A draft refresh is admitted through the same queue as a write.
-        if matches!(message, ClientMessage::Event(_)) {
-            paused.refresh_admission(&mut store, &engine.queue, |bound| {
-                self.application.return_ingress(bound)
-            })?;
-        }
-        if writing || !engine.clients.contains_key(&peer.id) {
-            engine
-                .core
-                .get_mut()
-                .prepare_writer(&mut store, paused.labels_mut(), actor)?;
-        }
         let queue = &engine.queue;
-        engine.clients.retain(|_, c| {
-            let live = c
-                .peer
-                .upgrade()
-                .is_some_and(|p| p.active() && !p.closed.is_cancelled());
-            if !live {
-                engine
-                    .core
-                    .get_mut()
-                    .authorities()
-                    .remove(&c.session.acting.id);
-                engine
-                    .core
-                    .get_mut()
-                    .directory_links()
-                    .remove(&c.session.acting.id);
-                queue.disconnect(&c.session);
-            }
-            live
-        });
-        if let std::collections::btree_map::Entry::Vacant(slot) = engine.clients.entry(peer.id) {
-            let Some((session, output)) =
-                queue.connect(actor, PrincipalId(peer.session.session_signing_key))
-            else {
-                peer.refuse(&crate::http::socket::Request::View(
-                    message,
-                    Default::default(),
-                ));
-                self.core = SpaceInstance::open(store, policy.sender_role)?;
-                policy.configure(&mut self.core);
-                return Ok(self);
-            };
-            let (_, reader) = crate::exec_core::Receipts::attach(&store, engine.core.get_mut())?;
-            session
-                .delivery
-                .get_or_init(|| (peer.verified.clone(), reader));
-            engine
-                .core
-                .get_mut()
-                .authorities()
-                .insert(session.acting.id, peer.verified.clone());
-            engine.core.get_mut().directory_links().insert(
-                session.acting.id,
-                Arc::new(Destinations {
-                    departed: Default::default(),
-                    columns: peer.columns.clone(),
-                    reads: engine.link_reads.clone(),
-                    peer: Arc::downgrade(peer),
-                    space: id,
-                    directory: self.application.directory.clone(),
-                }),
-            );
-            slot.insert(Client {
-                peer: Arc::downgrade(peer),
-                session,
-                output,
-                presence_position: None,
-            });
-        }
         let subscription = match &message {
             ClientMessage::Subscribe(m) if !once => Some(m.sub_id),
             ClientMessage::Unsubscribe(m) => {
@@ -2164,6 +2227,7 @@ impl Engine {
                 members,
                 paused: Some(paused),
                 publication: None,
+                editors_behind: false,
                 clients: BTreeMap::new(),
                 link_reads: Default::default(),
                 upstream: Default::default(),
@@ -2284,6 +2348,7 @@ impl Engine {
                     )?;
                 }
             }
+            self.editors_behind = true;
             let store = self.drain(
                 store,
                 worlds,
@@ -2343,6 +2408,9 @@ impl Engine {
     ) -> HostResult<commonfabric_core_store::binding::Store> {
         let queue = &self.queue;
         let mut running = self.paused.take().unwrap().resume(store);
+        if std::mem::take(&mut self.editors_behind) {
+            running.directory_wrote(self.core.get_mut(), worlds);
+        }
         loop {
             while let Some(step) = queue.take_step() {
                 if let Some(batch) = step.batch() {
@@ -2485,6 +2553,7 @@ impl Engine {
                                 Some(
                                     &commonfabric_core_abi::collaborative::TEXT
                                         | &commonfabric_core_abi::collaborative::PRESENCE
+                                        | &commonfabric_core_abi::collaborative::PLACED
                                 )
                             )
                         {
@@ -2656,38 +2725,120 @@ impl Interrupted {
 }
 
 impl Live {
+    /// Answers a request about the text or the carets of an editor. A page of
+    /// the directory can show an instance whose editors need the engine.
     pub(super) fn editor_turn(
         mut self,
-        peer: &Peer,
+        peer: &Arc<Peer>,
         control: commonfabric_core_abi::collaborative::Request,
-        _policy: &CreationPolicy,
+        policy: &CreationPolicy,
         permit: &mut Option<crate::interconnect::WritePermit>,
         refused: &mut Option<crate::interconnect::GateRefusal>,
     ) -> HostResult<Self> {
-        let Some((engine, session)) = self.engine.as_mut().and_then(|engine| {
-            let session = engine.clients.get(&peer.id)?.session.clone();
-            Some((engine, session))
-        }) else {
-            peer.send(control.refusal().encode().ok_or("Invalid editor denial")?);
-            return Ok(self);
+        use commonfabric_core_abi::collaborative::{Action, End};
+        let id = self.core.space_id();
+        let refuse = |end| {
+            let answer = control.refusal(end).encode();
+            peer.send(answer.ok_or("Invalid editor denial")?);
+            HostResult::Ok(())
         };
-        let (store, resume) = self.core.pause_rows()?;
+        let connected = self.engine.as_ref().is_some_and(|e| e.has_client(peer));
+        let opens = !connected
+            && control.editor.at.as_ref().is_some_and(|at| {
+                !matches!(control.action, Action::Leave | Action::Publish(_))
+                    && at.space == id
+                    && self.inspect_plan(peer, at.instance, |_, _| ()).is_some()
+            });
+        let subscribed = {
+            let subs = peer.subs.lock().unwrap();
+            subs.get(&control.editor.sub_id).is_some_and(|s| *s == id)
+        };
+        if !subscribed || !connected && !opens {
+            refuse(if subscribed {
+                End::Withheld
+            } else {
+                End::Changed
+            })?;
+            return Ok(self);
+        }
+        let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
+        if !connected {
+            self.retire_replaced_root(root)?;
+        }
+        let opening = self.engine.is_none();
+        let (mut store, resume) = self.core.pause_rows()?;
+        if !connected {
+            let connecting = Connecting {
+                space: id,
+                engine: &mut self.engine,
+                application: &mut self.application,
+                generation: self.generation,
+                journal_gap_gen: self.journal_gap_gen,
+            };
+            let attached;
+            (store, attached) = connecting.connect(peer, store, root, false, false)?;
+            if !attached {
+                refuse(End::Unavailable)?;
+                self.core = SpaceInstance::open(store, policy.sender_role)?;
+                policy.configure(&mut self.core);
+                return Ok(self);
+            }
+        }
+        let engine = self.engine.as_mut().unwrap();
+        let session = engine.clients[&peer.id].session.clone();
         let mut running = engine.paused.take().unwrap().resume(store);
-        let editor = control.editor;
-        if running.editor(engine.core.get_mut(), &session, control) {
+        let editor = control.editor.clone();
+        if running.editor(engine.core.get_mut(), &session, control)? {
             peer.rooms.lock().unwrap().insert(editor);
         } else {
             peer.rooms.lock().unwrap().remove(&editor);
         }
         let (store, paused) = running.pause();
         engine.paused = Some(paused);
-        self.core = resume(Self::pump_with_permit(
+        let store = Self::pump_with_permit(
             &mut self.engine,
             store,
             self.generation,
             Some(permit),
             Some(refused),
-        )?)?;
+        )?;
+        if opening {
+            self.core = SpaceInstance::open(store, policy.sender_role)?;
+            policy.configure(&mut self.core);
+        } else {
+            self.core = resume(store)?;
+        }
+        Ok(self)
+    }
+
+    /// Ends the editors of a subscription that the directory served. Returns
+    /// whether other pages can still show a caret of one of them.
+    pub(super) fn forget_editors(&mut self, peer: &Peer, sub: u32) -> bool {
+        peer.rooms.lock().unwrap().retain(|e| e.sub_id != sub);
+        let Some(engine) = &mut self.engine else {
+            return false;
+        };
+        let Some(client) = engine.clients.get(&peer.id) else {
+            return false;
+        };
+        let session = client.session.acting.id;
+        let changed = engine.paused().forget_editors(session, sub);
+        engine.editors_behind |= changed;
+        changed
+    }
+
+    /// Whether ending a page left a caret on another page.
+    pub(super) fn owes_carets(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.editors_behind)
+    }
+
+    /// Sends the carets of the rooms that an editor has left.
+    pub(super) fn send_carets(mut self) -> HostResult<Self> {
+        if let Some(engine) = &mut self.engine {
+            engine.editors_behind = true;
+            let (store, resume) = self.core.pause_rows()?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        }
         Ok(self)
     }
 
@@ -3003,6 +3154,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         members: None,
         paused: Some(paused),
         publication: None,
+        editors_behind: false,
     };
     let (session, _output) = queue.connect(principal, principal).unwrap();
     for sub_id in [1, 2] {
@@ -3121,6 +3273,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
         members: None,
         paused: Some(paused),
         publication: None,
+        editors_behind: false,
     };
 
     let subscribe = |sub_id: u32, view: u32| {
@@ -3929,6 +4082,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 sub_id: 1,
                 view: view.0,
                 hole: holes.keys().next().unwrap().0,
+                at: None,
             });
         let hash = executable_hash(&plan).unwrap();
         let lineage = plan.header.lineage;
@@ -4113,7 +4267,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 } else if links || budget {
                     crate::http::root_view(&plan).unwrap().0
                 } else {
-                    editor.map_or(VIEW.0, |e| e.view)
+                    editor.as_ref().map_or(VIEW.0, |e| e.view)
                 },
                 parameters: vec![],
                 window: ViewWindow {
@@ -4156,6 +4310,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
+                    provenance: Default::default(),
                     arguments: if budget || links || editor.is_some() {
                         Default::default()
                     } else {
@@ -4182,7 +4337,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     commonfabric_core_protocol::argument::encode_arguments(&Default::default())
                         .unwrap();
             }
-            if let Some(editor) = editor
+            if let Some(editor) = &editor
                 && n != 2
             {
                 let ClientMessage::Event(event) = &mut message else {
@@ -4190,7 +4345,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 };
                 event.handler = EDIT;
                 event.arguments = Submission {
-                    editor,
+                    editor: editor.clone(),
                     base: 0,
                     changes: vec![commonfabric_core_ir::collaborative::Change {
                         from: 1,

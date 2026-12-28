@@ -16,7 +16,7 @@ use crate::{
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
-    lifecycle::now,
+    lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
     queue::rejected,
@@ -363,6 +363,7 @@ impl Live {
             evidence: None,
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
+            provenance: None,
         };
         let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
             self.execution().prepare(
@@ -535,6 +536,7 @@ impl Live {
             if peer.engine
                 || !peer.direct()
                 || peer.provenance().is_some()
+                || statement::read(&m.statement).is_err()
                 || !peer.verified.covers(&self.core.space_id())
                 || m.instance != instance
                 || m.evidence.is_some()
@@ -612,6 +614,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed,
+                provenance: None,
             };
             let signed = peer.verified.invocation_proof(m);
             bytes = bytes.saturating_add(submission_len(queued.byte_len(), signed.as_ref()));
@@ -855,6 +858,9 @@ impl Live {
             });
             return Ok((self, Some(Outcome::Rejected { reason }), None));
         }
+        if let Err(reason) = statement::read(&message.statement) {
+            return Ok((self, Some(Outcome::Rejected { reason }), None));
+        }
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -930,10 +936,10 @@ impl Live {
             let mut labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
-                .chain(
-                    self.application
-                        .delegate_labels(actor, peer.provenance().as_ref()),
-                )
+                .chain(super::Worker::delegate_labels(
+                    actor,
+                    peer.provenance().as_ref(),
+                ))
             {
                 if labels.find_class(&label.clone().try_into()?).is_none() {
                     certificates.push(label);
@@ -2290,6 +2296,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         session_values: Default::default(),
         created_at: 1.,
         owning_row: None,
+        provenance: Default::default(),
         dependencies: vec![],
         arguments: [
             (
@@ -3372,7 +3379,7 @@ impl Execution<'_> {
         };
         // A branch stores no field that declares authorship (LABEL-112).
         let delegate = delegate
-            .filter(|_| self.application.record_delegate_authors && installed.branch.is_none())
+            .filter(|_| installed.branch.is_none())
             .map(|id| did(&id.0));
         evaluator.delegate = delegate.as_deref();
         if recompute || !seeks.is_empty() {
@@ -4930,6 +4937,7 @@ impl Response {
                 // Set when the event runs, after those before it.
                 admitted_at_ms: 0,
                 random_seed,
+                provenance: None,
             };
             if let Some(row) = &target.owning_row {
                 causes.extend(store.request_causes(row)?);
@@ -5650,6 +5658,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             event_seq: 1,
             created_at_ms: now(),
             action: Action::Event(Box::new(Event {
+                statement: vec![],
                 target: Target {
                     instance,
                     handler: 1,
@@ -5678,6 +5687,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
         signature: vec![0; commonfabric_core_identity::SIGNATURE_LEN],
     };
     let message = EventMessage {
+        statement: vec![],
         client_event_id: vec![1; 32],
         space: vec![2; 32],
         instance: instance.to_vec(),
@@ -5740,6 +5750,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             &Registry::default(),
             None,
             QueuedEvent {
+                provenance: None,
                 ingress: 1,
                 principal: peer.session.principal.0,
                 target: vec![1],
@@ -5830,6 +5841,7 @@ fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 7,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut effects = Effects::default();
     effects.staged_labels.push(shape);
@@ -6220,15 +6232,12 @@ fn undisclosed(decision: &EventOutcome) -> bool {
 }
 
 impl super::Worker {
-    /// The label classes for what a delegate writes for `actor`. Empty where
-    /// the event has no delegate or the deployment records no claim for one.
+    /// The label classes for what a delegate writes for `actor`.
     fn delegate_labels(
-        &self,
         actor: PrincipalId,
         provenance: Option<&commonfabric_core_store::space::Provenance>,
     ) -> Vec<commonfabric_core_kernel::Label> {
         provenance
-            .filter(|_| self.record_delegate_authors)
             .map(|p| crate::exec_core::delegate_labels(actor, p.delegate).to_vec())
             .unwrap_or_default()
     }
@@ -6268,7 +6277,7 @@ impl super::Worker {
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
-        let claims = self.delegate_labels(actor, event.provenance.as_ref());
+        let claims = Self::delegate_labels(actor, event.provenance.as_ref());
         if !claims.is_empty() {
             LabelStore::open(store)
                 .and_then(|mut labels| labels.intern_labels(store, &claims))
@@ -6382,6 +6391,7 @@ impl super::Worker {
             } else {
                 vec![]
             },
+            statement: vec![],
         };
         let queued = entry.queue(
             hash.0,
@@ -6563,6 +6573,7 @@ fn oversized_render_slice_is_an_event_budget_refusal() {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let limit = BatchLimits::default().max_bytes;
     for paired in [None, Some(128)] {
@@ -6672,6 +6683,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             evidence: None,
             admitted_at_ms: now() as i64,
             random_seed: [i; 32],
+            provenance: None,
         };
         let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut row = empty([n; 32], [0; 32], 0, &store.indexes(relation)?);

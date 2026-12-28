@@ -851,7 +851,7 @@ impl Read<'_> {
             // A page with a text editor stays here even if one of its parts
             // reads an instance. Any other page here needs only the instances
             // that its own views look up.
-            let has_editor = !plan.interface.text_editors.is_empty();
+            let has_editor = plan.shared_editors().next().is_some();
             let externals = provider::resolve_external_handles(
                 verified,
                 &supplied,
@@ -1335,7 +1335,12 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    places: Default::default(),
+                    places: mounts::Places::naming_parts(
+                        self.roots
+                            .sessions
+                            .get(&self.actor.id)
+                            .is_none_or(|verified| verified.failed_parts),
+                    ),
                 };
                 parts = mounts::collect(
                     &mut children,
@@ -1364,20 +1369,22 @@ impl Read<'_> {
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private
             // copies only. Keep presence, labels and computed fields intact.
+            // A shared editor receives the versioned stream separately.
+            let mut shared = BTreeMap::new();
+            for (template, hole, _) in plan.shared_editors() {
+                let template = &plan.templates[&template];
+                shared
+                    .entry(template.view)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(template.holes[&hole].field);
+            }
             for ((id, _), output) in &mut result {
-                // A shared editor receives the versioned stream separately.
-                if let Some(editors) = plan.interface.text_editors.get(id) {
-                    let template = &plan.templates[&plan.views[id]
-                        .template
-                        .ok_or("Missing text editor template")?];
-                    for hole in editors.keys() {
-                        let column = template.holes[hole].field;
-                        for row in &mut output.rows {
-                            if let Some(copy) = row.fields.get_mut(&column.0)
-                                && copy.value.is_some()
-                            {
-                                copy.value = Some(Stored::text(&Text::from("")));
-                            }
+                for column in shared.get(id).into_iter().flatten() {
+                    for row in &mut output.rows {
+                        if let Some(copy) = row.fields.get_mut(&column.0)
+                            && copy.value.is_some()
+                        {
+                            copy.value = Some(Stored::text(&Text::from("")));
                         }
                     }
                 }

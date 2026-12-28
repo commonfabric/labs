@@ -51,6 +51,9 @@ pub struct Worlds {
     entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
     clock: u64,
     touched: BTreeSet<StoredKey>,
+    /// The rows written since the editor streams were read, or `None` if this
+    /// state has not followed every batch since then.
+    unread: Option<BTreeSet<StoredKey>>,
 }
 
 // Keep only decoded storage rows. Every read still seeks the live prefix,
@@ -993,6 +996,9 @@ impl Worlds {
     pub(super) fn mark_changed(&mut self, rows: impl Iterator<Item = StoredKey>) {
         for k in rows {
             self.touched.insert(k);
+            if let Some(unread) = &mut self.unread {
+                unread.insert(k);
+            }
             self.entries.retain(|((lineage, _, _), _), entry| {
                 if *lineage == k.0.lineage {
                     entry.dirty.insert(k);
@@ -1002,12 +1008,26 @@ impl Worlds {
         }
     }
 
+    /// A role can close an editor on a row that the event did not write.
+    /// Recheck all streams even when every label class already existed.
+    pub(super) fn roles_changed(&mut self) {
+        self.unread = None;
+    }
+
+    /// Takes the rows written since the last call, if they are all known.
+    pub(crate) fn take_unread(&mut self) -> Option<BTreeSet<StoredKey>> {
+        self.unread
+            .replace(Default::default())
+            .filter(|rows| rows.len() <= MAX_DIRTY_ROWS)
+    }
+
     pub(super) fn committed(&mut self, report: &BatchReport) {
         // A later handler can consume a predecessor's dirty keys even if
         // it declines. WAL retries reuse overlays without rerunning those
         // handlers, so the durable changes cannot identify stale entries.
         if report.wal_retried {
             self.entries.clear();
+            self.unread = None;
         }
         self.advance(report.durable.generation, report.durable.batch);
     }
@@ -1571,6 +1591,16 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_change_rechecks_editors_outside_the_written_rows() {
+        let mut worlds = Worlds::default();
+        assert_eq!(worlds.take_unread(), None);
+        assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+        worlds.roles_changed();
+        assert_eq!(worlds.take_unread(), None);
+        assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+    }
 
     #[test]
     fn page_rows_follow_the_reader_and_reload_an_edited_row() -> HostResult<()> {
@@ -2367,6 +2397,7 @@ mod tests {
             evidence: None,
             admitted_at_ms: 1,
             random_seed: [1; 32],
+            provenance: None,
         };
         let report = Sequencer::open(&mut store, Default::default())?.submit_with_image(
             vec![event(1), event(2)],
