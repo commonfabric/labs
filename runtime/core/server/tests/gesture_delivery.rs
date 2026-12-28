@@ -2825,6 +2825,7 @@ async fn reviewed_commit(case: Reception) {
                     session_values: if mounted { vec![0; 4] } else { vec![] },
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 };
                 let reply = exchange(ws, ClientMessage::Event(m).encode().unwrap()).await;
                 let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {

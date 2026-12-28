@@ -999,6 +999,30 @@ server's durable store (DATA-24).
   list that the message does not carry, or if it would store a reference to a
   session-scope row. The values are bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
+- **CLIENT-140.** With the feature `event-provenance` (CONN-5), an `event`
+  states where the control was and where its values are from. The place is the
+  subscription, the template with its nested patterns and its row, the number of
+  the event binding, and the number of the delivery that the page showed. For
+  each argument and each session-scope value, the client states:
+  - The limits: the confidentiality of everything from which the value was
+    made, as the client received it. The text of a text field has the limits of
+    every value that the field was given since it was created. Another value
+    that a component sends has the limits of everything that its element shows.
+  - Whether the person entered every part of the value. A pasted text and a
+    chosen file count as entered.
+  - The column of the control's row, if the value is an unchanged copy of it.
+
+  The rows of a session-scope list have no such statement. They have no limits,
+  because the client leaves out a list that not everybody may read (CLIENT-53).
+
+  The client also states the limits of the row and of the conditions around the
+  control, because they limit the fact that the event happened. A `subscribe`
+  that returns session-scope values to the server states the same for them. The
+  number of the delivery is valid on its connection only. A client that sends
+  the event again on another one leaves the number out. The server decides
+  nothing with the statement. A statement is a claim of the client: a person
+  who states fewer limits gains only what they could do by typing the value
+  themselves.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -1316,7 +1340,9 @@ collaboration were compared against the real-time targets:
   `be64(event_seq)`, `be64(created_at_ms)`, the optional `abi`-encoded
   `after_burst_id` ordering predecessor and `sealed_burst` descriptor
   (CLIENT-115, CLIENT-116), and the SHA-256 digest of the canonical
-  `abi`-encoded `(arguments, dependencies, session_scope_values)`.
+  `abi`-encoded `(arguments, dependencies, session_scope_values)`. An event
+  that states where its values are from (CLIENT-140) also signs that statement,
+  as the last part of the same digest.
   Within the signed target a handler has tag 0 without an owning row or
   tag 1 followed by its owning row. An explicit call to an exported verb
   has tag 2. The wire event carries that choice as authority tag 4 with

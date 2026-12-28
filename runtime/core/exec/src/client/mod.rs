@@ -26,6 +26,8 @@ mod outcome;
 mod prediction;
 pub mod presence;
 pub mod projected;
+mod provenance;
+pub use provenance::{Control, Provenance};
 mod slots;
 pub use slots::BrowserBatch;
 pub mod tab_lists;
@@ -244,6 +246,7 @@ pub struct Event {
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
     pub dependencies: Vec<Vec<u8>>,
+    pub provenance: Provenance,
 }
 
 // A sparse field stores absence separately from its declared type. Preserve
@@ -1705,6 +1708,12 @@ impl BrowserCore {
         }) {
             return Err(Refusal::Refused);
         }
+        let pressed = self.pressed(&gesture, made);
+        if let Some(pressed) = &pressed
+            && !preview
+        {
+            self.remember_typed(&gesture, pressed);
+        }
         let mut observed = crate::runtime::Observations::default();
         let source_plan = self.plans[&source].verified();
         let fields = prediction::arguments(
@@ -1977,6 +1986,14 @@ impl BrowserCore {
             independent_of = self.independent_of(&request.space, footprint.as_ref(), &[]);
             let values = session_payload(verified.executable(), values, &mut self.labels)?;
             let refresh = (!values.is_empty()).then(|| Event {
+                provenance: self.provenance(
+                    pressed,
+                    &gesture,
+                    binding,
+                    row.as_ref(),
+                    &Default::default(),
+                    &values,
+                ),
                 subscription: id,
                 id: event_id,
                 space: request.space.clone(),
@@ -2091,7 +2108,10 @@ impl BrowserCore {
                     varied: None,
                 });
             }
+            let provenance =
+                self.provenance(pressed, &gesture, binding, row.as_ref(), &fields, &payload);
             Some(Event {
+                provenance,
                 subscription: id,
                 id: event_id,
                 space: request.space,
@@ -2808,6 +2828,7 @@ impl BrowserCore {
                                 evaluator: &evaluator,
                                 library,
                                 root: subscriptions.root(request.id),
+                                typed: subscriptions.typed().clone(),
                                 remaining: BUDGET
                                     .checked_sub(counters.fuel_used - start)
                                     .ok_or(Refusal::Limit)?,

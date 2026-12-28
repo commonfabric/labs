@@ -1197,6 +1197,7 @@ impl Shared {
             evidence: None,
             dependencies: vec![],
             session_values: vec![],
+            statement: vec![],
         };
         live.speculative_setter(peer, &message, &self.policy)?;
         let mut subscribers = std::mem::take(&mut live.subscribers);
@@ -1724,6 +1725,7 @@ impl Pending {
         let bytes = m.arguments.len()
             + peer.verified.paired_bytes(m).unwrap_or(0)
             + m.session_values.len()
+            + m.statement.len()
             + m.evidence.as_ref().map_or(0, Vec::len)
             + m.dependencies.iter().map(Vec::len).sum::<usize>()
             + m.client_event_id.len()
@@ -5132,6 +5134,21 @@ impl Shared {
             slot.update(|live| live.prepare_view(peer, instance, &self.policy))?;
         }
         let live = slot.live.as_mut().expect("live directory entry");
+        if let Request::View(ClientMessage::Event(m), _) = &request
+            && m.instance == live.instance
+            && let Err(reason) = crate::lifecycle::statement::read(&m.statement)
+        {
+            return live.publish(
+                peer,
+                Some(EventOutcome {
+                    client_event_id: m.client_event_id.clone(),
+                    kind: crate::protocol::Outcome::Rejected { reason },
+                }),
+                false,
+                branch,
+                Publication::Private,
+            );
+        }
         let response = match &request {
             Request::PatternReview(m, instance, action) if branch.is_none() => {
                 live.review_pattern(peer, m, *instance, *action, &self.policy)
@@ -11425,6 +11442,7 @@ export const Work = pattern((s: PatternState<State>) => {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         let actor = commonfabric_core_exec::space_instance::PrincipalId([9; 32]);
         let lookup = || directory.predecessor_settled(&pool, actor, &event, &[3; 16]);
@@ -14576,6 +14594,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         peer.ids.lock().unwrap().sent(id, instance);
         let setter = live
@@ -14978,6 +14997,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
                 owning_row: None,
                 arguments: Default::default(),
                 dependencies: vec![],
+                provenance: Default::default(),
             };
             ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
         };
@@ -15110,6 +15130,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
             evidence: None,
             admitted_at_ms: crate::lifecycle::now() as i64,
             random_seed: [0; 32],
+            provenance: None,
         };
         let deadline = crate::lifecycle::now() / 1000 + 60;
         let receipt = call::Outcome {
@@ -15894,6 +15915,7 @@ export default pattern((s: PatternState<State>) => {{
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 
@@ -16165,9 +16187,28 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         };
         turn.slot
             .update(|live| single(live, &peer, &message(&peer, 1, "warm")))?;
+        // Two setters can commit as a group. A malformed third must stay out.
+        let sessions = (0..6).map(|_| connect(&host)).collect::<Vec<_>>();
+        let first = message(&sessions[0].1, 14, "first");
+        let second = message(&sessions[1].1, 15, "second");
+        let mut malformed = message(&peer, 16, "invalid");
+        malformed.statement = vec![1];
+        turn.slot.update(|live| {
+            let calls = [
+                (sessions[0].1.as_ref(), &first),
+                (sessions[1].1.as_ref(), &second),
+                (peer.as_ref(), &malformed),
+            ];
+            let (live, outcomes, _) = live.application_group(&calls, &shared.policy)?;
+            assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+            let effects = live.application.effects.clone();
+            let (live, outcome, _) =
+                live.application_event(&peer, &malformed, &shared.policy, &effects, None)?;
+            assert!(matches!(outcome, Some(Outcome::Rejected { reason }) if reason.class() == ReasonClass::Invalid));
+            Ok(live)
+        })?;
         // Six encoded values leave 1 KiB each for framing, less than one signature.
         let limit = commonfabric_core_store::sequencer::BatchLimits::default().max_bytes;
-        let sessions = (0..6).map(|_| connect(&host)).collect::<Vec<_>>();
         let committed = |outcome: &Outcome| matches!(outcome, Outcome::Receipt(r) if matches!(r.disposition, crate::protocol::Disposition::Committed { .. }));
         let value = "a".repeat(limit / 12 - 512);
         for (first_id, signed) in [(2, false), (8, true)] {
@@ -16876,6 +16917,7 @@ export const Form=pattern((s:PatternState<State>)=>({
                     session_values: vec![0; 4],
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 }),
                 &mut write,
             )?;
@@ -17091,6 +17133,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             };
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
@@ -18866,6 +18909,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             };
             let made = live.admin(peer, &message, None, &Default::default());
             let Value::Bytes(instance) = made.unwrap() else {
@@ -18975,6 +19019,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             };
             let mut refusal = None;
             turn.slot.update(|live| {
@@ -24225,6 +24270,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 evidence: None,
                 admitted_at_ms: 1,
                 random_seed: [0; 32],
+                provenance: None,
             };
             let mut row = empty([1; 32], source, 0, &[Index::Owner]);
             row.fields.insert(fixture::KEY.0, Value::Int(n));
@@ -24447,6 +24493,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
+                    provenance: Default::default(),
                     arguments: [(
                         fixture::KEY.0,
                         Datum::new(

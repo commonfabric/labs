@@ -211,6 +211,24 @@ fn c1_interactions() {
                         .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
                         .is_err()
                 );
+                // A statement that nobody signed does not pass as signed.
+                let mut stated = msg.clone();
+                if let Body::Invoke(Invocation {
+                    action: Action::Event(e),
+                    ..
+                }) = &mut stated.body
+                {
+                    e.statement.push(1);
+                    assert!(
+                        stated
+                            .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
+                            .is_err()
+                    );
+                    if stated.encode().is_ok() {
+                        let bytes = stated.encode().unwrap();
+                        assert_eq!(Signed::decode(&bytes).unwrap(), stated);
+                    }
+                }
                 if let Body::Invoke(Invocation {
                     action: Action::Event(e),
                     ..
