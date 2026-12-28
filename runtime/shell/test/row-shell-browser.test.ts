@@ -1786,6 +1786,61 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  for (const reason of ["authority", "features"] as const) {
+    for (const [typed, lost] of [[" ", ""], [" and bread", "and bread"]]) {
+      const title = lost ? "shows the text" : "shows nothing new without text";
+      it(`${title} that an editor has not sent when the session ends (${reason})`, async () => {
+        await exerciseInstance(
+          new URL("./shared-texts.fixture.tsx", import.meta.url),
+          async (page) => {
+            const editor = page.locator("cf-code-editor").first();
+            const input = editor.locator("textarea:not([readonly])");
+            await input.waitFor();
+            const questions = browserQuestions(page);
+            const lose = await loseAction(page);
+            await page.reload();
+            await input.pressSequentially("Soup");
+            await page.locator(
+              'cf-code-editor[data-pending=false]:not([data-version="0"])',
+            ).first().waitFor();
+            await settled(page);
+
+            // The editor sends one edit at a time, so the first letter goes.
+            const { end } = await lose(() => input.pressSequentially(typed));
+            expect(await input.inputValue()).toBe("Soup" + typed);
+            let loaded = page.waitForEvent("load");
+            end({ kind: "closing", reason });
+            const go = page.getByRole("button", {
+              name: reason === "features"
+                ? "Load the new version"
+                : "Reconnect",
+            });
+            if (lost || reason === "authority") {
+              await go.waitFor();
+              const notice = page.getByRole("alert");
+              expect(await notice.locator("p").allTextContents())
+                .toEqual(lost ? [lost] : []);
+              expect(await page.getByText("Not kept.").count())
+                .toBe(lost ? 1 : 0);
+              if (reason === "authority") {
+                await page.getByText("1 change is kept on this page").waitFor();
+              }
+              loaded = page.waitForEvent("load");
+              await go.click();
+            }
+            await loaded;
+            // The next page has the edit that was sent, and no notice.
+            await input.waitFor();
+            await settled(page);
+            expect(await input.inputValue()).toBe("Soup ");
+            expect(await go.count()).toBe(0);
+            expect(await page.getByText("Not kept.").count()).toBe(0);
+            expect(questions.asked).toEqual([]);
+          },
+        );
+      });
+    }
+  }
   it("commits a kept action once when the person goes back from the ended page to another fragment", async () => {
     await exerciseInstance(
       new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),

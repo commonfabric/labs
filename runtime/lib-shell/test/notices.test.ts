@@ -78,7 +78,10 @@ describe("unsavedNotices", () => {
     replacement.textContent = "Reopened";
     unsaved.replaceView(replacement as unknown as HTMLElement);
     expect(page.texts).toEqual(["Eggs", "Milk", "Reopened"]);
-    unsaved.close();
+    // The caller can go on showing what the person still sees.
+    const left = unsaved.close() as unknown as TestElement[];
+    expect(left.flatMap((alert) => alert.texts)).toEqual(["Eggs", "Milk"]);
+    expect(unsaved.close()).toEqual([]);
     unsaved.replaceView();
     unsaved.show(new TestElement() as unknown as HTMLElement);
     expect(page.texts).toEqual(["Reopened"]);

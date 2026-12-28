@@ -240,6 +240,9 @@ export async function mountPattern(
   callbacks: MountCallbacks & {
     onWithdrawn?: () => void;
     unsaved?: ReturnType<typeof unsavedNotices>;
+
+    /** Takes the notices of unsaved text that a view shows when it closes. */
+    onUnsaved?: (notices: readonly HTMLElement[]) => void;
   } = {},
 ) {
   // The events that this view has issued, on any of its connections.
@@ -473,7 +476,10 @@ export async function mountPattern(
         session.releaseRecovered(forwardRecovered);
         detach();
         notice.remove();
-        if (!callbacks.unsaved) unsaved.close();
+        if (!callbacks.unsaved) {
+          const notices = unsaved.close();
+          callbacks.onUnsaved?.(notices);
+        }
         provider.remove();
         return closing;
       },

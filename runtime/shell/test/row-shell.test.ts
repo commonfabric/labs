@@ -52,6 +52,7 @@ import {
   openingAddress,
   sendRowAction,
   showEnd,
+  showUpdate,
   spaceActFor,
   startRowShell,
 } from "../src/row/entry.ts";
@@ -1465,6 +1466,31 @@ describe("showEnd()", () => {
         "2 changes are kept on this page. Stay on it and reconnect.",
         reopen,
       ]);
+      const notice = new Control();
+      notice.textContent = "This text was not saved: Milk";
+      const unsaved = [notice as unknown as HTMLElement];
+      const copy = "Not kept. Copy what you need before you go on:";
+      showEnd("Ended.", 1, reconnect, unsaved);
+      expect(shown()).toEqual([
+        "Ended.",
+        "1 change is kept on this page. Stay on it and reconnect.",
+        copy,
+        "This text was not saved: Milk",
+        "Reconnect",
+      ]);
+      let loads = 0;
+      showUpdate(unsaved, () => loads++);
+      expect(shown()).toEqual([
+        "This page has a new version.",
+        copy,
+        "This text was not saved: Milk",
+        "Load the new version",
+      ]);
+      const load = body.children[3];
+      load.onclick!({ isTrusted: false });
+      expect(loads).toBe(0);
+      load.onclick!({ isTrusted: true });
+      expect(loads).toBe(1);
     } finally {
       restore();
     }

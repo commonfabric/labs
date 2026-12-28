@@ -313,6 +313,37 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
       expect(result).toEqual([["This text was not saved: and"], 1]);
     }));
 
+  it("reports only the unsent letters when the whole view closes", () =>
+    withEditor(async (page) => {
+      await open(page);
+      const close = () =>
+        page.evaluate(() => {
+          const f: Fixture = Reflect.get(globalThis, "fixture");
+          f.editor.viewCloses();
+          return [f.edits.length, f.notices];
+        });
+      expect(await close()).toEqual([0, []]);
+      await type(page);
+      // The host stores the first letter, which the editor has sent.
+      expect(await close()).toEqual([1, ["This text was not saved:and"]]);
+      expect(await close()).toEqual([1, ["This text was not saved:and"]]);
+    }));
+
+  it("sends composed text when the whole view closes", () =>
+    withEditor(async (page) => {
+      await open(page);
+      const input = page.locator("textarea");
+      await input.dispatchEvent("compositionstart");
+      await type(page);
+      const result = await page.evaluate(() => {
+        const f: Fixture = Reflect.get(globalThis, "fixture");
+        const before = f.edits.length;
+        f.editor.viewCloses();
+        return [before, f.edits.length, f.notices];
+      });
+      expect(result).toEqual([0, 1, []]);
+    }));
+
   it("needs no stream to end after its last letters are saved", () =>
     withEditor(async (page) => {
       await open(page);

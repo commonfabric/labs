@@ -227,15 +227,20 @@ async function deployment(
   return server;
 }
 
+/** Stands above the notices of text that the next page does not have. */
+const notKept = "Not kept. Copy what you need before you go on:";
+
 /**
  * Replaces the page with why its session ended and a way to continue. `kept`
- * is the number of actions that wait for the next session. A page that has no
- * address of its own cannot `reconnect`.
+ * is the number of actions that wait for the next session, and `unsaved` has
+ * the notices of text that does not. A page that has no address of its own
+ * cannot `reconnect`.
  */
 export function showEnd(
   reason: string,
   kept: number,
   reconnect: (() => void) | undefined,
+  unsaved: readonly HTMLElement[] = [],
 ) {
   document.body.replaceChildren(element("p", reason));
   if (kept) {
@@ -247,6 +252,9 @@ export function showEnd(
       ),
     );
   }
+  if (unsaved.length) {
+    document.body.append(element("p", notKept), ...unsaved);
+  }
   if (reconnect) {
     action(document.body, "Reconnect", () => {
       reconnect();
@@ -257,6 +265,22 @@ export function showEnd(
       element("p", "Reopen the invitation link to try again."),
     );
   }
+}
+
+/** Shows text that an update would lose, until the person loads the update. */
+export function showUpdate(
+  unsaved: readonly HTMLElement[],
+  load: () => void,
+) {
+  document.body.replaceChildren(
+    element("p", "This page has a new version."),
+    element("p", notKept),
+    ...unsaved,
+  );
+  action(document.body, "Load the new version", () => {
+    load();
+    return Promise.resolve();
+  });
 }
 
 /** Shares an in-flight handshake and its space drivers for one active identity. */
@@ -415,6 +439,13 @@ async function browserRuntime(
   }
   let stopped = false;
   let ending = false;
+  // What closed views have said about text that was not saved.
+  let unsaved: readonly HTMLElement[] = [];
+  /** Keeps the notices of a closed view on the page. */
+  function onUnsaved(notices: readonly HTMLElement[]) {
+    unsaved = [...notices, ...unsaved];
+    document.body.prepend(...notices);
+  }
   // Ends the browser's question before the person leaves the page.
   let stopAsking = () => {};
   // Whether the page has had content since it was last opened from the start.
@@ -590,7 +621,7 @@ async function browserRuntime(
     if (!session.kept) stopAsking();
     // The tab keeps an open invitation, so a join page shows it again.
     const reopens = current || hasPendingInvitation();
-    showEnd(reason, session.kept, reopens ? reload : undefined);
+    showEnd(reason, session.kept, reopens ? reload : undefined, unsaved);
   }
 
   /** Says that the page has lost its connection, and opens it on another. */
@@ -946,6 +977,7 @@ async function browserRuntime(
           onOpenExternalUrl(url: string) {
             openExternalUrl(url, globalThis);
           },
+          onUnsaved,
         });
 
         const opening = displayPanels(
@@ -1110,6 +1142,7 @@ async function browserRuntime(
           drawn?.close().catch(report);
           throw new RowDisconnected("Connection interrupted");
         }
+        document.body.prepend(...unsaved);
         panels = drawn;
         showContent();
       },
@@ -1128,22 +1161,26 @@ async function browserRuntime(
         document.body.replaceChildren();
       },
       replace(build) {
-        const resume = current
-          ? location.href
-          : rowLocation(new URL(location.href), {
-            address: `cf://${location.host}/${principal}/~root`,
-            embed: false,
-          }).href;
-        history.replaceState(
-          {
-            ...history.state,
-            cfUpdate: build.manifest.identifier,
-          },
-          "",
-          resume,
-        );
-        stopAsking();
-        location.reload();
+        const load = () => {
+          const resume = current
+            ? location.href
+            : rowLocation(new URL(location.href), {
+              address: `cf://${location.host}/${principal}/~root`,
+              embed: false,
+            }).href;
+          history.replaceState(
+            {
+              ...history.state,
+              cfUpdate: build.manifest.identifier,
+            },
+            "",
+            resume,
+          );
+          stopAsking();
+          location.reload();
+        };
+        if (unsaved.length) showUpdate(unsaved, load);
+        else load();
       },
     },
     display(state) {

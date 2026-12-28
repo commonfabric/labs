@@ -1,6 +1,6 @@
 /**
  * Shows above a view the text that was not saved. It stays until the mount
- * closes, so that the person can copy it.
+ * closes, so that the person can copy it. `close()` returns what it still shows.
  */
 export function unsavedNotices(root: HTMLElement) {
   let alerts: HTMLElement[] = [];
@@ -20,9 +20,11 @@ export function unsavedNotices(root: HTMLElement) {
       alerts = alerts.filter((alert) => alert.parentNode === root);
       root.replaceChildren(...alerts, ...view);
     },
-    close() {
+    close(): HTMLElement[] {
       closed = true;
+      const shown = alerts.filter((alert) => alert.parentNode === root);
       for (const alert of alerts.splice(0)) alert.remove();
+      return shown;
     },
   };
 }

@@ -338,6 +338,24 @@ export class CollaborativeEditor {
     if (!released || !this.#sent && !this.#waiting.length) this.#leave();
   }
 
+  /**
+   * Prepares for the end of the whole view. The host has taken the edit that
+   * the editor sent, so this reports only what the person typed after it.
+   */
+  viewCloses() {
+    if (this.#composing) this.#endComposition();
+    if (this.#confirmed && this.#waiting.length) {
+      const text = this.#typed(this.#confirmed, "0");
+      this.#waiting = [];
+      this.#guardBuffer();
+      this.#host.unsaved?.(
+        unsaved(this.#element.ownerDocument, text, "was not saved"),
+      );
+    }
+    if (this.#notice) this.#host.unsaved?.(this.#notice);
+    this.#notice = undefined;
+  }
+
   /** Ends the record of an editor that nobody sees. */
   #leave() {
     const released = this.#released;
@@ -365,13 +383,21 @@ export class CollaborativeEditor {
     );
   }
 
-  /** What the person typed that the server has not confirmed. */
-  #typed(confirmed: DocumentVersion): string {
+  /**
+   * What the person typed that the server has not confirmed. With `sent` "0",
+   * the edit that waits for its answer is left out.
+   */
+  #typed(confirmed: DocumentVersion, sent = "1"): string {
     let marks = "0".repeat(confirmed.text.length);
-    for (const changes of [this.#sent?.changes ?? [], this.#waiting]) {
+    for (
+      const [mark, changes] of [
+        [sent, this.#sent?.changes ?? []],
+        ["1", this.#waiting],
+      ] as const
+    ) {
       marks = apply(
         marks,
-        changes.map((c) => ({ ...c, insert: "1".repeat(c.insert.length) })),
+        changes.map((c) => ({ ...c, insert: mark.repeat(c.insert.length) })),
       );
     }
     // The display runs ahead while a change of another person is applied.
