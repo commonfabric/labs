@@ -662,7 +662,7 @@ impl Shared {
     }
 
     /// Whether `id` can only be read through the remote view.
-    pub(super) fn elsewhere(&self, id: SpaceId) -> bool {
+    pub(crate) fn elsewhere(&self, id: SpaceId) -> bool {
         self.remote.connected() && self.unserved(id)
     }
 

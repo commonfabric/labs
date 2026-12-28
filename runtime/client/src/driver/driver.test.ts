@@ -398,6 +398,92 @@ describe("EngineSession", () => {
     }
   });
 
+  it("shares the space for 256 subscriptions across mounted pages", async () => {
+    const { home, engine } = directoryPair(true);
+    const a = engine!.mount();
+    const b = engine!.mount();
+    const parts = Array.from({ length: 254 }, () => a.nextPart());
+    expect(new Set(parts).size).toBe(254);
+    expect(b.nextPart()).toBeUndefined();
+    a.forget(parts[0]!);
+    expect(b.nextPart()).toBeGreaterThan(parts.at(-1)!);
+    await home.close();
+  });
+
+  it("delivers a part and its page together, apart from other mounts", async () => {
+    const { home, engine, socket, deliver, sent } = directoryPair(true);
+    const page = engine!.mount();
+    const other = engine!.mount();
+    const part = page.nextPart()!;
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, page);
+    const received: number[][] = [];
+    transport.listen({
+      connected() {},
+      receive(bytes) {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "frame") {
+          received.push(message.deltas.map((d) => d.subId));
+        }
+        if (message.kind === "first") received.push([message.subId]);
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    const requestId = page.nextRequest();
+    transport.send(
+      encodeMessage({
+        ...sub,
+        kind: "subscribe",
+        subId: part,
+        view: 0,
+        page: "private",
+        requestId,
+        heldPlanHashes: [],
+      }),
+    );
+    expect(decodeClientMessage(sent[0])).toMatchObject({
+      page: "private",
+      view: 0,
+      subId: part,
+    });
+    const positions = { space: 1n, generation: 1n };
+    const dictionaries = { plans: empty, identifiers: empty, labels: empty };
+    deliver(
+      encodeMessage({
+        ...dictionaries,
+        kind: "first",
+        seq: 1n,
+        requestId,
+        subId: part,
+        positions,
+        rows: empty,
+        supportRows: empty,
+      }),
+    );
+    deliver(
+      encodeMessage({
+        ...dictionaries,
+        kind: "frame",
+        seq: 2n,
+        outcomes: [],
+        deltas: [page.subId, part, other.subId].map((subId) => ({
+          subId,
+          positions,
+          delta: empty,
+        })),
+      }),
+    );
+    expect(received).toEqual([[part], [page.subId, part]]);
+    transport.close();
+    expect(sent.slice(1).map((bytes) => decodeClientMessage(bytes))).toEqual([
+      { kind: "unsubscribe", subId: page.subId },
+      { kind: "unsubscribe", subId: part },
+    ]);
+    await home.close();
+  });
+
   it("keeps the wire sequence and replacement mode across directory reads", async () => {
     const { home, engine, socket, sent, deliver } = directoryPair(true);
     const view = engine!.mount();

@@ -27,7 +27,7 @@ engine in the browser's worker.
 | --- | --- | --- | --- | --- | --- |
 | 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 16, counted with the instances around it in all spaces and on all servers. The place of a part that fails or is too deep says "This item is not available." A limit the parts reach together in the browser refuses the page |
 | 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure affects only its place, as in way 1 |
-| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 16, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
+| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the instance | A subscription for each place on the page's session | The page's core and renderer, in a `cf-part` | A place on another server says "not supported yet". Cycles and excessive depth end in links |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
 Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
@@ -50,8 +50,8 @@ Facts that decide the design:
 - **The server can send the address of a part** in place of its view
   (`release_parts` in `exec/src/client/views.rs`), if the session has the
   feature `parts` (CONN-7). A `subscribe` can ask for the page of an instance,
-  without a view number (`Choice` in `protocol/src/protocol.rs`). No client uses
-  either yet.
+  without a view number (`Choice` in `protocol/src/protocol.rs`). The browser uses
+  both for each place it opens.
 - Reading exports (`s.recipe.title`) across spaces works by another path
   (`compose_projection`), which this plan does not change.
 

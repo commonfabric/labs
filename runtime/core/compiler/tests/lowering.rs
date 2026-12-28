@@ -10114,6 +10114,56 @@ fn projection_keeps_a_conditional_delete_with_an_unused_result() {
 }
 
 #[test]
+fn a_conditional_event_shares_the_address_of_its_child() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+    type State = {rows:{profile:InstanceRef<{name:string}>}[]; enabled:boolean};
+    const hit = handler<void,State>((_,s)=>{s.enabled=false;});
+    export default pattern((s:PatternState<State>)=>({
+        [UI]:<div>{s.rows.map(row=><div onClick={s.enabled ? hit(s) : undefined}>{row.profile}</div>)}</div>
+    }));"#;
+    accepted(&request(source));
+}
+
+#[test]
+fn a_reviewed_argument_beside_a_part_keeps_the_reference_column() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    type Profile = InstanceRef<{name:string}>;
+    type Row = {profile:Profile};
+    type State = {rows:Row[]; sent:TrustedActionWrite<Profile,typeof save,"Save","Room">};
+    const save = handler<Row,State>(({profile},s)=>{s.sent=profile;});
+    export default pattern((s:PatternState<State>)=>{
+        const commit=save(s);
+        return {[UI]:<div>{s.rows.map(row=><div>{row.profile}
+            <button type="button" discloses={[row.profile]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" onClick={()=>commit({profile:row.profile})}>Confirm</button></div>)}</div>};
+    });"#;
+    for source in [
+        source.to_owned(),
+        source.replace("discloses={[row.profile]}", ""),
+    ] {
+        let (_, plan) = accepted(&request(&source));
+        let template = plan
+            .templates
+            .values()
+            .find(|t| t.has_reviewed_event())
+            .unwrap();
+        let [TemplateNode::MemberView { member, .. }] = template.root.sites()[..] else {
+            panic!()
+        };
+        let argument = template
+            .reviewed(0)
+            .unwrap()
+            .arguments
+            .values()
+            .next()
+            .unwrap();
+        let EventArgument::Column { field } = argument else {
+            panic!()
+        };
+        assert_ne!(*field, template.holes[member].field);
+    }
+}
+
+#[test]
 fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
     let source = r#"import {pattern,handler,UI,type PatternState,type Principal,type TrustedActionWrite} from "@commonfabric/pattern-language";
     interface Row {name:string; peer?:Principal}

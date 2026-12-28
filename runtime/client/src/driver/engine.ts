@@ -28,6 +28,7 @@ type Attempt = "sent" | "retry" | EventOutcome;
 // down from u32::MAX. Mounted views never recycle a number on this lease.
 const firstMount = 0x10000;
 const lastMount = 0x3fff_ffff;
+const lastPart = 0x7fff_ffff;
 
 /** Preserve the journal result if the worker cannot consume the rejection. */
 function rejection(
@@ -175,6 +176,11 @@ export class EngineSession {
       this.#socket,
       id,
       () => this.nextRequest(),
+      () => {
+        let count = 0;
+        for (const view of this.#views.values()) count += view.subscriptions;
+        return count < 256;
+      },
       (attempts) => {
         this.#views.delete(id);
         if (!settleDetached) return;
@@ -223,8 +229,8 @@ export class EngineSession {
       // One message can hold texts for several views. Each host picks out
       // the updates for its own editors.
       const ids = message.updates.flatMap((u) => u.editors.map((e) => e.subId));
-      for (const id of new Set(ids)) {
-        this.#views.get(id)?.receive(message, bytes);
+      for (const view of this.#views.values()) {
+        if (ids.some((id) => view.includes(id))) view.receive(message, bytes);
       }
       return;
     }
@@ -235,7 +241,12 @@ export class EngineSession {
       | { requestId: number }
       | { clientEventId: Bytes };
     if ("subId" in message && message.subId && this.#mounted(message.subId)) {
-      this.#views.get(message.subId)?.receive(message, bytes);
+      for (const view of this.#views.values()) {
+        if (view.includes(message.subId)) {
+          view.receive(message, bytes);
+          break;
+        }
+      }
       return;
     }
     for (const view of this.#views.values()) {
@@ -276,7 +287,8 @@ export class EngineSession {
   }
 
   #mounted(id: number) {
-    return id >= firstMount && id < this.#subscription;
+    return (id >= firstMount && id < this.#subscription) ||
+      (id > lastMount && id <= lastPart);
   }
 
   #advance(seq: bigint) {
@@ -292,7 +304,9 @@ export class EngineView {
   readonly #socket: WebSocket;
   readonly #id: number;
   readonly #next: () => number;
+  readonly #room: () => boolean;
   readonly #release: (attempts: ReadonlyMap<string, Attempt>) => void;
+  readonly #parts = new Set<number>();
   readonly #requests = new Set<number>();
   readonly #events = new Map<string, Attempt>();
   #opening?: PromiseWithResolvers<FirstMessage>;
@@ -312,11 +326,13 @@ export class EngineView {
     socket: WebSocket,
     id: number,
     next: () => number,
+    room: () => boolean,
     release: (attempts: ReadonlyMap<string, Attempt>) => void,
   ) {
     this.#socket = socket;
     this.#id = id;
     this.#next = next;
+    this.#room = room;
     this.#release = release;
   }
 
@@ -378,6 +394,30 @@ export class EngineView {
     return request;
   }
 
+  /** Counts the page and all its parts against the session's limit. */
+  get subscriptions() {
+    return 1 + this.#parts.size;
+  }
+
+  /** Allocates a subscription across all pages, including after a renewal. */
+  nextPart() {
+    if (!this.#room()) return;
+    const id = lastMount + this.#next();
+    if (id > lastPart) return;
+    this.#parts.add(id);
+    return id;
+  }
+
+  /** Returns whether this worker draws the subscription. */
+  includes(id: number) {
+    return id === this.#id || this.#parts.has(id);
+  }
+
+  /** Ends the routing of a part that the page removed. */
+  forget(id: number) {
+    this.#parts.delete(id);
+  }
+
   /** Attaches the transport, retaining early messages until its first subscribe. */
   listen(listener: (bytes: Bytes) => void) {
     if (this.#closed) throw new Error("Engine connection closed");
@@ -386,6 +426,7 @@ export class EngineView {
 
   /** The initial subscription was sent before creating the worker. */
   adopt(request: SubscribeMessage) {
+    if (request.page) this.#parts.add(request.subId);
     if (!this.#early) return false;
     if (request.subId !== this.#id) {
       throw new Error("Wrong engine subscription");
@@ -437,9 +478,9 @@ export class EngineView {
 
   /** Keeps the full policy dictionaries when splitting a mixed delivery. */
   frame(message: FrameMessage, bytes: Bytes) {
-    const deltas = message.deltas.filter((d) => d.subId === this.#id);
+    const deltas = message.deltas.filter((d) => this.includes(d.subId));
     const outcomes = message.outcomes.filter((o) => this.owns(o.clientEventId));
-    const refusals = message.refusals?.filter((r) => r.subId === this.#id);
+    const refusals = message.refusals?.filter((r) => this.includes(r.subId));
     if (!deltas.length && !outcomes.length && !refusals?.length) return false;
     for (const d of deltas) {
       if (d.requestId !== undefined) this.#requests.delete(d.requestId);
@@ -523,10 +564,12 @@ export class EngineView {
     this.#listener = undefined;
     this.#opening?.reject(new Error("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
-      sendInOrder(
-        this.#socket,
-        encodeMessage({ kind: "unsubscribe", subId: this.#id }),
-      );
+      for (const subId of [this.#id, ...this.#parts]) {
+        sendInOrder(
+          this.#socket,
+          encodeMessage({ kind: "unsubscribe", subId }),
+        );
+      }
     }
   }
 }

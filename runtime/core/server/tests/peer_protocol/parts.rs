@@ -756,10 +756,19 @@ async fn a_subscription_to_the_page_of_an_instance_gets_its_view() {
     let plan = pair.plan.1.0;
     let at = ids.windows(32).position(|bytes| bytes == plan).unwrap() + 32;
     assert_eq!(ids[at..at + 4], pair.page().0.to_le_bytes());
-    // An instance without a page, and one that does not exist.
-    for instance in [row(&blank), [7; 32]] {
-        let reply = subscribe(&mut tab, (pair.home.space(), instance), Err(Choice::Public)).await;
-        assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+    for (at, expected) in [
+        ((pair.home.space(), row(&blank)), Refusal::NoView),
+        ((pair.home.space(), [7; 32]), Refusal::NotFound),
+        (
+            (pair.profile.space(), pair.profile.row()),
+            Refusal::NotSupported,
+        ),
+    ] {
+        let reply = subscribe(&mut tab, at, Err(Choice::Public)).await;
+        assert!(
+            matches!(&reply, ServerMessage::Refusal(r) if r.reason == expected),
+            "{reply:?}"
+        );
     }
     drop(owner);
     pair.stop().await;

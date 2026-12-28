@@ -957,6 +957,7 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "parts",
   "failed-parts",
   "list-reason",
   "first-view",
@@ -971,6 +972,7 @@ export type Feature = typeof understoodFeatures[number];
 
 /** Features that change what the server sends and that a browser core reads. */
 const coreFeatures: readonly Feature[] = [
+  "parts",
   "mount-reuse",
   "failed-parts",
   "list-reason",

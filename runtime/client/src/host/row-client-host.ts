@@ -54,6 +54,7 @@ import {
   type TextEdit,
   textHandler,
   type ViewMessage,
+  viewRefusalMessage,
   type ViewWindow,
   type WindowMessage,
   withDelivery,
@@ -100,6 +101,7 @@ import {
   type Clock,
   type FrameScheduler,
 } from "./scheduler.ts";
+import { Parts } from "./parts.ts";
 import { decodeRowDelivery, type RowTransport } from "./transport.ts";
 
 /** The application-independent identity and parameters of a mounted view. */
@@ -116,6 +118,10 @@ export interface RowClientHostOptions {
   readonly transport: RowTransport;
   /** Allocates across all hosts sharing an engine session. */
   readonly nextRequestId?: () => number;
+
+  /** Shares the namespace for parts when several pages use the session. */
+  readonly nextPartId?: () => number | undefined;
+
   readonly core: CoreBridge;
   readonly codec: HostCoreCodec;
   readonly entryCounter: EntryCounter;
@@ -401,6 +407,7 @@ function copyWindow(window: ViewWindow): ViewWindow {
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
+  readonly #parts: Parts;
   readonly #renderSequences = new WeakMap<Bytes, bigint>();
   readonly #guestCalls = new Map<
     string,
@@ -503,9 +510,34 @@ export class RowClientHost {
     }
     this.#clock = options.clock ?? browserClock;
     this.#scheduler = options.scheduler ?? browserFrameScheduler;
+    // Hosts allocate their own subscriptions from the bottom of the range.
+    let next = 0xffff_ffff;
+    this.#parts = new Parts({
+      scheduler: this.#scheduler,
+      open: options.renderer?.onOpenAddress,
+      view: (id) => this.#subscriptions.get(id)?.view,
+      subscribe: (view) => {
+        // A rehearsal belongs to the space that opened it.
+        const page = this.#page === undefined
+          ? undefined
+          : this.#subscriptions.get(this.#page)?.view;
+        this.subscribe({
+          ...view,
+          branch: page?.space === view.space ? page.branch : undefined,
+        });
+      },
+      unmount: (id) => this.unmount(id),
+      next: () => {
+        if (this.#subscriptions.size >= 256) return;
+        if (options.nextPartId) return options.nextPartId();
+        while (this.#usedSubIds.has(next)) next--;
+        return next--;
+      },
+    });
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      parts: this.#parts,
       isPage: (id) => id === this.#page,
       files: (id) => {
         const view = this.#subscriptions.get(id)?.view;
@@ -603,7 +635,10 @@ export class RowClientHost {
       this.#recoveringSubs.set(view.subId, view.space);
     }
     this.#enqueue(() => {
-      if (!this.#restoringConnection && !sub.request) {
+      if (
+        this.#subscriptions.has(view.subId) && !this.#restoringConnection &&
+        !sub.request
+      ) {
         this.#request(sub, "subscribe");
       }
     });
@@ -1376,6 +1411,7 @@ export class RowClientHost {
     if (!sub) return;
     this.#subscriptions.delete(subId);
     if (this.#page === subId) {
+      this.#heldPlanHashes = [];
       // A branch change opens a new page on this host. Existing parts
       // keep their own subscriptions and cannot take over the document.
       this.#page = undefined;
@@ -1400,6 +1436,7 @@ export class RowClientHost {
         () => core.unsubscribe({ kind: "subscription", subId }),
         (payload) => {
           this.#apply(codec.decodeChanges(payload));
+          this.#parts.retired(subId);
           this.#dirty = true;
           return this.#resumeAfterBaseline(this.#recoveryEpoch);
         },
@@ -1552,7 +1589,7 @@ export class RowClientHost {
    */
   #inView({ place }: BoundEditor): boolean {
     const view = place && this.#subscriptions.get(place.subId)?.view;
-    return !!view && view.view === place.view &&
+    return !!view && (view.page !== undefined || view.view === place.view) &&
       view.instance === place.instance;
   }
 
@@ -2067,8 +2104,10 @@ export class RowClientHost {
           continue;
         }
         this.#journalUnsent();
-        this.unmount(end.subId);
-        this.#options.onSubscriptionRefused?.(end.subId, "subscribe");
+        if (!this.#parts.refused(end.subId, end.code)) {
+          this.unmount(end.subId);
+          this.#options.onSubscriptionRefused?.(end.subId, "subscribe");
+        }
       }
       for (const delta of message.deltas) {
         if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
@@ -2095,6 +2134,18 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
+        // A part's refusal ends its view here. Passing it to the core as
+        // well would report an unaddressed refusal to the whole page.
+        if (
+          response?.kind === "refusal" && response.reason === "refused" &&
+          this.#parts.refused(
+            response.subId,
+            response.code,
+            response.code === "budget"
+              ? viewRefusalMessage(response.bound)
+              : undefined,
+          )
+        ) return;
         if (
           live && (!this.#subscriptions.has(message.subId) ||
             this.#recoveringSubs.has(message.subId))
@@ -2323,7 +2374,7 @@ export class RowClientHost {
       accept(payload);
       this.#dirty = true;
       return done?.();
-    });
+    }, delivery.kind === "first" ? { baseline: delivery.subId } : undefined);
   }
 
   /** Releases a space's deferred frames before scheduling paint or replay. */
@@ -2517,7 +2568,16 @@ export class RowClientHost {
           for (const check of this.#drawing?.checks ?? []) check();
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
-          sub.heldPlanHashes = this.#heldPlanHashes;
+          // Only this subscription pins its executable through a reconnect.
+          // Other views can disappear while a request is on the wire.
+          if (message.identifiers.length) {
+            const ids = new FrameReader(message.identifiers, "payload");
+            ids.identifier();
+            ids.text();
+            ids.identifier();
+            ids.identifier();
+            sub.heldPlanHashes = [ids.bytes(32).toHex()];
+          } else sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
             !live && epoch === this.#recoveryEpoch &&
@@ -2804,7 +2864,8 @@ export class RowClientHost {
         // Changes alone would leave them there.
         positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
-        heldPlanHashes: sub.heldPlanHashes ?? this.#heldPlanHashes,
+        heldPlanHashes: sub.heldPlanHashes ??
+          (sub.view.page ? [] : this.#heldPlanHashes),
         sessionValues: sub.sessionValues,
         // Values that the core did not return have none.
         provenance: sub.sessionValues?.length ? sub.provenance : undefined,
@@ -3053,7 +3114,7 @@ export class RowClientHost {
     entry: CoreEntry,
     call: () => CoreReply,
     accept: (payload: Bytes) => void | Promise<void>,
-    mode?: "preview",
+    mode?: "preview" | { baseline: number },
   ): void | Promise<void> {
     this.#options.entryCounter.count(entry);
     const result = call();
@@ -3066,6 +3127,11 @@ export class RowClientHost {
         // A preview is optional. Only the confirmed submission can fail
         // the session when the core cannot encode the invocation.
         if (mode === "preview") return;
+        // A refused baseline did not advance the core's delivery number.
+        if (
+          mode && error instanceof Error && error.cause === "limit_exceeded" &&
+          this.#parts.refused(mode.baseline, "budget", error.message)
+        ) return;
         throw error;
       }
       return accept(payload);

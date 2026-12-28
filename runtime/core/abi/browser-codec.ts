@@ -307,6 +307,13 @@ function change(read: FrameReader): Change {
       return { kind: "Refused", event: undefined, reason: changedReview };
     case 13:
       return { kind: "Baseline" };
+    case 15:
+      return {
+        kind: "Refused",
+        subId: read.u32(),
+        event: undefined,
+        reason: { class: "policy" },
+      };
     case 14: {
       const list = listRef(read);
       const reason = optional(read, () => read.u8());
