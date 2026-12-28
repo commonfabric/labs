@@ -3608,6 +3608,90 @@ export const Page = pattern((s:PatternState<State>):{title:TITLE; write:Verb<{}>
     }
 }
 
+/// Changes the last row of a list in the store of a space that no server has open.
+/// Then only the first person may know of the row, or there is none.
+fn change_last(dir: &Path, space: [u8; 32], lock: &PlanLock, list: &str, remove: bool) {
+    let user = Atom::User(did(&id(1)));
+    let label = Label {
+        confidentiality: vec![vec![user]],
+        ..Default::default()
+    };
+    let class = intern(dir, space, label);
+    let relation = schema::RelationKey {
+        lineage: lineage(lock),
+        relation: RelationId(lock.relations.active[&format!("entry#Page.{list}")]),
+    };
+    let mut store = Store::open(database(dir, space)).unwrap();
+    let mut rows = store.read(|s| s.scan_relation(relation)).unwrap();
+    rows.sort_by_key(|row| row.occurrence.clone());
+    let mut row = rows.pop().unwrap();
+    row.labels.existence = class;
+    for value in row.visibility.values_mut() {
+        *value = class;
+    }
+    let change = store.write(|w| {
+        if remove {
+            w.delete(relation, &row.id)?;
+            return Ok(());
+        }
+        w.upsert(relation, &row)
+    });
+    change.unwrap();
+}
+
+/// DATA-15. A public field names a row that only the first person may know of. The
+/// second one reads the field like one whose row was removed, on the page of the root
+/// and through a wish.
+#[tokio::test]
+async fn a_wish_shows_a_hidden_row_like_a_removed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 7, grant).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+interface Shelf {code:number}
+type State = {shelves:Default<Shelf[],[]>; items:Default<{shelf:Shelf; other?:Shelf}[],[]>;
+    chosen?:Shelf; selected:PerSession<Default<number,7>>};
+const fill = handler<{},State>((_,s)=>{
+    s.shelves.push({code:7}); s.shelves.push({code:8});
+    const shelf = s.shelves.at(0); s.chosen = s.shelves.at(1);
+    if (shelf !== undefined) s.items.push({shelf, other:s.chosen});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.chosen === undefined ? "no shelf" : "a shelf", fill:fill(s),
+    [UI]: <main>{s.items.filter(i => i.shelf.code === s.selected).slice(0,5)
+        .map(i => <p>{i.other === undefined ? "no other" : "another"}</p>)}</main>
+}));
+"#;
+    let card = save_as(&mut owner, target, source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    invoke_unit(&mut owner, root, "fill", 3).await;
+    let wish = pattern(&mut owner, target, SPACE_WISH, 4).await;
+    let app = instance(&mut owner, target, &wish, 5, &[]).await;
+    server.stop().await;
+
+    let absent = ["no other", "no shelf"];
+    let mut answers = vec![];
+    for (removed, known) in [(false, ["another", "a shelf"]), (true, absent)] {
+        change_last(dir.path(), target.0, &card, "shelves", removed);
+        let server = Server::start(dir.path(), 99).await;
+        for (person, texts) in [(1, known), (2, absent)] {
+            for ((app, lock), text) in [(root, &card), (app, &wish)].into_iter().zip(texts) {
+                let first = shows(open(&server, person, app, lock).await, text);
+                if person == 2 {
+                    answers.push(first.rows);
+                }
+            }
+        }
+        server.stop().await;
+    }
+    assert_eq!(answers[..2], answers[2..]);
+}
+
 /// The handler gets the whole state, so its call carries the wish.
 #[tokio::test]
 async fn a_handler_reads_a_wish_that_the_root_lacks_as_absent() {
