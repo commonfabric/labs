@@ -6658,6 +6658,10 @@ mod linked_notes;
 mod list_orders;
 #[path = "support/list_positions.rs"]
 mod list_positions;
+
+#[path = "support/lent_lists.rs"]
+mod lent_lists;
+
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/older_fields.rs"]

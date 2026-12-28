@@ -2152,7 +2152,7 @@ impl Shared {
             replies,
             changed,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other, None),
+            Publication::Application(instance, vec![], DeliveryOrigin::Other, None),
         );
         let sources = self.finish_sources(live);
         release.and(sources)
@@ -6114,15 +6114,10 @@ pub(super) enum Publication {
     Private,
     Rebind(SpaceId),
     Removed(SpaceId),
-    /// The instance of an event, the other instance that it wrote, and the
+    /// The instance of an event, the other instances it wrote to, and the
     /// person who owns each row that changed, if they all have one owner. Only
     /// their pages can have such a row.
-    Application(
-        SpaceId,
-        Option<SpaceId>,
-        DeliveryOrigin,
-        Option<PrincipalId>,
-    ),
+    Application(SpaceId, Vec<SpaceId>, DeliveryOrigin, Option<PrincipalId>),
     Session(SpaceId, DeliveryOrigin),
 }
 
@@ -6218,7 +6213,7 @@ impl Live {
             None,
             true,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other, None),
+            Publication::Application(instance, vec![], DeliveryOrigin::Other, None),
         )
     }
 
@@ -6406,12 +6401,9 @@ impl Live {
                         (_, Publication::Home(_)) => return true,
                         (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
                         (_, Publication::Clock(_)) => return true,
-                        (
-                            Some(read),
-                            Publication::Application(instance, destination, _, person),
-                        ) => {
-                            // A delegated write can affect both the caller's
-                            // instance and its destination in one batch.
+                        (Some(read), Publication::Application(instance, others, _, person)) => {
+                            // An event can also change the instance it calls
+                            // and the owners of lists it borrows.
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
@@ -6427,10 +6419,7 @@ impl Live {
                                 && read.missing_requests.is_empty()
                                 && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64);
                             spared = complete && person.is_some_and(|p| !peer.uses_home(p.0));
-                            if !spared
-                                && !affected(instance)
-                                && !destination.as_ref().is_some_and(affected)
-                            {
+                            if !spared && !affected(instance) && !others.iter().any(affected) {
                                 if branch.is_some() {
                                     return true;
                                 }

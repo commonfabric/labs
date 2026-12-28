@@ -91,6 +91,9 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// Why an instance cannot use a place of a list.
+type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -154,6 +157,8 @@ pub(super) struct Worker {
     /// failed. A change there can repair them.
     failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The refused writes and the unavailable lists that the log already names.
+    pub unmet: RefCell<std::collections::BTreeSet<Unmet>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
@@ -696,6 +701,7 @@ impl Worker {
             remote_dependencies: Default::default(),
             failed_reads: Default::default(),
             busy_sources: Default::default(),
+            unmet: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
@@ -833,7 +839,7 @@ struct Projection {
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: pattern::Origins,
-    borrowed: std::collections::BTreeSet<RelationId>,
+    borrowed: event::Borrowed,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
@@ -1418,7 +1424,9 @@ impl Execution<'_> {
         };
         // The plan that another instance runs, for the rules that it declares.
         let declared = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>, hash| {
-            let bytes = snapshot.plan_bytes(hash)?;
+            let bytes = commonfabric_core_exec::space_instance::following::executable_bytes(
+                snapshot, hash,
+            )?;
             let plans = &self.application.plans;
             commonfabric_core_store::binding::Result::Ok(
                 bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
@@ -1446,7 +1454,7 @@ impl Execution<'_> {
             read: Default::default(),
             application: self.application,
         };
-        let mut borrowed = std::collections::BTreeSet::new();
+        let mut borrowed = event::Borrowed::new();
         let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
@@ -1671,16 +1679,25 @@ impl Execution<'_> {
                             relation,
                             &mut bindings,
                             Some(&store),
+                            |hash| declared(snapshot, hash),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
-                        )?;
-                        if let Some(id) = collection {
-                            dependencies.insert(id);
-                            borrowed.insert(relation);
-                            if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
-                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
-                            {
-                                restricted.insert(relation, readers);
+                        )
+                        .inspect_err(|error| {
+                            if let commonfabric_core_store::binding::Error::Format(why) = error {
+                                let what = event::Lack::Unread(why);
+                                self.report_refused((instance, installed), (relation, None), what);
                             }
+                        })?;
+                        let collection = collection.map(|lender| {
+                            dependencies.extend(lender.suppliers);
+                            borrowed.insert(relation, lender.instance);
+                            lender.instance
+                        });
+                        if let Some(id) = collection
+                            && let Some(owner) = snapshot.instance(Id::from_bytes(id))?
+                            && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                        {
+                            restricted.insert(relation, readers);
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -2372,7 +2389,7 @@ impl Execution<'_> {
                 let source = &plan.relations[&relation];
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
-                    || borrowed.contains(&relation)
+                    || borrowed.contains_key(&relation)
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))
@@ -2519,7 +2536,7 @@ impl Execution<'_> {
                     if external_fields.contains(&FieldUse {
                         relation: key.0.relation,
                         field: key.1,
-                    }) || borrowed.contains(&key.0.relation)
+                    }) || borrowed.contains_key(&key.0.relation)
                     {
                         continue;
                     }
