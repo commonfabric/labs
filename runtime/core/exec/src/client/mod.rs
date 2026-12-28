@@ -1155,10 +1155,10 @@ impl BrowserCore {
                             None if unresolved => vec![],
                             None => event.edits.clone(),
                         };
-                        self.replace_session(index, result, &allocations, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
+                        let lost = self.replace_session(index, result, &allocations, &mut edits);
+                        recovered.insert(settlement.id.clone(), (edits, lost));
                     } else if let Some(edits) = replay {
-                        recovered.insert(settlement.id.clone(), edits);
+                        recovered.insert(settlement.id.clone(), (edits, PlanSet::new()));
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1224,7 +1224,9 @@ impl BrowserCore {
                     }
                     self.session_local.retain(|state| !state.edits.is_empty());
                 }
-                if let Some(edits) = recovered.remove(&entry.id) {
+                let mut lost = entry.varied.take().unwrap_or_default();
+                if let Some((edits, missing)) = recovered.remove(&entry.id) {
+                    lost.extend(missing);
                     entry.edits = edits;
                 } else {
                     for overlay in &mut self.session_local {
@@ -1234,11 +1236,10 @@ impl BrowserCore {
                 let verified = plans[&entry.plan].verified();
                 let plan = verified.executable();
                 let public = self.labels.public();
-                let mut lost = entry.varied.take().unwrap_or_default();
                 if differing.contains(&entry.id) {
                     lost.extend(matching::created_ids(plan, &entry.edits));
-                    matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
                 }
+                matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
                 // An immediate tab gesture can copy a provisional choice before
                 // this answer arrives. It has no pending event of its own.
                 if !lost.is_empty() || !rekeys.is_empty() {
@@ -2608,12 +2609,12 @@ impl BrowserCore {
         result: &SessionResult,
         allocations: &PlanTable<Id, Creation>,
         edits: &mut Vec<Staged>,
-    ) {
+    ) -> PlanSet<Id> {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
         let Ok(instance) = event.instance.as_slice().try_into() else {
-            return;
+            return PlanSet::new();
         };
         let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
             instance
@@ -2622,10 +2623,25 @@ impl BrowserCore {
         };
         let own = (owner, policy.partition);
         let Ok(values) = result.restore(&plan, own, allocations, edits, &mut self.labels) else {
-            return;
+            return PlanSet::new();
         };
-        edits.retain(|edit| !result.replaces(&plan, edit, owner, policy.partition));
+        // A kept field or a later local press can still name a row of this
+        // prediction. Only a matching creation restores it under that name.
+        let mut lost = PlanSet::new();
+        edits.retain(|edit| {
+            let removed = result.replaces(&plan, edit, owner, policy.partition);
+            if removed && let RowChange::Create(key, _) = &edit.change {
+                lost.insert(key.id);
+            }
+            !removed
+        });
+        for edit in &values {
+            if let RowChange::Create(key, _) = &edit.change {
+                lost.remove(&key.id);
+            }
+        }
         edits.extend(values);
+        lost
     }
 
     // A finalized session owns current row state, independent of pending capacity.

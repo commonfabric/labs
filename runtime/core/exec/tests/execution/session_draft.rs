@@ -845,6 +845,82 @@ fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
     assert!(!may_name(&evaluator, &values.lists, &mut labels));
 }
 
+/// The server can return a list without a line that the tab added. The
+/// field the tab keeps cannot keep a reference to that line (CLIENT-54).
+#[test]
+fn a_kept_choice_loses_a_line_missing_from_the_answer() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    interface Line { text: string }
+    interface List {
+        saved: Default<string, "">;
+        lines: PerSession<Default<Line[], []>>;
+        chosen?: PerSession<Line>;
+    }
+    const write = handler<void, List>((_, s) => {
+        s.saved = "saved";
+        s.lines.push({ text: "Milk" });
+        s.chosen = s.lines.at(-1);
+    });
+    const keep = handler<void, List>((_, s) => { s.saved += s.chosen?.text ?? ""; });
+    export const ListView = pattern((s: PatternState<List>) => ({ [UI]: <div>
+        <button onClick={write(s)}>Write</button>
+        <button onClick={keep(s)}>Keep</button>
+    </div> }));
+    "#;
+    let (first, compiled) = draft(source, |_| {});
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let chosen = first.policy.inputs.values().next().unwrap().clone();
+    let lines = plan
+        .relations
+        .iter()
+        .find(|(id, def)| def.scope == Scope::PerSession && **id != chosen.relation)
+        .unwrap()
+        .0;
+    for withheld in [true, false] {
+        let (mut core, instance) = mount_draft(source, |_| {});
+        let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        let list = ListChange {
+            withheld: withheld.then(Label::default),
+            ..Default::default()
+        };
+        let result = SessionResult {
+            event: event.id.clone(),
+            plan: event.plan,
+            changes: TabChanges {
+                fields: Some(vec![]),
+                kept: vec![(chosen.clone(), Label::default())],
+                lists: Some(vec![(*lines, list)]),
+            },
+        };
+        let mut frame = settled(2, event.id, Outcome::Committed);
+        frame.deltas.push(ConfirmedDelta {
+            session: vec![result],
+            window: None,
+            subscription: 1,
+            space_position: 2,
+            user_position: None,
+            request_id: None,
+            policy: None,
+            edits: vec![],
+        });
+        core.frame(frame).unwrap();
+        core.tick(3.).unwrap();
+        let keep = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        let sent = core.submit(keep, 4.).unwrap().event.unwrap().session_values;
+        assert_eq!(sent.lists[lines].len(), usize::from(withheld));
+        let names = sent
+            .fields
+            .values()
+            .any(|value| matches!(*value.value, Value::Reference(_)));
+        assert_eq!(names, withheld);
+    }
+}
+
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value
 /// of the draft comes with the outcome. Text that the person typed after the
 /// press stays, whether they typed it before that outcome, or before the rows

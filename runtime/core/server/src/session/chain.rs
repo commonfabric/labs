@@ -746,7 +746,7 @@ impl Verified {
     pub(crate) fn told(&self) -> commonfabric_core_exec::client::Told {
         use commonfabric_core_exec::client::Told;
         match self.tab_list_changes {
-            true if self.unrestricted() => Told::Places,
+            true if self.unrestricted() && !self.has_read_grant() => Told::Places,
             true => Told::Rows,
             false => Told::Nothing,
         }
@@ -976,4 +976,41 @@ impl super::Lease {
             .ok()
             .map(Arc::unwrap_or_clone)
     }
+}
+
+#[test]
+fn a_read_grant_keeps_the_places_of_new_rows_private() {
+    use commonfabric_core_exec::client::Told;
+    use commonfabric_core_identity::{ReadsFor, SigningKey};
+
+    let signer = SigningKey::from_seed(&[1; 32]);
+    let principal = PrincipalId(signer.did().digest());
+    let mut session = direct(principal, None, 1, [0; 32]).unwrap();
+    assert_eq!(session.told(), Told::Nothing);
+    session.tab_list_changes = true;
+    assert_eq!(session.told(), Told::Places);
+
+    let grant = ReadDelegation::issue(
+        &SigningKey::from_seed(&[2; 32]),
+        signer.did().clone(),
+        Some(SigningKey::from_seed(&[3; 32]).did().clone()),
+        ReadsFor,
+        Scope {
+            spaces: Covered::All,
+            role: Ceiling::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: None,
+        },
+        0,
+        Some(100),
+    )
+    .unwrap();
+    let access = session
+        .authority
+        .verify_reads_for(&grant, 1, |_| false)
+        .unwrap();
+    session.read = Some((grant, access));
+    assert!(session.unrestricted());
+    assert_eq!(session.told(), Told::Rows);
 }

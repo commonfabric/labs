@@ -627,6 +627,39 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     let mut turned = result.clone();
     turned.changes.lists.as_mut().unwrap().reverse();
     assert!(matches!(decoded(&encoded(&turned)), Err(Error::Encoding)));
+    // The flag for lists, the flag for a withheld list, the step, and
+    // the flag for a stated field each have their own range.
+    let first = bytes.windows(32).position(|id| id == [1; 32]).unwrap();
+    let lists = 1 + 4 + 4 + result.event.len() + 32;
+    for (index, byte) in [
+        (lists, 2),
+        (first - 6, 2),
+        (first - 1, 4),
+        (first + 32 + 40 + 8, 2),
+    ] {
+        let mut invalid = bytes.clone();
+        invalid[index] = byte;
+        assert!(
+            matches!(decoded(&invalid), Err(Error::Encoding)),
+            "byte {index}"
+        );
+    }
+    let mut unordered = result.clone();
+    let step = &mut unordered.changes.lists.as_mut().unwrap()[0].1.steps[0];
+    let ListStep::Put { fields, .. } = step else {
+        unreachable!()
+    };
+    fields.reverse();
+    assert!(matches!(
+        decoded(&encoded(&unordered)),
+        Err(Error::Encoding)
+    ));
+    let mut empty = bytes[..=lists].to_vec();
+    empty[lists] = 0;
+    empty.extend(0u32.to_le_bytes());
+    let len = (empty.len() - 5) as u32;
+    empty[1..5].copy_from_slice(&len.to_le_bytes());
+    assert!(matches!(decoded(&empty), Err(Error::Encoding)));
     // The answer can leave out a value and state no lists, and has to say one.
     let mut alone = result.clone();
     alone.changes.lists = None;

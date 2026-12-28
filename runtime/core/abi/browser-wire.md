@@ -372,19 +372,23 @@ transport carries unchanged.
   the tab. The same identifier and plan hash precede a byte that is 1 if a list
   of lists follows and 0 otherwise. The lists have ascending relations. Each is
   a u32 relation, a label blob that says who may know its rows, a byte that is 1
-  if the tab may not learn the changes, and its steps in order. A step is a byte
-  and the 32-byte identifier of a row. After 0, which removes the row, nothing
-  follows. After 1 the row stays in its place. After 2 it is new and the last
-  one, and the 32-byte site and the u64 number of its creation follow, as in a
-  receipt. After 3 it goes behind the row whose identifier follows. Then 1, 2
-  and 3 have a list of u32 field numbers. Each has a byte that is 0 if the tab
-  may not learn the value, or 1 and a value as in tag 4. After the optional
-  lists comes an ascending list of the fields whose values the tab keeps, each a
-  u32 relation and a u32 field. The server sends tag 5 only to a session that
-  names `tab-list-changes`. A zero-length blob leaves rows unchanged. To confirm
-  a window change, the correlated delta appends an optional 32-byte cursor and a
-  u32 count after the edit list, including an explicit zero edit count when the
-  rows are unchanged.
+  if the tab may not learn the changes and 0 otherwise, and its steps in order.
+  A list with flag 1 has zero steps. A step is a byte and the 32-byte identifier
+  of a row. After 0, which removes the row, nothing follows. After 1 the row
+  stays in its place. After 2 it is new and the last one, and the 32-byte site
+  and the u64 number of its creation follow, as in a receipt. After 3 it goes
+  behind the row whose identifier follows. Then 1, 2 and 3 have a strictly
+  ascending list of u32 field numbers. Each number is followed by a byte that is
+  0 if the tab may not learn the value, or 1 followed by the field state and
+  value, label blobs and row references of tag 4. The relation and field numbers
+  do not repeat here. In both tags the references ascend strictly by row
+  identifier. After the optional lists comes a list of the fields whose values
+  the tab keeps, each a u32 relation and a u32 field. Both this list and the
+  fields of tag 4 ascend strictly by relation and field. The server sends tag 5
+  only to a session that names `tab-list-changes`. A zero-length blob leaves
+  rows unchanged. To confirm a window change, the correlated delta appends an
+  optional 32-byte cursor and a u32 count after the edit list, including an
+  explicit zero edit count when the rows are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob
