@@ -16,7 +16,7 @@ use crate::{
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
-    lifecycle::now,
+    lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
     queue::rejected,
@@ -56,6 +56,11 @@ use super::{
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
+
+/// The most instances of one press that only its tab names and whose fields the
+/// handler can read. A read of any other one is refused.
+const MAX_KEPT: usize = 64;
+
 pub(super) mod calls;
 mod issues;
 mod lent;
@@ -363,6 +368,7 @@ impl Live {
             evidence: None,
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
+            provenance: None,
         };
         let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
             self.execution().prepare(
@@ -535,6 +541,7 @@ impl Live {
             if peer.engine
                 || !peer.direct()
                 || peer.provenance().is_some()
+                || statement::read(&m.statement).is_err()
                 || !peer.verified.covers(&self.core.space_id())
                 || m.instance != instance
                 || m.evidence.is_some()
@@ -612,6 +619,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed,
+                provenance: None,
             };
             let signed = peer.verified.invocation_proof(m);
             bytes = bytes.saturating_add(submission_len(queued.byte_len(), signed.as_ref()));
@@ -855,6 +863,9 @@ impl Live {
             });
             return Ok((self, Some(Outcome::Rejected { reason }), None));
         }
+        if let Err(reason) = statement::read(&message.statement) {
+            return Ok((self, Some(Outcome::Rejected { reason }), None));
+        }
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -927,7 +938,7 @@ impl Live {
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
-            let labels = LabelStore::open(self.core.store())?;
+            let mut labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
                 .chain(super::Worker::delegate_labels(
@@ -939,7 +950,12 @@ impl Live {
                     certificates.push(label);
                 }
             }
-            certificates.extend(self.missing_audiences(actor, instance, &installed, &labels)?);
+            certificates.extend(self.missing_audiences(
+                actor,
+                instance,
+                &installed,
+                &mut labels,
+            )?);
         }
         let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
@@ -1696,6 +1712,13 @@ impl Live {
                 outcome
             }
         };
+        // The event can have changed the people of a role.
+        if changed
+            && super::inputs::uses_roles(&installed.plan)
+            && let Some(present) = self.instance_plan(peer, instance, branch)
+        {
+            self = self.prepare_actor(actor, instance, &present, settings)?;
+        }
         if staged_issues && frames.is_empty() {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
@@ -1971,6 +1994,7 @@ impl Live {
             &mut argument,
             &mut edges,
             &mut external,
+            false,
         )
         .ok_or(ReasonClass::Invalid)?;
         let reader = p.plan.verified();
@@ -2278,6 +2302,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         session_values: Default::default(),
         created_at: 1.,
         owning_row: None,
+        provenance: Default::default(),
         dependencies: vec![],
         arguments: [
             (
@@ -2959,8 +2984,9 @@ impl Execution<'_> {
         let mut values = client::TabValues::default();
         // The instances in the tab's values of which the handler can read a field.
         let mut kept = std::collections::BTreeSet::new();
-        if installed.ui.is_some()
-            && let Input::Verb(_, m, ..) = input
+        let mut protected = BTreeMap::new();
+        let tab_label = if installed.ui.is_some()
+            && let Input::Verb(peer, m, ..) = input
         {
             let supplied = labels
                 .intern(logged_label(1)?)
@@ -2984,8 +3010,22 @@ impl Execution<'_> {
             });
             for (relation, field, value) in fields.chain(listed) {
                 let ty = plan.relations[&relation].fields[&field].ty.ty;
-                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external)
+                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external, true)
                     .ok_or(ReasonClass::Invalid)?;
+            }
+            // A handler can copy a reference without reading the instance.
+            // Its label therefore applies before the limit on field reads.
+            if let Some(live) = self.live {
+                let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
+                for &(id, _) in &kept {
+                    if !external.contains_key(&id)
+                        && let Some((_, existence)) = live.visible_instance(peer, id, branch)
+                        && existence != Default::default()
+                    {
+                        let label = labels.intern(existence).map_err(|_| ReasonClass::Policy)?;
+                        protected.insert(id, label);
+                    }
+                }
             }
             kept.retain(|&(_, interface)| {
                 installed.branch.is_none()
@@ -2996,8 +3036,10 @@ impl Execution<'_> {
                         interface,
                     )
             });
-            client::tab_lists::state_lists(&mut world, &values.lists, &caller, &supplied);
-        }
+            Some(supplied)
+        } else {
+            None
+        };
         let mut supplied = None;
         if let Input::Verb(peer, m, ..) = input {
             let class = logged_label(0)?;
@@ -3014,6 +3056,7 @@ impl Execution<'_> {
                 &mut argument,
                 &mut edges,
                 &mut external,
+                false,
             )
             .ok_or(ReasonClass::Invalid)?;
             if installed.branch.is_none()
@@ -3071,6 +3114,7 @@ impl Execution<'_> {
                 wishes = wished;
             }
             kept.retain(|edge| !edges.contains(edge) && !wishes.contains(edge));
+            kept = kept.into_iter().take(MAX_KEPT).collect();
             if !edges.is_empty() || !wishes.is_empty() || !kept.is_empty() {
                 let live = self
                     .live
@@ -3084,7 +3128,6 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                let mut protected = BTreeMap::new();
                 // An event can name the instance that it is sent to.
                 let trail = Trail::outside();
                 for &(id, interface) in edges.union(&wishes).chain(&kept) {
@@ -3092,9 +3135,14 @@ impl Execution<'_> {
                     // cannot read, or call it. Only a read of its fields is
                     // refused then, and the receipt names no position of it.
                     let before = kept.contains(&(id, interface)).then(|| {
-                        let missing = self.application.remote.borrow().missing.clone();
-                        let observed = self.application.observed.borrow().clone();
-                        (host.world.clone(), observed, missing)
+                        let worker = &self.application;
+                        (
+                            host.world.clone(),
+                            worker.observed.borrow().clone(),
+                            worker.remote.borrow().missing.clone(),
+                            worker.busy_sources.borrow().clone(),
+                            worker.blocked.borrow().clone(),
+                        )
                     });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
@@ -3105,7 +3153,9 @@ impl Execution<'_> {
                     {
                         // A handler cannot read the fields of an instance on
                         // another server.
-                        if before.is_none() {
+                        if before.is_some() {
+                            host.world.withheld.instance(id, target.space);
+                        } else {
                             let edge = (id, interface);
                             live.project_argument(
                                 &directory,
@@ -3121,21 +3171,40 @@ impl Execution<'_> {
                     }
                     let wished = before.is_none() && !edges.contains(&(id, interface));
                     let mut audience = labels.public();
-                    let projected = live
-                        .project_handle(
-                            peer,
-                            &mut host,
-                            &verified,
-                            (id, interface, &mut audience),
-                            target,
-                            (&mut labels, &mut Default::default()),
-                            &trail,
-                        )
-                        // A value of the tab does not say that its instance is
-                        // protected.
-                        .filter(|_| {
-                            before.is_none() || target.is_some() || labels.is_public(&audience)
-                        });
+                    let projected = live.project_handle(
+                        peer,
+                        &mut host,
+                        &verified,
+                        (id, interface, &mut audience),
+                        target,
+                        (&mut labels, &mut Default::default()),
+                        &trail,
+                    );
+                    if let Some((world, observed, missing, busy, blocked)) = before {
+                        // A space that could not be read keeps only a handler
+                        // waiting that reads the instance.
+                        let worker = &self.application;
+                        let closed = (worker.busy_sources.borrow())
+                            .difference(&busy)
+                            .next()
+                            .copied();
+                        let source = match target {
+                            Some(address) => (live.absence(target) == UnavailableReason::Syncing)
+                                .then_some(address.space),
+                            None => closed,
+                        };
+                        if !matches!(projected, Some(Ok(_))) || closed.is_some() {
+                            host.world = world;
+                            worker.observed.replace(observed);
+                            worker.remote.borrow_mut().missing = missing;
+                            worker.busy_sources.replace(busy);
+                            worker.blocked.replace(blocked);
+                            if let Some(space) = source {
+                                host.world.withheld.instance(id, space);
+                            }
+                        }
+                        continue;
+                    }
                     // While the other space is closed, a handler can store a
                     // reference that this space has already, or not use it.
                     let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
@@ -3156,12 +3225,6 @@ impl Execution<'_> {
                         }
                         continue;
                     }
-                    if let Some((world, observed, missing)) = before {
-                        host.world = world;
-                        self.application.observed.replace(observed);
-                        self.application.remote.borrow_mut().missing = missing;
-                        continue;
-                    }
                     // Only a handler that reads what a lookup found needs it
                     // (LANG-114).
                     if wished {
@@ -3177,16 +3240,31 @@ impl Execution<'_> {
                         None => live.unprojected(target),
                     });
                 }
-                if !protected.is_empty() {
-                    super::inputs::observe_instances(&mut argument, &protected, &mut labels)
-                        .ok_or(ReasonClass::Policy)?;
-                }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);
                 }
                 world = host.world;
             }
+            if !protected.is_empty() {
+                let listed = values
+                    .lists
+                    .values_mut()
+                    .flatten()
+                    .flat_map(|row| row.fields.values_mut());
+                for value in std::iter::once(&mut argument)
+                    .chain(values.fields.values_mut())
+                    .chain(listed)
+                {
+                    super::inputs::observe_instances(value, &protected, &mut labels)
+                        .ok_or(ReasonClass::Policy)?;
+                }
+            }
             supplied = Some(argument);
+        }
+        if let Some(label) = tab_label {
+            // Copy the rows only after each reference has the label of the
+            // instance's existence (LABEL-32).
+            client::tab_lists::state_lists(&mut world, &values.lists, &caller, &label);
         }
         if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
             self.admit_calls(plan, handler, &mut world, &external, &mut labels);
@@ -4919,6 +4997,7 @@ impl Response {
                 // Set when the event runs, after those before it.
                 admitted_at_ms: 0,
                 random_seed,
+                provenance: None,
             };
             if let Some(row) = &target.owning_row {
                 causes.extend(store.request_causes(row)?);
@@ -5639,6 +5718,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             event_seq: 1,
             created_at_ms: now(),
             action: Action::Event(Box::new(Event {
+                statement: vec![],
                 target: Target {
                     instance,
                     handler: 1,
@@ -5667,6 +5747,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
         signature: vec![0; commonfabric_core_identity::SIGNATURE_LEN],
     };
     let message = EventMessage {
+        statement: vec![],
         client_event_id: vec![1; 32],
         space: vec![2; 32],
         instance: instance.to_vec(),
@@ -5729,6 +5810,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             &Registry::default(),
             None,
             QueuedEvent {
+                provenance: None,
                 ingress: 1,
                 principal: peer.session.principal.0,
                 target: vec![1],
@@ -5819,6 +5901,7 @@ fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 7,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut effects = Effects::default();
     effects.staged_labels.push(shape);
@@ -6317,9 +6400,12 @@ impl super::Worker {
         }
         // A role can name other people here than it did on the branch.
         if !installed.plan.policies.is_empty() {
-            let bindings = store.read(|s| s.bindings(id))?;
             let mut labels = LabelStore::open(store).map_err(|_| unlabeled())?;
-            let missing = super::unregistered_audiences(&installed.plan, &bindings, actor, &labels)
+            let roles = store.read(|s| {
+                super::stored_roles(s, &self.plans, &installed, id, &mut labels, |_| {})
+            })?;
+            let roles = super::inputs::people(roles);
+            let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
                 .map_err(|_| unlabeled())?;
             if !missing.is_empty() {
                 labels
@@ -6365,6 +6451,7 @@ impl super::Worker {
             } else {
                 vec![]
             },
+            statement: vec![],
         };
         let queued = entry.queue(
             hash.0,
@@ -6546,6 +6633,7 @@ fn oversized_render_slice_is_an_event_budget_refusal() {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let limit = BatchLimits::default().max_bytes;
     for paired in [None, Some(128)] {
@@ -6655,6 +6743,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             evidence: None,
             admitted_at_ms: now() as i64,
             random_seed: [i; 32],
+            provenance: None,
         };
         let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut row = empty([n; 32], [0; 32], 0, &store.indexes(relation)?);

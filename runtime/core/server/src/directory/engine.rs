@@ -1068,9 +1068,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             labels,
             &trail,
         );
-        if result.is_none() {
-            self.record_departure(&peer);
-        }
+        // A nested read can lose the recipient and leave an unavailable
+        // field in an otherwise successful projection. Both loads of the
+        // refresh must then run again for the departed recipient.
+        self.record_departure(&peer);
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
@@ -4309,6 +4310,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
+                    provenance: Default::default(),
                     arguments: if budget || links || editor.is_some() {
                         Default::default()
                     } else {

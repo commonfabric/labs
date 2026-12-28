@@ -16,9 +16,12 @@ export {
   encodeMessage,
   encodeOutcomeQuery,
   encodeSettled,
+  eventProvenance,
   outcomeQuery,
   outcomeTarget,
   SETTLED,
+  withDelivery,
+  withoutDelivery,
 } from "./codec.ts";
 export type {
   ClientMessage,

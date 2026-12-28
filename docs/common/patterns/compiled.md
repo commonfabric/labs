@@ -1314,6 +1314,10 @@ the wish shows nothing until then, and the rest of the page stays. A page with a
 list that is filtered by the wish shows nothing at all until then. An event
 whose handler reads the wish waits.
 
+A handler can read fields of instances that the tab keeps in `PerSession`
+values. One press resolves up to 64 instances named only by the tab. Reading
+a field of another such instance beyond this limit fails.
+
 A handler can read a `PerSession` list and store what it finds there, as in
 `s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
 of the list to the server, with the fields that the handler reads. A long list
@@ -1323,9 +1327,25 @@ with a value that not everybody may read, or stores a reference to a row of the
 list. Store the texts and numbers of the row instead. If a handler reads a
 stored value as well, as in `s.count = s.count + 1`, the page can lose what the
 handler changes in the list. Change the list in a handler that reads no stored
-value. A page cannot show a `PerSession` list of objects yet: in a view it has
-no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
-field.
+value.
+
+A view shows such a list with `map`, `filter` and `length`, as it shows a stored
+one. Only the browser holds the rows of the tab. An expression that also needs
+stored values the browser lacks, such as
+`s.lines.length + s.topics.length` or
+`s.lines.map((line) => s.topics.find((topic) => topic.title === line.text))`,
+finds the list of the tab empty. For example, `s.count + s.lines.length`
+includes the lines only if the browser has the stored field `count`. Write two
+expressions, as in
+`{s.lines.length} lines and {s.topics.length} topics`, or copy the stored texts
+into the row when a handler adds it. The list is empty too in a row that a view
+draws for a stored one, and in an embedded pattern that gets it as an input. An
+embedded pattern can show a `PerSession` list of its own. In a view that also
+reads stored rows, a list with one row that cannot be computed shows no rows,
+and `isUnavailable` does not report it. The compiler has a notice (CLIENT-142)
+for a list drawn from both kinds of rows and for a list that an embedded pattern
+gets as an input, and not for the other cases. For all of them, keep the list in
+a `PerUser` field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
@@ -1608,11 +1628,12 @@ other pages show the instance.
 **Limitation for stored fields in a part.**
 A pattern that a page applies as an element, such as
 `<Rating recipe={recipe} />`, can keep `PerSession` fields of its own. It cannot
-store other data yet. This covers a `PerUser` or shared field that the part declares and
-the page does not pass. It also covers a handler of the part that writes such a
-field after the page passed it, as `<Rating stars={state.stars} />`. The place
-of the part then shows "This item is not available." and the rest of the page
-works. The place of a part that fails for another reason shows the same text.
+store other data yet. If the page omits a `PerUser` or shared field, the part
+reads its declared default without storing it. Without a default, the place of
+the part shows "This item is not available." and the rest of the page works.
+The same applies when a handler of the part writes a field that the page
+passed, as in `<Rating stars={state.stars} />`. A part that fails for another
+reason shows the same text.
 One case still refuses the whole page: where the browser draws the parts, they
 share the limits of the page, and reaching one of these limits ends it. On a
 page that can show instances, a part whose handler writes a passed field is
@@ -1627,13 +1648,13 @@ A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
 itself. The server resolves it and composes the page. A wish does not make the
 server compose a page that has, at any depth, a part with a field of its own.
-Such a field is `PerSession` or `PerUser` or has a default, and the page does
-not bind it. Unless something else on the page needs the server to compose it,
-the browser does. The browser cannot resolve a wish, so each wish that a part of
+This applies to an unbound `PerSession` field or an unbound `PerUser` field
+without a default. Unless something else on the page needs the server to
+compose it, the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
-A part whose own unbound field is `PerUser` or shared is not drawn at all, as
-the limitation above says.
+A part with an unbound `PerUser` or shared field that has no default shows
+"This item is not available."
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.
@@ -1691,6 +1712,15 @@ an empty list, also if the input has a default.
 
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
+
+When a handler changes the stored `participants` list, open pages gain or
+lose the protected values. The event runs with the people on the list before
+the change. The new list applies to the next event. If the stored list becomes
+private, nobody has the role (SIDE-271). When an instance borrows a collection
+from another instance of the same pattern, fixed reader lists must match at
+creation. A role that a handler can edit contains the people who have it in
+both instances. A branch shows its rows to the current members of the role in
+the live space.
 
 When a pattern has one editing tier, editors hold `writer` or `owner` and
 read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
