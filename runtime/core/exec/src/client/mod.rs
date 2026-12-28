@@ -253,6 +253,14 @@ fn session_payload(
     Ok(fields)
 }
 
+/// The field must restore at least the confidentiality of the draft on every read.
+fn draft_fits(
+    draft: &[commonfabric_core_kernel::Clause],
+    field: &[commonfabric_core_kernel::Clause],
+) -> bool {
+    commonfabric_core_kernel::is_more_restrictive_cnf(draft, field)
+}
+
 /// The values of a tab's own fields.
 pub type SessionFields = PlanTable<(crate::RowKey, FieldId), Datum>;
 
@@ -631,11 +639,11 @@ impl BrowserCore {
     /// subscription whose views read such a field. The server computes those
     /// views, and a new session starts without the values (CLIENT-7).
     ///
-    /// Some values are left out. A selected row and a confidential value are
-    /// forgotten here too, so that a handler does not act on something that the
-    /// page no longer shows. A value that an event can have replaced stays, as
-    /// it does while the connection lasts. So do values that are too large to
-    /// send.
+    /// Some values are left out. A selected row and a value with more
+    /// confidentiality than its field declares are forgotten here too, so that a
+    /// handler does not act on something that the page no longer shows. A value
+    /// that an event can have replaced stays, as it does while the connection
+    /// lasts. So do values that are too large to send.
     pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
         let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
         ids.into_iter()
@@ -721,10 +729,16 @@ impl BrowserCore {
             if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
                 continue;
             }
-            // The message carries no labels. A row that the value names has not
+            // The message carries no labels, so every read of the field has to
+            // add those of the value again. A row that the value names has not
             // been sent to the new session yet.
             let label = views::joined(value, &self.labels)?;
-            if refers_to_row(value) || !label.confidentiality.is_empty() {
+            let declared = world.field_labels.get(&(key.relation, field));
+            let declared = declared.and_then(|label| self.labels.resolve(label).ok());
+            let kept = declared.is_some_and(|declared| {
+                draft_fits(&label.confidentiality, declared.confidentiality())
+            });
+            if refers_to_row(value) || !kept {
                 lost.insert((key, field));
             } else {
                 values.insert((key, field), value.clone());
@@ -4091,6 +4105,16 @@ mod tests {
         core.tick(10_000.).unwrap();
         assert!(core.shows_current(10) && core.shows_current(11));
         assert!(!core.shows_current(9));
+    }
+
+    #[test]
+    fn a_private_text_draft_can_resume_in_a_field_with_fewer_readers() {
+        let ada = Atom::User("ada".into());
+        let ben = Atom::User("ben".into());
+        let both = [vec![ada.clone(), ben]];
+        let own = [vec![ada]];
+        assert!(draft_fits(&both, &own));
+        assert!(!draft_fits(&own, &both));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
