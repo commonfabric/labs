@@ -25,6 +25,8 @@ pub(crate) mod owner_readers;
 pub(super) use member::Members;
 mod root;
 pub(super) use root::event_reads_home;
+mod selected;
+use selected::{Selected, Wanted};
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -91,6 +93,9 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// Why an instance cannot use a place of a list.
+type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -154,6 +159,8 @@ pub(super) struct Worker {
     /// failed. A change there can repair them.
     failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The refused writes and the unavailable lists that the log already names.
+    pub unmet: RefCell<std::collections::BTreeSet<Unmet>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
@@ -181,7 +188,6 @@ pub(super) struct Worker {
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
     composition: super::CompositionPolicy,
-    record_delegate_authors: bool,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -696,6 +702,7 @@ impl Worker {
             remote_dependencies: Default::default(),
             failed_reads: Default::default(),
             busy_sources: Default::default(),
+            unmet: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
@@ -709,7 +716,6 @@ impl Worker {
             refresh_demand: Default::default(),
             held_demand: Default::default(),
             composition: policy.composition,
-            record_delegate_authors: policy.record_delegate_authors,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
@@ -833,7 +839,7 @@ struct Projection {
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: pattern::Origins,
-    borrowed: std::collections::BTreeSet<RelationId>,
+    borrowed: event::Borrowed,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
@@ -866,6 +872,12 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
     } else {
         instance
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The rows that this thread decoded from the image of a space.
+    pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// During merge the sequencer owns the main writer. Only branch reads
@@ -1238,6 +1250,7 @@ impl Execution<'_> {
         } else {
             Default::default()
         };
+        let personal = std::cell::OnceCell::new();
         let owns = |relation: RelationId, id| {
             let scope = plan.relations[&relation].scope;
             if configured {
@@ -1249,7 +1262,13 @@ impl Execution<'_> {
                     Scope::PerSession => false,
                 }
             } else {
-                scope != Scope::PerSession && id == owner(instance, principal, scope)
+                match scope {
+                    Scope::PerSpace => id == instance,
+                    Scope::PerUser => {
+                        id == *personal.get_or_init(|| owner(instance, principal, scope))
+                    }
+                    Scope::PerSession => false,
+                }
             }
         };
         let stored_relations = |s: &commonfabric_core_store::binding::Snapshot<'_>| {
@@ -1288,15 +1307,31 @@ impl Execution<'_> {
             .ok()?;
         // Empty while the request can need every relation.
         let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
-        // Only the independent load oracle and historical replay read a full
-        // relation from the snapshot. Live reads share the sequenced root. With
-        // an `owner`, only that instance's rows are decoded.
+        let selected = Selected {
+            plan,
+            instance,
+            principal,
+            partition,
+        };
+        let belongs = |key: RelationKey,
+                       row: &commonfabric_core_store::image::Row,
+                       field: &selected::Field<'_>| {
+            selected.has(key.relation, owns, row, field)
+        };
+        // The rows of a relation that `wanted` selects. The relation also has the
+        // rows of every other instance of the pattern in this space, which are
+        // not decoded. Only the independent load oracle and historical replay
+        // read a full relation from the snapshot. Live reads share the
+        // sequenced root.
         let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
                              key: RelationKey,
-                             owner: Option<[u8; 32]>|
+                             wanted: &Wanted<'_>|
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
+            let whole = |row: &commonfabric_core_store::image::Row| {
+                wanted(row, &|id| row.fields.get(&id).cloned())
+            };
             if let Some(render) = &historical {
                 return Ok(render
                     .state
@@ -1304,8 +1339,8 @@ impl Execution<'_> {
                     .get(&key)
                     .into_iter()
                     .flat_map(|r| r.values().cloned())
-                    .filter(|row| owner.is_none_or(|id| row.owner == id))
                     .map(Into::into)
+                    .filter(whole)
                     .collect());
             }
             let scan = || -> commonfabric_core_store::binding::Result<
@@ -1319,7 +1354,7 @@ impl Execution<'_> {
             };
             let Some(live) = self.live else {
                 let mut rows = scan()?;
-                rows.retain(|row| owner.is_none_or(|id| row.owner == id));
+                rows.retain(whole);
                 return Ok(rows);
             };
             // All instances share this image, so it has the table's fields.
@@ -1359,57 +1394,24 @@ impl Execution<'_> {
                     );
                 }
             }
-            let owned = |slot: &_| {
-                let row = owner.zip(source.row_header(*slot));
-                row.is_none_or(|(id, row)| row.owner == id)
-            };
-            source
-                .slots()
-                .filter(owned)
-                .map(|slot| {
-                    source.unindexed_row(slot).ok_or(
-                        commonfabric_core_store::binding::Error::Format("Unreadable directory row"),
-                    )
-                })
-                .collect()
-        };
-        let belongs = |key: RelationKey, row: &commonfabric_core_store::image::Row| {
-            let scope = plan.relations[&key.relation].scope;
-            let marker = plan
-                .rules
-                .get(&RuleId(key.relation.0))
-                .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
-            // A private demand row has the instance owner and the full
-            // issuer identity in addition to its short partition number.
-            if row.partition != 0
-                && commonfabric_core_verify::upgrade::fixed_response(plan, key.relation)
-                && plan
-                    .rules
-                    .get(&RuleId(key.relation.0))
-                    .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
-            {
-                return row.owner == instance
-                    && row.partition == partition
-                    && row.issuer == Some(principal);
+            let unreadable =
+                || commonfabric_core_store::binding::Error::Format("Unreadable directory row");
+            let mut rows = Vec::new();
+            for slot in source.slots() {
+                let header = source.row_header(slot).ok_or_else(unreadable)?;
+                if selected::try_wanted(wanted, &header, |id| source.try_field(slot, id))? {
+                    #[cfg(test)]
+                    DECODED.set(DECODED.get() + 1);
+                    rows.push(source.unindexed_row(slot).ok_or_else(unreadable)?);
+                }
             }
-            let belongs = if marker {
-                use commonfabric_core_store::schema::Value;
-                row.fields.get(&0) == Some(&Value::Bytes(instance.to_vec()))
-                    && (scope == Scope::PerSpace
-                        || row.fields.get(&7) == Some(&Value::Bytes(principal.to_vec())))
-            } else {
-                owns(key.relation, row.owner)
-            };
-            belongs
-                && row.partition
-                    == if scope == Scope::PerSpace {
-                        0
-                    } else {
-                        partition
-                    }
+            Ok(rows)
+        };
+        let belongs_to_read = |key, row: &commonfabric_core_store::image::Row| {
+            belongs(key, row, &|id| row.fields.get(&id).cloned())
         };
         let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
-            if belongs(key, &row) {
+            if belongs_to_read(key, &row) {
                 rows.push(ConfirmedRow {
                     relation: key.relation,
                     row,
@@ -1418,7 +1420,9 @@ impl Execution<'_> {
         };
         // The plan that another instance runs, for the rules that it declares.
         let declared = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>, hash| {
-            let bytes = snapshot.plan_bytes(hash)?;
+            let bytes = commonfabric_core_exec::space_instance::following::executable_bytes(
+                snapshot, hash,
+            )?;
             let plans = &self.application.plans;
             commonfabric_core_store::binding::Result::Ok(
                 bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
@@ -1446,7 +1450,7 @@ impl Execution<'_> {
             read: Default::default(),
             application: self.application,
         };
-        let mut borrowed = std::collections::BTreeSet::new();
+        let mut borrowed = event::Borrowed::new();
         let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
@@ -1671,16 +1675,25 @@ impl Execution<'_> {
                             relation,
                             &mut bindings,
                             Some(&store),
+                            |hash| declared(snapshot, hash),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
-                        )?;
-                        if let Some(id) = collection {
-                            dependencies.insert(id);
-                            borrowed.insert(relation);
-                            if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
-                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
-                            {
-                                restricted.insert(relation, readers);
+                        )
+                        .inspect_err(|error| {
+                            if let commonfabric_core_store::binding::Error::Format(why) = error {
+                                let what = event::Lack::Unread(why);
+                                self.report_refused((instance, installed), (relation, None), what);
                             }
+                        })?;
+                        let collection = collection.map(|lender| {
+                            dependencies.extend(lender.suppliers);
+                            borrowed.insert(relation, lender.instance);
+                            lender.instance
+                        });
+                        if let Some(id) = collection
+                            && let Some(owner) = snapshot.instance(Id::from_bytes(id))?
+                            && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                        {
+                            restricted.insert(relation, readers);
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1710,7 +1723,9 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
-                                        for row in relation_rows(snapshot, key, None)? {
+                                        for row in relation_rows(snapshot, key, &|row, field| {
+                                            belongs(key, row, field)
+                                        })? {
                                             collect(key, row);
                                         }
                                     }
@@ -1718,7 +1733,9 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
-                                    for row in relation_rows(snapshot, key, None)? {
+                                    for row in relation_rows(snapshot, key, &|row, field| {
+                                        belongs(key, row, field)
+                                    })? {
                                         collect(key, row);
                                     }
                                 }
@@ -1771,7 +1788,9 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
-                                for row in relation_rows(snapshot, key, None)? {
+                                for row in relation_rows(snapshot, key, &|row, field| {
+                                    belongs(key, row, field)
+                                })? {
                                     collect(key, row);
                                 }
                                 continue;
@@ -1781,16 +1800,14 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
-                        // A rule's rows can belong to an instance by a field.
-                        let only = collection.or_else(|| {
-                            let rule = plan.rules.contains_key(&RuleId(relation.0));
-                            (!configured && !rule).then(|| owner(instance, principal, def.scope))
-                        });
-                        for mut row in relation_rows(snapshot, key, only)? {
-                            if let Some(source) = collection {
-                                if row.owner != source {
-                                    continue;
-                                }
+                        let wanted: &Wanted<'_> = &|row, field| {
+                            collection.map_or_else(
+                                || belongs(key, row, field),
+                                |source| row.owner == source,
+                            )
+                        };
+                        for mut row in relation_rows(snapshot, key, wanted)? {
+                            if collection.is_some() {
                                 row.owner = instance;
                             }
                             collect(key, row);
@@ -2079,6 +2096,7 @@ impl Execution<'_> {
                 delegated: &|label| peer.verified.admits_read_label(label),
             };
             let prefix = cursor::prefix(plan, &window, &policy, &rows, &viewer);
+            let wanted: &Wanted<'_> = &|row, field| belongs(key, row, field);
             let selected = reader
                 .read(|snapshot| {
                     if configured {
@@ -2093,7 +2111,7 @@ impl Execution<'_> {
                         {
                             return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
-                        return relation_rows(snapshot, key, None).map(Some);
+                        return relation_rows(snapshot, key, wanted).map(Some);
                     }
                     if !viewer.projection_admitted(
                         snapshot,
@@ -2104,7 +2122,7 @@ impl Execution<'_> {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
-                            return relation_rows(snapshot, key, Some(instance)).map(Some);
+                            return relation_rows(snapshot, key, wanted).map(Some);
                         }
                         return Ok(None);
                     }
@@ -2141,13 +2159,13 @@ impl Execution<'_> {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
-                    relation_rows(snapshot, key, Some(instance)).map(Some)
+                    relation_rows(snapshot, key, wanted).map(Some)
                 })
                 .ok()??;
             rows.extend(
                 selected
                     .into_iter()
-                    .filter(|row| belongs(key, row))
+                    .filter(|row| belongs_to_read(key, row))
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
@@ -2189,7 +2207,7 @@ impl Execution<'_> {
                                 .cloned(),
                             None => s.get(key, id)?,
                         };
-                        Ok(row.map(Into::into).filter(|row| belongs(key, row)))
+                        Ok(row.map(Into::into).filter(|row| belongs_to_read(key, row)))
                     })
                 })
                 .ok()?;
@@ -2372,7 +2390,7 @@ impl Execution<'_> {
                 let source = &plan.relations[&relation];
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
-                    || borrowed.contains(&relation)
+                    || borrowed.contains_key(&relation)
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))
@@ -2519,7 +2537,7 @@ impl Execution<'_> {
                     if external_fields.contains(&FieldUse {
                         relation: key.0.relation,
                         field: key.1,
-                    }) || borrowed.contains(&key.0.relation)
+                    }) || borrowed.contains_key(&key.0.relation)
                     {
                         continue;
                     }

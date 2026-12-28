@@ -370,11 +370,35 @@ the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
 
 To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
-rows, also the ones that you add later. Only the instance that owns the
-collection can change them. The server refuses a change from the new instance
-with `unsupported`. Neither pattern may give that collection a default, and both
-declare it as a list of the same `interface`. The creating pattern can have only
-one list of that `interface`.
+rows, also the ones that you add later. A handler of either instance can add,
+change and remove a row. The rows stay with the instance that owns the
+collection: its rules run for each change, and what it declares about writers
+and readers holds for both. Neither pattern may give that collection a default,
+and both declare it as a list of the same `interface`. The creating pattern can
+have only one list of that `interface`. If the new instance adds a row and
+leaves out a field that names its writer, needs a press or belongs to one
+person, the row gets the default that the owner of the collection declares.
+
+The server refuses these changes from the new instance. The first two get
+`policy`, and the others `unsupported`:
+
+- The collection names its writers, as in
+  `WriteAuthorizedBy<Review[], typeof addReview>`. The server's log names the
+  missing writer. Give the new instance a reference to the one that owns the
+  collection, and call its verb.
+- Only the owner may write the collection, as with `ownerPrincipal`, and somebody
+  else presses. The owner is the person who created the instance that owns it.
+- The change comes from a `once` rule or a member event, or is made on a branch.
+- The handler changes the list and also calls another instance.
+- The change sets a `PerSession` field of a row.
+
+A handler cannot create an instance with a collection that is `PerUser`, or that
+is `Confidential` as a whole. The server refuses it with `policy`, because it
+cannot store yet that only some people may know of the new instance. Use
+`Confidential` for the fields of a row instead. If such a field names a role, as
+`UserRole<"team">` does, give the new instance the same people for that role, or
+some of them. If it names anybody else, it does not open, and the log of the
+server says so.
 
 You can add a field to that `interface` later if the field is optional or has a
 default, unless the `interface` refers to itself. An instance that exists does
@@ -1572,6 +1596,23 @@ stored reference. If a person types a draft there, the text does not appear, and
 the instance's handlers do not save it. Keep the draft in a `PerUser` field if
 other pages show the instance.
 
+**Limitation for stored fields in a part.**
+A pattern that a page applies as an element, such as
+`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own. It cannot
+store other data yet. This covers a `PerUser` or shared field that the part declares and
+the page does not pass. It also covers a handler of the part that writes such a
+field after the page passed it, as `<Rating stars={state.stars} />`. The place
+of the part then shows "This item is not available." and the rest of the page
+works. The place of a part that fails for another reason shows the same text.
+One case still refuses the whole page: where the browser draws the parts, they
+share the limits of the page, and reaching one of these limits ends it. On a
+page that can show instances, a part whose handler writes a passed field is
+drawn, but its control changes nothing, and no message says so. A part can show
+a stored field that the page passes. Keep the field in the page, and put the
+control that writes it there too. A page can also show an
+[instance](#show-another-instances-view) of the pattern, which stores its own
+fields.
+
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
@@ -1582,6 +1623,8 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+A part whose own unbound field is `PerUser` or shared is not drawn at all, as
+the limitation above says.
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.

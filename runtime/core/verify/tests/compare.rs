@@ -1462,6 +1462,22 @@ fn every_kind_of_change_is_listed_at_its_number() {
     assert_eq!(between(&plan(), &moved), tightened);
     let relaxed = [(ConfidentialityRelaxed, "floor", Some(1))];
     assert_eq!(between(&moved, &plan()), relaxed);
+    let mut own = plan();
+    field(&mut own).floor = Some(OTHER);
+    let mut inherited = own.clone();
+    let floor = field(&mut inherited).floor.take();
+    relation(&mut inherited).policies.declared_floor = floor;
+    assert_eq!(
+        between(&own, &inherited),
+        [(IntegrityTightened, "floor", Some(1))]
+    );
+    field(&mut inherited).ty.requires_integrity = Some(OTHER);
+    let mut restricted = inherited.clone();
+    field(&mut restricted).floor = Some(POLICY);
+    assert_eq!(
+        between(&inherited, &restricted),
+        [(ConfidentialityTightened, "floor", Some(2))]
+    );
     assert_eq!(
         changed(|plan| field(plan).ty.requires_integrity = Some(OTHER)),
         [(IntegrityTightened, "field type", Some(2))]
@@ -1554,6 +1570,17 @@ fn every_kind_of_change_is_listed_at_its_number() {
     assert_eq!(
         between(&refers(FIELD), &refers(FieldId(20))),
         [(Writers, "input", Some(4)), (Interface, "input", Some(4))]
+    );
+    assert_eq!(
+        between(&plan(), &refers(FIELD)),
+        [(Writers, "input", Some(4)), (Interface, "input", Some(4))]
+    );
+    assert_eq!(
+        between(&refers(FIELD), &plan()),
+        [
+            (WritersRemoved, "input", Some(4)),
+            (Interface, "input", Some(4))
+        ]
     );
     // The same writes through a parameter at another position.
     assert_eq!(

@@ -1186,6 +1186,12 @@ impl SpaceInstance {
         })
     }
 
+    /// An owner states this for the space, including every rehearsal (LIFE-91).
+    pub fn runtime_update_statements(&self, actor: PrincipalId) -> Result<&BTreeSet<LineageId>> {
+        self.require(actor, Role::Reader)?;
+        Ok(&self.admin.never_relax)
+    }
+
     pub fn lineages(&self, actor: PrincipalId) -> Result<Vec<LineageView>> {
         self.owner(actor)?;
         Ok(self

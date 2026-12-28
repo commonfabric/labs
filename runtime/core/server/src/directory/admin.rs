@@ -493,7 +493,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
-                if compiled.branch_len != Some(view.event_count) {
+                if compiled.branch_len != Some(view.event_count)
+                    || compiled.needs_retry(self.core.runtime_update_statements(actor)?)
+                {
                     return Err(ReasonClass::Guard.into());
                 }
                 super::branch::Image::load(self, view)?;

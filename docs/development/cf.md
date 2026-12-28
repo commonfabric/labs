@@ -540,10 +540,14 @@ cf read "$app/count"
 - `runtime-updates SPACE LINEAGE never-relax` states, as an owner, that no
   update of the runtime loosens a pattern, for example a label or who may
   write. A save is then refused if it keeps something that only a newer
-  compiler loosened. The statement does not hold back a release that a follow
+  compiler loosened. Where the server cannot compare the installed source,
+  it checks only the labels of stored rows and reports that limit in the save.
+  If a compile needed for the verdict times out, retry the save.
+  The statement does not hold back a release that a follow
   installs, because that is the publisher's update. `allow` withdraws the
   statement. It leaves a statement in the pattern's source as it is. `lineages`
-  shows the statement in the column `neverRelax`.
+  shows the statement in the column `neverRelax`. Readers can see the active
+  statements in `~space/runtimeUpdateStatements`.
 - `delete SPACE` requests reviewed deletion of the space.
 
 ## Releases and following

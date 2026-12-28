@@ -324,7 +324,8 @@ source with the plan.
   core no longer runs the plan they hold, the instances stop until an owner
   decides. The statement is off by default, and no surface offers it unasked.
 
-  All members see an owner's statement. So a session that stated a bound on
+  All members see an owner's statement in `runtimeUpdateStatements` (LIFE-68).
+  So a session that stated a bound on
   what it reads cannot make or withdraw it (IDENT-26). A session that acts for
   an owner without such a bound can. An owner's statement is not a record of
   the space's administration, because a server that does not know a kind of
@@ -1052,6 +1053,11 @@ an outcome, a retry key, and a place in the batch log
   | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
+
+  The view `runtimeUpdateStatements` shows every reader the lineage identifier
+  and `neverRelax` set to true for each active owner statement (LIFE-91).
+  On a branch, both this view and `lineages` show the current statements of
+  the space. A withdrawal removes the row.
 
 - **LIFE-84.** An instance retains the acting principal as its creator
   (IDENT-13). Creation through an `acts-for` link also records the

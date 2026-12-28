@@ -478,6 +478,10 @@ type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileErro
 pub(crate) struct Compilations {
     pub save: Option<Compilation>,
     pub branch_len: Option<usize>,
+
+    /// A new owner statement can make a compile that we skipped, or that
+    /// could fail, necessary for the verdict (LIFE-96).
+    without_basis: std::collections::BTreeSet<LineageId>,
     pub(super) replays: std::collections::BTreeMap<[u8; 32], Compilation>,
 
     /// Sources of installed versions, compiled again, by bundle hash, or why
@@ -817,6 +821,11 @@ impl Work {
 }
 
 impl Compilations {
+    /// Check again under the writer, since the compiler ran outside it.
+    pub(super) fn needs_retry(&self, statements: &std::collections::BTreeSet<LineageId>) -> bool {
+        !self.without_basis.is_disjoint(statements)
+    }
+
     async fn save(&mut self, mut save: Save, pool: &CompilePool, peer: &Peer) -> Compilation {
         let installed = save.installed.take();
         let compiled = save.compile(pool, peer).await?;
@@ -837,6 +846,8 @@ impl Compilations {
             return Ok((request, response));
         };
         let never_relax = installed.never_relax;
+        let lineage = installed.lineage;
+        let other_compiler = installed.plan.is_some();
         // This decodes a whole plan.
         let compare = move || (installed.needs_basis(&response), response, installed.source);
         let (needed, response, source) = tokio::task::spawn_blocking(compare)
@@ -850,6 +861,9 @@ impl Compilations {
                 Err(error) => Err(no_basis(error, needed, never_relax)?),
             },
         };
+        if other_compiler && !never_relax && matches!(recompiled, Err(None | Some(FAILED))) {
+            self.without_basis.insert(lineage);
+        }
         self.recompiled.insert(source.bundle_hash, recompiled);
         Ok((request, response))
     }
@@ -1349,6 +1363,16 @@ impl Live {
         if peer.access(self) != Some(core::Role::Owner) {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
+                false,
+            ));
+        }
+        if compilations.needs_retry(
+            self.core
+                .runtime_update_statements(actor)
+                .map_err(|_| "Missing owner")?,
+        ) {
+            return Ok((
+                reply.encode(SaveResult::Busy { retry_after_ms: 1 }, None),
                 false,
             ));
         }

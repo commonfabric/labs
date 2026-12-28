@@ -456,10 +456,12 @@ impl<'a> Pair<'a> {
     fn field_floor(
         &mut self,
         at: u32,
-        old: (&RelationPolicies, Option<PolicyId>),
-        new: (&RelationPolicies, Option<PolicyId>),
+        old: (&RelationPolicies, &FieldDef),
+        new: (&RelationPolicies, &FieldDef),
     ) {
-        let readers = |plan: &'a ExecutablePlan, (relation, field): (&RelationPolicies, _)| {
+        let readers = |plan: &'a ExecutablePlan,
+                       (relation, def): (&RelationPolicies, &FieldDef)| {
+            let field = def.floor;
             let own = policy(plan, field).map(|p| &p.confidentiality);
             let floors = [policy(plan, relation.declared_floor), policy(plan, field)];
             let floors = floors.into_iter().flatten();
@@ -482,7 +484,22 @@ impl<'a> Pair<'a> {
                 self.note(kind, "floor", Some(at));
             }
         }
-        let (a, b) = (policy(self.old, old.1), policy(self.new, new.1));
+        // Type requirements and ceilings have their own comparisons. When
+        // neither overrides the floors, a field can inherit the relation's.
+        let inherited = [old, new].iter().all(|(relation, field)| {
+            field.ty.requires_integrity.is_none()
+                && field.write_ceiling.is_none()
+                && relation.write_ceiling.is_none()
+        });
+        let floor = |(relation, field): (&RelationPolicies, &FieldDef)| {
+            if inherited {
+                field.write_policy(relation)
+            } else {
+                field.floor
+            }
+        };
+        let a = policy(self.old, floor(old));
+        let b = policy(self.new, floor(new));
         self.integrity("floor", at, a, b);
     }
 
@@ -807,14 +824,14 @@ impl<'a> Pair<'a> {
                     nested_path,
                     storage,
                     default,
-                    floor,
+                    floor: _,
                     write_ceiling: _,
                 } = x;
                 self.typed(Kind::Stored, "field type", at, ty, &y.ty);
                 self.same(Kind::Stored, "nested path", at, nested_path, &y.nested_path);
                 self.same(Kind::Stored, "storage", at, storage, &y.storage);
                 self.default(Kind::Stored, at, *default, y.default);
-                self.field_floor(at, (p, *floor), (q, y.floor));
+                self.field_floor(at, (p, x), (q, y));
                 self.write_ceiling(at, (p, Some(x)), (q, Some(y)));
             }
             // An ordered index is numbered by position too.
@@ -859,8 +876,8 @@ impl<'a> Pair<'a> {
                 _ => None,
             };
             let (x, y) = (field(self.old, *ty), field(self.new, b.ty));
-            if x.is_some() && y.is_some() && x != y {
-                self.note(Kind::Writers, "input", Some(at));
+            if x != y {
+                self.writers("input", at, y.is_none());
             }
             let same = match (kind, &b.kind) {
                 (InputKind::Query { parameters: x }, InputKind::Query { parameters: y }) => {

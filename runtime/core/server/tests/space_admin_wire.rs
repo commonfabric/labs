@@ -3649,27 +3649,40 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
         + (principalOf(s.either, "authored-for") === viewer ? " either-for" : "")
 }));
 "#;
-    for (record, by_delegate) in [(false, "claims"), (true, "claims direct-for either-for")] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("creation.json"),
-            serde_json::json!({
-                "creators": {key(1).did().as_str(): 2},
-                "record_delegate_authors": record,
-            })
-            .to_string(),
-        )
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (id(10), instance.as_slice().try_into().unwrap());
+    let start = now() / 1000 * 1000;
+    let mut owner = server.connect(1).await;
+    let mut bea = server.connect(2).await;
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
+    let write = described
+        .exports
+        .iter()
+        .find(|e| e.name == "write")
         .unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
-        let Value::Bytes(instance) = result(&frame) else {
-            panic!("{frame:?}")
-        };
-        let app: Space = (id(10), instance.as_slice().try_into().unwrap());
-        let start = now() / 1000 * 1000;
+    let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &write.event else {
+        panic!("{write:?}")
+    };
+    let text = fields[0].id;
+    let view = lock.views.active["entry#Page.claims"];
+    let by_person = "claims direct-by direct-for either-by either-for";
+    let by_delegate = "claims direct-for either-for";
+    for (person, agent) in [(1, 3), (2, 4)] {
         let link = Delegation::issue(
-            &key(1),
-            key(3).did().clone(),
+            &key(person),
+            key(agent).did().clone(),
             Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
@@ -3677,35 +3690,23 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
             Some(start + 55000),
         )
         .unwrap();
-        let mut owner = server.connect(1).await;
-        let (mut delegate, control) = server.open(3, vec![link.encode().unwrap()]).await;
+        let (mut delegate, control) = server.open(agent, vec![link.encode().unwrap()]).await;
         assert!(matches!(control, Control::Welcome { .. }));
-        let describe = Describe {
-            space: app.0,
-            instance: app.1,
-            request_id: 1,
-        }
-        .encode()
-        .unwrap();
-        let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
-        let write = described
-            .exports
-            .iter()
-            .find(|e| e.name == "write")
-            .unwrap();
-        let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &write.event else {
-            panic!("{write:?}")
-        };
-        let text = fields[0].id;
-        let view = lock.views.active["entry#Page.claims"];
-        let by_person = "claims direct-by direct-for either-by either-for";
-        // The person can replace what a delegate wrote, and the reverse.
         for (nonce, delegated, expected) in [
             (20, false, by_person),
             (21, true, by_delegate),
             (22, false, by_person),
         ] {
-            let socket = if delegated { &mut delegate } else { &mut owner };
+            let (writer, other) = if person == 1 {
+                (&mut owner, &mut bea)
+            } else {
+                (&mut bea, &mut owner)
+            };
+            let socket = if delegated {
+                &mut delegate
+            } else {
+                &mut *writer
+            };
             let mut message = unit_event(socket, app, "write", nonce).await;
             message.arguments = arguments(&[(text, Value::text(&"words".into()))].into()).unwrap();
             let frame = invoke(socket, message).await;
@@ -3714,13 +3715,17 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
                 "{frame:?}"
             );
             assert_value(
-                &rows(&mut owner, app, view, None).await,
+                &rows(writer, app, view, None).await,
                 Value::text(&expected.into()),
             );
+            assert_value(
+                &rows(other, app, view, None).await,
+                Value::text(&"claims".into()),
+            );
         }
-        drop((owner, delegate));
-        server.stop().await;
     }
+    drop((owner, bea));
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -6648,6 +6653,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/failed_parts.rs"]
+mod failed_parts;
 #[path = "support/given_records.rs"]
 mod given_records;
 #[path = "support/instance_bindings.rs"]
@@ -6658,6 +6665,10 @@ mod linked_notes;
 mod list_orders;
 #[path = "support/list_positions.rs"]
 mod list_positions;
+
+#[path = "support/lent_lists.rs"]
+mod lent_lists;
+
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/older_fields.rs"]
@@ -7429,6 +7440,9 @@ async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
         assert_eq!(refusal, Some(ReasonClass::Role(Role::Owner)), "{reply:?}");
 
         assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+        assert_hidden(&mut reader, notes.target, 8).await;
+        let statements = rows(&mut reader, notes.target, 19, None).await;
+        assert_eq!(ids(&statements), vec![[lineage; 32]]);
         let mut held = vec![(edited.clone(), vec![])];
         if lineage == 97 {
             // The same pattern in another place is no way past the statement.
@@ -7447,6 +7461,8 @@ async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
 
         let reply = invoke(&mut notes.owner, withdraw).await;
         assert_eq!(result(&reply), &Value::Unit);
+        let mut reader = notes.server.connect(3).await;
+        assert!(ids(&rows(&mut reader, notes.target, 19, None).await).is_empty());
         let changes = notes.update(&edited).await.unwrap();
         assert!(
             changes.iter().all(|c| c.ends_with("(runtime update)")),
@@ -7608,6 +7624,20 @@ async fn a_rehearsal_and_a_merge_keep_what_an_owner_states() {
     );
     let state = runtime_updates(target, 93, true, 6);
     assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+
+    let branch = u64::from_le_bytes(branches[0].as_slice().try_into().unwrap());
+    let view = rows(&mut notes.server.connect(1).await, target, 8, Some(branch)).await;
+    let edits = commonfabric_core_protocol::payload::decode_projection(&view, false).unwrap();
+    assert!(edits.values().flatten().any(|edit| {
+        let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit else {
+            return false;
+        };
+        fields
+            .get(&10)
+            .and_then(Option::as_ref)
+            .and_then(|f| f.value.as_ref())
+            == Some(&commonfabric_core_store::schema::Value::Bool(true))
+    }));
 
     let (refused, _) = notes.save(&edited, on_branch(&branches[1], 7)).await;
     let SaveResult::Rejected { diagnostics } = refused else {

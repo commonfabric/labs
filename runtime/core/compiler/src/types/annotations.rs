@@ -925,6 +925,11 @@ impl<'a> Checker<'a, '_> {
                         T::Function(vec![].into(), T::Number.into(), Effect::PURE),
                     ),
                 ]),
+                ("PatternOptions", []) => {
+                    let mut f = Field::new(T::Literal("never-relax".into()));
+                    f.readonly = true;
+                    T::Record(Rc::new(Map::from([("runtimeUpdates".into(), f)])))
+                }
                 ("PatternContext", []) => T::record([
                     ("viewer", T::Principal),
                     ("utcDay", T::Number),
