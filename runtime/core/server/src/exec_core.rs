@@ -3475,10 +3475,9 @@ impl Bindings for BrowserBindings {
             .evaluate(verified, request, overlay, labels, worlds)
             .or_else(|error| {
                 self.report_event(hash, request, &*error);
-                // A refusal of the evaluator comes from the event and the rows
-                // that it reads, and it would come again. It ends this event.
-                // Any other error can come from the store or the engine, and
-                // ends the batch.
+                // A refusal comes from the event or from its session, and it
+                // would come again. It ends this event. Any other error can
+                // come from the store or the engine, and ends the batch.
                 if error.is::<Failure>()
                     && let Some(root) = &self.root
                 {

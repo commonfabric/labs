@@ -271,13 +271,17 @@ impl Edits {
                     field: *field,
                 }) == Some(&Scope::PerSession)
             });
-        // The first edit of a text also stores its row. Until then a reader
-        // gets the declared defaults of a row that does not exist.
-        for (row, _) in self.before.keys() {
-            let stored = |row: &commonfabric_core_exec::RowKey| {
-                overlay.get(key(plan, row.relation), row.id.as_bytes())
-            };
-            if stored(row)?.is_none() {
+        // The first edit of a text also stores its row, and so does the first
+        // position in it. Until then a reader gets the declared defaults of a
+        // row that does not exist.
+        let sources = self.text.iter().flat_map(|entry| match &entry.text {
+            Some(TextWrite::Position { source, .. }) => vec![source],
+            Some(TextWrite::Created(created)) => created.iter().map(|(_, s, _)| s).collect(),
+            _ => vec![],
+        });
+        for (row, _) in self.before.keys().chain(sources) {
+            let stored = overlay.get(key(plan, row.relation), row.id.as_bytes())?;
+            if stored.is_none() {
                 self.edited.insert(row.clone());
             }
         }

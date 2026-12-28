@@ -1474,6 +1474,16 @@ impl Pressed {
         presses: [(usize, &str); 3],
         edit: impl FnOnce(&mut Store, &ExecutablePlan, PrincipalId) -> HostResult<()>,
     ) -> HostResult<Self> {
+        Self::from_sessions(source, presses, [const { None }; 3], edit)
+    }
+
+    /// The session of a press can have limits of its own.
+    fn from_sessions(
+        source: &str,
+        presses: [(usize, &str); 3],
+        mut limits: [Option<crate::lifecycle::chain::Verified>; 3],
+        edit: impl FnOnce(&mut Store, &ExecutablePlan, PrincipalId) -> HostResult<()>,
+    ) -> HostResult<Self> {
         use crate::{
             protocol::ClientMessage,
             queue::{Running, SpaceConfig},
@@ -1527,6 +1537,9 @@ impl Pressed {
         let mut sessions = vec![];
         for (n, (member, handler)) in presses.into_iter().enumerate() {
             let (session, output) = queue.connect(members[member], members[member]).unwrap();
+            if let Some(verified) = limits[n].take() {
+                core.authorities().insert(session.acting.id, verified);
+            }
             let event = EventMessage {
                 space: config.id.clone(),
                 instance: instance.as_bytes().to_vec(),
@@ -1557,8 +1570,12 @@ impl Pressed {
             &batch.events,
         );
         drop(sequencer);
+        let generation = store.read(|s| s.image_positions())?.generation;
         let disposition = |outcome| match outcome {
-            Outcome::Receipt(receipt) => receipt.disposition,
+            Outcome::Receipt(receipt) => {
+                assert_eq!(receipt.generation, generation);
+                receipt.disposition
+            }
             other => panic!("Expected a receipt, got {other:?}"),
         };
         Ok(Self {
@@ -1673,47 +1690,145 @@ fn store_state_twice(
     Ok(())
 }
 
-/// One person's press cannot read that person's own row. The press of the other
-/// person comes in the same batch and is stored.
+/// A session of the second member that also reads for the first one, but nothing
+/// that is private.
+fn session_with_limits() -> crate::lifecycle::chain::Verified {
+    use commonfabric_core_abi::session::{ClientKind, Open};
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let host =
+        crate::lifecycle::Deployment::new(SigningKey::from_seed(&[99; 32]), Default::default())
+            .unwrap();
+    let server = SigningKey::from_seed(&[99; 32]);
+    let signer = SigningKey::from_seed(&[2; 32]);
+    let start = crate::lifecycle::now() / 1000 * 1000;
+    let grant = ReadDelegation::issue(
+        &SigningKey::from_seed(&[1; 32]),
+        signer.did().clone(),
+        Some(server.did().clone()),
+        ReadsFor,
+        Scope {
+            role: Role::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: Some(vec![]),
+            ..Scope::ALL
+        },
+        start,
+        Some(start + 60_000),
+    )
+    .unwrap();
+    let nonce = [3; 16];
+    let challenge = crate::lifecycle::open_bytes(&nonce, server.did().as_str(), "localhost");
+    let mut open = Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [4; 16],
+        keys: vec![],
+        signing_key: signer.public_key().to_vec(),
+        signature: signer.try_sign1(&challenge).unwrap(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    };
+    open.present(grant.issuer_key.as_slice());
+    let grant = grant.encode_detached().unwrap();
+    let (lease, _) = host
+        .open(
+            &nonce,
+            "localhost",
+            open,
+            Some(&grant),
+            &mut Default::default(),
+        )
+        .unwrap();
+    lease.verified().unwrap()
+}
+
+/// A press from a session that may not read the rows of the page does not end the
+/// presses of others, nor those of the same person's other session.
 #[test]
-fn an_event_that_cannot_read_its_rows_is_refused_alone() -> HostResult<()> {
-    let pressed = Pressed::new(
-        OWN,
-        [(0, "mark"), (1, "mark"), (1, "mark")],
-        store_state_twice,
-    )?;
-    pressed.refuses_only_the_first();
-    assert_eq!(pressed.read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
-    // Nothing of the first answer is left for the next press of the same person.
-    let presses = [(0, "mark"), (0, "mark"), (1, "mark")];
-    let pressed = Pressed::new(OWN, presses, store_state_twice)?;
+fn an_event_outside_the_limits_of_its_session_is_refused_alone() -> HostResult<()> {
+    let owner = SigningKey::from_seed(&[1; 32]).did().to_string();
+    let source = OWN
+        .replace("import {", "import {type Confidential,")
+        .replace(
+            "type State={",
+            &format!(
+                r#"type State={{secret:Confidential<Default<string,"">,readonly[{{type:"https://commonfabric.org/cfc/atom/User";subject:"{owner}"}}]>;"#
+            ),
+        )
+        .replace(
+            "export const Board",
+            r#"const hide=handler<void,State>((_,s)=>{s.secret="secret";});
+export const Board"#,
+        )
+        .replace("<button", "<button onClick={hide(s)}>Hide</button><button");
+    let presses = [(0, "hide"), (1, "mark"), (1, "mark")];
+    let limits = || [None, Some(session_with_limits()), None];
+    let pressed = Pressed::from_sessions(&source, presses, limits(), |_, _, _| Ok(()))?;
     let answers = pressed.answers.as_ref().unwrap();
-    assert_eq!(answers[0], answers[1]);
-    assert!(matches!(answers[2], Disposition::Committed { .. }));
+    let refused = matches!(&answers[1], Disposition::Refused { reason }
+        if reason.class() == ReasonClass::Policy);
+    let committed = |n: usize| matches!(answers[n], Disposition::Committed { .. });
+    assert!(refused && committed(0) && committed(2), "{answers:?}");
     assert_eq!(pressed.read("text")?, vec![Stored::Text(b"!".to_vec())]);
+
+    // The same session may press on a page without private rows.
+    let presses = [(0, "mark"), (1, "mark"), (1, "mark")];
+    let pressed = Pressed::from_sessions(OWN, presses, limits(), |_, _, _| Ok(()))?;
+    assert_eq!(pressed.read("text")?.len(), 3, "{:?}", pressed.answers);
     Ok(())
 }
 
-/// A store that cannot be read is not carried on with. The second press reads
-/// each person's own field of the row that the first one adds.
+/// A store that cannot be read is not carried on with, also if only the row of one
+/// person is damaged. The second press reads each person's own field of the row
+/// that the first one adds.
 #[test]
 fn a_damaged_store_answers_no_event_of_the_batch() -> HostResult<()> {
     let source = OWN.replace(
         "{text:string}",
         "{text:string;seen:PerUser<Default<boolean,false>>}",
     );
-    let presses = [(0, "mark"), (1, "mark"), (1, "mark")];
+    let presses = [(1, "mark"), (0, "mark"), (1, "mark")];
     let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
     assert_eq!(pressed.answers.as_ref().unwrap().len(), 3);
     assert_eq!(pressed.read("text")?.len(), 3);
 
-    let pressed = Pressed::new(&source, presses, |store, _, _| {
+    type Damage = fn(&mut Store, &ExecutablePlan, PrincipalId) -> HostResult<()>;
+    let no_table: Damage = |store, _, _| {
         rusqlite::Connection::open(store.path())?.execute("DROP TABLE owner_state", [])?;
         Ok(())
-    })?;
-    let error = pressed.answers.as_ref().unwrap_err();
-    assert!(error.is::<binding::Error>(), "{error:?}");
-    assert!(pressed.read("text")?.is_empty());
+    };
+    for damage in [no_table, store_state_twice] {
+        let pressed = Pressed::new(&source, presses, damage)?;
+        let error = pressed.answers.as_ref().unwrap_err();
+        assert!(error.is::<binding::Error>(), "{error:?}");
+        assert!(pressed.read("text")?.is_empty());
+    }
+    Ok(())
+}
+
+/// Two people edit their own text for the first time in one batch.
+#[test]
+fn one_batch_stores_the_first_edits_of_two_people() -> HostResult<()> {
+    let source = OWN
+        .replace("type PerUser}", "type PerUser,type Text}")
+        .replace("Default<string", "Default<Text")
+        .replace(
+            r#"s.log.push({text:s.mine+"!"});"#,
+            r#"s.mine.applyChanges([{from:0,to:0,insert:"!"}]);"#,
+        );
+    for presses in [[0, 1, 0], [1, 0, 0], [0, 0, 1]] {
+        let presses = presses.map(|member| (member, "mark"));
+        let pressed = Pressed::new(&source, presses, |_, _, _| Ok(()))?;
+        let mut texts: Vec<_> = pressed.read("mine")?;
+        texts.sort_by_key(|text| format!("{text:?}").len());
+        let expected = ["!", "!!"].map(|text| Stored::Text(text.into()));
+        assert_eq!(texts, expected, "{:?}", pressed.answers);
+    }
     Ok(())
 }
 

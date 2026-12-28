@@ -59,6 +59,24 @@ impl fmt::Display for Failure {
 
 impl Error for Failure {}
 
+/// The stored rows do not fit their plan. Unlike a [`Failure`], this does not
+/// come from what somebody asked for, and nobody's event may answer for it.
+#[derive(Debug)]
+pub(super) struct Damaged(Failure);
+
+impl fmt::Display for Damaged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Damaged {}
+
+/// The result of turning stored rows into values.
+pub(super) fn from_store<T>(result: Result<T, Refusal>) -> crate::HostResult<T> {
+    result.map_err(|error| Damaged(Failure::new("stored_rows", error)).into())
+}
+
 fn diagnostic(
     plan: Option<PlanHash>,
     view: Option<ViewId>,
@@ -66,7 +84,8 @@ fn diagnostic(
     step: &'static str,
     error: &(dyn Error + 'static),
 ) -> String {
-    let failure = error.downcast_ref::<Failure>();
+    let damaged = error.downcast_ref::<Damaged>().map(|damaged| &damaged.0);
+    let failure = error.downcast_ref::<Failure>().or(damaged);
     let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
     let step = failure.map_or(step, |f| f.step);
     let variant = failure.map_or_else(|| "HostError".into(), |f| format!("{:?}", f.variant));

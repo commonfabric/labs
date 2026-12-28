@@ -9,6 +9,8 @@ interface State {
   body: SCOPE;
   name: PerUser<Default<string, "nobody">>;
   mark?: PerUser<TextRange>;
+  marks: Default<{ word: string; at: TextRange }[], []>;
+  shared?: TextRange;
   count: Default<number, 0>;
 }
 const act = handler<void, State>((_, s) => { ACT });
@@ -47,13 +49,15 @@ async fn commits(app: &mut Harness, person: usize, name: &str, when: &str) {
     );
 }
 
-/// Two people press at the same moment. Both presses are stored, and each person
-/// has a text of their own.
+/// Two people press before either gets an answer. Both presses are stored, and each
+/// person has a text of their own. A position in the text stores it, too.
 #[tokio::test]
 async fn the_first_edit_of_a_persons_own_text_stores_it() {
     let name = format!(r#"s.name = "me"; {INSERT}"#);
     let twice = format!("{INSERT} {INSERT}");
     let mark = format!("{INSERT} s.mark = s.body.range(1, 2, 0);");
+    let held = r#"s.marks.push({ word: "w", at: s.body.range(1, 2, 0) });"#;
+    let shared = "s.shared = s.body.range(1, 2, 0);";
     let private = r#"PerUser<Own<Default<Text, "abc">>>"#;
     for (scope, act, first, second, named) in [
         (OWN, INSERT, "!abc", "!!abc", "nobody"),
@@ -62,6 +66,8 @@ async fn the_first_edit_of_a_persons_own_text_stores_it() {
         (OWN, &*name, "!abc", "!!abc", "me"),
         (OWN, &*twice, "!!abc", "!!!!abc", "nobody"),
         (OWN, &*mark, "!abc", "!!abc", "nobody"),
+        (OWN, held, "abc", "abc", "nobody"),
+        (OWN, shared, "abc", "abc", "nobody"),
         (r#"PerUser<Default<Text, "">>"#, INSERT, "!", "!!", "nobody"),
     ] {
         for (plan, served) in plans(scope, act).into_iter().zip(["engine", "directory"]) {
@@ -97,6 +103,49 @@ async fn the_first_edit_of_a_text_in_a_stored_row_keeps_its_other_fields() {
             commits(&mut app, 0, name, served).await;
         }
         shows(&app, 0, ["!abc", "me", "0"], served);
+        app.shutdown().await;
+    }
+}
+
+/// Another instance edits a person's own text once or twice in one press.
+#[tokio::test]
+async fn the_first_edit_of_a_persons_own_text_can_come_from_another_instance() {
+    for (calls, edited) in [
+        ("item.toggle();", "!abc"),
+        ("item.toggle(); item.toggle();", "!!abc"),
+    ] {
+        let mut source = MEMBERS.to_string();
+        for (old, new) in [
+            ("type Default,", "type Default, type Text,"),
+            (
+                "pinned: Default<boolean, false> }",
+                r#"pinned: Default<boolean, false>; draft: PerUser<Default<Text, "abc">> }"#,
+            ),
+            (
+                "s.pinned = !s.pinned;",
+                r#"s.draft.applyChanges([{ from: 0, to: 0, insert: "!" }]);"#,
+            ),
+            (r#"{s.pinned ? "Pinned" : "Note"}"#, "{s.draft}"),
+            ("item.toggle();", calls),
+        ] {
+            assert!(source.contains(old), "{old}");
+            source = source.replace(old, new);
+        }
+        let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+        let pressed = app.fire(1, click("Note")).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            pressed.outcome
+        );
+        app.reload(1).await;
+        for (person, text) in [(0, "abc"), (1, edited)] {
+            assert_eq!(
+                texts(app.view(person), "strong")[0],
+                text,
+                "{calls} {person}"
+            );
+        }
         app.shutdown().await;
     }
 }
