@@ -3253,6 +3253,49 @@ it("draws a checklist row, its editor and the counts before the reply", () =>
     );
     expect(await title.count()).toBe(0);
     expect(await status.innerText()).toBe("0 left, 0 done");
+    for (const name of ["Milk", "Rice"]) {
+      await input.fill(name);
+      await input.blur();
+      await settled(page);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      await settled(page);
+    }
+    await page.getByLabel("Toggle 1: Milk", { exact: true }).click();
+    await settled(page);
+    const clear = page.getByRole("button", { name: "Clear completed" });
+    await hold(() => clear.click(), async () => {
+      await title.waitFor({ state: "detached" });
+      expect(await page.getByLabel("Title of Rice").count()).toBe(1);
+      expect(await status.innerText()).toBe("1 left, 0 done");
+      expect(await clear.count()).toBe(0);
+    });
+    expect(await status.innerText()).toBe("1 left, 0 done");
+  }));
+
+it("waits for a list with a hidden review before deciding it is empty", () =>
+  withPatterns(async ({ page, install, writer, open, secondDevice }) => {
+    const address = await install(
+      "runtime/shell/test/private-reviews.fixture.tsx",
+      "root",
+    );
+    const owner = await secondDevice(address);
+    await owner.getByRole("button", { name: "Write", exact: true }).click();
+    await settled(owner);
+    await owner.getByText("Hidden comment", { exact: true }).waitFor();
+    await owner.close();
+    const hold = await holdGestures(page);
+    await writer(address);
+    await open(address);
+    const check = page.getByRole("button", { name: "Check", exact: true });
+    await check.waitFor();
+    expect(await page.getByText("Hidden comment").count()).toBe(0);
+    // Treating the view as an empty list would throw locally without
+    // sending the signed press that hold waits for.
+    await hold(() => check.click(), async () => {
+      expect(await page.getByText("Empty list").count()).toBe(0);
+      expect(await page.getByText("Hidden comment").count()).toBe(0);
+    });
+    expect(await page.getByText("Hidden comment").count()).toBe(0);
   }));
 
 it("draws a parent handler passed into an embedded button before the reply", () =>

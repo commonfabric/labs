@@ -1,4 +1,4 @@
-//! Decides which stored handlers a browser can replay from individual rows.
+//! Decides which stored handlers a browser can replay from the rows on a page.
 
 use commonfabric_core_ir::plan::*;
 
@@ -117,7 +117,16 @@ pub fn predictable(
         let mut needs = Needs::default();
         let mut available = true;
         function.body.operations(&mut |op| {
-            needs.add(plan, op);
+            // A tab owns its lists and can hold a complete shared list.
+            // A personal list always arrives as a finished view (CLIENT-49).
+            match op {
+                Operation::RowScan { relation } | Operation::RowSeek { relation, .. }
+                    if plan
+                        .relations
+                        .get(relation)
+                        .is_some_and(|def| def.scope != Scope::PerUser) => {}
+                _ => needs.add(plan, op),
+            }
             available &= charge(1)
                 && !matches!(
                     op,

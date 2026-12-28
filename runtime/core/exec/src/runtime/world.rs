@@ -476,6 +476,9 @@ pub enum ArraySource {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// On a page, the stored lists delivered in full for handler predictions.
+    /// The server reads its own snapshot.
+    pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
