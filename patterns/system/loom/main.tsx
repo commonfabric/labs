@@ -273,6 +273,10 @@ const pickInvitee = handler<{ value: Principal }, Pick<LoomState, "invitee">>(
   },
 );
 
+/** Members with more rights come first. */
+const rank = (role: string) =>
+  ["owner", "writer", "reader", "sender"].indexOf(role);
+
 export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
   const me = viewer;
   const shown = state.panels.filter((p) =>
@@ -286,7 +290,10 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
       joined: row !== undefined,
       name: row === undefined ? "" : shownName(row),
     };
-  });
+  }).toSorted((a, b) =>
+    rank(a.role) - rank(b.role) || Number(b.joined) - Number(a.joined) ||
+    (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  );
   const rename = retitle(state);
   return {
     title: state.title,

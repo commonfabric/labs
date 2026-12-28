@@ -2187,11 +2187,18 @@ mod durable {
         let mut labels = LabelDictionary::new();
         let public = labels.public();
         let trusted = labels.intern(trusted()).unwrap();
+        let fact = Atom::User("reader".into());
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![fact.clone()]],
+                ..Default::default()
+            })
+            .unwrap();
         let policy = PolicyId(0);
         let session = Session::authenticated(
             "reader".into(),
             public.clone(),
-            viewer(&[]),
+            viewer(&[fact]),
             vec![],
             vec![],
             0,
@@ -2202,7 +2209,7 @@ mod durable {
             integrity: [(policy, floor())].into(),
             ..Default::default()
         };
-        for (index, label) in [public.clone(), trusted.clone(), public.clone(), trusted]
+        for (index, label) in [private.clone(), trusted.clone(), public.clone(), trusted]
             .into_iter()
             .enumerate()
         {
@@ -2260,11 +2267,17 @@ mod durable {
             let mut eval =
                 Evaluator::new(&verified, &world, &session, &identity, &bindings, &policies);
             eval.audit = Some(&record);
-            let actual = eval
-                .query(QUERY, &[], &mut labels, 10000, &mut EvalCounters::default())
-                .map(|out| out.rows.into_iter().map(|r| r.id).collect::<Vec<_>>());
+            let (actual, trace) = labels.traced(|labels| {
+                eval.query(QUERY, &[], labels, 10000, &mut EvalCounters::default())
+                    .map(|out| out.rows.into_iter().map(|r| r.id).collect::<Vec<_>>())
+            });
+            if mode == RowSetMode::Strict {
+                // The first field decides the refusal before the scan can return a row.
+                assert_eq!(labels.met(&trace, session.clearance()).unwrap(), private);
+                assert_eq!(labels.met(&trace, &viewer(&[])).unwrap(), public);
+            }
             let mut plain = Required {
-                viewer: &viewer(&[]),
+                viewer: session.clearance(),
                 floor: &floor(),
                 labels: &mut labels,
             };

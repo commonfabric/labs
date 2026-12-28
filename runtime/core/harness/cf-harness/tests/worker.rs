@@ -78,25 +78,36 @@ fn run_leased(pattern: &mut Pattern, world: &World, lease: u64) -> Worker {
 
 #[test]
 fn a_private_key_refuses_a_public_profile_before_dispatch() {
-    let pattern = Pattern::private_key();
-    let world = World::new(
-        vec![
-            calls("submit_result", json!({"result":"done"})),
-            says("done"),
-        ],
-        json!({}),
-    );
-    let mut worker = pattern.start(&world, 2, 30_000);
-    let result = worker.event(RESULT);
-    assert!(world.gateway.recorded().is_empty());
-    pattern.check_arguments(
-        &worker,
-        &result,
-        "Your agent did not run. The text for it holds something that its settings or the limit of \
-         this request do not let it see.",
-    );
-    // At its start the worker names the command that lifts the public ceiling.
-    worker.reports("cf-harness config person --profile main");
+    // The connector's row says that the text itself is public. In another queue
+    // the text has the label of the row.
+    for (connector, reason) in [
+        (
+            true,
+            "Your agent did not run. Its request holds something that its settings do not let it \
+             see. The profile's `ceiling` says what it may see.",
+        ),
+        (
+            false,
+            "Your agent did not run. The text for it, in the field `promptParts`, holds something \
+             that its settings do not let it see. The profile's `ceiling` says what it may see.",
+        ),
+    ] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let world = World::new(
+            vec![
+                calls("submit_result", json!({"result":"done"})),
+                says("done"),
+            ],
+            json!({}),
+        );
+        let mut worker = pattern.start(&world, 2, 30_000);
+        let result = worker.event(RESULT);
+        assert!(world.gateway.recorded().is_empty());
+        pattern.check_arguments(&worker, &result, reason);
+        // At its start the worker names the command that lifts the public ceiling.
+        worker.reports("cf-harness config person --profile main");
+    }
 }
 
 /// A request of the direct protocol has no task. The scenario
@@ -154,6 +165,54 @@ fn a_private_key_raises_the_conversation_of_a_request() {
         world.profile.ceiling.0.confidentiality
     );
     world.gateway.release(1);
+}
+
+// Any pattern can store a row in the form of the connector's, with a certificate
+// and a label that names the requester as the author of the text.
+#[test]
+fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
+    use harness_records::PromptRole::{Context, Quote};
+    for (connector, role) in [(true, Context), (false, Quote)] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let mut world = World::new(vec![held(says("done"))], json!({}));
+        let private = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+        world.profile.ceiling.0.confidentiality = private.clone();
+        world.write_profiles();
+        world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
+        let _worker = pattern.start(&world, 2, 30_000);
+        assert!(world.gateway.wait_for_step(0, LIMIT));
+        let event = turn_started(&world);
+        let harness_records::EventBody::TurnStarted(start) = &event.body else {
+            panic!("{event:?}")
+        };
+        let mut parts = start.parts.iter();
+        let part = parts.find(|part| part.content.as_text() == Some(PROMPT));
+        let part = part.expect("the text of the request");
+        assert_eq!(part.role, role, "connector: {connector}");
+        let mut parts = start.parts.iter();
+        let schema = |text: &str| text.starts_with(harness_records::RESULT_SCHEMA_HEADING);
+        let schema = parts.find(|part| part.content.as_text().is_some_and(schema));
+        let schema = schema.expect("the schema of the result");
+        assert_eq!(schema.role, role, "connector: {connector}");
+        if !connector {
+            // The label is the server's and not the one in the row.
+            let label = &part.raw.as_ref().unwrap().label.0;
+            assert_eq!(label.confidentiality, private);
+            assert!(label.integrity.is_empty(), "{label:?}");
+        }
+        world.gateway.release(0);
+    }
+}
+
+#[test]
+fn a_queue_that_gets_another_plan_is_opened_again() {
+    let mut pattern = Pattern::new();
+    pattern.replaced = true;
+    let world = World::new(vec![says("done")], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    worker.reports("The request queue has another plan. Retrying");
+    assert!(world.gateway.recorded().is_empty());
 }
 
 #[test]
