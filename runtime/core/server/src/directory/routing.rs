@@ -6373,6 +6373,19 @@ impl Live {
                 }
             }
         }
+        match &publication {
+            Publication::Application(instance, others, ..) if changed => {
+                let instances: Vec<_> = std::iter::once(*instance)
+                    .chain(others.iter().copied())
+                    .collect();
+                self.prepare_subscribers(Some(&instances), branch)?;
+            }
+            Publication::Rebind(instance) if changed => {
+                self.prepare_subscribers(Some(&[*instance]), None)?;
+            }
+            Publication::Merge if changed => self.prepare_subscribers(None, None)?,
+            _ => {}
+        }
         if changed {
             let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);
@@ -6422,19 +6435,22 @@ impl Live {
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
-                            if branch != demand.branch {
+                            // A branch keeps its rows but follows changes to the
+                            // live roles of the instance and its providers.
+                            let touched = affected(instance) || others.iter().any(affected);
+                            if branch != demand.branch && !touched {
                                 return true;
                             }
                             // A session can read the Home of the person it represents.
                             // An incomplete page may recover on any change.
-                            let complete = branch.is_none()
+                            let complete = demand.branch.is_none()
                                 && !read.deferred
                                 && read.limit.is_none()
                                 && read.overlay.is_none()
                                 && read.missing_requests.is_empty()
                                 && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64);
                             spared = complete && person.is_some_and(|p| !peer.uses_home(p.0));
-                            if !spared && !affected(instance) && !others.iter().any(affected) {
+                            if !spared && !touched {
                                 if branch.is_some() {
                                     return true;
                                 }
@@ -6471,9 +6487,7 @@ impl Live {
                             }
                         }
                         (Some(read), Publication::Rebind(instance)) => {
-                            if demand.branch.is_some()
-                                || read.instance() != *instance
-                                    && !read.dependencies.contains(instance)
+                            if read.instance() != *instance && !read.dependencies.contains(instance)
                             {
                                 return true;
                             }
