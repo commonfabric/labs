@@ -860,7 +860,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     let mut refused = self.core.refused_views(acting.id);
                     refused.retain(|&sub| sub != sub_id);
                     let places = queue.limits.max_subscriptions_per_session;
-                    let spare = places.saturating_sub(active.len() + 1);
+                    let adds = mode != super::ViewMode::Once && !active.contains(&sub_id);
+                    let spare = places.saturating_sub(active.len() + usize::from(adds));
                     let extra = refused.len().saturating_sub(spare);
                     for sub in refused.into_iter().take(extra) {
                         let read = CoreRead {

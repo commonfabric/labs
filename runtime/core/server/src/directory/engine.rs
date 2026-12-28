@@ -482,6 +482,14 @@ impl Engine {
         }
     }
 
+    /// Gives a refused page's place to another subscription of the session.
+    pub(super) fn forget_refused_page(&mut self, peer: &Peer, sub: u32) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let session = client.session.acting.id;
+            crate::queue::SpaceCore::forget_refused(self.core.get_mut(), session, sub);
+        }
+    }
+
     pub(super) fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
     }
@@ -1747,7 +1755,7 @@ impl Live {
                 }
             } else {
                 subs.remove(&sub);
-                if let Some(extra) = peer.refused_at(id, sub, &refused) {
+                if let Some(extra) = peer.refused_at(id, sub, &refused, subs.len()) {
                     crate::queue::SpaceCore::forget_refused(core, session, extra);
                 }
             }

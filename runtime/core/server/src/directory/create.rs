@@ -3642,9 +3642,10 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
 }
 
 /// The functions that evaluate take a space and return it, and call each other.
-/// Each call keeps room on the stack for several copies.
+/// Each call keeps room on the stack for several copies. The size differs between
+/// platforms. With 6,176 bytes, tests reached the end of a test thread's stack.
 #[test]
 fn a_space_that_each_step_moves_is_small() {
     let size = size_of::<Live>();
-    assert!(size <= 2560, "{size}");
+    assert!(size <= 4096, "{size}");
 }

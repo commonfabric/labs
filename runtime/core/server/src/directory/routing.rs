@@ -265,10 +265,33 @@ impl Peer {
     /// Remembers the space of a view refused at a limit. `kept` are those that
     /// the space's engine keeps for this session. Returns one that the engine
     /// has to forget, because the session has too many in all of its spaces.
-    pub(super) fn refused_at(&self, space: SpaceId, sub: u32, kept: &[u32]) -> Option<u32> {
+    pub(super) fn refused_at(
+        &self,
+        space: SpaceId,
+        sub: u32,
+        kept: &[u32],
+        active: usize,
+    ) -> Option<u32> {
         let mut refused = self.refused.lock().expect("refused subscriptions");
-        let places = self.limits.max_subscriptions_per_session;
+        let places = self
+            .limits
+            .max_subscriptions_per_session
+            .saturating_sub(active);
         remember_refused(&mut refused, places, space, sub, kept)
+    }
+
+    /// Which refused page must give way to a new subscription. A retry
+    /// already has its place. Only this socket can add a subscription.
+    fn gives_way(&self, sub: u32) -> Option<(u32, SpaceId)> {
+        let active = self.subs.lock().expect("session subscriptions");
+        let refused = self.refused.lock().expect("refused subscriptions");
+        if active.contains_key(&sub)
+            || refused.contains_key(&sub)
+            || active.len() + refused.len() < self.limits.max_subscriptions_per_session
+        {
+            return None;
+        }
+        refused.first_key_value().map(|(&sub, &space)| (sub, space))
     }
 
     /// Whether another space keeps a refused view under this number.
@@ -4779,6 +4802,41 @@ impl Shared {
         let actor = peer.session.principal;
         let id = live.core.space_id();
 
+        if let Request::View(ClientMessage::Subscribe(m), options) = &request {
+            if peer.refused_elsewhere(id, m.sub_id) {
+                peer.refuse(&request);
+                return Ok(());
+            }
+            if !options.once
+                && let Some((sub, space)) = peer.gives_way(m.sub_id)
+            {
+                // Never wait for another space with this one's turn in hand.
+                if space == id {
+                    if let Some(engine) = &mut live.engine {
+                        engine.forget_refused_page(peer, sub);
+                    }
+                } else {
+                    match self.available(space) {
+                        Ok(mut turn) => {
+                            if let Some(loaded) = &mut turn.slot.live
+                                && let Some(engine) = &mut loaded.engine
+                            {
+                                engine.forget_refused_page(peer, sub);
+                            }
+                        }
+                        Err(super::create::Unavailable::Refused(GateRefusal::GateClosed {
+                            current: None,
+                        })) if self.has_departed(space) => {}
+                        Err(_) => {
+                            peer.busy(&request);
+                            return Ok(());
+                        }
+                    }
+                }
+                peer.forget_refused(space, sub);
+            }
+        }
+
         let branch = extensions.branch;
         let membership = match &request {
             Request::Describe(_)
@@ -5473,6 +5531,11 @@ impl Shared {
                             .as_ref()
                             .filter(|_| branch.is_none())
                             .and_then(|read| read.activation(live, peer, &demand.parameters));
+                        // A save can move a page from the engine to the directory.
+                        if let Some(engine) = &mut live.engine {
+                            engine.forget_refused_page(peer, m.sub_id);
+                        }
+                        peer.forget_refused(id, m.sub_id);
                         peer.subs
                             .lock()
                             .expect("session subscriptions")
@@ -7203,6 +7266,29 @@ pub(super) mod tests {
         // The engine of the first space has dropped number 3 on its own.
         let extra = remember_refused(&mut session, 3, [1; 32], 7, &[5, 7]);
         assert_eq!((extra, session.contains_key(&3)), (None, false));
+    }
+
+    /// An open view and a refused page in different spaces fill both
+    /// places. A retry can use its own place, and a new view takes one.
+    #[test]
+    fn a_refused_page_counts_the_open_views_in_other_spaces() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, _output) = connect(&host);
+        Arc::get_mut(&mut peer)
+            .unwrap()
+            .limits
+            .max_subscriptions_per_session = 2;
+        peer.subs.lock().unwrap().insert(1, vec![1; 32]);
+        assert_eq!(peer.refused_at([2; 32], 2, &[2], 1), None);
+        assert_eq!(peer.gives_way(1), None);
+        assert_eq!(peer.gives_way(2), None);
+        assert!(peer.refused_elsewhere([1; 32], 2));
+        assert!(!peer.refused_elsewhere([2; 32], 2));
+        assert_eq!(peer.gives_way(3), Some((2, [2; 32])));
+        assert_eq!(peer.refused_at([3; 32], 3, &[3], 1), Some(3));
+        peer.forget_refused([2; 32], 2);
+        assert_eq!(peer.gives_way(3), None);
+        Ok(())
     }
 
     pub(in crate::directory) fn connect(
