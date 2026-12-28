@@ -225,10 +225,10 @@ boardTest("registered tiles render before their first collection completes", asy
   }
 });
 
-boardTest("the page carries one copy of each tile, since no arrangement shows any twice", () => {
+boardTest("the page carries further copies of the placeholder alone, which fills up to three cells", () => {
   const copies = [...page(new Map()).matchAll(/data-tile-label="([^"]*)" data-tile-copy="(\d+)" inert/g)]
     .map(([, label, copy]) => `${label} ${copy}`);
-  assertEquals(copies, []);
+  assertEquals(copies, ["your metric here 1", "your metric here 2"]);
 });
 
 boardTest("a tile with a page of its own is shown there, and the dashboard links to it", async () => {

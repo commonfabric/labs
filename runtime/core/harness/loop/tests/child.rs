@@ -1619,6 +1619,40 @@ async fn delegated_child_honors_parent_active_deadline_across_wall_clock_sleep()
     assert_eq!(report.children[0].state, Some(TerminalState::Failed));
 }
 
+#[tokio::test]
+async fn agent_17_a_wait_that_outlasts_the_parents_time_fails_the_child_at_once() {
+    let limit = profile().limits.elapsed_ms;
+    let world = world(parent(), helper(&[]), vec![]);
+    // The wait fits in the child's own limit and not in what the parent has
+    // left of its limit.
+    world
+        .script
+        .push([delegate("look"), fails_for(limit - 50), says("done")]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![command("delegate it")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.clock.advance(100);
+
+    let (report, ()) = tokio::join!(
+        world.harness.drive(&session),
+        world.time_passes_in_a_wait(|| child_of(&world, &session)),
+    );
+    let report = report.unwrap();
+
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+    assert_eq!(child_requests(&world).len(), 1);
+}
+
 /// The goals of three children that one response starts.
 const GOALS: [&str; 3] = ["read the mail", "look for trains", "read the calendar"];
 
