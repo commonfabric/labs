@@ -3,6 +3,7 @@
 import type { Browser, Page } from "playwright-core";
 
 import { minOf } from "@commonfabric/collections/math";
+import { didFromDigest } from "@commonfabric/identity/peer";
 
 import { bindFixture } from "../integration/browser.ts";
 import { decodeSigned } from "../src/trusted/interaction.ts";
@@ -862,5 +863,82 @@ export async function browserSample(
   } finally {
     deadline.removeEventListener("abort", timeout);
     await Promise.all(pages.map((page) => page.close()));
+  }
+}
+
+/**
+ * Opens the Topics board in the web shell, as a person who has signed in on this
+ * device. The first opening also fetches the pattern's code and starts the
+ * server's work on the space. The second one finds both ready.
+ */
+export async function shellSample(
+  browser: Browser,
+  demo: Demo,
+  url: string,
+  net: Network,
+): Promise<Samples> {
+  const failed = Promise.withResolvers<never>();
+  const page = await browser.newPage();
+  page.on("pageerror", failed.reject);
+  page.on("console", (msg) => {
+    if (msg.type() === "error") console.error("Web shell:", msg.text());
+  });
+  let sent = 0, incoming = 0;
+  let stage = "the page after sign-in";
+  page.on("websocket", (socket) => {
+    socket.on("framesent", ({ payload }) => {
+      sent += payload.length;
+    });
+    socket.on("framereceived", ({ payload }) => {
+      incoming += payload.length;
+    });
+  });
+  const visit = async () => {
+    await network(page, net.rtt);
+    await page.addInitScript(transport, { rtt: net.delay, mbps: net.mbps });
+    await page.goto(url);
+    const file = page.getByLabel("Identity key file");
+    await file.setInputFiles(demo.keyFile);
+    await file.waitFor({ state: "detached" });
+    // The page stores the device's identity before it draws the navigation.
+    await page.locator(".row-shell > nav").waitFor();
+    stage = "the board";
+    await page.addInitScript(arm, {
+      selector: "aside li:nth-of-type(50) button",
+      total: demo.topicCount,
+    });
+    const did = didFromDigest(Uint8Array.fromHex(demo.space));
+    const address = `cf://${new URL(url).host}/${did}/~root`;
+    const open = async () => {
+      await page.goto("about:blank");
+      sent = incoming = 0;
+      await page.goto(url + "/" + encodeURIComponent(address));
+      const ms = await page.evaluate(async () =>
+        await document.rowBench.paint - performance.timeOrigin
+      );
+      return { ms, sentBytes: sent, payloadBytes: sent + incoming };
+    };
+    return {
+      [demo.key + ".shellFirst"]: await open(),
+      [demo.key + ".shellOpen"]: await open(),
+    };
+  };
+  const deadline = setTimeout(
+    () =>
+      failed.reject(
+        new Error(`${demo.key}: the web shell did not show ${stage}`),
+      ),
+    120_000,
+  );
+  try {
+    return await Promise.race([visit(), failed.promise]);
+  } catch (error) {
+    // The error of a wait does not say what the page showed instead.
+    const body = page.locator("body");
+    console.error(await body.ariaSnapshot({ timeout: 1000 }).catch(String));
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    await page.close();
   }
 }
