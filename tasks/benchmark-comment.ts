@@ -150,7 +150,7 @@ function causeText(cause: Slowdown["cause"]) {
   return [
     commits.length === 1
       ? unresolved === undefined
-        ? "The first version over the limit is this commit:"
+        ? "The first slow version is this commit:"
         : `The cause can be this commit. ${literal(unresolved)}`
       : `The cause is one of the ${commits.length} commits in ` +
         `[${after.slice(0, 12)}...${last.slice(0, 12)}]` +
@@ -200,7 +200,7 @@ function streakLine({ nights, last }: Streak) {
 
 /** The streak after a run on the date `night`, given the comment so far. */
 function streakOn(night: string, body = ""): Streak {
-  const [, count, last] = body.split("\n", 2)[1]?.match(
+  const [, count, last] = body.split(/\r?\n/, 2)[1]?.match(
     /^<!-- nights in a row: (\d+), last: (\d{4}-\d\d-\d\d) -->$/,
   ) ?? [];
   if (!last) return { nights: 1, last: night };
@@ -227,8 +227,9 @@ function commentOf(
       link(accepted)
     } on one machine. The actions below were over their limit, ` +
     `and over it again when the comparison was repeated. The run then timed ` +
-    `versions in between. The first one over the limit is ${link(sha)}, ` +
-    `which is this pull request.`,
+    `versions in between. The first slow one is ${link(sha)}, which is this ` +
+    `pull request. It was timed again with the version before it, and added at ` +
+    `least half of the slowdown.`,
     table(slowdowns),
     `Run: ${run}`,
     "What you can do:",

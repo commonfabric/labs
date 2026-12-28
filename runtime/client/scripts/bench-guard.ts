@@ -241,25 +241,29 @@ export function confirmed(
 }
 
 /**
- * Tells whether a version between the two that `change` compares has the
- * slowdown. It has it when the value of its runs, for a measure that is over its
- * limit, is nearer to the slow version's than to the fast one's. `beside` holds
- * the runs of the slow version at the same moments, when the order has them.
+ * How much of the slowdown in `change` a version between the two compared ones
+ * has, for each measure that is over its limit: 0 is as fast as the fast version,
+ * and 1 is as slow as the slow one. `beside` holds the runs of the slow version
+ * at the same moments, when the order has them.
  */
-export function hasSlowdown(
+export function slownessOf(
   { order }: Pick<Rules, "order">,
   { action, measures }: Change,
   runs: Run[],
   beside: Run[],
-): boolean {
-  return Object.entries(measures).some(([key, { before, after, over }]) => {
-    if (!over) return false;
+): number[] {
+  return Object.entries(measures).filter(([, { over }]) => over).map((
+    [key, { before, after }],
+  ) => {
     const values = valuesOf(runs, action, key);
-    if (!("rounds" in order)) {
-      return order.combine(values) > (before + after) / 2;
+    let value: number;
+    if ("rounds" in order) {
+      const pair = combined(order, values, valuesOf(beside, action, key));
+      value = after * pair.before / pair.after;
+    } else {
+      value = order.combine(values);
     }
-    const pair = combined(order, values, valuesOf(beside, action, key));
-    return after * pair.before / pair.after > (before + after) / 2;
+    return (value - before) / (after - before);
   });
 }
 
@@ -584,10 +588,10 @@ export async function guard(benchmark: Benchmark, options: Options) {
       return { runs, beside };
     };
     const timer = (timed: Timed, change: Change): Timer => ({
-      isSlow: async (sha) => {
+      slowness: async (sha) => {
         if (!timed.has(sha)) timed.set(sha, time(sha));
         const { runs, beside } = await timed.get(sha)!;
-        return hasSlowdown(benchmark, change, runs, beside);
+        return slownessOf(benchmark, change, runs, beside);
       },
       hasTime: (sha) =>
         timed.has(sha) ||

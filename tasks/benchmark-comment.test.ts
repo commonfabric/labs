@@ -239,7 +239,7 @@ describe("benchmark-comment", () => {
         findingWith(slowdown("Glaze", ["b"], "It was fast later.")),
       );
       expect(text).toContain("can be this commit. It was fast later.");
-      expect(text).not.toContain("The first version over the limit");
+      expect(text).not.toContain("The first slow version");
     });
 
     it("lists the commits once for the actions that share them", () => {

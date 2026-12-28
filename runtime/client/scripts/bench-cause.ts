@@ -2,12 +2,19 @@
 
 /** Times versions. */
 export interface Timer {
-  /** Tells whether a version is slow, or throws when it cannot be timed. */
-  isSlow(commit: string): Promise<boolean>;
+  /**
+   * How much of the slowdown a version has, for each measure that grew too much:
+   * 0 is as fast as the accepted version, and 1 is as slow as the slow one.
+   * Throws when the version cannot be timed.
+   */
+  slowness(commit: string): Promise<number[]>;
 
   /** Tells whether there is time for a version. */
   hasTime(commit: string): boolean;
 }
+
+/** Tells whether a version is nearer to the slow version than to the fast one. */
+const isSlow = (slowness: number) => slowness > 0.5;
 
 /** The commits that can hold the cause of a slowdown. */
 export interface Cause {
@@ -39,36 +46,45 @@ export interface Range {
 /**
  * Times `commit` and the version before it, `parent`, once more. Returns why
  * they do not confirm that `commit` is the cause, or `undefined` if they do.
+ * The cause makes a fast version slow, and adds at least half of the slowdown.
+ * When several small slowdowns add up, no commit does.
  */
 async function doubt(
   parent: string,
   commit: string,
-  { isSlow, hasTime }: Timer,
+  { slowness, hasTime }: Timer,
 ): Promise<string | undefined> {
   const found = `The search ended at ${commit.slice(0, 12)}, but `;
+  const timings: number[][] = [];
   for (const version of [parent, commit]) {
-    const name = version.slice(0, 12);
-    if (!hasTime(version)) {
-      return found + "no time was left to confirm it.";
-    }
+    if (!hasTime(version)) return found + "no time was left to confirm it.";
     try {
-      const slow = await isSlow(version);
-      if (slow !== (version === commit)) {
-        return found + `${name} was ${slow ? "slow" : "fast"} ` +
-          "when it was timed again.";
-      }
+      timings.push(await slowness(version));
     } catch (error) {
       console.error(error);
-      return found + `${name} could not be timed again.`;
+      return found + `${version.slice(0, 12)} could not be timed again.`;
     }
+  }
+  const [before, after] = timings;
+  const percent = (values: number[]) =>
+    values.map((value) => `${Math.round(value * 100)}%`).join(" and ");
+  console.log(
+    `Timed again, ${parent} has ${percent(before)} of the slowdown, and ` +
+      `${commit} has ${percent(after)}.`,
+  );
+  const isCause = after.some((value, i) =>
+    isSlow(value) && !isSlow(before[i]) && value - before[i] >= 0.5
+  );
+  if (!isCause) {
+    return found + "a second timing did not show that it caused most of the " +
+      "slowdown.";
   }
 }
 
 /**
  * Halves the range until one commit is left, with the timings of `search`. The
- * timings of `check`, which are taken anew, must then confirm that this commit
- * is slow and the version before it is fast. If they do not, the cause is the
- * whole range.
+ * timings of `check`, which are taken anew, must then confirm this commit. If they
+ * do not, the cause is the whole range.
  */
 export async function findCause(
   { accepted, commits, passed }: Range,
@@ -90,7 +106,7 @@ export async function findCause(
       break;
     }
     try {
-      if (await search.isSlow(commits[next])) slow = next;
+      if ((await search.slowness(commits[next])).some(isSlow)) slow = next;
       else fast = next;
     } catch (error) {
       console.error(error);

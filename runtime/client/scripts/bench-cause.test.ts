@@ -12,11 +12,11 @@ describe("bench-cause", () => {
     /** A timer for a slowdown that begins at `first`, and what it timed. */
     function slowFrom(first: number) {
       const timed: string[] = [];
-      const isSlow = (commit: string) => {
+      const slowness = (commit: string) => {
         timed.push(commit);
-        return Promise.resolve(commits.indexOf(commit) >= first);
+        return Promise.resolve([commits.indexOf(commit) >= first ? 1 : 0]);
       };
-      return { timed, isSlow, hasTime: always };
+      return { timed, slowness, hasTime: always };
     }
 
     it("finds the commit wherever the slowdown begins", async () => {
@@ -77,10 +77,10 @@ describe("bench-cause", () => {
     });
 
     it("gives the remaining range when a version cannot be timed", async () => {
-      const isSlow = () => Promise.reject(new Error("does not build"));
+      const slowness = () => Promise.reject(new Error("does not build"));
       const cause = await findCause(
         { accepted: "a", commits },
-        { isSlow, hasTime: always },
+        { slowness, hasTime: always },
         slowFrom(30),
       );
       expect(cause).toEqual({
@@ -92,17 +92,46 @@ describe("bench-cause", () => {
 
     it("gives the whole range when a second timing differs", async () => {
       const range = { accepted: "a", commits };
-      expect(await findCause(range, slowFrom(30), slowFrom(29))).toEqual({
-        after: "a",
-        commits,
-        unresolved: "The search ended at c30, but c29 was slow when it was " +
-          "timed again.",
+      for (const first of [29, 31]) {
+        expect(await findCause(range, slowFrom(30), slowFrom(first))).toEqual({
+          after: "a",
+          commits,
+          unresolved: "The search ended at c30, but a second timing did not " +
+            "show that it caused most of the slowdown.",
+        });
+      }
+    });
+
+    describe("when each version has a part of the slowdown", () => {
+      /** Finds the cause when `parts` gives each version's slowness. */
+      const causeOf = (...parts: number[][]) => {
+        const range = parts.map((_, i) => "c" + i);
+        const timer = {
+          slowness: (commit: string) =>
+            Promise.resolve(parts[range.indexOf(commit)] ?? [0]),
+          hasTime: always,
+        };
+        return findCause({ accepted: "a", commits: range }, timer, timer);
+      };
+
+      it("gives the whole range when several small slowdowns add up", async () => {
+        const { commits, unresolved } = await causeOf([0.3], [0.45], [0.7], [
+          1,
+        ]);
+        expect(commits.length).toBe(4);
+        expect(unresolved).toContain("The search ended at c2");
       });
-      expect(await findCause(range, slowFrom(30), slowFrom(31))).toEqual({
-        after: "a",
-        commits,
-        unresolved: "The search ended at c30, but c30 was fast when it was " +
-          "timed again.",
+
+      it("finds a commit that adds most of the slowdown to a smaller one", async () => {
+        expect(await causeOf([0.2], [0.3], [0.9], [1]))
+          .toEqual({ after: "c1", commits: ["c2"] });
+      });
+
+      it("compares each measure with itself", async () => {
+        expect((await causeOf([0, 0.4], [0.6, 0.4], [1, 1])).unresolved)
+          .toBeUndefined();
+        expect((await causeOf([0.3, 0], [0.6, 0.45], [1, 1])).unresolved)
+          .toContain("The search ended at c1");
       });
     });
 
@@ -123,11 +152,11 @@ describe("bench-cause", () => {
     });
 
     it("gives the whole range when a version cannot be timed again", async () => {
-      const isSlow = () => Promise.reject(new Error("no space left"));
+      const slowness = () => Promise.reject(new Error("no space left"));
       const cause = await findCause(
         { accepted: "a", commits },
         slowFrom(30),
-        { isSlow, hasTime: always },
+        { slowness, hasTime: always },
       );
       expect(cause).toEqual({
         after: "a",

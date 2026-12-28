@@ -152,8 +152,8 @@ After a failed comparison, the workflow does these steps:
    and not for every commit. When it cannot narrow the range further,
    for example because the time for the search has run out, the run's
    summary says why and gives the range that remains. When one commit is left, it
-   times that commit and the version before it once more. If the result differs,
-   the whole range remains.
+   times that commit and the version before it once more. If the commit
+   did not add at least half of the slowdown, the whole range remains.
 3. It comments on the pull request that merged as that commit. The comment names
    the action, the timings before and after, the limit and the run, and says what
    the author can do. When more than one commit is left, it comments nowhere,
@@ -161,8 +161,8 @@ After a failed comparison, the workflow does these steps:
    both cases.
 
 A slowdown that lasts for several nights has one comment, which later runs edit,
-and one reminder, which is posted on the third night in a row. A
-pull request that slows several actions of one benchmark also has one comment.
+and one reminder, which is posted on the third night in a row. A pull request
+that slows several actions of one benchmark also has one comment.
 
 The job that comments does not run the measured programs. It reads their results as
 data. It needs no stored key and no access to the private network: the token that
