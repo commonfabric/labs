@@ -2230,7 +2230,10 @@ mod tests {
             fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
             ..Default::default()
         };
-        for (r, row) in [(fixture::REL, there.then_some(target)), (NAMING, Some(link))] {
+        for (r, row) in [
+            (fixture::REL, there.then_some(target)),
+            (NAMING, Some(link)),
+        ] {
             let columns = client::storage_columns(source, r).unwrap();
             let data = image
                 .accounting()
@@ -2316,12 +2319,18 @@ mod tests {
                 directory.unlent = demand::unlent(&source, &directory.borrowed);
                 let mut viewer = columns::Viewer::from(person);
                 Arc::make_mut(&mut viewer.reader.selection).directory = Some(directory);
+                let reader = viewer.reader.clone();
                 let found = Worlds::default()
                     .project(&plan, viewer, &policy, &labels, image.sequenced(), None)
                     .map(|p| (p.world.rows.len(), p.world.gone.len()));
                 let known = if there { (2, 0) } else { (1, 1) };
                 let expected = (lender == Some(PAGE)).then_some(known);
                 assert_eq!(found.ok(), expected, "{there} {lender:?}");
+                // The rows that a tab gets beside the page say the same.
+                let links = rows(image.sequenced(), &source, reader, [NAMING])?;
+                let link = &links[0].row.fields[&fixture::KEY.0];
+                let marked = matches!(link, Stored::Opaque(_));
+                assert_eq!(marked, expected == Some((1, 1)), "{there} {lender:?}");
             }
         }
         Ok(())
