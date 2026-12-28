@@ -1152,3 +1152,52 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
         );
     }
 }
+
+/// A selection supplies a complete record in `detail`. It keeps its fields
+/// when an event carrying just one value would wrap that value in a record.
+#[test]
+fn a_selection_delivers_all_four_fields_or_sends_nothing() {
+    let source = r#"
+import { handler, pattern, type PatternState, type Default, UI } from "@commonfabric/pattern-language";
+type State = { start: Default<number, 0> };
+type Range = { from: number; to: number; version: number; hasUnconfirmedBefore: boolean };
+const select = handler<{ detail: Range }, State>(({ detail }, s) => {
+  s.start = detail.from;
+});
+export const ListView = pattern((s: PatternState<State>) => ({
+  [UI]: <cf-code-editor oncf-selection-change={select(s)} />,
+}));"#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let number = |n| Literal::Number {
+        value: Number::new(n),
+    };
+    let select = |omit: &str| Gesture {
+        event_type: "cf-selection-change".into(),
+        payload: [
+            ("from", number(2.)),
+            ("to", number(5.)),
+            ("version", number(8.)),
+            ("hasUnconfirmedBefore", Literal::Bool { value: true }),
+        ]
+        .into_iter()
+        .filter(|(name, _)| *name != omit)
+        .map(|(name, value)| (name.into(), GesturePayload::Literal(value)))
+        .collect(),
+        ..click(instance)
+    };
+    for field in SELECTION {
+        assert!(matches!(
+            core.submit(select(field), 2.),
+            Err(Refusal::Refused)
+        ));
+    }
+    let event = core.submit(select(""), 3.).unwrap().event.unwrap();
+    let Value::Record(fields) = &*event.arguments[&0].value else {
+        panic!("the selection is a record");
+    };
+    assert_eq!(fields.len(), 4);
+    assert_eq!(*fields[&0].value, Value::Number(Number::new(2.)));
+    assert_eq!(*fields[&1].value, Value::Bool(true));
+    assert_eq!(*fields[&2].value, Value::Number(Number::new(5.)));
+    assert_eq!(*fields[&3].value, Value::Number(Number::new(8.)));
+}

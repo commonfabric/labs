@@ -1276,8 +1276,11 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
-  reads and never writes: each row has `subject`, a `Principal`, or
-  `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
+  reads and never writes. Each row has a `role`, typed as `myRole` is.
+  A person's entry has a `subject` of type `Principal`. A group's entry has
+  a `group` string that identifies the group. Only the `everyone` entry has
+  both fields `undefined`. A plan whose member record has only `role` and
+  `subject` sees no group entries, including in counts and insertion rules.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
   keyed by it keeps a row's state while the entry's role changes. The
