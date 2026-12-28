@@ -320,3 +320,18 @@ fn another_space_and_a_server_operation_cannot_run_as_local_helpers() {
         assert_eq!(admits(&plan), !(elsewhere || server));
     }
 }
+
+#[test]
+fn only_the_principal_and_event_time_are_available_for_prediction() {
+    let mut plan = fixture();
+    for (value, allowed) in [
+        (ContextValue::Time, true),
+        (ContextValue::Principal, true),
+        (ContextValue::Random, false),
+        (ContextValue::SessionKey, false),
+        (ContextValue::Owner, false),
+    ] {
+        plan.handlers.get_mut(&HANDLE).unwrap().effects.context = [value.clone()].into();
+        assert_eq!(admits(&plan), allowed, "{value:?}");
+    }
+}

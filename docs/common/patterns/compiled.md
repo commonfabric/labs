@@ -2626,11 +2626,17 @@ can be used as soon as the server has answered.
 ## Show a pending action
 
 A press can change an item and its counts together before the server
-answers. Where the page holds the rows, a handler can check
+answers. The page needs the rows that the handler reads and those that
+the affected views need. With those rows, a handler can check
 `items.includes(item)`, change a field, add a row or remove one. The page
 uses the same filter and order as it does for confirmed rows. A refusal
 undoes the prediction. Trusted displays and evidence of who authored a
 new value wait for confirmation.
+
+A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
+times 1,000). The page uses the time of the press on its clock. The server
+uses its own clock, so the confirmed time may move a row in a sorted list.
+A handler that uses `ctx.random()` waits for the server.
 
 The browser shows the result of some events before the server answers. For each
 event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`

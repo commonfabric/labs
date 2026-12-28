@@ -138,6 +138,8 @@ pub(crate) struct Node {
     slots: Vec<Slot>,
     /// The label of the value that selected this part of a condition.
     condition: Option<TimedLabel>,
+    /// Limits of confirmed rows and selectors above restored content (CLIENT-140).
+    retained: Box<[TimedLabel]>,
     /// The holes that fill a text field.
     texts: Vec<HoleId>,
 }
@@ -268,7 +270,7 @@ impl Scene {
         self.registrations.extend(confirmed.registrations);
         let definitions = &self.registrations;
         match (&mut self.root, confirmed.root) {
-            (Some(visible), Some(prior)) => visible.restore(prior, definitions),
+            (Some(visible), Some(prior)) => visible.restore(prior, definitions, &mut Vec::new()),
             (_, prior) => self.root = prior,
         }
     }
@@ -285,17 +287,38 @@ impl Node {
                 .any(|child| child.protected(definitions))
     }
 
-    fn restore(&mut self, confirmed: Self, definitions: &PlanTable<TemplateId, Registration>) {
+    fn restore(
+        &mut self,
+        confirmed: Self,
+        definitions: &PlanTable<TemplateId, Registration>,
+        ancestors: &mut Vec<TimedLabel>,
+    ) {
         let def = &definitions[&self.template].definition;
-        if self.template != confirmed.template {
+        if self.template != confirmed.template || def.has_reviewed_event() {
             if self.protected(definitions) || confirmed.protected(definitions) {
                 *self = confirmed;
+                self.retained = ancestors.as_slice().into();
             }
             return;
         }
-        if def.has_reviewed_event() {
-            *self = confirmed;
-            return;
+        // Ordinary controls still capture the visible row. Only a restored
+        // path needs the extra limits of the rows that selected it.
+        let outer = ancestors.len();
+        for (old, shown) in [
+            (confirmed.condition.as_ref(), self.condition.as_ref()),
+            (
+                confirmed.row.as_ref().map(|r| &r.record.label),
+                self.row.as_ref().map(|r| &r.record.label),
+            ),
+        ] {
+            if old != shown
+                && let Some(label) = old
+            {
+                ancestors.push(label.clone());
+            }
+        }
+        if protected_template(def) {
+            self.retained = ancestors.as_slice().into();
         }
         let mut restore_hole = |id| {
             let holes = Rc::make_mut(&mut self.holes);
@@ -326,8 +349,11 @@ impl Node {
             {
                 restore_hole(selector);
                 *visible = old;
+                if let Some(child) = &mut visible.1 {
+                    child.retained = ancestors.as_slice().into();
+                }
             } else if let (Some(node), Some(prior)) = (&mut visible.1, old.1) {
-                node.restore(prior, definitions);
+                node.restore(prior, definitions, ancestors);
             }
         }
         for (i, (visible, old)) in self.lists.iter_mut().zip(confirmed.lists).enumerate() {
@@ -344,13 +370,17 @@ impl Node {
                 .ne(old.iter().map(|row| row.0))
             {
                 *visible = old;
+                for (_, child) in visible {
+                    child.retained = ancestors.as_slice().into();
+                }
                 self.reasons[i] = confirmed.reasons[i];
             } else {
                 for ((_, node), (_, prior)) in visible.iter_mut().zip(old) {
-                    node.restore(prior, definitions);
+                    node.restore(prior, definitions, ancestors);
                 }
             }
         }
+        ancestors.truncate(outer);
     }
 }
 
@@ -478,6 +508,7 @@ impl Builder<'_, '_, '_> {
             reasons: Vec::new(),
             slots: Vec::new(),
             condition: None,
+            retained: Box::default(),
             texts: Vec::new(),
         };
         let targets = &self.targets[&id];
@@ -877,7 +908,7 @@ mod tests {
                 TemplateNode::Hole { hole: HoleId(0) },
                 TemplateNode::Region {
                     selector: HoleId(1),
-                    arms: [(1, TemplateId(1)), (2, TemplateId(2))].into(),
+                    arms: [(1, TemplateId(1)), (2, TemplateId(2)), (3, TemplateId(3))].into(),
                     default: None,
                 },
             ],
@@ -885,7 +916,8 @@ mod tests {
         plan.templates.insert(TemplateId(0), root);
         assert!(protected(&plan, fixture::VIEW));
         let hash = executable_hash(&plan).unwrap();
-        let public = LabelDictionary::default().public();
+        let mut labels = LabelDictionary::default();
+        let public = labels.public();
         let draw = |n| {
             let row = OutputRow {
                 id: Id::from_bytes([1; 32]),
@@ -913,6 +945,26 @@ mod tests {
         let root = visible.root.unwrap();
         assert_eq!(*root.holes[&HoleId(0)].value, Value::Int(1));
         assert_eq!(root.regions[0].1.as_ref().unwrap().template, TemplateId(2));
+
+        // A confirmed condition around a protected arm still limits the
+        // press when the prediction would have shown an ordinary arm.
+        let private = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut confirmed = draw(3);
+        confirmed.root.as_mut().unwrap().condition = Some(private.clone());
+        let mut visible = draw(2);
+        visible.restore(confirmed);
+        let root = Renderer::default()
+            .render(1, None, visible, &mut RenderBatch::default())
+            .unwrap()
+            .unwrap();
+        let arm = root.region(0).unwrap();
+        assert_eq!(arm.template, TemplateId(3));
+        assert!(arm.presence().any(|label| *label == private));
     }
 
     #[test]
@@ -932,7 +984,8 @@ mod tests {
             ],
         };
         let hash = executable_hash(&plan).unwrap();
-        let public = LabelDictionary::default().public();
+        let mut labels = LabelDictionary::default();
+        let public = labels.public();
         let draw = |number| {
             let value = Datum::new(Value::Int(number), public.clone());
             let row = OutputRow {
@@ -955,10 +1008,32 @@ mod tests {
             .unwrap()
         };
         let mut visible = draw(9);
-        visible.restore(draw(7));
-        let root = visible.root.unwrap();
+        let mut confirmed = draw(7);
+        let private = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        confirmed
+            .root
+            .as_mut()
+            .unwrap()
+            .row
+            .as_mut()
+            .unwrap()
+            .record
+            .label = private.clone();
+        visible.restore(confirmed);
+        let root = Renderer::default()
+            .render(1, None, visible, &mut RenderBatch::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(*root.holes[&HoleId(0)].value, Value::Int(9));
         assert_eq!(*root.holes[&HoleId(1)].value, Value::Int(7));
+        assert!(root.presence().any(|label| *label == private));
+        let captured = root.row.unwrap();
+        assert_eq!(*captured.field(fixture::KEY).unwrap().value, Value::Int(9));
     }
 
     #[test]

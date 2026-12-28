@@ -660,7 +660,7 @@ export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s
 }
 
 #[test]
-fn a_press_can_change_its_row_but_cannot_predict_a_scan_or_a_clock_read() {
+fn a_press_can_predict_a_row_edit_using_the_event_clock() {
     let source = r#"
 import { handler, pattern, type Default, type PatternState, UI } from "@commonfabric/pattern-language";
 interface Item { count: number }
@@ -680,7 +680,10 @@ export default pattern((s: PatternState<State>) => {
         ("s.items.push({count: item.count});", true),
         ("if (s.items.includes(item)) s.items.remove(item);", true),
         ("item.count = s.items.length;", false),
-        ("item.count = ctx.time;", false),
+        ("item.count = ctx.time;", true),
+        ("s.items.push({count: Date.now()});", true),
+        ("item.count = ctx.utcDay;", true),
+        ("item.count = Date.now() + ctx.random();", false),
         ("item.count = ctx.random();", false),
     ] {
         let (_, plan) = accepted(&request(&source.replace("CHANGE", change)));
