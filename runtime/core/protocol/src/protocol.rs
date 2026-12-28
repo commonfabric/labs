@@ -1563,6 +1563,101 @@ mod tests {
     use super::*;
     use commonfabric_core_kernel::Stated;
 
+    fn plan_table(plans: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut table = (plans.len() as u32).to_le_bytes().to_vec();
+        for (hash, bytes) in plans {
+            table.extend([*hash; 32]);
+            table.extend((bytes.len() as u32).to_le_bytes());
+            table.extend(*bytes);
+        }
+        table
+    }
+
+    fn first_with_plans(plans: &[(u8, &[u8])], user: Option<u64>) -> Vec<u8> {
+        let message = ServerMessage::First(FirstMessage {
+            seq: 7,
+            sub_id: 3,
+            request_id: 9,
+            positions: Positions { space: 5, user },
+            dictionaries: Dictionaries {
+                plans: plan_table(plans),
+                identifiers: vec![1; 40],
+                labels: vec![2; 5],
+            },
+            rows: vec![3; 6],
+            support_rows: vec![4; 7],
+            changes: Some(vec![5; 8]),
+        });
+        with_restore(message.encode().unwrap(), 11, 10).unwrap()
+    }
+
+    #[test]
+    fn leaves_out_only_the_bytes_of_held_plans_that_the_message_carries() {
+        for user in [None, Some(6)] {
+            let whole = first_with_plans(&[(2, b"two"), (1, b"one"), (4, b"four")], user);
+            // The page does not use the plans 3 and 9.
+            let shorter = omit_held_plans(&whole, &[[1; 32], [2; 32], [3; 32], [9; 32]]).unwrap();
+            assert_eq!(
+                shorter,
+                first_with_plans(&[(2, b""), (1, b""), (4, b"four")], user)
+            );
+            assert_eq!(
+                ServerMessage::decode_restore(&shorter).unwrap().1,
+                ServerMessage::decode_restore(&whole).unwrap().1
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_that_the_message_does_not_carry_changes_nothing() {
+        let whole = first_with_plans(&[(1, b"one")], None);
+        assert_eq!(omit_held_plans(&whole, &[[3; 32]]), None);
+        assert_eq!(omit_held_plans(&whole, &[]), None);
+        assert_eq!(
+            omit_held_plans(&first_with_plans(&[], None), &[[1; 32]]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_message_of_another_kind_stays_as_it_is() {
+        let frame = ServerMessage::Frame(FrameMessage {
+            seq: 7,
+            dictionaries: Dictionaries {
+                plans: plan_table(&[(1, b"one")]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(omit_held_plans(&frame.encode().unwrap(), &[[1; 32]]), None);
+    }
+
+    #[test]
+    fn the_first_delivery_keeps_the_public_session_and_the_remaining_identifiers() {
+        use crate::session::bind_first_session;
+
+        let mut identifiers = 32u32.to_le_bytes().to_vec();
+        identifiers.extend([3; 32]);
+        identifiers.extend([4; 8]);
+        for end in 0..36 {
+            assert_eq!(bind_first_session(&mut identifiers[..end], &[9; 32]), None);
+        }
+        bind_first_session(&mut identifiers, &[9; 32]).unwrap();
+        assert_eq!(&identifiers[4..36], &[9; 32]);
+        assert_eq!(&identifiers[36..], &[4; 8]);
+        identifiers[0] = 31;
+        assert_eq!(bind_first_session(&mut identifiers, &[7; 32]), None);
+        assert_eq!(&identifiers[4..36], &[9; 32]);
+    }
+
+    #[test]
+    fn a_partial_first_delivery_is_never_shortened() {
+        let whole = first_with_plans(&[(1, b"one")], Some(6));
+        for end in 0..whole.len() {
+            assert_eq!(omit_held_plans(&whole[..end], &[[1; 32]]), None);
+        }
+    }
+
     #[test]
     fn a_refusal_keeps_its_reason() {
         for (sub_id, reason) in [

@@ -75,6 +75,7 @@ import {
   type LoadingNotice,
   registrationStatus,
   reservedInstance,
+  resolveOpening,
   whenRunnable,
   whileLoading,
 } from "../src/row/panels.ts";
@@ -763,6 +764,56 @@ describe("previewExport()", () => {
     const exports = [...api.exports, data];
     expect(previewExport({ ...api, exports })).toBe(data);
     expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
+  });
+});
+
+describe("resolveOpening()", () => {
+  it("shows one notice until the space answers, then removes it", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    new Control().append(panel);
+    const asked: string[] = [];
+    const notices: string[][] = [];
+    const driver = {
+      resolve(address: string): ReturnType<RowDriver["resolve"]> {
+        asked.push(address);
+        if (asked.length < 3) {
+          return Promise.resolve({ kind: "unavailable", retryAfterMs: 10 });
+        }
+        return Promise.resolve({ kind: "notFound" });
+      },
+    };
+    const answer = await resolveOpening(
+      panel as unknown as HTMLElement,
+      driver,
+      "page",
+      () => notices.push(panel.children.map((line) => line.textContent)),
+      0,
+    );
+    expect(answer.kind).toBe("notFound");
+    expect(asked).toEqual(["page", "page", "page"]);
+    expect(notices).toEqual([[
+      "This page is not available right now",
+      "The server cannot open its space. The page opens when it can.",
+    ]]);
+    expect(panel.children).toEqual([]);
+  });
+
+  it("stops retrying when the page has closed", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const opening = resolveOpening(
+      panel as unknown as HTMLElement,
+      {
+        resolve: () =>
+          Promise.resolve({ kind: "unavailable", retryAfterMs: 10 }),
+      },
+      "page",
+      undefined,
+      0,
+    );
+    await expect(opening).rejects.toThrow("Server unavailable");
+    expect(panel.children).toEqual([]);
   });
 });
 
