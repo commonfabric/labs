@@ -230,6 +230,18 @@ impl CreationPolicy {
 }
 
 impl Live {
+    fn image_bytes(&self) -> usize {
+        self.engine.as_ref().map_or_else(
+            || {
+                let space = self.application.space.borrow();
+                space
+                    .as_ref()
+                    .map_or(0, crate::exec_core::ExecSpaceCore::image_bytes)
+            },
+            super::engine::Engine::image_bytes,
+        )
+    }
+
     fn new(
         core: SpaceInstance,
         application: super::application::Worker,
@@ -546,7 +558,81 @@ struct Registry {
     signal: Option<mpsc::SyncSender<()>>,
 }
 
+/// The memory images that quiet spaces can hold between them. One image takes
+/// at most 96 MiB, so at least ten of the largest fit.
+const QUIET_BYTES: usize = 1024 * 1024 * 1024;
+/// Bounds the files that quiet spaces hold open, and the spaces that a restart
+/// recovers after a crash.
+const QUIET_SPACES: usize = 64;
+
 impl Registry {
+    /// The spaces to park now, and the longest wait until another can be due. A
+    /// quiet space is one that nobody has used for `idle_ms`. The quiet spaces
+    /// that were used last stay loaded for `keep_ms` within their bounds.
+    fn overdue(&self, parking: &Parking, now: Instant) -> (Vec<SpaceId>, Option<Duration>) {
+        let idle = Duration::from_millis(parking.idle_ms);
+        let keep = idle.max(Duration::from_millis(parking.keep_ms));
+        let mut wait: Option<Duration> = None;
+        let mut due = vec![];
+        let mut quiet = vec![];
+        for (&id, space) in &self.slots {
+            if !space.open || space.subscribed && !space.unchecked {
+                continue;
+            }
+            let unused = now.saturating_duration_since(space.activity);
+            if space.callers != 0 || space.subscribed {
+                // Look again after the idle time. A turn signals before its
+                // caller leaves, and the caller does not signal.
+                let left = idle.saturating_sub(unused);
+                wait = Some(wait.map_or(left, |w| w.min(left)));
+                continue;
+            }
+            if unused >= keep {
+                due.push(id);
+                continue;
+            }
+            let limit = if unused < idle { idle } else { keep };
+            wait = Some(wait.map_or(limit - unused, |w| w.min(limit - unused)));
+            if unused >= idle {
+                quiet.push((unused, id, space.image_bytes));
+            }
+        }
+        quiet.sort_unstable();
+        let mut bytes = 0;
+        for (n, (_, id, image)) in quiet.into_iter().enumerate() {
+            bytes += image;
+            if n >= QUIET_SPACES || bytes > QUIET_BYTES {
+                due.push(id);
+            }
+        }
+        (due, wait)
+    }
+
+    /// Records that a connection can have closed. The last turn of each space with
+    /// a page can then be wrong about whether one is left.
+    fn connection_closed(&mut self) {
+        for space in self.slots.values_mut() {
+            space.unchecked = space.open && space.subscribed;
+        }
+    }
+
+    /// Takes the unchecked spaces that nobody has used for `idle_ms`. A check takes
+    /// the space's turn, so it does not compete with the requests of a space in use.
+    fn take_unchecked(&mut self, parking: &Parking, now: Instant) -> Vec<SpaceId> {
+        let idle = Duration::from_millis(parking.idle_ms);
+        let ready = self.slots.iter_mut().filter(|(_, space)| {
+            space.unchecked
+                && space.callers == 0
+                && now.saturating_duration_since(space.activity) >= idle
+        });
+        ready
+            .map(|(&id, space)| {
+                space.unchecked = false;
+                id
+            })
+            .collect()
+    }
+
     /// The space whose history is trimmed next, and when. A trim waits until nobody
     /// has used the space for a second, because a press waits for a trim that is
     /// running. A space that is always in use gets one trim each second.
@@ -590,6 +676,10 @@ struct Resident {
     subscribed: bool,
     watches_requests: bool,
     activity: Instant,
+    /// The page that the last turn found can have closed since.
+    unchecked: bool,
+    /// The size of the memory image after the last turn.
+    image_bytes: usize,
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
     reopen_at: Option<Instant>,
@@ -712,12 +802,18 @@ impl Drop for Turn {
                 .is_some_and(|live| live.application.has_old_history());
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
+        // A page can stay open for hours without a request. The space is quiet
+        // from the time that its last page closes.
+        if resident.subscribed && !subscribed {
+            self.slot.last_activity = Instant::now();
+        }
         let changed = resident.open != self.slot.live.is_some()
             || resident.activity != self.slot.last_activity
             || resident.subscribed != subscribed;
         resident.subscribed = subscribed;
         resident.watches_requests &= subscribed;
         resident.activity = self.slot.last_activity;
+        resident.image_bytes = self.slot.live.as_ref().map_or(0, |live| live.image_bytes());
         resident.open = self.slot.live.is_some();
         let fenced = self.slot.fenced();
         let newly_fenced = !resident.fenced && fenced;
@@ -768,6 +864,10 @@ impl Lease {
 #[serde(deny_unknown_fields)]
 struct Parking {
     idle_ms: u64,
+    /// How long a quiet space can stay loaded. A value below `idle_ms`, as in
+    /// a file without this setting, parks every space after `idle_ms`.
+    #[serde(default)]
+    keep_ms: u64,
     sweep_ms: std::num::NonZeroU64,
 }
 
@@ -789,11 +889,11 @@ impl Sweeper {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Parking {
                 idle_ms: 30_000,
+                keep_ms: 3_600_000,
                 sweep_ms: 1000.try_into()?,
             },
             Err(e) => return Err(e.into()),
         };
-        let idle = Duration::from_millis(settings.idle_ms);
         let interval = Duration::from_millis(settings.sweep_ms.get());
         let (signal, receiver) = mpsc::sync_channel(1);
         shared.registry.lock().unwrap().signal = Some(signal.clone());
@@ -807,7 +907,6 @@ impl Sweeper {
                 let mut swept = Instant::now();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 let mut trimmed = swept;
-                let mut signaled = false;
                 let mut deferred = BTreeSet::new();
                 // Opening a space can start tasks, which belong to the host's
                 // runtime.
@@ -890,7 +989,27 @@ impl Sweeper {
                         }
                         #[cfg(test)]
                         shared.collected.notify_one();
-                        if let Err(error) = shared.sweep(idle) {
+                        let unchecked = shared
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .take_unchecked(&settings, Instant::now());
+                        for id in unchecked {
+                            // The end of a turn records whether a page is left.
+                            if shared.available(id).is_err()
+                                && let Some(space) =
+                                    shared.registry.lock().unwrap().slots.get_mut(&id)
+                            {
+                                space.unchecked = true;
+                            }
+                        }
+                        let (due, _) = shared
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .overdue(&settings, Instant::now());
+                        let idle = Duration::from_millis(settings.idle_ms);
+                        if let Err(error) = shared.park(due, idle) {
                             crate::auth::log_error("Directory parking failed", error);
                         }
                         // A subscriber can pin a space long after a large import.
@@ -946,16 +1065,13 @@ impl Sweeper {
                     }
                     // A socket's last strong reference wakes the sweeper.
                     // Until then a subscribed space cannot become idle.
-                    let parking = shared
+                    let (due, wait) = shared
                         .registry
                         .lock()
                         .unwrap()
-                        .slots
-                        .values()
-                        .filter(|s| s.open && (signaled || !s.subscribed))
-                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
-                        .min();
-                    if let Some(wait) = parking {
+                        .overdue(&settings, Instant::now());
+                    let wait = if due.is_empty() { wait } else { Some(retry) };
+                    if let Some(wait) = wait.map(|wait| wait.max(retry)) {
                         delay = Some(delay.map_or(wait, |d| d.min(wait)));
                     }
                     if !deferred.is_empty() {
@@ -976,13 +1092,16 @@ impl Sweeper {
                                 .max(retry);
                         delay = Some(delay.map_or(files, |d| d.min(files)));
                     }
-                    signaled = if let Some(delay) = delay {
+                    let signaled = if let Some(delay) = delay {
                         receiver.recv_timeout(delay).is_ok()
                     } else if receiver.recv().is_err() {
                         break;
                     } else {
                         true
                     };
+                    if signaled {
+                        shared.registry.lock().unwrap().connection_closed();
+                    }
                 }
             })?;
         Ok(Self {
@@ -1002,8 +1121,9 @@ impl Drop for Sweeper {
 }
 
 /// Holds the deployment lock through reconciliation and the last writer.
-/// An optional `parking.json` in the private directory sets `idle_ms` and
-/// positive `sweep_ms` (defaults of 30 seconds and one second).
+/// An optional `parking.json` in the private directory sets `idle_ms`, positive
+/// `sweep_ms` and optional `keep_ms`. Without the file, a space is quiet after 30
+/// seconds, can stay loaded for an hour, and the sweep runs each second.
 pub struct Directory {
     pub(crate) shared: Arc<Shared>,
     sweeper: Sweeper,
@@ -2253,7 +2373,9 @@ impl Shared {
                 open: false,
                 subscribed: false,
                 watches_requests: false,
+                unchecked: false,
                 activity: Instant::now(),
+                image_bytes: 0,
                 fenced: false,
                 reopen_at: None,
                 damaged_at: None,
@@ -2655,6 +2777,11 @@ impl Shared {
                 (r.open && r.callers == 0 && r.activity.elapsed() >= idle).then_some(id)
             })
             .collect();
+        self.park(ids, idle)
+    }
+
+    /// Parks those of `ids` that nobody has used for `idle`.
+    fn park(&self, ids: Vec<SpaceId>, idle: Duration) -> HostResult<usize> {
         self.columns.sweep();
         self.answers.sweep();
         self.plans.sweep();
@@ -3494,6 +3621,77 @@ fn checkpoint_delay_survives_writers_before_and_after_the_busy_turn() {
     let retry = now + Maintenance::CHECKPOINT_RETRY;
     assert_eq!(pending.pop_first(retry), Some(busy));
     assert_eq!(pending.pop_first(retry), None);
+}
+
+#[test]
+fn quiet_spaces_stay_loaded_within_their_bounds() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let parking = Parking {
+        idle_ms: 30,
+        keep_ms: 1000,
+        sweep_ms: 1.try_into().unwrap(),
+    };
+    let resident = |used, image_bytes| {
+        let slot = SpaceSlot::new(Registration::Unknown);
+        Resident {
+            readers: slot.readers.clone(),
+            slot: Arc::new(SpaceMutex::new(slot)),
+            callers: 0,
+            open: true,
+            subscribed: false,
+            watches_requests: false,
+            unchecked: false,
+            activity: after(used),
+            image_bytes,
+            fenced: false,
+            reopen_at: None,
+            damaged_at: None,
+        }
+    };
+    let ms = |n| Some(Duration::from_millis(n));
+    let mut registry = Registry::default();
+    registry.slots.insert([1; 32], resident(0, QUIET_BYTES / 2));
+    registry
+        .slots
+        .insert([2; 32], resident(10, QUIET_BYTES / 2));
+    registry.slots.insert([3; 32], resident(20, 1));
+    // The wait ends when a space becomes quiet, or has been quiet for long.
+    for (now, due, wait) in [
+        (0, vec![], ms(30)),
+        (45, vec![], ms(5)),
+        (50, vec![[1; 32]], ms(950)),
+        (1010, vec![[1; 32], [2; 32]], ms(10)),
+    ] {
+        assert_eq!(registry.overdue(&parking, after(now)), (due, wait), "{now}");
+    }
+    // A space that is in use holds none of the room.
+    registry.slots.get_mut(&[3; 32]).unwrap().subscribed = true;
+    assert_eq!(registry.overdue(&parking, after(50)), (vec![], ms(950)));
+    assert_eq!(registry.overdue(&parking, after(5000)).0.len(), 2);
+    // A page that can have closed is looked at once the space is idle.
+    assert!(registry.take_unchecked(&parking, after(50)).is_empty());
+    registry.connection_closed();
+    assert_eq!(registry.overdue(&parking, after(45)), (vec![], ms(5)));
+    assert!(registry.take_unchecked(&parking, after(49)).is_empty());
+    assert_eq!(registry.overdue(&parking, after(50)), (vec![], ms(0)));
+    assert_eq!(registry.take_unchecked(&parking, after(50)), [[3; 32]]);
+    assert_eq!(registry.overdue(&parking, after(50)), (vec![], ms(950)));
+    // Nothing signals when its last caller leaves.
+    registry.slots.get_mut(&[2; 32]).unwrap().callers = 1;
+    assert_eq!(registry.overdue(&parking, after(35)), (vec![], ms(5)));
+    assert_eq!(registry.overdue(&parking, after(50)), (vec![], ms(0)));
+
+    let mut registry = Registry::default();
+    for n in 0..=QUIET_SPACES as u8 {
+        registry.slots.insert([n; 32], resident(n.into(), 0));
+    }
+    assert_eq!(registry.overdue(&parking, after(200)).0, [[0; 32]]);
+
+    // Without the setting, every space parks after the idle time.
+    let parking = serde_json::from_str(r#"{"idle_ms":30,"sweep_ms":1}"#).unwrap();
+    let (due, wait) = registry.overdue(&parking, after(40));
+    assert_eq!((due.len(), wait), (11, ms(1)));
 }
 
 #[tokio::test]

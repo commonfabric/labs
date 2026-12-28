@@ -613,6 +613,10 @@ impl Engine {
         }
     }
 
+    pub(super) fn image_bytes(&self) -> usize {
+        self.core.borrow().image_bytes()
+    }
+
     pub fn active(&self) -> usize {
         self.clients
             .values()

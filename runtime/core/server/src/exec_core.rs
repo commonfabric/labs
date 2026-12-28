@@ -4834,6 +4834,14 @@ impl ExecSpaceCore {
             .any(|missing| responses.contains(&(missing.response, missing.label.clone())))
     }
 
+    /// The bytes of the space's image and of the versions that readers hold.
+    pub(crate) fn image_bytes(&self) -> usize {
+        self.bindings
+            .root
+            .as_ref()
+            .map_or(0, image::Root::total_bytes)
+    }
+
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
         &mut self.bindings.worker
     }

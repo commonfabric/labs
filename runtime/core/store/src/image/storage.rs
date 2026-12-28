@@ -72,7 +72,7 @@ impl MemoryAccounting {
 /// Ties each allocation and its owned buffers to the lifetime of its data.
 pub struct Allocation<T> {
     data: T,
-    accounting: MemoryAccounting,
+    pub(super) accounting: MemoryAccounting,
     buffers: usize,
 }
 

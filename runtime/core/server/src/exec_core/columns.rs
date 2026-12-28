@@ -475,14 +475,15 @@ pub(super) fn requires_evidence(plan: &ExecutablePlan, relation: &RelationDef) -
         })
 }
 
-/// Cached provider arguments can carry session state from any depth.
+/// Whether a materialized world of this plan holds values of one connection: the
+/// session fields of its occurrences, or arguments from another instance, which
+/// can carry session state from any depth. The values of session singletons stay
+/// in the browser and arrive with each event.
 pub(super) fn session_local(plan: &ExecutablePlan) -> bool {
-    !plan.interface.field_scopes.is_empty()
-        || plan.relations.values().any(|r| r.scope != Scope::PerSpace)
-        || plan
-            .policies
-            .values()
-            .any(|policy| !policy.confidentiality.clauses.is_empty())
+    plan.interface
+        .field_scopes
+        .values()
+        .any(|scope| *scope == Scope::PerSession)
         || plan.inputs.values().any(|input| {
             matches!(
                 &plan.types[input.ty.0 as usize],
