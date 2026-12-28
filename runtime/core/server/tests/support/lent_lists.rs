@@ -730,6 +730,29 @@ async fn a_card_takes_only_a_row_that_it_would_have_for_a_removed_one() {
     }
 }
 
+/// A card that cannot read a line, because the line names a note that the card was not
+/// given, has its own press refused. Another person's connection goes on.
+#[tokio::test]
+async fn a_card_without_a_row_that_it_needs_refuses_only_its_own_press() {
+    let say = "const say = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});";
+    let source = notes("{lines:Line[]}", "{lines:s.lines}")
+        .replace("const Card = ", &format!("{say}\nconst Card = "))
+        .replace("return {texts,", "return {texts,say:say(s),");
+    let mut desk = Desk::install(&source).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    assert_eq!(desk.press(1, card, "say", "One").await, None);
+    let mut other = desk.server.connect(2).await;
+    assert_eq!(desk.press(1, page, "own", "Milk").await, None);
+    let refused = Some(ReasonClass::NotFound);
+    assert_eq!(desk.press(1, card, "say", "Two").await, refused);
+    let view = desk.lock.views.active["entry#Page.texts"];
+    let lines = rows(&mut other, page, view, None).await;
+    let shown = ["One alone", "Milk noted", "Two alone"].map(|text| times(&lines, text));
+    assert_eq!(shown, [1, 1, 0]);
+    assert_eq!(desk.press(2, page, "own", "Tea").await, None);
+}
+
 const CHOICE: &str = r#"
 import {
   type AllowListingSkip, type Confidential, type Default, handler, listWithSkip, pattern,
