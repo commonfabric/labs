@@ -6648,6 +6648,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/failed_parts.rs"]
+mod failed_parts;
 #[path = "support/given_records.rs"]
 mod given_records;
 #[path = "support/instance_bindings.rs"]
