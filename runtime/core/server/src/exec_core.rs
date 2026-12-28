@@ -1,6 +1,6 @@
 //! Installs verified instances and sequences their authenticated events.
 
-mod collaborative;
+pub(crate) mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
 pub(crate) mod cursor;
@@ -8,6 +8,9 @@ pub use cursor::reads_call;
 pub(crate) mod demand;
 mod editor;
 mod engine;
+#[cfg(feature = "measure")]
+pub mod facts;
+mod holds;
 pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::{Cursor, Stream};
@@ -22,6 +25,7 @@ use diagnostics::{Failure, report};
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 pub(crate) mod fixture;
+mod revisions;
 pub(crate) mod roots;
 mod seed;
 pub(crate) use seed::{bound_columns, bound_value, missing_singletons};
@@ -31,15 +35,33 @@ use demand::Demand;
 pub(crate) mod install;
 pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
+    collection_refusal,
 };
+pub(crate) mod embedded;
 mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
+    /// Whether an external read has lost the recipient of this session.
+    fn departed(&self) -> bool;
+
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
+    /// After how many milliseconds an event that needs `space` can be sent
+    /// again, or `None` if this host cannot serve the space.
+    fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
+    /// The address of an instance that the page shows, wherever it is stored.
+    fn part(&self, target: &commonfabric_core_store::instances::ExternalInstance)
+    -> Option<String>;
+    /// Those who can see who opens `target`, an instance of another space that
+    /// `handle` names.
+    fn watchers(
+        &self,
+        handle: Id,
+        target: &commonfabric_core_store::instances::ExternalInstance,
+    ) -> Option<Label>;
     #[allow(clippy::too_many_arguments)]
     fn project_external(
         &self,
@@ -61,6 +83,8 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
+        // The levels from the page to the reader.
+        _trail: &Trail,
     ) -> HostResult<
         Result<
             (
@@ -91,16 +115,16 @@ pub use world::Worlds;
 use crate::{
     HostResult,
     auth::did,
-    directory::application::ProviderExpiry,
+    directory::application::{ProviderExpiry, Trail},
     http::PlanAssets,
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
+        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
     },
     queue::{
-        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
-        SpaceCore, SpaceResources, ViewReply,
+        AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
+        FrameDelivery, SpaceCore, SpaceResources, ViewReply,
     },
     session::{ActingSession, SessionId},
 };
@@ -227,6 +251,9 @@ impl Peer {
     }
 }
 
+/// Fields that say who has a role, each with its instance.
+type RoleFields = BTreeSet<([u8; 32], FieldUse)>;
+
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
     effects: Arc<crate::connectors::Registry>,
@@ -239,6 +266,9 @@ pub struct BrowserBindings {
     removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// The field of each instance that says who has a role, here or in an instance
+    /// that takes it from there.
+    role_fields: Arc<std::sync::RwLock<RoleFields>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
     publication: engine::Publication,
@@ -255,7 +285,7 @@ pub struct BrowserBindings {
     /// The image before the last commit, if a page is refused at a limit.
     previous: Option<image::Root>,
     retry: Option<Arc<RetrySubscriptions>>,
-    revisions: BTreeMap<RelationKey, u64>,
+    revisions: revisions::Revisions,
     /// The batch at which the image was last loaded from the store.
     loaded: u64,
     sites: text::Sites,
@@ -264,11 +294,11 @@ pub struct BrowserBindings {
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
+    /// The space that the last event needs and that cannot be read now.
+    unread: std::sync::Mutex<Option<[u8; 32]>>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
-    /// Invocation sites whose outcomes have delivery requirements.
-    guarded_outcomes: BTreeSet<[u8; 32]>,
     /// Exported verbs that need a reviewed press. A call from another instance
     /// does not carry the evidence of one.
     reviewed: BTreeSet<(PlanHash, VerbId)>,
@@ -493,6 +523,7 @@ impl BrowserBindings {
             removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
+            role_fields: Default::default(),
             links: None,
             directory_links: BTreeMap::new(),
             publication: Default::default(),
@@ -505,15 +536,15 @@ impl BrowserBindings {
             waits: Default::default(),
             previous: None,
             retry: None,
-            revisions: BTreeMap::new(),
+            revisions: Default::default(),
             loaded: 0,
             sites: Default::default(),
             columns: Default::default(),
             sessions: Default::default(),
             session_change: None,
+            unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
-            guarded_outcomes: Default::default(),
             reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
@@ -727,6 +758,18 @@ impl BrowserBindings {
         actor: ActingSession,
         time: i64,
     ) -> HostResult<Option<BrowserPolicy>> {
+        self.input_policy(instance, plan, labels, actor, time, false)
+    }
+
+    fn input_policy(
+        &self,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+        root_read: bool,
+    ) -> HostResult<Option<BrowserPolicy>> {
         let state = self
             .installations
             .get(&instance)
@@ -736,8 +779,8 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            let person = self.roots.reader(actor);
-            if !directory.readable(actor.principal, person, labels, policy.time) {
+            let admits = self.roots.admits(actor, labels, policy.time);
+            if !directory.readable(&name, admits, labels, policy.time, root_read) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -783,7 +826,7 @@ impl BrowserBindings {
             policy.access.facts.push(fact.clone());
             policy.access.display.push(fact);
         }
-        let parts = || self.assets.parts(plan).lookups;
+        let parts = || self.assets.parts(plan).every();
         self.roots.read_facts(actor, plan, parts, &mut policy);
         Ok(Some(policy))
     }
@@ -806,11 +849,12 @@ fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<
 }
 
 fn encode_first(
-    first: &CheckedFirst,
+    first: &mut CheckedFirst,
     expose: &dyn Fn(&Label) -> Label,
 ) -> HostResult<FirstMessage> {
-    let bytes =
-        commonfabric_core_abi::encode_first_for(first, expose).ok_or("Invalid first encoding")?;
+    let bytes = first
+        .encode_with(|first| commonfabric_core_abi::encode_first_for(first, expose))
+        .ok_or("Invalid first encoding")?;
     let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
         return Err("Expected first".into());
     };
@@ -963,6 +1007,19 @@ pub(crate) fn record_fault(
     Ok(())
 }
 
+/// Why a person may not send an event that needs `required` at least. A control
+/// for the owner names the owner, so that nobody asks for a role that would not
+/// be enough.
+fn missing_role(
+    person: Option<Role>,
+    required: Role,
+    plan: &ExecutablePlan,
+    handler: u32,
+) -> ReasonClass {
+    let owner = plan.interface.owner_handlers.contains(&HandlerId(handler));
+    ReasonClass::missing_role(person, if owner { Role::Owner } else { required })
+}
+
 fn refused(class: ReasonClass) -> Disposition {
     Disposition::Refused {
         reason: Reason::new(class),
@@ -1070,17 +1127,24 @@ impl BrowserBindings {
             }))
         };
         let decline = |class| finish(refused(class));
+        // The event of a rule is settled, because nobody sends it again.
+        let repeatable = request.rule.is_none();
         if let Some(auth) = self.roots.sessions.get(&actor.id)
             // The directory checked the grant at admission. A device
             // linked during this tick was absent at the tick's start.
             && auth.live(crate::lifecycle::now().max(request.admitted_at_ms() as u64)).is_err()
         {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::ENDED);
         }
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
-        if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
-            return decline(ReasonClass::NotFound);
+        let person = role(actor.principal, &self.roots.roles);
+        if person.is_none_or(|r| r < required) {
+            let handler = match request.rule {
+                Some(id) => plan.rules[&id].handler.0,
+                None => request.target.handler,
+            };
+            return decline(missing_role(person, required, plan, handler));
         }
         if request.rule.is_none()
             && !refresh
@@ -1146,10 +1210,8 @@ impl BrowserBindings {
         if plan.interface.reviewed_writers.contains(&handler) {
             return decline(ReasonClass::Evidence);
         }
-        if plan.interface.owner_handlers.contains(&handler)
-            && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
-        {
-            return decline(ReasonClass::Policy);
+        if plan.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner) {
+            return decline(ReasonClass::missing_role(person, Role::Owner));
         }
         let message = &request.message;
         let mut created = commonfabric_core_abi::NewRows::default();
@@ -1180,6 +1242,7 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let trail = Trail::new(policy.instance);
         let direct = self.compose_inputs(
             &mut guard,
             actor,
@@ -1191,13 +1254,14 @@ impl BrowserBindings {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
             None,
-            0,
+            &trail,
         )?;
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
         self.bind_local_roles(
             plan,
+            self.roots.access(actor),
             &policy,
             &browser(&self.connections, actor),
             projection,
@@ -1224,18 +1288,26 @@ impl BrowserBindings {
             };
             let Some(input) = self.editor_input(
                 actor,
-                submission.editor,
+                &submission.editor,
                 verified.hash(),
                 &request.target.instance,
             ) else {
                 return decline(ReasonClass::NotFound);
             };
-            if !self.roots.can_read(actor)
-                || policy.inputs.get(&input).is_some_and(|f| {
-                    self.installations[&policy.instance].external(f.relation, f.field)
-                })
-                || !world.may_receive_presence(dictionary, &viewer, input)
+            let snapshot = overlay.durable_snapshot();
+            let instance = Id::from_bytes(policy.instance);
+            if !self.roots.can_read(actor) || !self.roots.sees_in(actor, snapshot, labels, instance)
             {
+                return decline(ReasonClass::NotFound);
+            }
+            if policy
+                .inputs
+                .get(&input)
+                .is_some_and(|f| self.installations[&policy.instance].external(f.relation, f.field))
+            {
+                return decline(ReasonClass::Unsupported(Unsupported::Linked));
+            }
+            if !world.may_receive_presence(dictionary, &viewer, input) {
                 return decline(ReasonClass::Policy);
             }
             let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -1319,6 +1391,7 @@ impl BrowserBindings {
             // The caller can pass a handle that only an unread wish resolves.
             &|_| true,
             None,
+            &trail,
         )?;
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
@@ -1358,58 +1431,44 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) = commonfabric_core_abi::Core::session_inputs(
-            &message.session_values,
-            &supplied,
-            &created,
-        ) else {
+        let Some(values) =
+            commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
+        else {
             return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
-        let declared = client::session_reads(plan, definition, &policy);
-        for ((row, field), value) in &values {
-            let use_field = FieldUse {
-                relation: row.relation,
-                field: *field,
-            };
-            if !declared.contains(&use_field)
-                || !plan
-                    .relations
-                    .get(&row.relation)
-                    .is_some_and(|r| r.scope == Scope::PerSession)
-                || !world
-                    .inputs
-                    .values()
-                    .any(|pair| pair == &(row.clone(), *field))
-                || !crate::resolve::valid_principals(value)
-                || !client::valid_input(
-                    plan,
-                    &plan.relations[&row.relation].fields[field].ty,
-                    value,
-                )
-            {
-                return decline(ReasonClass::Invalid);
-            }
+        if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
+            return decline(ReasonClass::Invalid);
+        }
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() {
+            let world = stated.to_mut();
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
-            world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
+        if owner.is_some_and(|id| {
+            client::tab_lists::has_row(&values.lists, &id)
+                || !evaluator.may_name_owner(&id, dictionary)
+        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
         }
         evaluator.allocations = Some(&allocations);
-        evaluator.session_inputs = Some(&values);
+        evaluator.session_inputs = Some(&values.fields);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -1442,7 +1501,8 @@ impl BrowserBindings {
             };
             match value {
                 Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
-                _ if world.withheld.read().is_some() => {
+                _ if let Some(space) = world.withheld.read() => {
+                    *self.unread.lock().unwrap() = repeatable.then_some(space);
                     return decline(ReasonClass::Unavailable);
                 }
                 value => match (evaluator.wish_refusal(input), value) {
@@ -1455,7 +1515,8 @@ impl BrowserBindings {
         let (execution, observation) =
             evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
         // The handler ran without a value it asked for.
-        if world.withheld.read().is_some() {
+        if let Some(space) = world.withheld.read() {
+            *self.unread.lock().unwrap() = repeatable.then_some(space);
             return decline(ReasonClass::Unavailable);
         }
         let (mut run, mut disposition) = match execution {
@@ -1469,11 +1530,11 @@ impl BrowserBindings {
         if run.changes.iter().any(|entry| matches!(&entry.change,
             Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
         )) {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::Unsupported(Unsupported::Linked));
         }
-        if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
-        }) {
+        if !client::tab_lists::knew_reads(plan, &run, &values)
+            || client::tab_lists::leaves_row(plan, &run)
+        {
             return decline(ReasonClass::Invalid);
         }
         if let Some(disposition) =
@@ -1653,6 +1714,7 @@ impl BrowserBindings {
                 .verified();
             policy.inputs.retain(|id, f| {
                 plan.relations[&f.relation].scope == Scope::PerSession
+                    || demand.holds.relations().any(|r| r == f.relation)
                     || demand.projected_editors.contains_key(id)
                         && rows.iter().any(|row| {
                             row.relation == f.relation && row.row.fields.contains_key(&f.field.0)
@@ -1759,6 +1821,7 @@ impl BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
+            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
         )?;
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
@@ -1800,6 +1863,7 @@ impl BrowserBindings {
             && demand.projected_only
             && demand.prediction.is_empty()
             && !demand.project_children
+            && !demand.opens_parts
             && demand.member_interfaces.is_empty()
             && demand.wishes.is_empty()
             // A demand rule can join a viewer-specific response before
@@ -1813,16 +1877,16 @@ impl BrowserBindings {
             let mut relations = demand::collections(plan, def.inputs.iter().cloned());
             if defer && !relations.is_empty() {
                 demand::include_targets(plan, &mut relations);
-                relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
-                if !relations.is_empty()
-                    && relations.iter().all(|r| {
-                        let relation = &plan.relations[r];
-                        relation.scope == Scope::PerSpace
-                            && !policy.inputs.values().any(|f| f.relation == *r)
-                            && demand::carries_instances(plan, relation) == Some(false)
-                    })
-                {
-                    demand.deferred.insert(view, relations);
+                let (lists, rest): (BTreeSet<_>, BTreeSet<_>) = relations.iter().partition(|r| {
+                    let relation = &plan.relations[r];
+                    relation.scope == Scope::PerSpace
+                        && !policy.inputs.values().any(|f| f.relation == **r)
+                        && demand::carries_instances(plan, relation) == Some(false)
+                });
+                let loaded = |&r| image.sequenced().relation(key(plan, r)).is_some();
+                if !lists.is_empty() && rest.iter().all(loaded) {
+                    demand.deferred.insert(view, lists);
+                    required.extend(rest);
                     continue;
                 }
             }
@@ -1856,6 +1920,9 @@ impl BrowserBindings {
         if demand.project_children {
             required.extend(&demand.captures);
         }
+        demand::include_targets(plan, &mut required);
+        let deferred = demand.deferred.values().flatten().copied();
+        demand.optional = deferred.filter(|r| !required.contains(r)).collect();
         let mut query = projection::Read {
             roots: &self.roots,
             sites: &self.sites,
@@ -1870,6 +1937,7 @@ impl BrowserBindings {
             revisions: &self.revisions,
             store: read.sequencer.store(),
         };
+        demand::include_targets(plan, &mut required);
         // First hydration can be the largest read of the subscription.
         // The caller restores the prior registration if admission fails.
         read.worlds.set_subscription(
@@ -1891,7 +1959,7 @@ impl BrowserBindings {
             None,
         )?;
         query.root = image.sequenced();
-        let (projected, applied, mounts) = match prepared {
+        let (mut projected, applied, mounts) = match prepared {
             Some(output) => output,
             None => query.project(&verified, &mut demand, read.worlds)?,
         };
@@ -1903,6 +1971,11 @@ impl BrowserBindings {
             read.labels,
             &demand.relations,
         )?;
+        rows.extend(
+            demand
+                .holds
+                .deliver(&query, &verified, &mut projected, false, None)?,
+        );
         rows.extend(demand.prediction_rows(
             Release {
                 plan: &verified,
@@ -1967,18 +2040,19 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = with_release_reader(reader.clone(), || {
-            release.first_views(
-                &first,
-                &support,
-                &classes,
-                request.include_changes,
-                projected,
-            )
+        let verified_plans = first
+            .plans
+            .iter()
+            .filter_map(|plan| Some((plan.hash, self.assets.entries.get(&plan.hash)?)))
+            .map(|(hash, asset)| (hash, asset.installed.clone()))
+            .collect::<Vec<_>>();
+        let paint = request.include_changes.then_some(verified_plans.as_slice());
+        let mut checked_first = with_release_reader(reader.clone(), || {
+            release.first_views(&first, &support, &classes, paint, projected)
         })
         .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
-            &checked_first,
+            &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
@@ -2105,6 +2179,7 @@ impl BrowserBindings {
         });
         let mut active = None;
         let mut states = Vec::new();
+        let mut previous_holds = Vec::new();
         let mut returned = std::mem::take(&mut peer.returned);
         let result: HostResult<FrameDelivery> = (|| {
             if !self.roots.can_read(peer.actor) {
@@ -2230,7 +2305,7 @@ impl BrowserBindings {
                     }
                 }
                 let role_changed = demand.viewer_role != policy.viewer_role
-                    || ((plan.reads_membership() || demand.project_children)
+                    || ((plan.reads_membership() || demand.project_children || demand.opens_parts)
                         && demand.role_revision != self.publication.role_revision);
                 if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
                     demand.links = Default::default();
@@ -2281,9 +2356,15 @@ impl BrowserBindings {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
+                        #[cfg(feature = "measure")]
+                        crate::directory::measurement::record(
+                            crate::directory::measurement::Observation::QueuedProjection(
+                                peer.actor.principal.0,
+                            ),
+                        );
                         read.project(&verified, demand, worlds)
                     };
-                    let (current, applied, mounts) = match projected {
+                    let (mut current, applied, mounts) = match projected {
                         // The other views of this session stay open. The
                         // browser asks for this one again and is told why.
                         Err(error) if request.is_none() && diagnostics::names_limit(&*error) => {
@@ -2323,6 +2404,17 @@ impl BrowserBindings {
                         }
                         result => result?,
                     };
+                    let held = !demand.holds.is_empty();
+                    if held {
+                        previous_holds.push((sub, demand.holds.clone()));
+                    }
+                    let inputs = demand.holds.deliver(
+                        &read,
+                        &verified,
+                        &mut current,
+                        reset.is_some() || unavailable,
+                        Some((&peer.recipient, sub)),
+                    )?;
                     mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
@@ -2333,7 +2425,7 @@ impl BrowserBindings {
                             })
                             .copied(),
                     );
-                    let rows = if unavailable {
+                    let mut rows = if unavailable {
                         vec![]
                     } else {
                         demand.prediction_rows(
@@ -2348,14 +2440,17 @@ impl BrowserBindings {
                             &current,
                         )?
                     };
+                    rows.extend(inputs);
                     if !unavailable {
                         self.bind_slots(&mut policy, demand, &applied, &rows)?;
                     }
                     applied_updates.push((sub, applied));
-                    if !demand.prediction.is_empty() || !demand.projected_editors.is_empty() {
+                    if held || !demand.prediction.is_empty() || !demand.projected_editors.is_empty()
+                    {
                         let mut removed = peer
                             .recipient
                             .confirmed_rows(sub)
+                            .filter(|entry| !demand.relations.contains(&entry.relation))
                             .map(|entry| (entry.row.id, entry.relation))
                             .collect::<BTreeMap<_, _>>();
                         for row in rows {
@@ -2388,7 +2483,12 @@ impl BrowserBindings {
                 } else if !unavailable {
                     self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
                 }
+                let bindings_changed = peer
+                    .recipient
+                    .policy(sub)
+                    .is_some_and(|prior| prior.bindings != policy.bindings);
                 let policy_changed = role_changed
+                    || bindings_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
                         prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
                     })
@@ -2511,10 +2611,10 @@ impl BrowserBindings {
                         .into_iter()
                         .collect::<Vec<_>>();
                     let empty = demand.empty_views();
-                    let checked_first = checked(with_release_reader(reader.clone(), || {
-                        release.first_views(&first, &[], &bindings, false, empty)
+                    let mut checked_first = checked(with_release_reader(reader.clone(), || {
+                        release.first_views(&first, &[], &bindings, None, empty)
                     }))?;
-                    let reset = encode_first(&checked_first, &expose)?;
+                    let reset = encode_first(&mut checked_first, &expose)?;
                     match action {
                         Reset::Retire => ends.replaced.push(reset),
                         Reset::Withdraw => {
@@ -2561,6 +2661,10 @@ impl BrowserBindings {
             }
         }
         if result.is_err() {
+            // The recipient still has all rows from the previous frame.
+            for (sub, holds) in previous_holds {
+                peer.demand.get_mut(&sub).expect("active demand").holds = holds;
+            }
             // The browser may not have what was computed.
             for demand in peer.demand.values_mut() {
                 demand.read = None;
@@ -2654,6 +2758,15 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn unsettled(&self, session: SessionId) -> Option<Outcome> {
+        let space = (*self.unread.lock().unwrap())?;
+        let links = self.directory_links.get(&session);
+        Some(match links.and_then(|links| links.returns_in_ms(space)) {
+            Some(retry_after_ms) => Outcome::Busy { retry_after_ms },
+            None => crate::queue::rejected(ReasonClass::Unavailable),
+        })
+    }
+
     fn restore_subscriptions(&self, worlds: &mut Worlds) {
         for peer in self.peers.values() {
             for (&sub, demand) in &peer.demand {
@@ -2738,10 +2851,7 @@ impl Bindings for BrowserBindings {
         if !commonfabric_core_exec::roles::designate_root(store, actor.principal, event, target)? {
             return Ok(false);
         }
-        if self.root_required() {
-            self.prepare_exports(store, image)?;
-            self.publish_roots(store, labels, image.sequenced(), None)?;
-        }
+        self.publish_roots(store, labels, image, None)?;
         Ok(true)
     }
 
@@ -2750,6 +2860,10 @@ impl Bindings for BrowserBindings {
         if let Some(peer) = self.peers.get_mut(&id) {
             for demand in peer.demand.values_mut() {
                 demand.links = Default::default();
+                if !demand.missing_requests.is_empty() {
+                    // Whether a request was sent is no row that the cache follows.
+                    demand.cache.park();
+                }
             }
         }
         let delivery_time = policy_time(read.sequencer)?;
@@ -2769,6 +2883,7 @@ impl Bindings for BrowserBindings {
                 }) || !d.targets_read.is_empty()
                     || !d.children.is_empty()
                     || !d.applied.is_empty()
+                    || !d.missing_requests.is_empty()
                     || d.expiry.passed(delivery_time.div_euclid(1000))
             })
         }) {
@@ -2818,7 +2933,8 @@ impl Bindings for BrowserBindings {
         self.publication.roles =
             commonfabric_core_exec::space_instance::PublishedRoles::load(store.members())
                 .ok_or("Unavailable role snapshot")?;
-        self.publication.position = LabelStore::open(store)?.position();
+        let labels = LabelStore::open(store)?;
+        self.publication.position = labels.position();
         let mut image = match self.directory_image.take() {
             Some(image)
                 if image.sequenced().positions() == &store.read(|s| s.image_positions())? =>
@@ -2832,10 +2948,7 @@ impl Bindings for BrowserBindings {
             }
         };
         self.loaded = image.sequenced().positions().batch;
-        if self.root_required() {
-            self.prepare_exports(store, &mut image)?;
-            self.publish_roots(store, &LabelStore::open(store)?, image.sequenced(), None)?;
-        }
+        self.publish_roots(store, &labels, &mut image, None)?;
         Ok(Some(image))
     }
 
@@ -2878,6 +2991,7 @@ impl Bindings for BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
+            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
         )?;
         self.promote_instances(image, store, policy.instance)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
@@ -2954,7 +3068,16 @@ impl Bindings for BrowserBindings {
                     demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
                 )?;
                 rule.handler
-            } else if is_refresh(&event.message) || event.message.handler == EDIT {
+            } else if event.message.handler == EDIT {
+                // An editor can write to an instance that no subscription on
+                // this writer has loaded.
+                let state = &self.installations[&event.target.instance];
+                let inputs = state.inputs.values().map(|field| field.relation);
+                let loaded = &self.publication.dependencies;
+                world::promote(loaded, image, store, plan, inputs.collect())?;
+                self.promote_instances(image, store, event.target.instance)?;
+                continue;
+            } else if is_refresh(&event.message) {
                 continue;
             } else {
                 let handler = HandlerId(event.target.handler);
@@ -3125,9 +3248,22 @@ impl Bindings for BrowserBindings {
         let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
+        // An argument can name a row of a list that the event states.
+        let public = labels.public();
+        let lists = commonfabric_core_abi::Core::tab_values(
+            &message.session_values,
+            &public,
+            &Default::default(),
+        )
+        .map(|values| values.lists)
+        .unwrap_or_default();
+        let mut stated = std::borrow::Cow::Borrowed(&projection.world);
+        if !lists.is_empty() {
+            client::tab_lists::state_lists(stated.to_mut(), &lists, &session, &public);
+        }
         let evaluator = Evaluator::new(
             &verified,
-            &projection.world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
@@ -3142,10 +3278,6 @@ impl Bindings for BrowserBindings {
             return Ok(Some(Reason::new(ReasonClass::NotFound)));
         }
         Ok(None)
-    }
-
-    fn stage_release(&mut self, root: &image::Root) {
-        self.advance_root(root);
     }
 
     fn refused_views(&self, id: SessionId) -> Vec<u32> {
@@ -3180,6 +3312,35 @@ impl Bindings for BrowserBindings {
         self.waits.end_session(id);
     }
 
+    fn stage_release(
+        &mut self,
+        resources: &mut SpaceResources,
+        image: &mut MemoryImage,
+        report: &BatchReport,
+    ) -> HostResult<()> {
+        let instances = self.refresh_references(
+            resources.sequencer.store(),
+            resources.labels,
+            resources.worlds,
+            report,
+        )?;
+        self.register_roles(
+            resources.sequencer,
+            resources.labels,
+            &instances,
+            report.durable.batch,
+        )?;
+        let store = resources.sequencer.store();
+        self.advance_root(image.sequenced(), report.durable.batch, &report.changed);
+        self.publication.changed(image.sequenced(), &report.changed);
+        self.publication.reconcile_instances(store)?;
+        self.publication.position = resources.labels.position();
+        self.revisions.commit(report.durable.batch, &report.changed);
+        self.publish_roots(store, resources.labels, image, Some(&report.changed))?;
+        self.publish(image.sequenced());
+        Ok(())
+    }
+
     fn publish(&mut self, root: &image::Root) {
         self.root = Some(root.clone());
         self.publication.publish(&self.roots, root);
@@ -3195,6 +3356,36 @@ impl Bindings for BrowserBindings {
     fn text_sites(&self) -> text::Sites {
         self.sites.clone()
     }
+    /// The engine reads who has a role after each commit, so an event that can change
+    /// it is the last of its batch.
+    fn batch_end(&self) -> BatchEnd {
+        let admission = self.admission.clone();
+        let role_fields = self.role_fields.clone();
+        let targets = self.installations.iter();
+        let targets: BTreeMap<_, _> = targets.map(|(&id, state)| (id, state.lineage)).collect();
+        Box::new(move |message| {
+            let (Ok(fields), Ok(assets)) = (role_fields.read(), admission.read()) else {
+                return true;
+            };
+            if fields.is_empty() {
+                return false;
+            }
+            let Some((instance, &lineage)) = targets.get_key_value(message.instance.as_slice())
+            else {
+                return true;
+            };
+            let mut plans = assets.installed_plans().map(|(_, asset)| &asset.installed);
+            let Some(plan) = plans.find(|plan| plan.verified().header.lineage == lineage) else {
+                return true;
+            };
+            crate::directory::application::inputs::may_change_a_role(
+                plan.verified().executable(),
+                HandlerId(message.handler),
+                |place| fields.contains(&(*instance, place)),
+            )
+        })
+    }
+
     fn event_preparer(&self) -> EventPreparer {
         let admission = self.admission.clone();
         let targets = self
@@ -3205,14 +3396,6 @@ impl Bindings for BrowserBindings {
         let supplied = self.supplied.clone();
         let roles = self.roots.roles.clone();
         Box::new(move |actor, message| {
-            let required = if is_refresh(message) {
-                Role::Reader
-            } else {
-                Role::Writer
-            };
-            if role(actor.principal, &roles).is_none_or(|r| r < required) {
-                return Err(ReasonClass::NotFound);
-            }
             let &lineage = targets
                 .get(message.instance.as_slice())
                 .ok_or(ReasonClass::NotFound)?;
@@ -3221,8 +3404,18 @@ impl Bindings for BrowserBindings {
                 .installed_plans()
                 .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)
                 .ok_or(ReasonClass::NotFound)?;
-            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let verified = asset.installed.verified();
+            let required = if is_refresh(message) {
+                Role::Reader
+            } else {
+                Role::Writer
+            };
+            let person = role(actor.principal, &roles);
+            if person.is_none_or(|r| r < required) {
+                let plan = verified.executable();
+                return Err(missing_role(person, required, plan, message.handler));
+            }
+            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let supplier = supplied
                 .read()
                 .map_err(|_| ReasonClass::Unavailable)?
@@ -3263,9 +3456,9 @@ impl Bindings for BrowserBindings {
                     .interface
                     .owner_handlers
                     .contains(&HandlerId(message.handler))
-                    && role(actor.principal, &roles) != Some(Role::Owner)
+                    && person != Some(Role::Owner)
                 {
-                    return Err(ReasonClass::Policy);
+                    return Err(ReasonClass::missing_role(person, Role::Owner));
                 }
             }
             // Editor operations carry a separate submission, without an
@@ -3316,6 +3509,12 @@ impl Bindings for BrowserBindings {
                     .is_some_and(|peer| peer.demand.is_empty())
                 {
                     self.peers.remove(&actor.id);
+                }
+                let wish = error.downcast_ref::<roots::WishRefused>();
+                // The client asks again for a page that shows nothing before a
+                // space has opened again.
+                if let Some(retry_after_ms) = wish.and_then(|wish| wish.waits) {
+                    return Ok(ViewReply::Refusal(Refusal::Busy { retry_after_ms }));
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
                 if diagnostics::names_limit(&*error) {
@@ -3400,6 +3599,7 @@ impl Bindings for BrowserBindings {
     ) -> binding::Result<EventOverlay> {
         let hash = verified.hash();
         let scoped = !verified.interface.field_scopes.is_empty();
+        *self.unread.lock().unwrap() = None;
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
             .map_err(|error| {
@@ -3409,6 +3609,10 @@ impl Bindings for BrowserBindings {
                     .map(|e| *e)
                     .unwrap_or(binding::Error::Format("Event preparation failed"))
             })?;
+        // An error ends the batch before it writes anything.
+        if self.unread.lock().unwrap().is_some() {
+            return Err(binding::Error::Format("An event reads a closed space"));
+        }
         if scoped {
             // Session-only edits do not advance a row version. Rehydrate
             // from the accepted prefix before the next event in this batch.
@@ -3461,6 +3665,20 @@ pub(crate) fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
 }
 
 impl BrowserBindings {
+    /// Installs the image after a batch, which changed the rows `changed`.
+    fn advance_root(
+        &mut self,
+        root: &image::Root,
+        batch: u64,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+    ) {
+        let previous = self.root.replace(root.clone());
+        if let Some(before) = &previous {
+            self.revisions.attribute(before, root, batch, changed);
+        }
+        self.previous = previous.filter(|_| !self.refused.is_empty());
+    }
+
     fn release_batch(
         &mut self,
         resources: SpaceResources,
@@ -3469,31 +3687,6 @@ impl BrowserBindings {
         exports_changed: bool,
     ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
-        self.refresh_references(
-            resources.sequencer.store(),
-            resources.labels,
-            resources.worlds,
-            &report,
-        )?;
-        let root = self.root.as_ref().ok_or("Missing image")?;
-        self.publication.changed(root, &report.changed);
-        self.publication
-            .reconcile_instances(resources.sequencer.store())?;
-        self.publication.position = resources.labels.position();
-        for &(key, _) in &report.changed {
-            self.revisions.insert(key, report.durable.batch);
-        }
-        if self.root_required() {
-            let root = root.clone();
-            self.publish_roots(
-                resources.sequencer.store(),
-                resources.labels,
-                &root,
-                Some(&report.changed),
-            )?;
-        }
-        self.publication
-            .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
         let changed_session = self.session_change.take().map(|(id, instance)| {
             // Editor controls are overlaid and restored for every projection.
             // Stored occurrence columns are part of the decoded rows.
@@ -3517,9 +3710,7 @@ impl BrowserBindings {
             };
             if matches!(stored.disposition, Disposition::Committed { .. })
                 && let Some(result) = session_results.remove(&ingress)
-                && always_shown(resources.sequencer.store(), &request.message, |target| {
-                    self.guarded_outcomes.contains(target)
-                })?
+                && always_shown(resources.sequencer.store(), &request.message)?
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
             {
                 peer.give_back(request.target.instance, result);
@@ -3803,11 +3994,23 @@ pub trait Bindings {
         Ok(None)
     }
     fn publish(&mut self, _root: &image::Root) {}
-    fn stage_release(&mut self, root: &image::Root) {
-        self.publish(root);
+
+    /// Brings what the space offers to a commit, before `release` computes its
+    /// pages.
+    fn stage_release(
+        &mut self,
+        _resources: &mut SpaceResources,
+        image: &mut MemoryImage,
+        _report: &BatchReport,
+    ) -> HostResult<()> {
+        self.publish(image.sequenced());
+        Ok(())
     }
 
     fn open(&mut self, store: &mut Store) -> HostResult<()>;
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|_| false)
+    }
     fn event_preparer(&self) -> EventPreparer;
     fn subscribe(
         &mut self,
@@ -3849,6 +4052,11 @@ pub trait Bindings {
         events: &[AdmittedRequest],
         report: BatchReport,
     ) -> HostResult<BatchDelivery>;
+    /// What `session` gets as the answer to an event of the last batch, if that
+    /// batch ended without an outcome.
+    fn unsettled(&self, _session: SessionId) -> Option<Outcome> {
+        None
+    }
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         let disposition = match outcome {
             EventOutcome::Invocation { receipt, .. } => return Ok(Outcome::Receipt(receipt)),
@@ -3888,6 +4096,11 @@ impl ExecSpaceCore {
         self.bindings.effects = effects;
     }
 
+    /// Returns the space for which the last event was left unsettled.
+    pub(crate) fn take_unread(&self) -> Option<[u8; 32]> {
+        self.bindings.unread.lock().unwrap().take()
+    }
+
     pub(crate) fn take_pending_requests(&mut self) -> BTreeMap<SessionId, BTreeSet<u32>> {
         std::mem::take(&mut self.bindings.pending_requests)
     }
@@ -3907,6 +4120,20 @@ impl ExecSpaceCore {
             .get(&sub)
             .filter(|d| d.withdrawn.is_none() && !d.missing_requests.is_empty())
             .map(|d| (&d.subscription, d.missing_requests.as_slice()))
+    }
+
+    /// Whether a page of the session asks for one of the `responses`.
+    pub(crate) fn asks_for(
+        &self,
+        id: SessionId,
+        responses: &BTreeSet<crate::connectors::UnsentKey>,
+    ) -> bool {
+        let peer = self.bindings.peers.get(&id);
+        let demands = peer.into_iter().flat_map(|peer| peer.demand.values());
+        demands
+            .filter(|demand| demand.withdrawn.is_none())
+            .flat_map(|demand| &demand.missing_requests)
+            .any(|missing| responses.contains(&(missing.response, missing.label.clone())))
     }
 
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
@@ -4194,6 +4421,11 @@ impl ExecSpaceCore {
         Some(reads)
     }
 
+    /// Whether this queue already has the plan as an independent root.
+    pub(crate) fn can_publish_root(&self, hash: PlanHash) -> bool {
+        self.assets.root(hash).is_some()
+    }
+
     /// Returns an installed plan for the exact bytes read under this writer turn.
     pub(crate) fn matching_plan(
         &self,
@@ -4202,13 +4434,6 @@ impl ExecSpaceCore {
     ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
         (asset.bytes.as_ref() == bytes).then_some(asset)
-    }
-
-    /// Binds additional delivery requirements to an invocation site. The host
-    /// supplies these with its installation, never from a client request.
-    pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
-        self.bindings.guarded_outcomes.insert(target);
-        self.receipts.policies.insert(target, policy);
     }
 
     /// Names the exported verbs that the deployment reviews (CLIENT-70).
@@ -4492,6 +4717,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         }
         Ok(())
     }
+    fn batch_end(&self) -> BatchEnd {
+        self.bindings.batch_end()
+    }
     fn event_preparer(&self) -> EventPreparer {
         let prepare = self.bindings.event_preparer();
         let pending = self.receipts.pending.clone();
@@ -4545,7 +4773,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     }
     fn batch(
         &mut self,
-        resources: SpaceResources,
+        mut resources: SpaceResources,
         events: &[AdmittedRequest],
     ) -> HostResult<BatchDelivery> {
         if self.observer.is_some() {
@@ -4720,7 +4948,19 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             Ok(report) => report,
             Err(error) => {
                 resources.worlds.reset(self);
-                return Err(error.into());
+                let unsettled = |event: &AdmittedRequest| {
+                    let refused = rejected.remove(&event.ingress());
+                    refused.or_else(|| self.bindings.unsettled(event.session.id))
+                };
+                let Some(outcomes) = events.iter().map(unsettled).collect::<Option<Vec<_>>>()
+                else {
+                    return Err(error.into());
+                };
+                complete();
+                return Ok(BatchDelivery {
+                    outcomes,
+                    ..Default::default()
+                });
             }
         };
         self.bindings.commit_columns(&report);
@@ -4733,8 +4973,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             observer(events.len(), resources.sequencer.store().take_work());
         }
         resources.worlds.committed(&report);
-        if let Some(image) = &self.image {
-            self.bindings.stage_release(image.sequenced());
+        if let Some(image) = &mut self.image {
+            self.bindings
+                .stage_release(&mut resources, image, &report)?;
         }
         let mut delivery = self.bindings.release(resources, events, report)?;
         if !rejected.is_empty() {
@@ -4868,30 +5109,6 @@ impl ReceiptIndex {
     }
 }
 
-/// A policy in the target's lineage and an optional read grant on the target.
-/// Both must still be available when the server releases this observation.
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Observation {
-    #[serde(deserialize_with = "deserialize_policy")]
-    pub policy: Option<PolicyId>,
-    pub grant: Option<commonfabric_core_store::labels::GrantId>,
-}
-
-fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<PolicyId>, D::Error> {
-    <Option<u32> as serde::Deserialize>::deserialize(deserializer).map(|v| v.map(PolicyId))
-}
-
-/// Independent ceilings for the verdict and its value or refusal detail.
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutcomePolicy {
-    pub disposition: Observation,
-    pub detail: Observation,
-}
-
 /// Each worker shares its pending keys with readers on all attached sessions.
 /// The writer removes the key after sync, before releasing the reply.
 type Admissions = Arc<std::sync::Mutex<BTreeSet<Retry>>>;
@@ -4902,7 +5119,6 @@ type Admissions = Arc<std::sync::Mutex<BTreeSet<Retry>>>;
 struct ReceiptOwner {
     pending: Admissions,
     handle: ReceiptHandle,
-    policies: BTreeMap<[u8; 32], OutcomePolicy>,
 }
 
 pub(crate) type ReceiptHandle = Arc<std::sync::Mutex<Option<Receipts>>>;
@@ -4917,7 +5133,6 @@ pub(crate) struct Receipts {
     roles: SpaceRoles,
     pub(crate) clock_lead_ms: u64,
     generation: u64,
-    policies: BTreeMap<[u8; 32], OutcomePolicy>,
     pending: Admissions,
     reader: Option<binding::Reader>,
     index: ReceiptIndex,
@@ -4932,7 +5147,6 @@ impl Receipts {
             index: ReceiptIndex::default(),
             clock_lead_ms: 60_000,
             pending: core.receipts.pending.clone(),
-            policies: core.receipts.policies.clone(),
             reader: None,
         })
     }
@@ -4957,7 +5171,6 @@ impl Receipts {
                 index: ReceiptIndex::default(),
                 clock_lead_ms: 60_000,
                 pending: core.receipts.pending.clone(),
-                policies: core.receipts.policies.clone(),
                 reader: Some(reader),
             });
         }
@@ -5013,7 +5226,6 @@ impl Receipts {
             index: ReceiptIndex::default(),
             clock_lead_ms: self.clock_lead_ms,
             pending: self.pending.clone(),
-            policies: self.policies.clone(),
             reader: None,
         }
     }
@@ -5088,7 +5300,6 @@ impl Receipts {
         let instance = target_bytes
             .first_chunk()
             .ok_or(binding::Error::Format("Invalid event target"))?;
-        let target = commonfabric_core_ir::bundle::content_hash(target_bytes);
         if target_bytes
             == (commonfabric_core_store::events::EventTarget {
                 instance: *instance,
@@ -5105,8 +5316,6 @@ impl Receipts {
             &self.roles,
             (authority.access_principal(), Some(authority)),
             *instance,
-            target,
-            &self.policies,
             receipt,
             None,
         )
@@ -5116,7 +5325,6 @@ impl Receipts {
         &mut self,
         authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
-        target: [u8; 32],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
         let reader = self
@@ -5130,8 +5338,6 @@ impl Receipts {
                     &self.roles,
                     (authority.access_principal(), Some(authority)),
                     instance,
-                    target,
-                    &self.policies,
                     receipt,
                     None,
                 ))
@@ -5141,7 +5347,7 @@ impl Receipts {
 
     /// Whether nothing can hide the outcome of `event` when it is delivered.
     pub(crate) fn always_shown(&self, store: &Store, event: &EventMessage) -> HostResult<bool> {
-        always_shown(store, event, |target| self.policies.contains_key(target))
+        always_shown(store, event)
     }
 
     pub(crate) fn deliver_in(
@@ -5149,7 +5355,6 @@ impl Receipts {
         store: &Store,
         authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
-        target: [u8; 32],
         receipt: &mut call::Outcome,
         plans: Option<&SpacePlans>,
     ) -> HostResult<()> {
@@ -5160,8 +5365,6 @@ impl Receipts {
                     &self.roles,
                     (authority.access_principal(), Some(authority)),
                     instance,
-                    target,
-                    &self.policies,
                     receipt,
                     plans,
                 ))
@@ -5180,7 +5383,6 @@ impl Receipts {
         let instance = *target
             .first_chunk()
             .ok_or(binding::Error::Format("Invalid event target"))?;
-        let target = commonfabric_core_ir::bundle::content_hash(target);
         store
             .read(|s| {
                 Ok(check_delivery(
@@ -5188,8 +5390,6 @@ impl Receipts {
                     &self.roles,
                     (actor, None),
                     instance,
-                    target,
-                    &self.policies,
                     receipt,
                     None,
                 ))
@@ -5365,28 +5565,18 @@ impl RowAccess<'_> {
 
 /// Whether nothing can hide the outcome of an event from its sender when it is
 /// delivered (CALL-16).
-fn always_shown(
-    store: &Store,
-    event: &EventMessage,
-    guarded: impl FnOnce(&[u8; 32]) -> bool,
-) -> HostResult<bool> {
+fn always_shown(store: &Store, event: &EventMessage) -> HostResult<bool> {
     let instance = Id::from_bytes(event.instance.as_slice().try_into()?);
-    Ok(event
-        .outcome_target()
-        .is_some_and(|target| !guarded(&target))
-        && store.read(|s| s.instance_label(instance))?.is_none())
+    Ok(event.outcome_target().is_some() && store.read(|s| s.instance_label(instance))?.is_none())
 }
 
 /// Applies the current instance and row ceilings to the observations that
 /// survived execution. A removed reference cannot confer a name on a session.
-#[allow(clippy::too_many_arguments)]
 fn check_delivery(
     snapshot: &binding::Snapshot<'_>,
     roles: &SpaceRoles,
     (actor, authority): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
     instance: [u8; 32],
-    target: [u8; 32],
-    policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
     plans: Option<&SpacePlans>,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
@@ -5422,10 +5612,10 @@ fn check_delivery(
         labels.dictionary(),
     ))?;
     let instance = Id::from_bytes(instance);
-    let Some(installed) = snapshot.instance(instance)? else {
+    if snapshot.instance(instance)?.is_none() {
         receipt.disposition = Disposition::Undisclosed;
         return Ok(now..=through.get());
-    };
+    }
     let allows = |label: &FactoredLabel| {
         observe(label.confidentiality());
         for unit in label.exchange_units() {
@@ -5441,36 +5631,8 @@ fn check_delivery(
                 })
             })
     };
-    let permits = |part: Observation| {
-        let name = subject(actor);
-        let granted = part.grant.is_none_or(|id| {
-            labels.grant(&id).is_some_and(|grant| {
-                grant.kind == "read"
-                    && grant.resource == target
-                    && grant.grantee == Atom::User(name.clone())
-                    && grant.deadline.is_none_or(|deadline| {
-                        if now >= deadline.0 {
-                            return false;
-                        }
-                        limit(deadline.0 - 1);
-                        true
-                    })
-            })
-        });
-        granted
-            && part.policy.is_none_or(|id| {
-                labels
-                    .policies()
-                    .get(&(installed.lineage, id))
-                    .and_then(|def| confidentiality(def, &name).ok())
-                    .and_then(|label| FactoredLabel::try_from(label).ok())
-                    .is_some_and(|label| allows(&label))
-            })
-    };
-    let requirements = policies.get(&target).copied().unwrap_or_default();
     // An outcome with no label is governed by the space (D38, CALL-16).
     if !authority.is_none_or(|authority| authority.admits_space(roles))
-        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)
@@ -5481,30 +5643,20 @@ fn check_delivery(
         receipt.disposition = Disposition::Undisclosed;
         return Ok(now..=through.get());
     }
-    let mut label = observation.map(|o| o.label).unwrap_or_default();
-    if let Some(id) = requirements.detail.policy
-        && let Some(def) = labels.policies().get(&(installed.lineage, id))
-        && let Ok(policy) = confidentiality(def, &subject(actor))
-    {
-        label.confidentiality = commonfabric_core_kernel::join_confidentiality(
-            &label.confidentiality,
-            &policy.confidentiality,
-        );
-    }
+    let label = observation.map(|o| o.label).unwrap_or_default();
     // A handler can use the person's private home input through a
     // reads-for grant. Require the live grant again on every delivery.
-    // It confers no additional access to local rows or outcome policies.
-    let show_detail = permits(requirements.detail)
-        && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-            allows(&shape)
-                || authority.is_some_and(|authority| {
-                    authority.admits_label(&label)
-                        && authority.admits_read_label(&label)
-                        && authority.read_home().is_some_and(|person| {
-                            crate::describe::clearance(person, &labels).allows(&shape)
-                        })
-                })
-        });
+    // It confers no additional access to local rows.
+    let show_detail = FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+        allows(&shape)
+            || authority.is_some_and(|authority| {
+                authority.admits_label(&label)
+                    && authority.admits_read_label(&label)
+                    && authority.read_home().is_some_and(|person| {
+                        crate::describe::clearance(person, &labels).allows(&shape)
+                    })
+            })
+    });
     let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
         for key in snapshot.relations() {
             let Some(row) = snapshot.get(key, id)? else {

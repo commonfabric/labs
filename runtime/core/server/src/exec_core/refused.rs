@@ -20,7 +20,7 @@ const WAIT_FACTOR: u32 = 20;
 /// a few rows of such a collection without loading it.
 pub(super) const MAX_LOADED_ROWS: usize = 10_000;
 
-/// How many changed rows a commit reads from the store for all refused pages.
+/// How many changed rows a commit holds at once for all refused pages.
 const MAX_READ_ROWS: usize = 1_000;
 
 /// The refusal that makes the client ask again after `wait`, rounded up so that
@@ -117,13 +117,6 @@ pub(super) struct RefusedView {
 }
 
 impl BrowserBindings {
-    /// Installs the image after a commit. A row that the commit removed is
-    /// only in the image before it.
-    pub(super) fn advance_root(&mut self, root: &image::Root) {
-        let previous = self.root.replace(root.clone());
-        self.previous = previous.filter(|_| !self.refused.is_empty());
-    }
-
     /// Keeps a page refused at a limit, and loads the short collections that
     /// it reads. A commit cannot tell who could read a row that it removes from
     /// a collection that is not loaded.
@@ -142,11 +135,23 @@ impl BrowserBindings {
         let time = policy_time(read.sequencer)?;
         let policy = self.policy(instance, plan, read.labels, actor, time)?;
         let subscription = subscription(request, row)?;
-        let mut demand = Demand::new(&self.assets, plan, subscription, &policy, false)?;
+        let demand = Demand::new(
+            &self.assets,
+            plan,
+            subscription,
+            &policy,
+            self.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
+        )?;
         let inputs = demand.mounted.iter().map(|id| &plan.views[id].inputs);
         let inputs = inputs.flat_map(|inputs| inputs.iter().cloned());
         let mut relations = demand::collections(plan, inputs);
-        relations.append(&mut demand.relations);
+        // A page projected on the server still reads its bound singletons
+        // even though the browser receives none of their rows.
+        relations.extend(policy.inputs.values().map(|field| field.relation));
         demand::include_targets(plan, &mut relations);
         relations.retain(|id| plan.relations[id].scope != Scope::PerSession);
         let short = loadable(image, store, plan, &relations)?;
@@ -224,50 +229,56 @@ impl BrowserBindings {
             .collect();
         let current = self.root.as_ref();
         let loaded = |key| current.is_some_and(|root| root.relation(key).is_some());
-        let mut unloaded = changed
-            .iter()
-            .filter(|(key, _)| read.contains(key) && !loaded(*key))
-            .take(MAX_READ_ROWS)
-            .peekable();
-        let stored = if unloaded.peek().is_none() {
-            Ok(BTreeMap::new())
-        } else {
-            store.read_accounted(|snapshot| {
-                let mut rows = BTreeMap::new();
-                for &(key, id) in unloaded {
-                    if let Some(row) = snapshot.get(key, &id)? {
-                        rows.insert((key, id), image::Row::from(row));
+        let mut ready = Vec::new();
+        for changed in changed.chunks(MAX_READ_ROWS) {
+            if refused.is_empty() {
+                break;
+            }
+            let mut unloaded = changed
+                .iter()
+                .filter(|(key, _)| read.contains(key) && !loaded(*key))
+                .peekable();
+            let stored = if unloaded.peek().is_none() {
+                Ok(BTreeMap::new())
+            } else {
+                store.read_accounted(|snapshot| {
+                    let mut rows = BTreeMap::new();
+                    for &(key, id) in unloaded {
+                        if let Some(row) = snapshot.get(key, &id)? {
+                            rows.insert((key, id), image::Row::from(row));
+                        }
                     }
-                }
-                Ok(rows)
-            })
-        };
-        // The commit is durable, so a failed read must not fail its delivery.
-        let stored = stored.unwrap_or_else(|error| {
-            report(None, None, "delivery", "refused pages", &error);
-            BTreeMap::new()
-        });
-        let rows = |changed: &RowKey| {
-            let (key, id) = *changed;
-            let loaded = [previous.as_ref(), current].into_iter().flatten();
-            let loaded = loaded.filter_map(move |root| {
-                let source = root.relation(key)?;
-                source.row(source.slot(&id)?)
+                    Ok(rows)
+                })
+            };
+            // The commit is durable, so a failed read must not fail its delivery.
+            let stored = stored.unwrap_or_else(|error| {
+                report(None, None, "delivery", "refused pages", &error);
+                BTreeMap::new()
             });
-            loaded.chain(stored.get(changed).cloned())
-        };
-        let ready = refused
-            .extract_if(.., |_, view| {
-                self.shows_change(view, labels, rows, changed, time)
-                    .unwrap_or(false)
-            })
-            .map(|((session, sub_id), view)| Reopen {
-                session,
-                sub_id,
-                request_id: view.request_id,
-                wait: self.waits.named(session, &view.page, now),
-            })
-            .collect();
+            let rows = |changed: &RowKey| {
+                let (key, id) = *changed;
+                let loaded = [previous.as_ref(), current].into_iter().flatten();
+                let loaded = loaded.filter_map(move |root| {
+                    let source = root.relation(key)?;
+                    source.row(source.slot(&id)?)
+                });
+                loaded.chain(stored.get(changed).cloned())
+            };
+            ready.extend(
+                refused
+                    .extract_if(.., |_, view| {
+                        self.shows_change(view, labels, rows, changed, time)
+                            .unwrap_or(false)
+                    })
+                    .map(|((session, sub_id), view)| Reopen {
+                        session,
+                        sub_id,
+                        request_id: view.request_id,
+                        wait: self.waits.named(session, &view.page, now),
+                    }),
+            );
+        }
         self.refused = refused;
         ready
     }

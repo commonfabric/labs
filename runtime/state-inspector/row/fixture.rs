@@ -45,6 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
     match std::env::args().nth(2).as_deref() {
         Some("--follow") => return follow_fixture::create(&file, None),
+        Some("--recompiled") => return follow_fixture::recompiled(&file, false),
+        Some("--edited-bundle") => return follow_fixture::recompiled(&file, true),
         Some("--standalone-import") => {
             use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
             let child = fixture::fixture();
@@ -262,6 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         evidence: None,
         admitted_at_ms: 100,
         random_seed: [3; 32],
+        provenance: None,
     };
     branch.record(
         &mut store,
@@ -340,7 +343,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rusqlite::params![lineage.0, link.row, rmp_serde::to_vec(&link)?],
     )?;
     let binding = outbox::Binding {
-        grant: [5; 32],
         idempotent: true,
         response_label: Label::default(),
         instance: *id.as_bytes(),

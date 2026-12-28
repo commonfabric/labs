@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     HostResult,
+    lifecycle::statement,
     protocol::{
         ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
         Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
@@ -30,7 +31,7 @@ use crate::{
 };
 
 use admission::{AdmissionState, event_target, send_outcome};
-pub use admission::{AdmittedRequest, EventInput, EventPreparer};
+pub use admission::{AdmittedRequest, BatchEnd, EventInput, EventPreparer};
 pub use worker::{
     BatchDelivery, CoreRead, FrameDelivery, Reopen, SpaceCore, SpaceResources, ViewReply,
 };
@@ -477,6 +478,9 @@ impl Queue {
         let Some(target) = event_target(&event) else {
             return Ok(Some(rejected(ReasonClass::Invalid)));
         };
+        if let Err(reason) = statement::read(&event.statement) {
+            return Ok(Some(Outcome::Rejected { reason }));
+        }
         let admission = state.admission.as_mut().expect("active admission");
         let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
         if admission.events.needs_ingress() {
@@ -511,11 +515,12 @@ impl Queue {
                 Ok(Some(rejected(ReasonClass::Expired)))
             }
             Some(Admission::New(entry)) => {
-                let input = match (admission.prepare)(session.acting, &event) {
+                let input = (admission.prepare)(session.acting, &event).map_err(Reason::new);
+                let input = match input {
                     Ok(input) => input,
-                    Err(class) => {
+                    Err(reason) => {
                         admission.events.release(&entry);
-                        return Ok(Some(rejected(class)));
+                        return Ok(Some(Outcome::Rejected { reason }));
                     }
                 };
                 let mut request =
@@ -689,7 +694,12 @@ impl Queue {
             };
             state.queued_bytes -= request.size;
             sessions.push(request.session);
+            let admission = state.admission.as_ref().expect("active admission");
+            let last = (admission.ends_batch)(&request.message.message);
             events.push(*request.message);
+            if last {
+                break;
+            }
         }
         let work = state
             .admission

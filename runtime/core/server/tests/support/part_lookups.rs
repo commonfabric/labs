@@ -131,7 +131,7 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 "#;
 
 /// The text that the pages of these tests can show.
-const SHOWN: [&str; 12] = [
+const SHOWN: [&str; 13] = [
     "Ada",
     "Second",
     "Lovelace",
@@ -144,6 +144,7 @@ const SHOWN: [&str; 12] = [
     "Kept",
     "no motto",
     "counted",
+    "not available",
 ];
 
 /// Sends an event with named arguments to an exported verb, which accepts it.
@@ -166,6 +167,36 @@ pub(super) async fn send(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> Option<ReasonClass> {
+    match outcome(caller, target, verb, n, arguments).await {
+        Outcome::Committed { .. } => None,
+        Outcome::Refused { reason } => Some(reason.class()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Invokes a verb and returns its final outcome, including a handler fault.
+pub(super) async fn outcome(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Outcome {
+    verb_reply(caller, target, verb, n, arguments)
+        .await
+        .outcomes[0]
+        .kind
+        .clone()
+}
+
+/// Returns the whole frame so callers can distinguish a rejection from a refusal.
+pub(super) async fn verb_reply(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> FrameMessage {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -191,9 +222,7 @@ pub(super) async fn send(
                 let time = std::time::Duration::from_millis((*retry_after_ms).into());
                 tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return None,
-            Outcome::Refused { reason } => return Some(reason.class()),
-            _ => panic!("{reply:?}"),
+            _ => return reply,
         }
     }
 }
@@ -383,10 +412,12 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
-    socket: Socket,
+    pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
     /// The message that opened the page.
     pub(super) first: Vec<u8>,
+    /// Every message about the page, one after the other.
+    received: Vec<u8>,
 }
 
 impl Tab {
@@ -397,8 +428,22 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let features = &["base", "failed-parts"];
+        Self::open_as(server, features, page, app, lock).await
+    }
+
+    /// Opens a page in a browser that understands these features.
+    pub(super) async fn open_as(
+        server: &Server,
+        understands: &[&str],
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, 1).await;
+        let understands = understands.iter().map(|&name| name.into()).collect();
+        let kind = socket::browser();
+        let (socket, _) = socket::open_with_features(url, 1, kind, None, understands).await;
         Self::show(socket, page, app, lock).await
     }
 
@@ -409,33 +454,47 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let shown = Self::attempt(socket, app, lock).await;
+        shown.unwrap_or_else(|reason| panic!("{page}: {reason:?}"))
+    }
+
+    /// The same, or the reason why the server does not open the page.
+    pub(super) async fn attempt(
+        socket: Socket,
+        app: Space,
+        lock: &PlanLock,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
         let mut tab = Self {
             socket,
             browser: Default::default(),
             first: vec![],
+            received: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
-        assert!(
-            matches!(reply, ServerMessage::First(_)),
-            "{page}: {reply:?}"
-        );
+        if let ServerMessage::Refusal(refusal) = reply {
+            return Err(refusal.reason);
+        }
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         tab.first = reply.encode().unwrap();
         let render = tab.paint(&tab.first.clone());
-        (tab, render)
+        Ok((tab, render))
     }
 
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
-        let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-        let render = self.browser.tick(&clock);
-        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-        render
+    /// Whether a message had the text, painted or not.
+    pub(super) fn received(&self, text: &str) -> bool {
+        super::cross_space_verbs::holds(&self.received, text)
     }
 
-    /// Waits until the open page has painted each text.
-    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+        self.received.extend(message);
+        paint(&mut self.browser, message)
+    }
+
+    /// Waits until the open page has painted each text, and returns what it
+    /// painted last.
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) -> Vec<u8> {
+        let mut render = vec![];
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
@@ -446,10 +505,21 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(&message);
+            render = self.paint(&message);
             texts.retain(|text| !paints(&render, text));
         }
+        render
     }
+}
+
+/// Gives a message to a browser and returns what it paints.
+pub(super) fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
 }
 
 pub(super) fn paints(render: &[u8], text: &str) -> bool {
@@ -600,25 +670,26 @@ const MOTTOS: [(&str, [&str; 2]); 3] = [
         ["Festina lente", "no banner"],
     ),
     ("<Lines/>", ["Festina lente", "no banner"]),
-    // A page that shows an instance has no value of the root.
-    ("<ByProfile/><Lines/>", ["unavailable", "no banner"]),
+    ("<ByProfile/><Lines/>", ["Festina lente", "no banner"]),
 ];
 
-#[tokio::test]
-async fn a_part_finds_what_the_root_of_the_space_offers() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let modules = [("main.tsx", ROOT)];
+/// Creates a space with a root and with pages of these contents. Returns the space, its
+/// root and the pages.
+async fn mottos<'a>(
+    server: &Server,
+    owner: &mut Socket,
+    root: &str,
+    contents: impl IntoIterator<Item = &'a str>,
+) -> (Space, Space, Vec<(Space, PlanLock)>) {
+    let modules = [("main.tsx", root)];
     let (frame, _, space) =
-        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+        install_instance(server, 12, "main.tsx", &modules, |_| [].into(), true).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };
     let root = (space.0, root.as_slice().try_into().unwrap());
     let mut pages = vec![];
-    for (n, (content, shows)) in MOTTOS.iter().enumerate() {
+    for (n, content) in contents.into_iter().enumerate() {
         let n = 2 * n as u8 + 20;
         let parts = MOTTO_PARTS
             .iter()
@@ -628,24 +699,111 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
             "{MOTTO_TYPES}{parts}export const Page = pattern((s:PatternState<Lookups>)=>({{\
              [UI]:<main>{content}</main>}}));"
         );
-        let lock = pattern(&mut owner, space, &source, n).await;
-        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        pages.push((content, shows, app, lock));
+        let lock = pattern(owner, space, &source, n).await;
+        pages.push((instance(owner, space, &lock, n + 1, &[]).await, lock));
     }
+    (space, root, pages)
+}
+
+#[tokio::test]
+async fn a_part_finds_what_the_root_of_the_space_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let contents = MOTTOS.map(|(content, _)| content);
+    let (_, root, pages) = mottos(&server, &mut owner, ROOT, contents).await;
     let mut tabs = vec![];
-    for (content, shows, app, lock) in pages {
+    for ((content, shows), (app, lock)) in MOTTOS.into_iter().zip(pages) {
         let (tab, first) = Tab::open(&server, content, app, &lock).await;
         let texts = ["Festina lente", "unavailable", "no motto", "no banner"];
         let shown = texts.into_iter().filter(|text| paints(&first, text));
         assert_eq!(shown.collect::<Vec<_>>(), shows, "{content}");
-        if shows.contains(&"Festina lente") {
-            tabs.push((content, tab));
-        }
+        tabs.push((content, tab));
     }
     let motto = Argument::Text("Carpe diem".into());
     call(&mut owner, root, "rename", 91, vec![("motto", motto)]).await;
     for (content, mut tab) in tabs {
         tab.follow(content, vec!["Carpe diem"]).await;
+    }
+}
+
+/// The page names each card and has a place for its view.
+const VIEWLESS: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+type State = {cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const Plain = pattern((s:PatternState<{name:string}>)=>({title:s.name}));
+const Drawn = pattern((s:PatternState<{name:string}>)=>({title:s.name,[UI]:<b>{s.name}</b>}));
+const plain = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Plain({name}); s.cards.push({card});
+});
+const drawn = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Drawn({name}); s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    plain:plain(s),drawn:drawn(s),[UI]:<ul>{s.cards.map(c=><li>{c.card.title}{c.card}</li>)}</ul>
+}));
+"#;
+
+#[tokio::test]
+async fn a_page_names_a_created_instance_that_has_no_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, VIEWLESS, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    for (n, name) in [(30, "plain"), (31, "drawn")] {
+        let title = Argument::Text(name.into());
+        call(&mut owner, app, name, n, vec![("name", title)]).await;
+    }
+    let (_, render) = Tab::open(&server, "the page", app, &lock).await;
+    let texts = ["plain", "drawn", "This item is not available."];
+    assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
+}
+
+/// The root of the space offers a motto that only one person may read. A page and its
+/// part show it to this person, and say to another member that it is unavailable, whether
+/// or not the page shows an instance.
+#[tokio::test]
+async fn a_part_finds_a_private_text_of_the_root_only_for_its_reader() {
+    const PRIVATE: &str = r#"
+import {pattern,handler,type Confidential,type Default,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {motto:Confidential<Default<string,"Festina lente">,Owner>};
+type Offers = {rename:Verb<{motto:string}>; motto:Confidential<string,Owner>};
+const rename = handler<{motto:string},State>(({motto},s)=>{s.motto=motto;});
+export const Root = pattern((s:PatternState<State>):Offers=>({rename:rename(s), motto:s.motto}));
+"#;
+    const OWN: &str = r#"<b>{isUnavailable(s.motto) ? "unavailable" : s.motto ?? "no motto"}</b>"#;
+    let both = format!("{OWN}<ByProfile/><Lines/>");
+    let contents = [(OWN, 1), ("<Lines/>", 1), (&both, 2)];
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let root = PRIVATE.replace("OWNER", &did(&id(1)));
+    let sources = contents.map(|(content, _)| content);
+    let (space, _, pages) = mottos(&server, &mut owner, &root, sources).await;
+    let member = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, member).await;
+    let url = format!("ws://{}/ws", server.addr);
+    for ((content, count), (app, lock)) in contents.into_iter().zip(&pages) {
+        for (reader, text, other) in [
+            (2, "unavailable", "Festina lente"),
+            (1, "Festina lente", "unavailable"),
+        ] {
+            let socket = socket::authenticate_url(url.clone(), reader).await;
+            let (_, first) = Tab::show(socket, content, *app, lock).await;
+            let shows = [text, other, "no motto"].map(|text| times(&first, text));
+            assert_eq!(shows, [count, 0, 0], "{reader}: {content}");
+        }
+        // Nothing beside the texts of the page has the motto either.
+        let mut socket = socket::authenticate_url(url.clone(), 2).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let reply = open_view(&mut socket, subscription(app.0, app.1, view)).await;
+        assert!(!paints(&reply.encode().unwrap(), "Festina"), "{content}");
     }
 }
 
@@ -716,4 +874,81 @@ export default Page;"
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The root of a Home, which offers a value of the person who looks at it.
+const COUNTER: &str = r#"
+import {pattern,handler,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {mine:PerUser<Default<number,0>>};
+const count = handler<void,State>((_,s)=>{s.mine += 1;});
+export const Page = pattern((s:PatternState<State>)=>({count:count(s), shown:`mine ${s.mine}`}));
+"#;
+
+/// Looks the value up from another instance in the Home. The instance that can
+/// be absent makes the directory compute the page.
+const LOOKUP: &str = r#"
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {topic?:InstanceRef<{title:string}>; shown?:Wish<string,"home","shown">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<main><b>{s.shown===undefined||isUnavailable(s.shown)?"nothing":`home ${s.shown}`}</b>
+        <p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p></main>
+}));
+"#;
+
+#[tokio::test]
+async fn an_open_page_in_a_home_follows_what_it_looks_up_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", COUNTER)];
+    let made = install_instance(&server, 1, "main.tsx", &modules, |_| [].into(), true);
+    let (frame, _, space) = made.await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = pattern(&mut owner, space, LOOKUP, 21).await;
+    let app = instance(&mut owner, space, &lock, 22, &[]).await;
+    let page = "a page in the Home";
+    let (mut tab, first) = Tab::open(&server, page, app, &lock).await;
+    assert!(paints(&first, "home mine 0"));
+    for n in 1..=2 {
+        invoke_unit(&mut owner, root, "count", 30 + n).await;
+        tab.follow(page, vec![&format!("home mine {n}")]).await;
+    }
+    server.stop().await;
+}
+
+const BOARD: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef,type PerSession} from "@commonfabric/pattern-language";
+type Shown = {title:string};
+type State = {notes:Default<{note:InstanceRef<Shown>}[],[]>};
+const Form = pattern((s:PatternState<{own:PerSession<Default<string,"Kept">>}>)=>({[UI]:<i>{s.own}</i>}));
+const add = handler<{note:InstanceRef<Shown>},State>(({note},s)=>{s.notes.push({note});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<main><Form/>{s.notes.map(({note})=><section>{note}</section>)}</main>
+}));
+"#;
+
+const NOTE: &str = r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note = pattern((s:PatternState<{text:Default<string,"Ada">}>)=>({title:s.text,[UI]:<p>{s.text}</p>}));
+"#;
+
+/// The directory draws the page of an instance that is not the root of its space.
+#[tokio::test]
+async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTE, 1).await;
+    let note = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, BOARD, 3).await;
+    let board = instance(&mut owner, space, &lock, 4, &[]).await;
+    let (_, first) = Tab::open(&server, "without a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Kept"]);
+    let note = vec![("note", Argument::Handle(note.1))];
+    call(&mut owner, board, "add", 90, note).await;
+    let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Ada", "Kept"]);
 }

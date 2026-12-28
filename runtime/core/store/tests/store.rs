@@ -8,13 +8,18 @@ use std::{
     },
     thread,
 };
+#[cfg(feature = "test-support")]
+use std::{sync::mpsc, time::Duration};
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
     NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
+    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    encode_executable, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
+#[cfg(feature = "test-support")]
+use commonfabric_core_store::binding::COMMIT_PAGES;
 use commonfabric_core_store::{
     binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
@@ -31,6 +36,113 @@ const ORDERED: Index = Index::Declared(17);
 const INVERSE: Index = Index::Inverse(25);
 const GRANTED: u32 = 3;
 const WITHHELD: u32 = 7;
+
+#[test]
+fn a_pinned_reader_shares_one_catalog_and_instance_until_its_snapshot_ends() {
+    use commonfabric_core_ir::{identity::Id, plan::PlanHash};
+    use commonfabric_core_store::instances::Instance;
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog");
+    let mut store = Store::open(&path).unwrap();
+    store.prepare_instances().unwrap();
+    let id = Id::from_bytes([3; 32]);
+    let root = Instance {
+        id,
+        plan: PlanHash([4; 32]),
+        lineage: LINEAGE,
+        owner: None,
+    };
+    store.write(|w| w.install_root_candidate(root)).unwrap();
+    let reader = RefCell::new(store.reader().unwrap());
+    let read = || {
+        reader
+            .borrow_mut()
+            .read(|s| Ok((s.instance(id)?, s.instance_label(id)?, s.relations())))
+            .unwrap()
+    };
+    assert_eq!(read(), (Some(root), None, vec![]));
+    reader.borrow().take_work();
+    let other = Connection::open(&path).unwrap();
+    let next = Instance {
+        plan: PlanHash([5; 32]),
+        ..root
+    };
+    Reader::with_snapshot(&reader, 42, || {
+        for _ in 0..10 {
+            assert_eq!(read(), (Some(root), None, vec![]));
+        }
+        assert_eq!(reader.borrow().take_work().rows_read, 1);
+        other
+            .execute("UPDATE instances SET plan=?", [next.plan.0])
+            .unwrap();
+        other
+            .execute("INSERT INTO instance_labels VALUES (?,7)", [id.as_bytes()])
+            .unwrap();
+        store.install_plan(&plan()).unwrap();
+        assert_eq!(read(), (Some(root), None, vec![]));
+    })
+    .unwrap();
+    assert_eq!(read(), (Some(next), Some(7), vec![RELATION]));
+    store.take_work();
+    assert_eq!(store.instance_label(id).unwrap(), Some(7));
+    assert_eq!(store.take_work().rows_read, 1);
+    other.execute("DELETE FROM instance_labels", []).unwrap();
+    assert_eq!(store.instance_label(id).unwrap(), None);
+    assert_eq!(store.take_work().rows_read, 0);
+    other.execute("DELETE FROM instances", []).unwrap();
+    assert_eq!(read(), (None, None, vec![RELATION]));
+    other
+        .execute_batch("BEGIN; DELETE FROM relation_schema; CREATE TABLE migrated(x); COMMIT;")
+        .unwrap();
+    assert_eq!(read().2, vec![]);
+}
+
+#[test]
+fn image_counters_read_one_row_and_reject_malformed_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("positions");
+    let store = Store::open(&path).unwrap();
+    let other = Connection::open(&path).unwrap();
+    for (key, n) in [("generation", 3u64), ("batch", 42), ("space_position", 19)] {
+        other
+            .execute(
+                "INSERT OR REPLACE INTO meta VALUES (?,?)",
+                rusqlite::params![key, n.to_le_bytes()],
+            )
+            .unwrap();
+    }
+    let mut reader = store.reader().unwrap();
+    reader
+        .read(|s| {
+            let positions = s.image_positions()?;
+            assert_eq!(
+                (
+                    positions.generation,
+                    positions.batch,
+                    positions.space_position
+                ),
+                (3, 42, 19)
+            );
+            Ok(())
+        })
+        .unwrap();
+    // One row for both snapshot versions and one for the counters, even
+    // on the first read of the catalog.
+    assert_eq!(reader.take_work().rows_read, 2);
+    reader.read(|s| s.image_positions()).unwrap();
+    assert_eq!(reader.take_work().rows_read, 2);
+    store.take_work();
+    let (generation, batch, _) = store.plan_cache_position().unwrap();
+    assert_eq!((generation, batch), (3, 42));
+    assert_eq!(store.take_work().rows_read, 1);
+    other
+        .execute("UPDATE meta SET v=x'00' WHERE k='batch'", [])
+        .unwrap();
+    assert!(reader.read(|s| s.image_positions()).is_err());
+    assert!(store.plan_cache_position().is_err());
+}
 
 fn relation_table(inspect: &Connection) -> String {
     inspect
@@ -198,7 +310,7 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
         assert_eq!(work.rows_decoded, 50);
         assert_eq!(
             work.rows_read, 51,
-            "50 data rows and one schema version row: {work:?}"
+            "50 data rows and one row of snapshot versions: {work:?}"
         );
         assert!((1..=70).contains(&work.pages_read), "{work:?}");
         assert!(work.read_steps < 4_000, "{work:?}");
@@ -1326,6 +1438,55 @@ fn verify_wal(commits: u64) {
     }
 }
 
+/// A copy of the log can take seconds. A small commit has room in the log until
+/// the copy has ended.
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_34_a_small_commit_does_not_wait_for_a_copy_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let held = store.hold_log_copies_for_test().unwrap();
+    store.fill_wal_for_test(COMMIT_PAGES as u32).unwrap();
+    assert!(store.log_is_full().unwrap());
+    let (saved, wait) = mpsc::channel();
+    let release = thread::spawn(move || {
+        let in_time = wait.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(held);
+        in_time
+    });
+    store
+        .write(|tx| tx.upsert(RELATION, &row(1, GRANTED)))
+        .unwrap();
+    saved.send(()).unwrap();
+    assert!(release.join().unwrap());
+}
+
+/// A copy leaves out what is committed after it has started, so a wait for one
+/// that was under way does not show that the log is copied.
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_34_a_copy_under_way_does_not_count_as_a_copy_of_the_whole_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let held = store.hold_log_copies_for_test().unwrap();
+    store.fill_wal_for_test(COMMIT_PAGES as u32).unwrap();
+    assert!(store.is_copying_log());
+    let (ended, wait) = mpsc::channel();
+    let wait_for_copy = || {
+        let ended = ended.clone();
+        let copied = move |copied| ended.send(copied).unwrap();
+        store.copy_log(copied).unwrap();
+    };
+    wait_for_copy();
+    drop(held);
+    assert!(!wait.recv_timeout(Duration::from_secs(60)).unwrap());
+    assert!(!store.is_copying_log());
+    wait_for_copy();
+    assert!(wait.recv_timeout(Duration::from_secs(60)).unwrap());
+}
+
 #[test]
 fn t_store_8_bounded_wal_with_readers_and_reopen() {
     verify_wal(500);
@@ -1592,7 +1753,9 @@ fn full_row_upsert_requires_every_nonoptional_top_level_field() {
 
 #[test]
 fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
-    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number, PolicyId};
+    use commonfabric_core_ir::plan::{
+        Confidentiality, Constant, ConstantId, IntegrityExpr, Literal, Number, PolicyDef, PolicyId,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("column-default");
@@ -1641,6 +1804,29 @@ fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
             "Adding a required field to a populated relation requires a lifecycle migration"
         ))
     ));
+    // A rule about who may read asks nothing of the old rows.
+    let mut rule = PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    protected.policies.insert(PolicyId(1), rule.clone());
+    assert!(
+        !store
+            .read(|r| r.needs_column_migration(&protected))
+            .unwrap()
+    );
+    rule.integrity = IntegrityExpr::Any { terms: vec![] };
+    protected.policies.insert(PolicyId(1), rule);
+    assert!(
+        store
+            .read(|r| r.needs_column_migration(&protected))
+            .unwrap()
+    );
     store.install_plan(&p).unwrap();
     assert!(matches!(
         store.write(|tx| tx.upsert(RELATION, &first)),
@@ -2021,11 +2207,10 @@ fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
     ));
     let work = store.take_work();
     assert_eq!(work.transactions, 0);
-    // Half of the frame allowance plus one WAL header.
-    assert!(
-        work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
-        "{work:?}"
-    );
+    // One WAL header and at most one ordinary transaction's frames.
+    let frame = (store.wal_bound_bytes() - 32) / binding::WAL_PAGE_BOUND;
+    let bound = 32 + binding::WAL_BATCH_FRAMES as u64 * frame;
+    assert!(work.bytes_written <= bound, "{work:?}");
     assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     assert_eq!(
         store
@@ -2159,7 +2344,7 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             Ok(())
         })
         .unwrap();
-    // One schema version, one row per ID, and one lookup per distinct blob.
+    // One version pair, one row per ID, and one lookup per distinct blob.
     let work = reader.take_work();
     assert_eq!(work.rows_read, 1 + rows.len() as u64 + 2000);
     assert_eq!(work.rows_decoded, rows.len() as u64);
@@ -2533,6 +2718,7 @@ fn upgraded_interface_rows_are_visible_at_the_baseline_batch()
         evidence: None,
         admitted_at_ms: 0,
         random_seed: id(7),
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())?.submit(
         vec![event],
@@ -2658,15 +2844,107 @@ fn a_store_names_the_lineage_of_each_plan_and_installation() {
         "a retained plan without an installation is left out"
     );
 
-    // The store checks a plan the first time that it names it.
+    // Damage after the header stays unnoticed until something reads the plan.
     let damaged = executable_hash(&linked).unwrap();
     let inspect = Connection::open(&path).unwrap();
-    let damage = "UPDATE plans SET executable = x'00' WHERE hash = ?";
-    assert_eq!(inspect.execute(damage, [damaged.0]).unwrap(), 1);
+    let damage = |executable: &str| {
+        let update = format!("UPDATE plans SET executable = {executable} WHERE hash = ?");
+        assert_eq!(inspect.execute(&update, [damaged.0]).unwrap(), 1);
+    };
+    damage("CAST(executable || x'00' AS BLOB)");
     assert_eq!(retained(&store).unwrap(), all);
-    drop(inspect);
-    store.park().unwrap();
-    assert!(retained(&Store::open(&path).unwrap()).is_err());
+    assert!(store.first_decodable(&[damaged]).is_err());
+    assert!(store.retained_plans().is_err());
+    damage("x'00'");
+    assert!(retained(&store).is_err());
+}
+
+/// A server from before the index leaves files without it, and can write to a
+/// file that has it.
+#[test]
+fn a_store_names_the_plans_that_a_server_without_the_index_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    drop(Store::open(&path).unwrap());
+    let other = Connection::open(&path).unwrap();
+    let mut expected = BTreeMap::new();
+    let mut insert = |n: u8| {
+        let mut plan = plan();
+        plan.header.lineage = LineageId([n; 32]);
+        let hash = executable_hash(&plan).unwrap();
+        other
+            .execute(
+                "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+                (hash.0, encode_executable(&plan).unwrap()),
+            )
+            .unwrap();
+        expected.insert(hash, plan.header.lineage);
+        expected.clone()
+    };
+    let retained = |store: &Store| BTreeMap::from_iter(store.retained_lineages().unwrap());
+
+    other.execute_batch("DROP INDEX plans_header").unwrap();
+    let before = insert(1);
+    let pinned = binding::ParkedRead::open(&path).unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(retained(&store), before);
+    drop(pinned);
+    let index = "SELECT count(*) FROM sqlite_schema WHERE name = 'plans_header'";
+    let indexes = other.query_row(index, [], |row| row.get::<_, i32>(0));
+    assert_eq!(indexes.unwrap(), 1);
+    let while_open = insert(2);
+    assert_eq!(retained(&store), while_open);
+    drop(store);
+    let after = insert(3);
+    assert_eq!(retained(&Store::open(&path).unwrap()), after);
+}
+
+#[test]
+fn a_space_opens_when_its_plan_headers_exceed_the_wal_batch_limit() {
+    // At 512 bytes per page the first index exceeds the metadata batch
+    // and the second exceeds even a bulk commit.
+    for (count, indexed) in [(3_000u32, true), (60_000, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA page_size = 512; VACUUM").unwrap();
+        drop(db);
+        drop(Store::open(&path).unwrap());
+        let mut db = Connection::open(&path).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch("DROP INDEX plans_header").unwrap();
+        let mut version = plan();
+        let mut expected = BTreeMap::new();
+        let mut insert = tx
+            .prepare("INSERT INTO plans (hash, executable) VALUES (?, ?)")
+            .unwrap();
+        for n in 0..count {
+            version.header.lineage.0[..4].copy_from_slice(&n.to_le_bytes());
+            let hash = executable_hash(&version).unwrap();
+            insert
+                .execute((hash.0, encode_executable(&version).unwrap()))
+                .unwrap();
+            expected.insert(hash, version.header.lineage);
+        }
+        drop(insert);
+        tx.commit().unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(
+                BTreeMap::from_iter(store.retained_lineages().unwrap()),
+                expected
+            );
+        }
+        let db = Connection::open(&path).unwrap();
+        let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='plans_header'),
+                          EXISTS(SELECT 1 FROM meta WHERE k='plans_header_too_large')";
+        let status = db.query_row(sql, [], |row| {
+            Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))
+        });
+        assert_eq!(status.unwrap(), (indexed, !indexed));
+    }
 }
 
 #[test]

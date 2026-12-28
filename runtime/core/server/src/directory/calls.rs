@@ -2,8 +2,8 @@
 //!
 //! A call is durable in the calling space before it is delivered, so a step
 //! that fails leaves it there. Delivery starts again when either space opens,
-//! with the next request to the calling space, or when the server restarts
-//! (XSPACE-13).
+//! when the caller's Home opens if the called verb reads it, with the next
+//! request to the calling space, or when the server restarts (XSPACE-13).
 
 use super::{
     SpaceId,
@@ -36,6 +36,14 @@ pub(super) enum Progress {
     Stalled,
 }
 
+/// Whether a delivery can read a space that it needs.
+enum Source {
+    Open,
+    /// The server tries to open the space again later.
+    Closed,
+    Elsewhere,
+}
+
 impl Shared {
     /// Starts delivering the calls from `source`, whose turn the caller holds.
     pub(super) fn deliver_calls(
@@ -59,8 +67,9 @@ impl Shared {
         routes.any(|(route, progress)| route.source == source && *progress == Progress::Running)
     }
 
-    /// Continues the deliveries that stopped at `space` or on the way to it,
-    /// or all that stopped if there is no `space`.
+    /// Continues the deliveries that stopped at `space`, on the way to it, or
+    /// because the called verb reads it as the caller's Home. Continues all that
+    /// stopped if there is no `space`.
     pub(super) fn resume_calls(self: &Arc<Self>, space: Option<SpaceId>) {
         let stalled: Vec<_> = self
             .calling
@@ -68,8 +77,8 @@ impl Shared {
             .unwrap()
             .iter()
             .filter(|(route, progress)| {
-                let ends = [route.source, route.destination];
-                **progress == Progress::Stalled && space.is_none_or(|space| ends.contains(&space))
+                let needs = [route.source, route.destination, route.person.0];
+                **progress == Progress::Stalled && space.is_none_or(|space| needs.contains(&space))
             })
             .map(|(&route, _)| route)
             .collect();
@@ -140,11 +149,14 @@ impl Shared {
             let (delivery, delivered, slot) = self.call_turn(route, destination, receive).await?;
             let answer = match delivered {
                 Delivered::Answered(answer) => answer,
-                Delivered::Needs(space) if self.open_source(route, space).await? => {
-                    admitted = slot;
-                    continue;
-                }
-                Delivered::Needs(_) => Answer::refused(ReasonClass::Unavailable),
+                Delivered::Needs(space) => match self.open_source(route, space).await? {
+                    Source::Open => {
+                        admitted = slot;
+                        continue;
+                    }
+                    Source::Closed => return Ok(()),
+                    Source::Elsewhere => Answer::refused(ReasonClass::Unavailable),
+                },
                 // A rate counts the events of one second.
                 Delivered::Full if !waited => {
                     waited = true;
@@ -173,24 +185,33 @@ impl Shared {
     }
 
     /// Waits until `space` has a turn to give, and publishes it if it is a
-    /// Home, so that the next attempt can read it. Returns whether this server
-    /// holds the space.
-    async fn open_source(self: &Arc<Self>, route: Route, space: SpaceId) -> HostResult<bool> {
-        let Some(turn) = self.turn_once_admitted(space).await else {
-            return Ok(false);
+    /// Home, so that the next attempt can read it. If that fails, or the space
+    /// cannot be opened now, the route stalls.
+    async fn open_source(self: &Arc<Self>, route: Route, space: SpaceId) -> HostResult<Source> {
+        let Some(mut turn) = self.turn_once_admitted(space).await else {
+            return Ok(Source::Elsewhere);
         };
         let permit = self.deliveries.clone().acquire_owned().await?;
         let shared = self.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            shared.publish_loaded(turn)
+            let loaded = shared.publish_loaded(&mut turn);
+            let closed = turn.slot.fenced();
+            // The space opens again under this turn, and then continues the
+            // routes that have stalled.
+            if closed || loaded.is_err() {
+                shared.stall_calls(route);
+            }
+            // A closed space logs why.
+            if closed {
+                return Ok(Source::Closed);
+            }
+            loaded.map(|()| Source::Open)
         });
-        let opened = opened.await;
-        opened
-            .map_err(Into::into)
-            .flatten()
-            .inspect_err(|_| self.stall_calls(route))?;
-        Ok(true)
+        opened.await.unwrap_or_else(|error| {
+            self.stall_calls(route);
+            Err(error.into())
+        })
     }
 
     /// Takes one step of a delivery under the turn of the space `id`. A step
@@ -258,15 +279,19 @@ impl Shared {
         }
         let id = turn.id;
         let person = delivery.principal().0;
+        // The rules and the views of the called pattern can read the caller's
+        // Home as well, so it is loaded also for a verb that does not.
         if person != id
-            && live.call_reads_home(delivery)?
-            && let Err(error) = self.load_home(person)
+            && let Some(needed) = live.call_reads_home(delivery)?
         {
-            return if error.is::<Unavailable>() || error.is::<GateRefusal>() {
-                Ok(Delivered::Needs(person))
-            } else {
-                Err(error)
+            let waits = match self.load_home(person) {
+                Ok(()) => self.homes.waits(person),
+                Err(error) if error.is::<Unavailable>() || error.is::<GateRefusal>() => true,
+                Err(error) => return Err(error),
             };
+            if needed && waits {
+                return Ok(Delivered::Needs(person));
+            }
         }
         let charge = |cap| {
             let mut spaces = self.ingress.lock().unwrap();

@@ -117,15 +117,45 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `failed-parts`, the policy of a browser delivery also names the places
+  of sub-patterns that the server could not draw
+  ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
+  session without it, those places stay empty except at the depth limit
+  (XSPACE-59), where every session gets the same text.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
   With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of
   another server for a page does not list it either.
+  The optional `parts` feature says that the page opens the instances it shows
+  with subscriptions of their own. The server then sends the address of each
+  instance and draws none of them (CLIENT-41).
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
-  including on replay. The optional `replica` feature covers the fields
-  and the message that [Client replica](30-client-replica.md) adds: a
+  including on replay. The optional `editor-occurrence` feature adds the
+  space, the instance, the nested patterns, the plan, the template, the row
+  and the client's number of an editor to its address, and the reason to the
+  message that closes one
+  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). With it, one
+  message holds the updates for many editors of the session. It has each
+  update once, with the addresses of the editors that get it, and the
+  updates of an editor are in their order. So a change of a text that a page
+  shows in a thousand editors is one message. The server divides a large
+  set of updates into several messages. Without the feature, a message
+  has one update for one editor, an address names an editor in the page's own
+  view and in no part of it, and the server refuses it if a part has an
+  editor at the same hole. The optional `event-provenance` feature adds
+  what the client states about the origin of the values to an event and to a
+  subscription ([CLIENT-140](09-client-and-rendering.md)). A server without the
+  feature ignores the field of an unsigned event. A signed event carries it only
+  if the server offers the feature. The optional `replica` feature covers the
+  fields and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
@@ -299,7 +329,8 @@ closes that connection without an `open`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. It asks for a change list if the session listed
+     `first-drawing`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.

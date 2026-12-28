@@ -190,8 +190,7 @@ pub struct Evaluator<'a> {
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
-    /// The principal behind an `EventOrigin::Delegate`
-    /// event, where the deployment records it as an `AuthoredFor` claim.
+    /// The authenticated delegate named in an `AuthoredFor` claim.
     pub delegate: Option<&'a str>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
@@ -209,6 +208,8 @@ pub struct Evaluator<'a> {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
     pub seek: Option<&'a crate::runtime::Seek<'a>>,
+    /// Supplies the edits of a shared text that the host left out of the world.
+    pub text_edits: Option<&'a crate::runtime::collaborative::ReadEdits<'a>>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
@@ -233,6 +234,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// Set where the world lacks relations that the plan reads. An expression
+    /// that needs one of them fails by itself, and none can ask whether it is
+    /// there.
+    pub(crate) partial: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -289,6 +294,7 @@ impl<'a> Evaluator<'a> {
             derivations: None,
             audit: None,
             seek: None,
+            text_edits: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
@@ -306,6 +312,7 @@ impl<'a> Evaluator<'a> {
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            partial: false,
         }
     }
 
@@ -693,8 +700,8 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Runs a handler for a caller that acts on some failures. A run that lacks
-    /// support, or that ended with a `throw` or a refused library call, is
-    /// returned without its writes, if the session may know why it ended.
+    /// support, reached a limit, or ended with a `throw` or a refused library
+    /// call returns without its writes if the session may know why it ended.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -711,7 +718,7 @@ impl<'a> Evaluator<'a> {
                         && !run.observations.allocations.contains_key(&key.id)
                 }),
                 RunFault::FailedAssertion(_) => true,
-                _ => false,
+                _ => run.bound.is_some(),
             }
             && [&fault.label, &run.fuel_label]
                 .iter()
@@ -854,6 +861,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The row `key` of this tab, if everybody may know that it exists.
+    pub(crate) fn public_session_row(
+        &self,
+        key: &RowKey,
+        labels: &mut LabelDictionary,
+    ) -> Option<&crate::Row> {
+        let relation = &self.plan.relations[&key.relation];
+        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
+            return None;
+        }
+        let row = self.world.rows.get(key)?;
+        let membership = cfc::row_membership(self.world, key, labels).ok()?;
+        (labels.is_public(&row.existence) && labels.is_public(&membership)).then_some(row)
+    }
+
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
     /// The integrity of a value may be lost, because the server takes each value
@@ -864,15 +886,8 @@ impl<'a> Evaluator<'a> {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
+        let row = self.public_session_row(key, labels)?;
         let relation = &self.plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
-            return None;
-        }
-        let row = self.world.rows.get(key)?;
-        let public = labels.public();
-        if row.existence != public || cfc::row_membership(self.world, key, labels).ok()? != public {
-            return None;
-        }
         let value = cfc::project_field(
             self.world,
             (key.relation, field),
@@ -894,7 +909,10 @@ impl<'a> Evaluator<'a> {
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|error| {
+                    self.waits_for(error);
+                    Refusal::Refused
+                });
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
@@ -987,6 +1005,23 @@ impl<'a> Evaluator<'a> {
         };
         Ok(constant_datum(value, label))
     }
+}
+
+/// The inputs of `part` that read as their declared default, because its page does
+/// not pass them. Nothing stores a value for such a field yet (DATA-37). The
+/// browser has the session fields.
+pub fn left_out(
+    part: &ExecutablePlan,
+    passed: impl Fn(&InputId) -> bool,
+) -> impl Iterator<Item = InputId> {
+    part.inputs.iter().filter_map(move |(id, input)| {
+        let reads_default = input.default.is_some()
+            && input.wish.is_none()
+            && input.scope != Some(Scope::PerSession)
+            && !part.interface.member_inputs.contains_key(id)
+            && !passed(id);
+        reads_default.then_some(*id)
+    })
 }
 
 /// Converts a portable literal into a labeled value.

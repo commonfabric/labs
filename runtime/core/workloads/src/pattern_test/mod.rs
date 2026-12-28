@@ -27,6 +27,7 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod parts;
 mod presence;
 mod rules;
 mod setup;

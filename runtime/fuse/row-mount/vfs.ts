@@ -50,6 +50,9 @@ const errors = {
   evidence: "EACCES",
   budget: "EAGAIN",
   unavailable: "EAGAIN",
+  role: "EACCES",
+  session: "EACCES",
+  unsupported: "ENOTSUP",
 } as const satisfies Record<ReasonClass, MountError["code"]>;
 
 function checkOutcome(result: EventOutcome) {
