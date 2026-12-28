@@ -11,6 +11,7 @@ import {
   DeviceIdentity,
   didFromDigest,
   DirectoryBusy,
+  generateRecoveryPhrase,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
@@ -146,6 +147,18 @@ class Control {
 
   get isConnected() {
     return this.parentNode !== undefined;
+  }
+}
+
+/** A control of a dialog that asks for the person's key. */
+class DialogControl extends Control {
+  value = "";
+  files: File[] = [];
+  onchange?: () => Promise<void>;
+  prepend() {}
+  focus() {}
+  closest() {
+    return this;
   }
 }
 
@@ -3035,10 +3048,6 @@ describe("Row shell browser", () => {
   }
 
   it("cancels a request for the person's key when the page is drawn again", async () => {
-    class DialogControl extends Control {
-      prepend() {}
-      focus() {}
-    }
     const body = new DialogControl();
     let changed = () => {};
     const restore = installGlobals({
@@ -3067,6 +3076,64 @@ describe("Row shell browser", () => {
       changed();
       await answer;
       expect(dialog.open).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  it("asks again after a wrong key file or recovery phrase, and accepts the right phrase", async () => {
+    const body = new DialogControl();
+    const input = new DialogControl();
+    const restore = installGlobals({
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        body,
+        createElement: (tag: string) =>
+          tag === "textarea" ? input : new DialogControl(),
+      },
+    });
+    try {
+      let answered = false;
+      const answer = promptRoot().finally(() => answered = true);
+      const [dialog] = body.children;
+      const text = () => dialog.children.map((c) => c.textContent);
+      const press = (label: string) =>
+        dialog.children.find((c) => c.onclick && c.textContent === label)!
+          .onclick!({ isTrusted: true });
+      expect(text()).toContain("Verify your identity");
+      expect(text()).not.toContain("Create New Identity");
+
+      const label = dialog.children.find((c) =>
+        c.textContent === "Import Key File"
+      )!;
+      const file = label.children[0] as DialogControl;
+      file.files = [new File([new Uint8Array(31)], "identity.key")];
+      await file.onchange!();
+      expect(text()).toContain("Choose a 32-byte identity key file.");
+
+      press("Use Passphrase");
+      expect(text()).not.toContain("Choose a 32-byte identity key file.");
+      const { phrase, did } = generateRecoveryPhrase();
+      const refusal = "Enter all 24 recovery words.";
+      expect(text()).not.toContain(refusal);
+      input.value = phrase.split(" ").slice(1).join(" ");
+      press("Sign in with passphrase");
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(text()).toContain(refusal);
+      expect([dialog.open, answered]).toEqual([true, false]);
+
+      press("Back");
+      expect(text()).toContain("Verify your identity");
+      expect(input.value).toBe("");
+
+      press("Use Passphrase");
+      input.value = phrase;
+      press("Sign in with passphrase");
+      expect((await answer).did).toBe(did);
+      expect([dialog.open, input.value]).toEqual([false, ""]);
     } finally {
       restore();
     }
