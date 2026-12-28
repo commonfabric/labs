@@ -2506,7 +2506,8 @@ can be used as soon as the server has answered.
 ## Show a pending action
 
 A press can change an item and its counts together before the server
-answers. Where the page holds the rows, a handler can check
+answers. The page needs the rows that the handler reads and those that
+the affected views need. With those rows, a handler can check
 `items.includes(item)`, change a field, add a row or remove one. The page
 uses the same filter and order as it does for confirmed rows. A refusal
 undoes the prediction. Trusted displays and evidence of who authored a

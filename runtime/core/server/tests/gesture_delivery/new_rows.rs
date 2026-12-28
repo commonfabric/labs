@@ -932,3 +932,27 @@ async fn a_throw_before_the_clock_read_stays_local() {
     assert!(texts(&add.predicted, "p").is_empty());
     app.shutdown().await;
 }
+
+/// The page can show a personal row without holding it. An edit that needs
+/// the row before the clock and the draft must still send the draft.
+#[tokio::test]
+async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
+    let source = CLOCK
+        .replace("GUARD", "")
+        .replace("type PerSession,", "type PerSession, type PerUser,")
+        .replace("lines: Default<Line[], []>", "lines: PerUser<Default<Line[], []>>")
+        .replace(
+            r#"handler<{line: Line}, State>(({line}) => { line.name = "edited";"#,
+            "handler<{line: Line}, State>(({line}, s) => { line.name = line.name + s.draft; line.at = Date.now();",
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Start")).await;
+    let edit = app.submit(0, click("Edit"));
+    assert_eq!(texts(&edit.predicted, "p"), ["marker"]);
+    assert!(matches!(
+        app.settle(edit).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
+    app.shutdown().await;
+}

@@ -1968,6 +1968,7 @@ impl BrowserCore {
                     Ok(run) if !session_local && prediction::missing(&run, &world) => {
                         // A window can show a reference without its stored
                         // row. Absence here does not decide membership.
+                        capture_declared = true;
                         observed.extend_reads(run.observations);
                     }
                     Ok(run)
