@@ -3,10 +3,11 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
 };
 
 use crate::{
-    binding::{Error, Result, Row, Snapshot},
+    binding::{Result, Row, Snapshot},
     log::sql_position,
     schema::{RelationKey, Schema},
 };
@@ -244,8 +245,55 @@ pub(super) struct BatchRows {
     pub(super) schemas: BTreeMap<RelationKey, Schema>,
 }
 
+/// Why a table cannot hold a row. It names no value, because it is logged.
+pub(super) struct Unfit {
+    pub relation: RelationKey,
+    pub field: Option<u32>,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for Unfit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lineage = &self.relation.lineage.0[..6];
+        write!(f, "lineage=")?;
+        lineage.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+        write!(f, " relation={}", self.relation.relation.0)?;
+        if let Some(field) = self.field {
+            write!(f, " field={field}")?;
+        }
+        write!(f, " error={}", self.reason)
+    }
+}
+
+/// Brings the rows into the form of their tables, or says why a table cannot
+/// hold one of them. `schemas` keeps the tables that the batch has loaded.
+pub(super) fn fit(
+    schemas: &mut BTreeMap<RelationKey, Schema>,
+    snapshot: &Snapshot<'_>,
+    upserts: &mut [(RelationKey, Row)],
+) -> Result<std::result::Result<(), Unfit>> {
+    for (relation, row) in upserts {
+        let schema = match schemas.entry(*relation) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
+        };
+        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
+        row.fields = fields.into_owned();
+        if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
+            return Ok(Err(Unfit {
+                relation: *relation,
+                field: schema.unfit_field(row),
+                reason,
+            }));
+        }
+    }
+    Ok(Ok(()))
+}
+
 impl BatchRows {
-    /// Merges one accepted event or final derive pass in upsert-then-delete order.
+    /// Merges one accepted event or final derive pass in upsert-then-delete
+    /// order. `fit` has prepared the rows.
     pub(super) fn merge(
         &mut self,
         snapshot: &Snapshot<'_>,
@@ -254,15 +302,6 @@ impl BatchRows {
         writes: RowWrites,
     ) -> Result<()> {
         for (relation, mut row) in writes.upserts {
-            let schema = match self.schemas.entry(relation) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), relation)?),
-            };
-            let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-            schema
-                .normalize_values(&mut fields)
-                .map_err(Error::Format)?;
-            row.fields = fields.into_owned();
             row.version = next_version(base, row.partition)?;
             let (change, prior) = change_entry(&mut self.changes, snapshot, (relation, row.id))?;
             if let Some(partition) = prior {

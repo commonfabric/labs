@@ -65,12 +65,16 @@ function denoTask(name: string): string[] {
 export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
   "patterns/examples/guest-counter/",
   "patterns/examples/guest-list/",
+  "patterns/showcase/bar-42/iframe-sound/",
   "patterns/showcase/iframe-firebreak-commons/",
   "patterns/showcase/iframe-impossible-machine/",
   "patterns/showcase/iframe-orbital-salvage-yard/",
   "patterns/showcase/iframe-ring-loops/",
   "patterns/showcase/iframe-shared-tape-lab/",
   "patterns/showcase/iframe-signal-atlas/",
+  "patterns/showcase/mikas-shop/iframe-bell/",
+  "patterns/showcase/mikas-shop/iframe-paper/",
+  "patterns/showcase/oven-2-is-lying/iframe-surface/",
 ];
 
 /** The workspace packages whose sources the guest bundles inline. */

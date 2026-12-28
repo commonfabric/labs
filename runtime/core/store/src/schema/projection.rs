@@ -8,6 +8,8 @@ use commonfabric_core_kernel::Label;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit<Field> {
     Existence(Label),
+    /// Why the list has no rows, or that it has rows again (VIEW-79).
+    Reason(Option<UnavailableReason>),
     Remove(Id),
     Place {
         id: Id,
