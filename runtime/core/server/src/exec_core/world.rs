@@ -155,6 +155,12 @@ pub(super) struct Projection {
     pub(super) activated: BTreeSet<RelationId>,
     pub(super) inspected: BTreeMap<RelationId, usize>,
     references: BTreeMap<[u8; 32], RelationId>,
+    /// The decoded rows of a load whose references `settle` still checks.
+    unsettled: client::Unsettled,
+    /// The label classes of the existence of all rows decoded so far.
+    existence: BTreeSet<u32>,
+    /// Whether a decoded row refers to another one.
+    refers: bool,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.
     local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
@@ -584,10 +590,12 @@ impl ProjectionScan<'_> {
             .update(self.plan, self.query.policy, self.query.labels, rows, true)
     }
 
-    fn finish(self) -> HostResult<Projection> {
+    fn finish(mut self) -> HostResult<Projection> {
         if self.pending != 0 || self.remaining != 0 {
             return Err("Incomplete relation".into());
         }
+        self.projection
+            .settle(self.plan, self.query.policy, self.query.actor.principal)?;
         Ok(self.projection)
     }
 }
@@ -717,8 +725,9 @@ impl Projected<'_> {
                     true
                 })?;
                 counts.insert(r, s.collection_len(k, &owner)?);
-                // A candidate-only page can hide a dangling reference on a
-                // rejected row. Check every required link before narrowing.
+                // A page of candidates cannot tell a row that is gone from one
+                // that the page left out. A link without a target needs both
+                // lists.
                 for (&id, field) in &self.plan.relations[&r].fields {
                     let mut targets = BTreeSet::new();
                     if demand::include_type_targets(self.plan, vec![field.ty.ty], &mut targets)
@@ -834,6 +843,7 @@ impl Projected<'_> {
         result?;
         projection.decode(plan, policy, query.labels, ranges)?;
         projection.activated.extend(relations);
+        projection.settle(plan, policy, query.actor.principal)?;
         if projection.world.rows.len() > PageRows::LIMIT {
             projection.pages = PageRows::default();
         }
@@ -1187,13 +1197,9 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
-            entry.world.rows.remove(&row_key);
+            let prior = entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
-            // A mutable borrow alone invalidates every cached predicate.
-            if entry.world.tombstones.contains_key(&row_key) {
-                entry.world.tombstones.remove(&row_key);
-            }
             let current = if self.touched.contains(&(k, id)) {
                 overlay
                     .ok_or("Uncommitted view read")?
@@ -1206,6 +1212,27 @@ impl Worlds {
                 stored.remove(&(k, id))
             };
             let current = current.filter(|row| reader.visible(plan, k.relation, row));
+            // Rows that refer to a missing row have to be decoded again when it
+            // comes back, or when it gets other readers.
+            if let Some(row) = &current {
+                if let Some(prior) = prior {
+                    let class = row.labels.existence;
+                    let same = match entry.classes.get(&class) {
+                        Some(label) if class != 0 => prior.existence == *label,
+                        _ => class == 0 && prior.existence == entry.dictionary.public(),
+                    };
+                    let expired = row
+                        .expiry
+                        .is_some_and(|end| end < 0 || (end as u64) < policy.time);
+                    rebuild |= entry.refers && (!same || expired);
+                } else if !entry.world.tombstones.is_empty() {
+                    let mut home = row_key.clone();
+                    rebuild |= plan.relations.keys().any(|&relation| {
+                        home.relation = relation;
+                        entry.world.tombstones.contains_key(&home)
+                    });
+                }
+            }
             // Other rows can still refer to a disappearing target. A replaced
             // row can also be the last user of a class checked by check_local.
             // Rehydrate when a row-level update cannot retire that state.
@@ -1254,7 +1281,9 @@ impl Worlds {
         }
         entry.dictionary.advance_positions(policy.position)?;
         if rebuild {
+            let reader = viewer.reader.principal;
             entry.load(plan, policy, labels, root, viewer, changed)?;
+            entry.settle(plan, policy, reader)?;
         } else {
             if !entry.world.integrity.is_empty()
                 && (entry.time != policy.time || position != Some(policy.position))
@@ -1285,6 +1314,7 @@ impl Worlds {
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
             entry.decode(plan, policy, labels, ranges)?;
+            entry.settle(plan, policy, reader.principal)?;
             if let Some(directory) = directory {
                 directory.apply_references(
                     plan,
@@ -1407,6 +1437,9 @@ impl Projection {
         Ok(())
     }
 
+    /// The caller calls `settle` after the last row. Rows of relations that are
+    /// still read from the store can follow.
+    ///
     /// Registers all visible targets before decoding any fields. Input
     /// binding needs just the live singleton headers. Their fields, including
     /// references into later batches, go through the same decoder as the rest.
@@ -1542,6 +1575,7 @@ impl Projection {
         incremental: bool,
     ) -> HostResult<()> {
         for row in &changed {
+            self.existence.insert(row.row.labels.existence);
             if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
                 self.local_classes
                     .insert(row.row.id, row_classes(&row.row).collect());
@@ -1574,16 +1608,70 @@ impl Projection {
                 &self.classes,
             ))?;
         } else {
-            checked(client::update_rows(
+            let targets = client::Targets {
+                held: &self.references,
+                missing: client::MissingTarget::Unknown,
+            };
+            let unsettled = checked(client::decode_rows(
                 &mut self.world,
                 policy,
                 plan,
                 changed,
                 &self.classes,
                 &self.dictionary.public(),
-                &self.references,
+                targets,
             ))?;
+            self.refers |= !unsettled.unheld.is_empty() || !unsettled.held.is_empty();
+            self.unsettled.unheld.extend(unsettled.unheld);
+            self.unsettled.held.extend(unsettled.held);
         }
+        Ok(())
+    }
+
+    /// Ends a load. A reader who may not know of a row gets the same whether it
+    /// exists or not, and only the row itself says who may know of it. So the
+    /// references wait until every row of the load is decoded (DATA-15).
+    fn settle(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: PrincipalId,
+    ) -> HostResult<()> {
+        let mut unsettled = std::mem::take(&mut self.unsettled);
+        if unsettled.unheld.is_empty() && unsettled.held.is_empty() {
+            return Ok(());
+        }
+        let reader = BrowserSession {
+            principal: did(&reader.0),
+            id: vec![],
+        };
+        let (reader, _) = checked(policy.session(&reader, 0, &self.dictionary))?;
+        // A reader who may know of every row finds each target that exists.
+        let mut classes = self.existence.iter().filter(|&&class| class != 0);
+        let finds_all = classes.all(|class| {
+            self.classes.get(class).is_some_and(|label| {
+                self.dictionary.can_access_id(reader.clearance(), label) == Ok(true)
+            })
+        });
+        // The header retains identifiers after a row has expired.
+        if finds_all && self.expired.is_empty() {
+            unsettled.held.clear();
+        }
+        let targets = client::Targets {
+            held: &self.references,
+            missing: client::MissingTarget::Gone {
+                loaded: &|r| self.loaded.contains(&r) || self.activated.contains(&r),
+                reader: reader.clearance(),
+            },
+        };
+        checked(client::settle_rows(
+            &mut self.world,
+            policy,
+            plan,
+            unsettled.unheld.into_iter().chain(unsettled.held),
+            &mut self.dictionary,
+            targets,
+        ))?;
         Ok(())
     }
 }
@@ -1591,6 +1679,169 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn linked_tasks() -> HostResult<(
+        ExecutablePlan,
+        commonfabric_core_compiler::PlanLock,
+        RelationId,
+        RelationId,
+    )> {
+        use commonfabric_core_compiler as compiler;
+
+        let source = r#"import {type Confidential, type CurrentPrincipal, type Default, pattern, type PatternState} from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Task { title: string }
+interface Link { task?: Task }
+interface State { pairs: Link[]; tasks: Confidential<Default<Task[], []>, Own> }
+export const Links = pattern((s: PatternState<State>) => ({
+  titles: s.pairs.map((l) => l.task?.title ?? "none"),
+}));"#;
+        let request = compiler::CompileRequest {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), source.into())].into(),
+            lock: None,
+            lock_mode: compiler::LockMode::Init,
+            limits: Default::default(),
+            edits: Default::default(),
+        };
+        let compiled = compiler::compile_in_process(&request);
+        let compiler::CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compiled
+        else {
+            panic!("{compiled:?}")
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+        let lock = compiled.updated_lock;
+        let [links, tasks] = ["pairs", "tasks"]
+            .map(|name| RelationId(lock.relations.active[&format!("entry#Links.{name}")]));
+        Ok((plan, lock, links, tasks))
+    }
+
+    #[test]
+    fn a_partial_list_keeps_the_references_of_omitted_fields() -> HostResult<()> {
+        let (plan, lock, links, tasks) = linked_tasks()?;
+        let field = FieldId(lock.fields[&links.0].active["task"]);
+        let slot = FieldUse {
+            relation: links,
+            field,
+        };
+        let mut values = client::TabValues::default();
+        let row = client::tab_lists::TabRow {
+            id: Id::from_bytes([1; 32]),
+            fields: Default::default(),
+        };
+        values.lists.insert(links, vec![row]);
+        assert!(!demand::stated_rows(&plan, &values).contains_key(&slot));
+        let target = RowKey {
+            relation: tasks,
+            id: Id::from_bytes([2; 32]),
+        };
+        let reference = commonfabric_core_exec::Reference::Field {
+            row: target,
+            field: FieldId(lock.fields[&tasks.0].active["title"]),
+            writable: false,
+        };
+        let value = commonfabric_core_exec::Value::Reference(reference);
+        let field_value =
+            commonfabric_core_exec::Datum::new(value, LabelDictionary::new().public());
+        values.lists.get_mut(&links).unwrap()[0]
+            .fields
+            .insert(field, field_value);
+        assert_eq!(
+            demand::stated_rows(&plan, &values)[&slot],
+            BTreeSet::from([[2; 32]])
+        );
+        values.lists.insert(links, vec![]);
+        assert!(demand::stated_rows(&plan, &values)[&slot].is_empty());
+        Ok(())
+    }
+
+    /// Bob has an optional reference to a task of Ana's, which Bob may not know
+    /// of. A load decodes the reference before the task. Bob gets the same
+    /// whether Ana's task still exists or not.
+    #[test]
+    fn a_reference_waits_for_the_last_row_of_its_load() -> HostResult<()> {
+        use commonfabric_core_kernel::{Atom, Label};
+
+        let (plan, lock, links, tasks) = linked_tasks()?;
+        let field = |relation: RelationId, name: &str| lock.fields[&relation.0].active[name];
+
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let [ana, bob] = ["ana", "bob"].map(|name| {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                ..Default::default()
+            };
+            labels.write(&mut store, |tx| tx.intern_class(label))
+        });
+        let (ana, bob) = (ana?, bob?);
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            // The only policy that depends on the reader.
+            bindings: plan.policies.iter().map(|(&id, _)| (id, bob)).collect(),
+            access: commonfabric_core_exec::cfc::Access {
+                facts: vec![Atom::User("bob".into())],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let row = |relation, id: u8, field: u32, value, class| {
+            let mut row = image::Row {
+                id: [id; 32],
+                version: 1,
+                fields: [(field, value)].into(),
+                field_labels: [(field, class)].into(),
+                ..Default::default()
+            };
+            if relation == tasks {
+                row.labels.existence = class;
+            }
+            ConfirmedRow { relation, row }
+        };
+        let target = field(links, "task");
+        let read = |present: bool, activated: bool, expired: bool| -> HostResult<_> {
+            let mut load = Projection::default();
+            load.loaded.insert(links);
+            let whole = if activated {
+                &mut load.activated
+            } else {
+                &mut load.loaded
+            };
+            whole.insert(tasks);
+            load.dictionary.advance_positions(policy.position)?;
+            load.update(&plan, &policy, &labels, vec![], false)?;
+            let link = row(links, 1, target, Stored::Ref([2; 32]), bob);
+            let title = field(tasks, "title");
+            let class = if expired { 0 } else { ana };
+            let mut task = row(tasks, 2, title, Stored::Text(b"Ana's".to_vec()), class);
+            task.row.expiry = expired.then_some(-1);
+            let rows = [vec![link], if present { vec![task] } else { vec![] }];
+            for rows in &rows {
+                load.register(rows)?;
+            }
+            for rows in rows {
+                load.update(&plan, &policy, &labels, rows, true)?;
+            }
+            load.settle(&plan, &policy, PrincipalId([2; 32]))?;
+            let key = RowKey {
+                relation: links,
+                id: Id::from_bytes([1; 32]),
+            };
+            let link = load.world.rows[&key].fields[&FieldId(target)].clone();
+            Ok((*link.value).clone())
+        };
+        for activated in [false, true] {
+            for (present, expired) in [(true, false), (false, false), (true, true)] {
+                let value = read(present, activated, expired)?;
+                assert_eq!(value, commonfabric_core_exec::Value::Undefined);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_role_change_rechecks_editors_outside_the_written_rows() {
@@ -2094,8 +2345,10 @@ mod tests {
         Ok(())
     }
 
+    /// One row refers to another, which is removed, comes back, and gets other
+    /// readers. A kept projection tells the same as a new one.
     #[test]
-    fn deleting_a_referenced_row_refuses_the_same_reads_as_cold_hydration() -> HostResult<()> {
+    fn a_missing_row_is_gone_for_a_kept_projection_and_for_a_new_one() -> HostResult<()> {
         let mut source = fixture::fixture();
         let links = RelationId(1);
         let mut relation = source.relations[&fixture::REL].clone();
@@ -2107,34 +2360,62 @@ mod tests {
         });
         source.relations.insert(links, relation);
         let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
-        let labels = LabelStore::default();
-        let policy = BrowserPolicy {
-            position: labels.position(),
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("others".into())]],
             ..Default::default()
         };
+        let others = labels.write(&mut store, |tx| tx.intern_class(label))?;
+        let target = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes(fixture::confirmed(1, 1).row.id),
+        };
         let mut cache = Worlds::default();
-        for batch in [1, 2] {
+        // The target's reader class and expiry, and whether this reader finds it.
+        let steps = [
+            (Some(0), None, true),
+            // An edit can end the row without changing its readers.
+            (Some(0), Some(4), false),
+            (Some(0), Some(5), true),
+            (None, None, false),
+            (Some(0), None, true),
+            (Some(others), None, false),
+            // An edit of the target changes nothing for this reader.
+            (Some(others), None, false),
+            (Some(0), None, true),
+        ];
+        for (batch, (class, expiry, found)) in (1..).zip(steps) {
+            let policy = BrowserPolicy {
+                position: labels.position(),
+                time: 5,
+                ..Default::default()
+            };
             let head = image::Positions {
                 batch,
                 ..Default::default()
             };
             let mut image = MemoryImage::new(head.clone());
-            let target = fixture::confirmed(1, 1).row;
+            let row = class.map(|class| {
+                let mut row = fixture::confirmed(1, 1).row;
+                row.version = batch as i64;
+                row.labels.existence = class;
+                row.expiry = expiry;
+                row
+            });
             let link = image::Row {
                 id: [2; 32],
-                fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
+                fields: [(fixture::KEY.0, Stored::Ref(*target.id.as_bytes()))].into(),
                 ..Default::default()
             };
-            if batch == 2 {
-                let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
-                event.deletes.push((key(&source, fixture::REL), target.id));
-                cache.observe(&event);
-                cache.advance(0, batch);
-            }
-            for (r, row) in [
-                (fixture::REL, (batch == 1).then_some(target)),
-                (links, Some(link)),
-            ] {
+            let changed = (key(&source, fixture::REL), *target.id.as_bytes());
+            cache.mark_changed([changed].into_iter());
+            cache.advance(0, batch);
+            let rows = 1 + usize::from(
+                row.is_some() && expiry.is_none_or(|end| end >= policy.time as i64),
+            );
+            for (r, row) in [(fixture::REL, row), (links, Some(link))] {
                 let columns = client::storage_columns(&source, r).unwrap();
                 let data = image
                     .accounting()
@@ -2142,16 +2423,13 @@ mod tests {
                 image.install_relation(data, &head, &[])?;
             }
             let read = |worlds: &mut Worlds| {
+                let root = image.sequenced();
                 worlds
-                    .project(
-                        &plan,
-                        PrincipalId([9; 32]),
-                        &policy,
-                        &labels,
-                        image.sequenced(),
-                        None,
-                    )
-                    .map(|p| p.world.rows.len())
+                    .project(&plan, PrincipalId([9; 32]), &policy, &labels, root, None)
+                    .map(|p| {
+                        let world = &p.world;
+                        (world.rows.len(), !world.tombstones.contains_key(&target))
+                    })
             };
             // The loaded link still needs its target when the page defers the list.
             let deferred = Worlds::default()
@@ -2165,16 +2443,13 @@ mod tests {
                     None,
                 )
                 .map(|p| p.world.rows.len());
-            let cold = read(&mut Worlds::default());
-            if batch == 1 {
-                assert_eq!(cold?, 2);
-                assert_eq!(deferred?, 2);
-                assert_eq!(read(&mut cache)?, 2);
-            } else {
-                assert!(deferred.is_err());
-                assert!(cold.is_err());
-                assert!(read(&mut cache).is_err());
-            }
+            assert_eq!(deferred?, rows, "deferred batch {batch}");
+            assert_eq!(
+                read(&mut Worlds::default())?,
+                (rows, found),
+                "batch {batch}"
+            );
+            assert_eq!(read(&mut cache)?, (rows, found), "batch {batch}");
         }
         Ok(())
     }
@@ -2229,11 +2504,18 @@ mod tests {
                 principal.into(),
                 vec![],
             );
+            result.unwrap();
+            projection.settle(&plan, &policy, principal).unwrap();
             if partition != 0 {
-                assert!(result.is_err());
+                // The rows stay. The one that they refer to is gone for them.
+                let target = RowKey {
+                    relation: fixture::REL,
+                    id: Id::from_bytes(id(512)),
+                };
+                assert_eq!(projection.world.rows.len(), 512);
+                assert!(projection.world.tombstones.contains_key(&target));
                 continue;
             }
-            result.unwrap();
             let all = super::rows(image.sequenced(), &plan, principal, [fixture::REL]).unwrap();
             let expected = client::materialize(
                 &policy,

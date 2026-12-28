@@ -467,6 +467,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            reshaped: report.reshaped.clone(),
             ..Default::default()
         };
         let (queue, store, state, frame) = queue.committed(
@@ -1670,6 +1671,10 @@ impl Live {
                                 );
                                 session_changed = true;
                             }
+                            if let Some((engine, ui)) = self.engine.as_mut().zip(ui) {
+                                let page = (instance, installed.hash);
+                                engine.carry(peer, page, &ui.named.take());
+                            }
                         }
                         origin = peer.verified.delivery_origin(message, applied);
                         let mut combine = std::collections::BTreeSet::from([peer.id]);
@@ -2839,6 +2844,7 @@ impl Execution<'_> {
             mut origins,
             policy,
             session,
+            complete,
             mut world,
             home_inputs,
             mut external_fields,
@@ -2999,16 +3005,12 @@ impl Execution<'_> {
                 crate::resolve::valid_tab_values(plan, definition, &policy, &world, values)
             })
             .ok_or(ReasonClass::Invalid)?;
-            let fields = values
-                .fields
-                .iter_mut()
-                .map(|((row, field), value)| (row.relation, *field, value));
-            let listed = values.lists.iter_mut().flat_map(|(&relation, rows)| {
-                rows.iter_mut()
-                    .flat_map(move |row| row.fields.iter_mut().map(move |(&f, v)| (relation, f, v)))
-            });
-            for (relation, field, value) in fields.chain(listed) {
-                let ty = plan.relations[&relation].fields[&field].ty.ty;
+            if let Some(ui) = &installed.ui {
+                let named = crate::exec_core::demand::stated_rows(plan, &values);
+                ui.named.replace(named);
+            }
+            for (slot, value) in values.iter_mut() {
+                let ty = plan.relations[&slot.relation].fields[&slot.field].ty.ty;
                 super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external, true)
                     .ok_or(ReasonClass::Invalid)?;
             }
@@ -3282,6 +3284,32 @@ impl Execution<'_> {
                 &mut labels,
             );
         }
+        // A tab can name a row outside the selected window. If a missing
+        // reference needs more rows, retry with the complete image whether
+        // the host withheld that row or the store no longer has it.
+        let incomplete = std::cell::Cell::new(false);
+        let gone = client::settle_tab_values(
+            &world,
+            plan,
+            &mut values,
+            caller.clearance(),
+            &|relation| {
+                let loaded = complete.contains(&relation);
+                if !loaded {
+                    incomplete.set(true);
+                }
+                loaded
+            },
+            &mut labels,
+        )?;
+        if !full && incomplete.get() {
+            return self.prepare(
+                input, installed, instance, handler, event, registry, true, prefix,
+            );
+        }
+        if !gone.is_empty() {
+            client::tab_lists::restate_lists(&mut world, &values.lists);
+        }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
@@ -3449,6 +3477,7 @@ impl Execution<'_> {
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
         {
+            evaluator.gone = Some(&gone);
             if template.is_none()
                 && m.owning_row.as_deref().is_some_and(|id| {
                     client::tab_lists::has_row(&values.lists, id)
@@ -4481,6 +4510,22 @@ impl Execution<'_> {
                 changed.insert(source.0);
             }
         }
+        let written: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key, *field)),
+                _ => None,
+            })
+            .collect();
+        let created: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Create(key, _) => Some(key),
+                _ => None,
+            })
+            .collect();
         let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         let refused = |relation, field, missing| {
@@ -4514,10 +4559,7 @@ impl Execution<'_> {
             // the types of the plan that ran.
             let known = &plan.relations[&k.relation];
             let holder = lender.map_or(&**plan, |lender| &*lender.installed.plan);
-            let set = |field: FieldId| {
-                let sets = |s: &commonfabric_core_exec::runtime::Staged| matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field);
-                run.changes.iter().any(sets)
-            };
+            let set = |field: FieldId| written.contains(&(&k, field));
             let relation = relation_key(k.relation);
             let def = &holder.relations[&k.relation];
             let partition = match def.scope {
@@ -4630,15 +4672,19 @@ impl Execution<'_> {
                 })
                 .map(|field| field.0)
                 .collect();
-            // An instance on an earlier plan leaves the fields as they are
-            // that only a later plan has.
-            let unknown = |id: &u32| !known.fields.contains_key(&FieldId(*id));
-            let mut before = BTreeMap::new();
             if !changes_lent {
-                let fields = std::mem::take(&mut stored.fields).into_iter();
-                (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
-                stored.field_labels.retain(|id, _| unknown(id));
+                stored.rewrite(known, created.contains(&k));
                 stored.labels.existence = class(&row.existence)?;
+                // Linked fields belong to their source even when this image
+                // has no value for them.
+                for column in &external_fields {
+                    if column.relation == k.relation {
+                        let field = column.field.0;
+                        stored.fields.remove(&field);
+                        stored.field_labels.remove(&field);
+                        stored.reference_labels.remove(&field);
+                    }
+                }
             }
             for (&field, v) in &row.fields {
                 if changes_lent && !set(field) {
@@ -4735,6 +4781,12 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15).
+                if !set(field) && stored.has_stored(field.0, known.fields[&field].ty.optional) {
+                    continue;
+                }
+                stored.fields.remove(&field.0);
                 stored.field_labels.insert(field.0, class(&v.label)?);
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
@@ -4745,15 +4797,6 @@ impl Execution<'_> {
                     bindings,
                 }) = &*v.value
                 {
-                    let written = run.changes.iter().any(|entry| {
-                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
-                    });
-                    // An event that writes another field of the row keeps the
-                    // reference, whether or not its pattern can be used.
-                    if !written && let Some(reference) = before.remove(&field.0) {
-                        stored.fields.insert(field.0, reference);
-                        continue;
-                    }
                     let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
                     if let Some(digest) = reference.digest
                         && reference.bindings == *bindings

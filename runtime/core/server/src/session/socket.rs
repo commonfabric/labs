@@ -259,6 +259,7 @@ fn authenticate(
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
             (lease.failed_parts, "failed-parts"),
+            (lease.removed_rows, "removed-rows"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
@@ -1039,6 +1040,7 @@ pub(crate) fn register(
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
     verified.failed_parts = lease.failed_parts;
+    verified.removed_rows = lease.removed_rows;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);

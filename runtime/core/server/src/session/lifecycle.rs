@@ -117,6 +117,7 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | "failed-parts"
+                    | "removed-rows"
                     | FIRST_DRAWING
                     | "list-reason"
                     | PARTS
@@ -504,6 +505,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let failed_parts = supports("failed-parts");
+        let removed_rows = supports("removed-rows");
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
@@ -606,6 +608,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             failed_parts,
+            removed_rows,
             first_drawing,
             list_reason,
             release_session,
@@ -803,6 +806,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             failed_parts: false,
+            removed_rows: false,
             first_drawing: false,
             list_reason: false,
             release_session: false,
@@ -834,6 +838,7 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub failed_parts: bool,
+    pub removed_rows: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,

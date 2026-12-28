@@ -421,6 +421,7 @@ impl PartialEq for Basis {
             policy_space,
             mounts: _,
             undrawn: _,
+            removed,
             instance,
             targets,
             inputs,
@@ -445,6 +446,7 @@ impl PartialEq for Basis {
             && *bindings == new.bindings
             && *floors == new.floors
             && *targets == new.targets
+            && *removed == new.removed
             && *inputs == new.inputs
             && *children == new.children
             && *members == new.members

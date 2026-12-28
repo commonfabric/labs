@@ -2335,6 +2335,98 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
     }
 }
 
+/// The answer and its label tell a reader nothing about a row that only somebody
+/// else may know of.
+#[test]
+fn a_row_of_another_reader_exists_no_more_than_a_removed_one() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let exists = body.add(Operation::RowExists { row: v(0) }, Some(BOOL));
+    let exists = handler(&mut plan, body.finish(ret(exists.0)), &[]);
+    let mut present = fixture.world.clone();
+    present.rows.get_mut(&fixture.row).unwrap().existence = fixture.secret.clone();
+    let mut removed = present.clone();
+    removed.rows.remove(&fixture.row);
+    let hidden = fixture.secret.clone();
+    removed.tombstones.insert(fixture.row.clone(), hidden);
+    let link = fixture.link();
+    let owner = std::mem::replace(&mut fixture.reader, fixture.viewer.clone());
+    for snapshot in [&present, &removed] {
+        let run = fixture.run_in(&plan, exists, vec![link.clone()], 96, snapshot, false);
+        assert_eq!(run.result, Ok(fixture.public(Value::Bool(false))));
+    }
+    fixture.reader = owner;
+    let run = fixture.run_in(&plan, exists, vec![link], 96, &present, false);
+    assert_eq!(*run.result.unwrap().value, Value::Bool(true));
+}
+
+/// A program can ask whether a reference still leads to its row. A removed row
+/// is an error, and so is a row that only somebody else may know of. No event
+/// removed a row that nobody knows, so that is a fault.
+#[test]
+fn a_probe_tells_a_removed_row_from_an_unknown_one() {
+    let mut fixture = Fixture::new();
+    let mut removed = fixture.world.clone();
+    removed.rows.remove(&fixture.row);
+    let unknown = removed.clone();
+    let public = fixture.public.clone();
+    removed.tombstones.insert(fixture.row.clone(), public);
+    let present = fixture.world.clone();
+    let mut hidden = fixture.world.clone();
+    hidden.rows.get_mut(&fixture.row).unwrap().existence = fixture.secret.clone();
+    for (reason, expected) in [
+        (None, true),
+        (Some(UnavailableReason::Error), true),
+        (Some(UnavailableReason::Pending), false),
+    ] {
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER]);
+        let probe = Operation::RowProbe {
+            relation: RELATION,
+            row: v(0),
+            field: FIELD,
+            reason,
+        };
+        let gone = body.add(probe, Some(BOOL));
+        let gone = handler(&mut plan, body.finish(ret(gone.0)), &[]);
+        for (world, answer) in [(&present, false), (&removed, expected)] {
+            let link = fixture.link();
+            let run = fixture.run_in(&plan, gone, vec![link], 96, world, false);
+            assert_eq!(*run.result.unwrap().value, Value::Bool(answer));
+        }
+        let link = fixture.link();
+        let owner = std::mem::replace(&mut fixture.reader, fixture.viewer.clone());
+        let run = fixture.run_in(&plan, gone, vec![link.clone()], 96, &hidden, false);
+        assert_eq!(*run.result.unwrap().value, Value::Bool(expected));
+        fixture.reader = owner;
+        let run = fixture.run_in(&plan, gone, vec![link], 96, &unknown, false);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::MissingRow);
+    }
+}
+
+#[test]
+fn a_probe_observes_a_removal_in_the_same_handler() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    body.add(Operation::RowRemove { row: v(0) }, None);
+    let probe = body.add(
+        Operation::RowProbe {
+            relation: RELATION,
+            row: v(0),
+            field: FIELD,
+            reason: Some(UnavailableReason::Error),
+        },
+        Some(BOOL),
+    );
+    let main = handler(&mut plan, body.finish(ret(probe.0)), &[]);
+    let run = fixture.run(&plan, main, vec![fixture.link()], 256);
+    assert_eq!(run.result, Ok(fixture.public(Value::Bool(true))));
+    assert_eq!(run.changes.len(), 1);
+    assert_eq!(run.changes[0].change, Change::Remove(fixture.row));
+}
+
 #[test]
 fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {

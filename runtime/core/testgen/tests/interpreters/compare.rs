@@ -36,10 +36,6 @@ pub enum Known {
     /// drops the evidence that released one of them, so it refuses a read that
     /// the reference allows.
     ReleasedJoin,
-    /// An existence test carries the row's own existence label in the executor
-    /// and only the relation's bound in the reference. Exchange rules can make
-    /// their join differ from the bound.
-    ExistenceLabel,
     /// The distance of vectors that have none is undefined, though its type is
     /// a number. Library operations of the two interpreters differ on it.
     MissingDistance,
@@ -164,9 +160,9 @@ fn both(case: &mut Case, state: &State) -> (Ran, Ran) {
 
 /// Attributes a difference between the interpreters to a known one.
 ///
-/// Two of the known differences can change anything later in the run. For
-/// those, the case runs again without the cause. A difference that remains
-/// must be a known one too, or it is new.
+/// A different charge can change anything later in the run, so the case runs again
+/// with enough fuel. A difference that remains must be a known one too, or it is
+/// new.
 fn attribute(case: &mut Case, state: &State, reference: &Trace, executor: &Trace) -> Option<Known> {
     if reference.exhausted() || executor.exhausted() {
         // A different charge moves the point at which a small budget ends.
@@ -185,30 +181,7 @@ fn attribute(case: &mut Case, state: &State, reference: &Trace, executor: &Trace
         }
         return attribute(case, state, &reference, &executor);
     }
-    if let Some(known) = known(case, reference, executor) {
-        return Some(known);
-    }
-    let tests_existence = case
-        .schema
-        .uses(|instruction| matches!(instruction.operation, Operation::RowExists { .. }));
-    if case.exchange == Exchange::None || !tests_existence {
-        return None;
-    }
-    // Where each row carries its relation's bound, both interpreters read the
-    // same label for an existence test.
-    let mut bounded = state.clone();
-    let bounds = &case.pair.catalog.bounds;
-    for ((relation, _), row) in &mut bounded.rows {
-        row.existence = bounds[relation];
-    }
-    for ((relation, _), label) in &mut bounded.tombstones {
-        *label = bounds[relation];
-    }
-    let (Ok((reference, _)), Ok((executor, _))) = both(case, &bounded) else {
-        return None;
-    };
-    (reference == executor || known(case, &reference, &executor).is_some())
-        .then_some(Known::ExistenceLabel)
+    known(case, reference, executor)
 }
 
 fn only_fuel_differs(left: &Observation, right: &Observation) -> bool {

@@ -97,7 +97,7 @@ impl Core {
             };
             let mut output = self
                 .browser
-                .gesture_with(gesture, now_ms, mode, |result| {
+                .gesture_selecting(gesture, now_ms, mode, select_unread, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
@@ -731,6 +731,16 @@ fn read_policy(
     } else {
         vec![]
     };
+    let removed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+        read.u32()?;
+        let rows = list(read, |r| Ok(id_from_bytes(&r.fixed()?)))?;
+        if !rows.is_sorted_by(|a, b| a < b) {
+            return Err(Error::Encoding);
+        }
+        rows
+    } else {
+        vec![]
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -768,6 +778,7 @@ fn read_policy(
     Ok(BrowserPolicy {
         mounts,
         undrawn,
+        removed,
         space_members,
         viewer_role,
         inputs,
@@ -1106,30 +1117,93 @@ fn stated(page: &Provenance) -> Result<Vec<u8>> {
     .encode()
 }
 
+/// The count at the start of the fields costs four bytes once, even if the
+/// message already has lists. A replacement pays only for what it adds.
+fn fit(
+    kept: &mut SessionFields,
+    used: &mut usize,
+    slot: (commonfabric_core_exec::RowKey, FieldId),
+    value: Datum,
+    causes: &Causes,
+    always: bool,
+) -> Result<()> {
+    let length = |value: &Datum| -> Result<usize> {
+        let mut output = Writer::payload();
+        session_field(&mut output, &slot.0, slot.1, value, causes)?;
+        Ok(output.finish().len())
+    };
+    let previous = kept.get(&slot).map(length).transpose()?.unwrap_or(0);
+    let next = *used - previous + length(&value)?;
+    if always || next <= MAX_SESSION_VALUES {
+        *used = next;
+        kept.insert(slot, value);
+    }
+    Ok(())
+}
+
 /// Selects the values that a new session gets. One that the message cannot hold
 /// stays in this tab alone.
 fn resumed_values(values: SessionFields) -> Result<SessionFields> {
-    let encode = |values: &SessionFields| session_values(values, &Default::default());
-    let mut room = MAX_SESSION_VALUES;
+    let causes = Causes::new();
+    let mut used = size_of::<u32>();
     let mut kept = SessionFields::new();
     for (slot, value) in values {
-        let one = SessionFields::from([(slot.clone(), value.clone())]);
-        if let Ok(bytes) = encode(&one)
-            && bytes.len() <= room
-        {
-            // Counts the length of the list once for each value.
-            room -= bytes.len();
-            kept.insert(slot, value);
-        }
+        // One that has no form in a message stays out too.
+        fit(&mut kept, &mut used, slot, value, &causes, false).ok();
     }
     Ok(kept)
+}
+
+/// Keeps the same optional fields for replay and for transmission. The
+/// server can read the fields only if they fit alongside the lists.
+fn select_unread(values: &mut TabValues, causes: &Causes) -> std::result::Result<(), Refusal> {
+    let required =
+        encode_tab_values(&values.fields, &values.lists, causes).map_err(|error| match error {
+            Error::Limit => Refusal::Limit,
+            _ => Refusal::InvalidInput,
+        })?;
+    let kept = selected_fields(values, causes, required.len());
+    values
+        .unread
+        .retain(|slot, _| !values.fields.contains_key(slot) && kept.contains_key(slot));
+    Ok(())
+}
+
+fn selected_fields(values: &TabValues, causes: &Causes, required: usize) -> SessionFields {
+    let mut used = required.max(size_of::<u32>());
+    let mut kept = values.fields.clone();
+    for (slot, value) in &values.unread {
+        if !kept.contains_key(slot) {
+            // An optional value can also lack a representation on the wire.
+            fit(
+                &mut kept,
+                &mut used,
+                slot.clone(),
+                value.clone(),
+                causes,
+                false,
+            )
+            .ok();
+        }
+    }
+    kept
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
 /// fields.
 fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
-    let fields = session_values(&values.fields, causes)?;
-    if values.lists.is_empty() {
+    let required = encode_tab_values(&values.fields, &values.lists, causes)?;
+    if values.unread.is_empty() {
+        return Ok(required);
+    }
+    let kept = selected_fields(values, causes, required.len());
+    encode_tab_values(&kept, &values.lists, causes)
+}
+
+/// Encodes the fields and lists chosen for one message.
+fn encode_tab_values(fields: &SessionFields, lists: &TabLists, causes: &Causes) -> Result<Vec<u8>> {
+    let fields = session_values(fields, causes)?;
+    if lists.is_empty() {
         return Ok(fields);
     }
     let mut output = Writer::payload();
@@ -1137,8 +1211,8 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
         output.u32(0)?;
     }
     output.bytes(&fields)?;
-    count(&mut output, values.lists.len())?;
-    for (relation, rows) in &values.lists {
+    count(&mut output, lists.len())?;
+    for (relation, rows) in lists {
         output.u32(relation.0)?;
         count(&mut output, rows.len())?;
         for row in rows {
@@ -1153,14 +1227,24 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
     Ok(output.finish())
 }
 
+fn session_field(
+    output: &mut Writer,
+    row: &commonfabric_core_exec::RowKey,
+    field: FieldId,
+    value: &Datum,
+    causes: &Causes,
+) -> Result<()> {
+    row_target(output, row, causes)?;
+    output.u32(field.0)?;
+    encode_value(output, &value.value, 0, causes, true)
+}
+
 fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
     let mut output = Writer::payload();
     if !values.is_empty() {
         count(&mut output, values.len())?;
         for ((row, field), value) in values {
-            row_target(&mut output, row, causes)?;
-            output.u32(field.0)?;
-            encode_value(&mut output, &value.value, 0, causes, true)?;
+            session_field(&mut output, row, *field, value, causes)?;
         }
     }
     Ok(output.finish())
@@ -1542,7 +1626,11 @@ impl Inputs<'_> {
                 Ok((relation, rows))
             })?;
         }
-        Ok(TabValues { fields, lists })
+        Ok(TabValues {
+            fields,
+            lists,
+            ..Default::default()
+        })
     }
 }
 
@@ -2057,10 +2145,50 @@ mod tests {
             ),
         ]);
         let decode = |bytes: &[u8]| Core::tab_values(bytes, &label, &NewRows::default());
+        // One required boolean costs 47 bytes including the count.
+        // An empty list alone costs 16. A bytes field adds 46 plus its data.
+        let row = fields.keys().next().unwrap().0.clone();
+        let slot = (row.clone(), FieldId(2));
+        let small = (row, FieldId(3));
+        for (base, lists, overhead) in [
+            (fields.clone(), TabLists::new(), 47),
+            (
+                SessionFields::new(),
+                TabLists::from([(RelationId(4), vec![])]),
+                16,
+            ),
+        ] {
+            for extra in [0, 1] {
+                let bytes = vec![0; MAX_SESSION_VALUES - overhead - 46 + extra];
+                let large = Datum::new(Value::Bytes(Bytes(bytes)), label.clone());
+                let last = Datum::new(Value::Bool(true), label.clone());
+                let mut values = TabValues {
+                    fields: base.clone(),
+                    lists: lists.clone(),
+                    unread: [(slot.clone(), large), (small.clone(), last)].into(),
+                };
+                let causes = Causes::new();
+                let encoded = tab_values(&values, &causes).unwrap();
+                select_unread(&mut values, &causes).unwrap();
+                assert_eq!(values.unread.len(), 1);
+                assert!(
+                    values
+                        .unread
+                        .contains_key(if extra == 0 { &slot } else { &small })
+                );
+                assert_eq!(encoded, tab_values(&values, &causes).unwrap());
+                assert_eq!(encoded.len() == MAX_SESSION_VALUES, extra == 0);
+                let sent = decode(&encoded).unwrap();
+                let mut expected = values.fields;
+                expected.extend(values.unread);
+                assert_eq!(sent.fields, expected);
+            }
+        }
         for fields in [SessionFields::new(), fields] {
             let without = TabValues {
                 fields: fields.clone(),
                 lists: TabLists::new(),
+                ..Default::default()
             };
             let bytes = tab_values(&without, &Causes::new()).unwrap();
             assert_eq!(bytes, session_values(&fields, &Causes::new()).unwrap());
@@ -2069,6 +2197,7 @@ mod tests {
             let values = TabValues {
                 fields,
                 lists: lists.clone(),
+                ..Default::default()
             };
             let bytes = tab_values(&values, &Causes::new()).unwrap();
             assert_eq!(decode(&bytes), Some(values));

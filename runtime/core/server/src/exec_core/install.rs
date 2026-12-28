@@ -1034,13 +1034,12 @@ impl BrowserBindings {
             }
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
-                    self.revisions.insert(
-                        RelationKey {
-                            lineage: state.lineage,
-                            relation: field.relation,
-                        },
-                        report.durable.batch,
-                    );
+                    let relation = RelationKey {
+                        lineage: state.lineage,
+                        relation: field.relation,
+                    };
+                    self.revisions.insert(relation, report.durable.batch);
+                    self.reshaped.insert(relation, report.durable.batch);
                 }
             }
             state.inputs = inputs;

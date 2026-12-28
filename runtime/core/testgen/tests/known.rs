@@ -20,7 +20,7 @@ use commonfabric_core_testgen::{
     schema::*,
     state::{Cell, Data, Exchange, LabelIndex, NOW, StoredRow, policy, release, row_id},
 };
-use interpreters::compare::{Check, Known, check};
+use interpreters::compare::{Check, Finding, Known, check};
 
 /// A handler written by hand, which runs on public data in its own state.
 struct Fixed {
@@ -170,7 +170,8 @@ impl Fixed {
     }
 
     /// Runs the handler, which ends in `exit`, and expects one difference.
-    fn differs(mut self, exit: Exit, known: Known) {
+    /// The findings of a handler that ends with `exit`.
+    fn findings(mut self, exit: Exit) -> Vec<Finding> {
         let plan = &mut self.case.schema.plan;
         let id = plan.handlers[&MAIN].function;
         let function = &mut plan.functions[id.0 as usize];
@@ -197,7 +198,12 @@ impl Fixed {
             .map(|_| ())
             .expect("a verified plan");
         self.case.pair.right = self.case.pair.left.clone();
-        let (findings, _) = check(&mut self.case);
+        check(&mut self.case).0
+    }
+
+    /// The interpreters differ on the handler only in the `known` way.
+    fn differs(self, exit: Exit, known: Known) {
+        let findings = self.findings(exit);
         assert!(!findings.is_empty(), "{known:?} is gone");
         for finding in findings {
             let found = (finding.check, finding.known);
@@ -319,14 +325,17 @@ fn a_seek_over_a_released_key_is_refused_only_by_the_executor() {
     fixed.differs(STOP, Known::ReleasedJoin);
 }
 
+/// The evidence that releases the row does not release its join with the label
+/// of the reference.
 #[test]
-fn an_existence_test_reads_the_rows_own_label_only_in_the_executor() {
+fn both_interpreters_refuse_an_existence_test_of_a_released_row() {
     let mut fixed = Fixed::new(Exchange::Release);
     let released = fixed.released();
     fixed.store().existence = released;
     let exists = Operation::RowExists { row: ITEM };
     fixed.value(fixed.case.schema.types.bool, exists);
-    fixed.differs(STOP, Known::ExistenceLabel);
+    let findings = fixed.findings(STOP);
+    assert!(findings.is_empty(), "{findings:?}");
 }
 
 #[test]

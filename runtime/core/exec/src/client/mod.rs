@@ -36,8 +36,12 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub use image::settle_tab_values;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
+    ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, Unsettled,
+    decode_field, decode_rows, encode_field, encode_result, materialize, materialize_restricted,
+    materialize_with, optional_field_targets, optional_targets, session_key, settle_rows,
     storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
@@ -57,6 +61,9 @@ pub struct BrowserPolicy {
     pub mounts: Option<Vec<views::Mount>>,
     /// Member slots that have no window in `mounts`.
     pub undrawn: Vec<views::Undrawn>,
+    /// Rows that optional references in the values of the page name and that
+    /// this reader does not find (DATA-15), in ascending order.
+    pub removed: Vec<Id>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -286,6 +293,20 @@ fn draft_fits(
     commonfabric_core_kernel::is_more_restrictive_cnf(draft, field)
 }
 
+/// As `session_payload`, for an event. It carries the references that the tab
+/// holds, also those that read as absent in `world`.
+fn event_payload(
+    plan: &ExecutablePlan,
+    world: &World,
+    mut fields: SessionFields,
+    labels: &mut LabelDictionary,
+) -> Result<SessionFields, Refusal> {
+    for ((row, field), value) in fields.iter_mut() {
+        world.restore_reference(row, *field, value);
+    }
+    session_payload(plan, fields, labels)
+}
+
 /// The values of a tab's own fields.
 pub type SessionFields = PlanTable<(crate::RowKey, FieldId), Datum>;
 
@@ -318,6 +339,13 @@ struct SessionOverlay {
 }
 
 impl SessionOverlay {
+    fn follows(&self, event: &Pending) -> bool {
+        self.ordinal > event.ordinal
+            && self.space == event.space
+            && self.plan == event.plan
+            && self.instance == event.instance
+    }
+
     /// Notes that `event`, which has ended, can have changed these fields.
     fn doubt(&mut self, event: &Pending) {
         if self.ordinal < event.ordinal
@@ -681,6 +709,7 @@ impl BrowserCore {
             snapshot.views.keys().map(|key| key.0),
         );
         let policy = self.delivery_policy(id)?;
+        self.forget_removed(&request, &policy)?;
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         let input = |edit: &Staged| match &edit.change {
             RowChange::Set(key, field, _) => {
@@ -770,6 +799,44 @@ impl BrowserCore {
             self.session_local.retain(|state| !state.edits.is_empty());
         }
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
+    }
+
+    /// Clears the references of this tab that lead to a missing row. A new
+    /// session does not know that the tab has them, so nothing would tell the tab
+    /// again that the row is missing.
+    fn forget_removed(
+        &mut self,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+    ) -> Result<(), Refusal> {
+        if policy.removed.is_empty() || self.session_local.is_empty() {
+            return Ok(());
+        }
+        let held = self.world(request, policy)?.held;
+        let forget = |key: &crate::RowKey, field: FieldId, value: &mut Datum| {
+            if let Some((shown, reference)) = held.get(&(key.clone(), field))
+                && value == reference
+            {
+                *value = shown.clone();
+            }
+        };
+        for overlay in &mut self.session_local {
+            if !overlay.belongs(request) {
+                continue;
+            }
+            for edit in &mut overlay.edits {
+                match &mut edit.change {
+                    RowChange::Set(key, field, value) => forget(key, *field, value),
+                    RowChange::Create(key, row) => {
+                        for (field, value) in row.fields.iter_mut() {
+                            forget(key, *field, value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1181,9 +1248,29 @@ impl BrowserCore {
         self.stage_rows(&mut replacement)?;
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
-            if undisclosed.contains(&entry.id) {
+            let hidden = undisclosed.contains(&entry.id);
+            let refused = rejected.contains(&entry.id)
+                || entry.dependencies.iter().any(|id| rejected.contains(id));
+            if hidden || refused {
+                let verified = plans[&entry.plan].verified();
+                let mut lost = entry.varied.take().unwrap_or_default();
+                lost.extend(entry.allocations.keys().copied());
+                let public = self.labels.public();
                 for overlay in &mut self.session_local {
-                    overlay.doubt(&entry);
+                    if hidden {
+                        overlay.doubt(&entry);
+                    }
+                    if overlay.follows(&entry) {
+                        matching::forget_rows(
+                            verified.executable(),
+                            &mut overlay.edits,
+                            &mut lost,
+                            &public,
+                        );
+                    }
+                }
+                if !hidden {
+                    rejected.insert(entry.id);
                 }
                 continue;
             }
@@ -1196,11 +1283,7 @@ impl BrowserCore {
                 entry.edits.clear();
                 entry.allocations.clear();
             }
-            if rejected.contains(&entry.id)
-                || entry.dependencies.iter().any(|id| rejected.contains(id))
-            {
-                rejected.insert(entry.id);
-            } else if completed.contains(&entry.id) {
+            if completed.contains(&entry.id) {
                 if let Some((key, field)) = &entry.remote_reset {
                     for overlay in &mut self.session_local {
                         if overlay.ordinal < entry.ordinal
@@ -1234,11 +1317,7 @@ impl BrowserCore {
                 // this answer arrives. It has no pending event of its own.
                 if !lost.is_empty() || !rekeys.is_empty() {
                     for local in &mut self.session_local {
-                        if local.ordinal > entry.ordinal
-                            && local.space == entry.space
-                            && local.plan == entry.plan
-                            && local.instance == entry.instance
-                        {
+                        if local.follows(&entry) {
                             matching::forget_rows(plan, &mut local.edits, &mut lost, &public);
                             rekey_edits(&mut local.edits, &rekeys);
                         }
@@ -1336,6 +1415,7 @@ impl BrowserCore {
             snapshot.user_position = user_position;
             advance(&mut self.watermarks, snapshot);
         }
+        self.session_local.retain(|state| !state.edits.is_empty());
         self.pending = pending;
         self.plans = plans;
         for overlay in finalized {
@@ -1518,6 +1598,19 @@ impl BrowserCore {
         gesture: Gesture,
         now_ms: f64,
         mode: GestureMode,
+        publish: impl FnOnce(Submission) -> Result<R, Refusal>,
+    ) -> Result<R, Refusal> {
+        self.gesture_selecting(gesture, now_ms, mode, |_, _| Ok(()), publish)
+    }
+
+    /// The transport selects the optional values it can carry before the
+    /// browser saves the inputs of a replay.
+    pub fn gesture_selecting<R>(
+        &mut self,
+        gesture: Gesture,
+        now_ms: f64,
+        mode: GestureMode,
+        select: fn(&mut TabValues, &PlanTable<Id, AllocationCause>) -> Result<(), Refusal>,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
@@ -1802,6 +1895,7 @@ impl BrowserCore {
         }
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
+        let mut takes_unread = false;
         let mut handler = None;
         let mut confirmed_mixed = None;
         if let Some(id) = remote {
@@ -1866,6 +1960,9 @@ impl BrowserCore {
                         observed.allocations = observed.extend_reads(run.observations);
                         prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
+                        // This browser can lack rows that the server's run finds,
+                        // so that one can take another path.
+                        takes_unread = !decides || run.result.is_err();
                     }
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
@@ -1916,6 +2013,16 @@ impl BrowserCore {
                 &mut self.labels,
             );
         }
+        let unread = match takes_unread {
+            true => prediction::unread(
+                &evaluator,
+                &session_fields,
+                (&observed, &lists),
+                &candidates,
+                &mut self.labels,
+            ),
+            false => SessionFields::new(),
+        };
         // A paint shows a pending event only through the holes that its binding
         // predicts and through its presence fields.
         let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
@@ -2068,13 +2175,41 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let payload = session_payload(
+            let payload = event_payload(
                 verified.executable(),
+                &world,
                 session_values.clone(),
                 &mut self.labels,
             )?;
-            let stated =
-                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
+            let stated = tab_lists::payload(
+                verified.executable(),
+                &world,
+                lists.clone(),
+                &mut self.labels,
+            )?;
+            let mut unread_values = SessionFields::new();
+            for (slot, value) in &unread {
+                let one = [(slot.clone(), value.clone())].into();
+                if let Ok(payload) =
+                    event_payload(verified.executable(), &world, one, &mut self.labels)
+                {
+                    unread_values.extend(payload);
+                }
+            }
+            let mut sent = TabValues {
+                fields: payload,
+                lists: stated,
+                unread: unread_values,
+            };
+            if !sent.unread.is_empty() {
+                select(&mut sent, &causes)?;
+                // Preserve the browser's form of each value that went out.
+                session_values.extend(
+                    unread
+                        .into_iter()
+                        .filter(|(slot, _)| sent.unread.contains_key(slot)),
+                );
+            }
             if !preview {
                 self.pending.push(Pending {
                     footprint,
@@ -2109,8 +2244,21 @@ impl BrowserCore {
                     varied: None,
                 });
             }
-            let provenance =
-                self.provenance(pressed, &gesture, binding, row.as_ref(), &fields, &payload);
+            // State the fields in wire order. A slot of the handler takes
+            // precedence when another set of fields names it too.
+            let named = (!sent.unread.is_empty()).then(|| {
+                let mut named = sent.unread.clone();
+                named.extend(sent.fields.clone());
+                named
+            });
+            let provenance = self.provenance(
+                pressed,
+                &gesture,
+                binding,
+                row.as_ref(),
+                &fields,
+                named.as_ref().unwrap_or(&sent.fields),
+            );
             Some(Event {
                 provenance,
                 subscription: id,
@@ -2146,10 +2294,7 @@ impl BrowserCore {
                 arguments: fields,
                 dependencies,
                 causes,
-                session_values: TabValues {
-                    fields: payload,
-                    lists: stated,
-                },
+                session_values: sent,
             })
         };
         // Session-local edits have their own overlay, which every paint shows.
@@ -2483,6 +2628,19 @@ impl BrowserCore {
             request.plan,
             snapshot.policy.partition,
         );
+        if !policy.removed.is_empty() {
+            let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
+            let (session, _) = policy.session(browser, 0, &self.labels)?;
+            let reader = session.clearance();
+            image::settle_removed(
+                &mut world,
+                policy,
+                plan.executable(),
+                Some(&snapshot.decoded.referring),
+                reader,
+                &mut self.labels,
+            )?;
+        }
         for ((sub, field), rows) in &self.presence {
             if *sub == request.id {
                 world.presence.insert(field.clone(), rows.clone());
@@ -2558,7 +2716,9 @@ impl BrowserCore {
             &mut self.labels,
             HANDLER_BASE_FUEL,
         )?;
-        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
+        if !tab_lists::knew_inputs(&verified, &run, &event.session_values, &event.lists)
+            || event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world)
+        {
             return Err(Refusal::Missing);
         }
         Ok(run)
@@ -3422,6 +3582,7 @@ fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
 }
 
+/// Gives the rows that the edits name the identifiers of the server.
 fn rekey_edits(edits: &mut [Staged], rekeys: &PlanMap<Id, Id>) {
     for (&old, &new) in rekeys {
         for edit in &mut *edits {

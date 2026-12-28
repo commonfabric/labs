@@ -142,6 +142,13 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
             write.u32(place.slot)?;
         }
     }
+    if !p.removed.is_empty() {
+        write.u32(u32::MAX - 4)?;
+        count(write, p.removed.len())?;
+        for row in &p.removed {
+            write.bytes(row.as_bytes())?;
+        }
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;
@@ -649,6 +656,26 @@ mod tests {
 
     #[cfg(feature = "tooling")]
     #[test]
+    fn removed_rows_must_be_distinct_and_in_order() {
+        use super::super::{Reader, id_from_bytes, read_policy};
+        for ids in [[7, 7], [7, 6]] {
+            let given = BrowserPolicy {
+                removed: ids.map(|id| id_from_bytes(&[id; 32])).into(),
+                ..Default::default()
+            };
+            let mut write = Writer::payload();
+            policy(&mut write, &given, &Clone::clone).unwrap();
+            let bytes = write.finish();
+            let mut read = Reader::payload(&bytes);
+            assert!(matches!(
+                read_policy(&mut read, None, &mut |_| {}),
+                Err(Error::Encoding)
+            ));
+        }
+    }
+
+    #[cfg(feature = "tooling")]
+    #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
         use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
         use commonfabric_core_exec::client::views::{Mount, Undrawn};
@@ -672,6 +699,7 @@ mod tests {
                 row: id_from_bytes(&[5; 32]),
                 slot: 6,
             }],
+            removed: vec![id_from_bytes(&[6; 32]), id_from_bytes(&[7; 32])],
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };

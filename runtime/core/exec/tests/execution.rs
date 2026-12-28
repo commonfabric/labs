@@ -2840,8 +2840,8 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
 
-    // The host left out a row. A listing and a lookup of another row still work.
-    // A total and a lookup of the row itself are refused.
+    // The host left out a row. A listing and a lookup of another row still work,
+    // and a lookup of the row itself finds nothing. A total is refused.
     world.rows.remove(&key(&identity, 3));
     let mut strict = plan.clone();
     strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
@@ -2855,7 +2855,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         (key(&identity, 3), &verified, lookup, true),
         (key(&identity, 3), &strict, QUERY, false),
         (elsewhere, &strict, QUERY, true),
-        (key(&identity, 1), &verified, lookup, false),
+        (key(&identity, 1), &verified, lookup, true),
     ] {
         world.omitted = [(withheld.clone(), ())].into();
         let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
@@ -4528,10 +4528,12 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
             relation: RelationId(1),
             id: [3; 32],
         },
-        RowEdit::Put(Box::new(linked(2, 3))),
     ] {
         assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
     }
+    // The row that a reference names can be gone (DATA-15).
+    let dangling = delta(3, vec![RowEdit::Put(Box::new(linked(2, 3)))]);
+    assert!(CheckedFrame::check(&dangling, &[], &state, &releases).is_ok());
     let remove = delta(
         3,
         vec![RowEdit::Remove {
@@ -4897,6 +4899,37 @@ fn a_new_allocation_on_replay_can_be_named_then_settled() {
 
 #[test]
 fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_time() {
+    let batch = commit_between_paints(false);
+    // The stored query had no groups at submission. A group arrived before
+    // the receipt, but the event still ran at second three.
+    hole(&batch, 1);
+    assert_eq!(event_times(&batch), [3]);
+}
+
+#[test]
+fn a_commit_between_paints_cannot_read_a_tab_field_the_event_did_not_send() {
+    let batch = commit_between_paints(true);
+    hole(&batch, 11);
+    assert!(event_times(&batch).iter().all(|&time| time == 0));
+}
+
+fn event_times(batch: &commonfabric_core_exec::render::RenderBatch) -> Vec<i64> {
+    batch
+        .changes
+        .iter()
+        .filter_map(|change| {
+            if let Change::SetHole { value, .. } = change
+                && let Value::Time(time) = *value.value
+            {
+                Some(time)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn commit_between_paints(unstated: bool) -> commonfabric_core_exec::render::RenderBatch {
     let mut plan = mixed_editor();
     let stamp = FieldId(2);
     let time = TypeId(13);
@@ -4918,23 +4951,49 @@ fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_ti
     let function = &mut plan.functions[1];
     function
         .effects
-        .reads
-        .through_parameters
-        .insert(ParameterId(1), [KEY].into());
-    function
-        .effects
         .writes_through_parameters
         .get_mut(&ParameterId(1))
         .unwrap()
         .insert(stamp);
     function.effects.context.insert(ContextValue::Time);
-    function.body.instructions[1] = instruction(
-        Some(INT),
-        Operation::RowGet {
-            row: ValueId(1),
-            field: KEY,
-        },
-    );
+    let clock = if unstated {
+        // This row reference comes from a column. Its field is in neither
+        // the stated list nor the scalar inputs of the tab.
+        function
+            .effects
+            .reads
+            .through_parameters
+            .insert(ParameterId(1), [KEY].into());
+        function.body.instructions[1] = instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(1),
+                field: KEY,
+            },
+        );
+        ValueId(4)
+    } else {
+        function.effects.reads.queries.insert(QUERY);
+        function.effects.reads.relations.insert(REL);
+        // Count the stored groups before creating the event's own row.
+        let create = function.body.instructions[0].clone();
+        function.body.instructions.splice(
+            0..2,
+            [
+                instruction(
+                    Some(TypeId(7)),
+                    Operation::Query {
+                        query: QUERY,
+                        arguments: vec![],
+                        cardinality: Cardinality::Many,
+                    },
+                ),
+                instruction(Some(INT), Operation::ArrayLen { array: ValueId(2) }),
+                create,
+            ],
+        );
+        ValueId(5)
+    };
     function.body.instructions.extend([
         instruction(
             Some(time),
@@ -4947,7 +5006,7 @@ fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_ti
             Operation::RowSet {
                 row: ValueId(1),
                 field: stamp,
-                value: ValueId(4),
+                value: clock,
             },
         ),
     ]);
@@ -4962,9 +5021,19 @@ fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_ti
             sink: SinkClass::Text,
         },
     );
-    let TemplateNode::Element { children, .. } = &mut template.root else {
+    let TemplateNode::Element {
+        children, events, ..
+    } = &mut template.root
+    else {
         unreachable!()
     };
+    if !unstated {
+        let click = events.get_mut(&Text::from("click")).unwrap();
+        click.lookups.push(EventLookup {
+            query: QUERY,
+            parameters: Default::default(),
+        });
+    }
     children.push(TemplateNode::Hole { hole: HoleId(1) });
     verify_plan(&plan).unwrap();
     let mut first = baseline(&plan);
@@ -4981,19 +5050,28 @@ fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_ti
     row.row
         .fields
         .insert(KEY.0, commonfabric_core_store::schema::Value::Int(11));
-    let mut update = delta(2, vec![RowEdit::Put(Box::new(row))]);
+    assert!(event.session_values.fields.is_empty());
+    assert!(event.session_values.unread.is_empty());
+    assert!(
+        event
+            .session_values
+            .lists
+            .values()
+            .flatten()
+            .all(|row| !row.fields.contains_key(&KEY))
+    );
+    let mut update = delta(
+        2,
+        vec![
+            RowEdit::Put(Box::new(row)),
+            RowEdit::Put(Box::new(confirmed(2, 1))),
+        ],
+    );
     update.deltas[0].policy.as_mut().unwrap().time = 10;
     core.frame(update).unwrap();
     core.frame(settled(3, event.id, Outcome::Committed))
         .unwrap();
-    let batch = core.tick(12000.).unwrap();
-    hole(&batch, 11);
-    assert!(
-        batch
-            .changes
-            .iter()
-            .any(|c| matches!(c,Change::SetHole{value,..} if *value.value==Value::Time(3)))
-    );
+    core.tick(12000.).unwrap()
 }
 
 fn plan_type(plan: &mut ExecutablePlan, ty: TypeDef) -> TypeId {
@@ -8758,6 +8836,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failures.rs"]
 mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/removed_targets.rs"]
+mod removed_targets;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;

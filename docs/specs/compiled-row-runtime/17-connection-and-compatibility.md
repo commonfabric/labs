@@ -122,6 +122,11 @@ named features.
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
   session without it, those places stay empty except at the depth limit
   (XSPACE-59), where every session gets the same text.
+
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in

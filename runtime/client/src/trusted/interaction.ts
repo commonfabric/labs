@@ -949,6 +949,7 @@ export const understoodFeatures = [
   "release-session",
   "mount-reuse",
   "failed-parts",
+  "removed-rows",
   "list-reason",
   "first-view",
   editorOccurrence,
@@ -964,6 +965,7 @@ export type Feature = typeof understoodFeatures[number];
 const coreFeatures: readonly Feature[] = [
   "mount-reuse",
   "failed-parts",
+  "removed-rows",
   "list-reason",
 ];
 

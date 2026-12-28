@@ -5,7 +5,7 @@
 //! another space, have no such copy. The root is read for them, at the same cut
 //! as the instance whose wishes it answers.
 
-use commonfabric_core_exec::{Refusal, World, eval::member::SourcePlan, wish::Root};
+use commonfabric_core_exec::{Refusal, World, cfc::Session, eval::member::SourcePlan, wish::Root};
 use commonfabric_core_ir::{
     identity::SpaceIdentity,
     plan::{
@@ -47,7 +47,7 @@ impl Root for AttachedRoot {
     }
 
     /// The read already fixed the time and the dictionary.
-    fn materialize(&self, _: u64, _: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(&self, _: &Session, _: &mut LabelDictionary) -> Result<World, Refusal> {
         Ok(self.world.clone())
     }
 }

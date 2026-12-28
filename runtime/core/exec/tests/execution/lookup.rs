@@ -901,9 +901,11 @@ fn misses_observe_exact_text_sources_and_tombstones() {
     let optional = plan(Form::Optional);
     w.rows.remove(&holder.0);
     w.rows.remove(&key(&identity, 3));
-    assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_ok());
+    let absent = compare(&optional, &w, &mut labels, 99, 10000).0.unwrap();
+    // This reader may not know of the row, and gets the same as without it.
     w.tombstones.insert(holder.0, hidden);
-    assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_err());
+    let removed = compare(&optional, &w, &mut labels, 99, 10000).0;
+    assert_eq!(removed.unwrap(), absent);
 }
 
 #[test]
@@ -1192,5 +1194,81 @@ fn nested_collection_point_read_preserves_outer_scan_fuel() {
             &mut EvalCounters::default(),
         );
         assert_eq!(actual.err(), expected.err(), "budget {budget}");
+    }
+}
+
+/// A point read observes the membership of the collection it searches (LABEL-80).
+#[test]
+fn a_point_read_does_not_observe_a_removal_in_another_collection() {
+    let mut plan = fixture();
+    // Keep only the point read. The grouping function of the fixture
+    // declares a single source for its row argument.
+    plan.templates.clear();
+    plan.views.clear();
+    plan.handlers.clear();
+    plan.interface = Default::default();
+    plan.functions.clear();
+    plan.relations.insert(CHILD, plan.relations[&REL].clone());
+    plan.queries = [(DETAIL, point_query())].into();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut w = world(&labels);
+    let target = RowKey {
+        relation: CHILD,
+        ..key(&identity, 1)
+    };
+    w.existence.insert(CHILD, private.clone());
+    w.tombstones.insert(target.clone(), private.clone());
+    let read = |w: &World, labels: &mut LabelDictionary, target: RowKey| {
+        let args = [Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        )];
+        Evaluator::new(
+            &verified,
+            w,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(DETAIL, &args, labels, 10000, &mut EvalCounters::default())
+    };
+    let result = read(&w, &mut labels, target.clone()).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(*result.rows[0].record.value, Value::Undefined);
+    assert_eq!(result.existence, labels.public());
+    w.existence.insert(REL, private.clone());
+    assert!(matches!(
+        read(&w, &mut labels, target.clone()),
+        Err(Refusal::Refused)
+    ));
+
+    // At a public collection, a private row and its private removal give
+    // the same answer as a row that never existed.
+    w.existence.insert(REL, labels.public());
+    let target = key(&identity, 1);
+    w.rows.insert(
+        target.clone(),
+        Row {
+            existence: private.clone(),
+            fields: Default::default(),
+        },
+    );
+    let live = read(&w, &mut labels, target.clone()).unwrap();
+    w.rows.remove(&target);
+    w.tombstones.insert(target.clone(), private);
+    let gone = read(&w, &mut labels, target).unwrap();
+    for answer in [live, gone] {
+        assert_eq!(*answer.rows[0].record.value, Value::Undefined);
+        assert_eq!(answer.existence, labels.public());
     }
 }
