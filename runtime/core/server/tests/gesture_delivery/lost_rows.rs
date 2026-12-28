@@ -212,7 +212,7 @@ async fn a_required_reference_loses_only_what_is_read_through_it() {
           {s.maybe !== undefined && <div><h3>{s.maybe.word}</h3><b>{s.maybe.note?.text ?? "nothing"}</b></div>}
           {s.group !== undefined && <div><h3>{s.group.word}</h3><b>{s.group.notes.length}</b></div>}
           {s.picks.map((pick) => <div><h3>{pick.word}</h3><b>{pick.note.text}</b><Line note={pick.note} /></div>)}
-          {s.picks.map((pick) => s.notes.some((note) => note === pick.note) ? <span>here</span> : <h4>away</h4>)}"#,
+          {s.picks.map((pick) => s.notes.some((note) => note === pick.note) ? <h4>here</h4> : <h4>away</h4>)}"#,
     };
     let words = ["pair", "maybe", "group", "pick"];
     for (plan, served) in page.plans().into_iter().zip(["engine", "directory"]) {
