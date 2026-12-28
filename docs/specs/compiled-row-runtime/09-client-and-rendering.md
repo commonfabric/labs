@@ -1453,8 +1453,9 @@ collaboration were compared against the real-time targets:
   activation can succeed. It keeps a text that the server refused. If an event
   committed at positions that the view has not reached, its rows can still
   come, and the field keeps the text at the first refusal, unless the core gave
-  the field an older text before. The message of a refusal stays until something
-  that the person did after it commits. A repeated activation ends without a
+  the field an older text before. The view removes its refusal message when the
+  person dismisses it, when a later action commits or when a new press begins.
+  It removes the message before checking visibility for that same press. A repeated activation ends without a
   message if that answer commits or refuses the first one, and the control is
   then gone or discloses something else. After any other answer it is refused.
   A direct activation gives evidence only of what the person could see, so the

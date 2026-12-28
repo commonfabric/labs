@@ -391,6 +391,9 @@ export interface RendererOptions {
     subId: number,
   ) => Promise<void>;
 
+  /** Removes a view's refusal before checking visibility at the start of a press. */
+  readonly onPress?: () => void;
+
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
     target: ReviewTarget,
@@ -513,7 +516,7 @@ export class Renderer {
           event: undefined,
           reason: refusalOf(refusal),
         });
-      });
+      }, options.onPress);
     }
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
