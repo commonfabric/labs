@@ -765,7 +765,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const input = page.locator("cf-input input");
         const send = page.getByRole("button", { name });
         const waiting = page.locator('span[aria-busy=true]:text-is("Milk")');
-        const stored = page.locator("p");
+        const stored = page.locator("main p");
         await input.waitFor();
         const core = Promise.withResolvers<void>();
         await page.route("**/*.wasm", async (route) => {

@@ -19,6 +19,8 @@ mod bundle;
 mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/hidden_fields.rs"]
+mod hidden_fields;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
@@ -95,6 +97,93 @@ async fn check_counter(source: &str, public: bool) {
     assert_eq!(result.broadcasts, 1);
     assert_eq!(live, ["1", "1"]);
     assert_eq!(reloaded, "1");
+}
+
+/// The page can show a static child before and after it obtains a list.
+/// The child's button needs no output row to supply its arguments.
+#[tokio::test]
+async fn an_applied_handler_on_a_static_button_needs_no_output_row() {
+    let source = r#"
+import {handler, pattern, UI, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+const press = handler<void, {}>(() => { return "pressed"; });
+const Card = pattern((s: PatternState<{}>) => ({
+  [UI]: <button onClick={press(s)}>Static</button>
+}));
+interface State { labels?: PerSpace<string[]> }
+const fill = handler<void, State>((_, s) => { s.labels = ["Fig"]; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={fill(s)}>Fill</button>
+    <Card />
+    {s.labels ? <ul>{s.labels.map(label => <li>{label}</li>)}</ul> : <p>none</p>}
+  </main>
+}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    let mut app = Harness::start(dir, compiled, &[1]).await;
+    assert_eq!(texts(app.view(0), "p"), ["none"]);
+    for button in ["Static", "Fill", "Static"] {
+        let reply = app.fire(0, click(button)).await;
+        assert!(
+            matches!(reply.outcome, Some(Outcome::Committed { .. })),
+            "{button}: {:?}",
+            reply.outcome
+        );
+    }
+    assert_eq!(texts(app.view(0), "li"), ["Fig"]);
+    app.shutdown().await;
+}
+
+/// The handler belongs to the card. Its plan differs from the one installed
+/// for the page even when the page has not changed.
+#[tokio::test]
+async fn an_applied_handler_uses_the_row_in_the_review_path() {
+    let source = r#"
+import {pattern,handler,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Input = {title:string};
+const open = handler<{title:string},{}>(({title})=>{return title;});
+const Card = pattern((s:PatternState<Input>)=>{
+  const show = open(s);
+  return {[UI]:<button onClick={()=>show({title:s.title})}>{s.title}</button>};
+});
+type State = {rows:Default<{title:string}[],[]>};
+const populate = handler<void,State>((_,s)=>{
+  s.rows.push({title:"One"});
+  s.rows.push({title:"Two"});
+  s.rows.push({title:"Three"});
+});
+export default pattern((s:PatternState<State>)=>({[UI]:<main><button onClick={populate(s)}>Populate</button>{s.rows.map(r=><Card title={r.title}/>)}</main>}));
+"#;
+    let compiled = compile(source);
+    let child = compiled.links[0].plan_hash;
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    let mut app = Harness::start(dir, compiled, &[1]).await;
+    let populated = app.fire(0, click("Populate")).await;
+    assert!(
+        matches!(populated.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        populated.outcome
+    );
+    let mut submission = app.submit(0, click("Three"));
+    let event = submission.event.as_mut().unwrap();
+    assert_eq!(event.plan, Some(child));
+    let mut statement =
+        commonfabric_core_protocol::statement::Statement::decode(&event.statement).unwrap();
+    let path = &mut statement.control.as_mut().unwrap().at.path;
+    assert_eq!(path.len(), 1);
+    path[0].row = [0; 32];
+    event.statement = statement.encode().unwrap();
+    let stale = app.settle(submission).await;
+    assert!(!matches!(stale.outcome, Some(Outcome::Committed { .. })));
+    let press = app.fire(0, click("Three")).await;
+    app.shutdown().await;
+    assert!(
+        matches!(press.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        press.outcome
+    );
 }
 
 #[tokio::test]
@@ -3200,17 +3289,30 @@ fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan)
         modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
         lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
     };
+    let links: Vec<_> = compiled
+        .links
+        .iter()
+        .map(|link| decode_executable(&link.plan_bytes).unwrap())
+        .collect();
+    let mut plans: Vec<_> = compiled
+        .links
+        .iter()
+        .zip(&links)
+        .map(|(link, plan)| SourcePlan {
+            plan,
+            entry: &files.entry,
+            export: &link.root,
+            debug: None,
+        })
+        .collect();
+    plans.push(SourcePlan {
+        plan: &plan,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    });
     store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan: &plan,
-                entry: &files.entry,
-                export: "default",
-                debug: None,
-            }],
-            &files.record("compiler-1").unwrap(),
-            Some(&files),
-        )
+        .install_plans_with_source(&plans, &files.record("compiler-1").unwrap(), Some(&files))
         .unwrap();
     store.park().unwrap();
 }
@@ -5305,6 +5407,56 @@ async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
     app.shutdown().await;
 }
 
+/// A page stays when its handler makes an instance of another pattern that has
+/// fields of its own. The button works again for the next one. Another program of
+/// the server delivers a page that shows the answer of a model.
+#[tokio::test]
+async fn a_page_stays_when_its_handler_makes_an_instance() {
+    const NOTES: &str = r#"
+import { handler, pattern, UI, type Default, type InstanceRef, type PatternState } from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface Marks { marks: Default<number, 0> }
+export const Note = pattern((s: PatternState<Marks>) => ({ title: "Note", [UI]: <p>{s.marks}</p> }));
+interface State { count: Default<number, 0>; notes: Default<{ note: InstanceRef<Shown> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const note: InstanceRef<Shown> = Note({});
+  s.notes.push({ note });
+  s.count += 1;
+});
+export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
+  <h1>{s.count}</h1><button type="button" onClick={make(s)}>Make</button>
+  {s.notes.map(({ note }) => <section>{note}</section>)}
+</div> }));
+"#;
+    let asking = NOTES
+        .replace("import { handler,", "import { generateText, handler,")
+        .replace(
+            "</h1>",
+            r#"</h1><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
+        );
+    for source in [NOTES, &asking] {
+        let compiled = compile(source);
+        let lock = compiled.updated_lock.clone();
+        let app = Harness::install(compiled, &[1, 2]).await;
+        // The handler makes the instance from the saved source. The server starts
+        // again, so that the pages open after it was saved.
+        socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+        let mut app = app.restart(compile(source), &[1, 2]).await;
+        for count in 1..3 {
+            app.fire(0, click("Make")).await;
+            for viewer in 0..2 {
+                app.wait(viewer, |view| {
+                    view.one("h1").text == count.to_string() && view.all("section").count() == count
+                })
+                .await;
+            }
+        }
+        app.reload(1).await;
+        assert_eq!(app.view(1).all("section").count(), 2);
+        app.shutdown().await;
+    }
+}
+
 const COPIED_DRAFT: &str = r#"
 import { handler, pattern, UI, type Default, type PatternState, type PerSession } from "@commonfabric/pattern-language";
 interface State {
@@ -5964,5 +6116,64 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.fire(0, click("Begin")).await;
     app.fire(0, click("Set")).await;
     assert_eq!(notes(&app)[2..], ["new begun", "old begun", "own"]);
+    app.shutdown().await;
+}
+
+const FORM_AND_NOTES: &str = r#"
+import { handler, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession } from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface Marks { marks: Default<number, 0> }
+export const Note = pattern((s: PatternState<Marks>) => ({ title: "Note", [UI]: <p>{s.marks}</p> }));
+interface Draft { draft: PerSession<Default<string, "Nothing typed">> }
+const Form = pattern((s: PatternState<Draft>) => ({ [UI]: <i>{s.draft}</i> }));
+interface State { count: Default<number, 0>; notes: Default<{ note: InstanceRef<Shown> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const note: InstanceRef<Shown> = Note({});
+  s.notes.push({ note });
+  s.count += 1;
+});
+export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
+  <h1>{s.count}</h1><Form/><button type="button" onClick={make(s)}>Make</button>
+  {s.notes.map(({ note }) => <section>{note}</section>)}
+</div> }));
+"#;
+
+/// The form and button work even when the browser lacks the note's marks.
+#[tokio::test]
+async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
+    show_notes(FORM_AND_NOTES, "section", "This item is not available.").await;
+}
+
+/// Only another export needs the marks. The selected view can draw (CLIENT-41).
+#[tokio::test]
+async fn a_page_with_a_form_shows_a_member_view_that_needs_no_state() {
+    let source = FORM_AND_NOTES.replace(
+        "[UI]: <p>{s.marks}</p>",
+        "marks: s.marks, [UI]: <p>Fixed</p>",
+    );
+    show_notes(&source, "p", "Fixed").await;
+}
+
+async fn show_notes(source: &str, tag: &str, expected: &str) {
+    let compiled = compile(source);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    // The handler makes the instance from the saved source. The server starts
+    // again, so that the pages open after it was saved.
+    socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+    let mut app = app.restart(compile(source), &[1, 2]).await;
+    let shows = |view: &View, count: usize| {
+        view.one("h1").text == count.to_string()
+            && view.one("i").text == "Nothing typed"
+            && texts(view, tag) == vec![expected; count]
+    };
+    for count in 1..3 {
+        app.fire(0, click("Make")).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| shows(view, count)).await;
+        }
+    }
+    app.reload(1).await;
+    assert!(shows(app.view(1), 2));
     app.shutdown().await;
 }

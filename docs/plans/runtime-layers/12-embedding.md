@@ -40,13 +40,10 @@ Facts that decide the design:
   space in `BrowserCore` (`exec/src/client/mod.rs`).
 - **What one commit changes arrives in one frame** (`batch.deltas` in
   `server/src/directory/routing.rs`), except views evaluated in the background.
-- **A trusted control works only in the page's own template.** Three tests in
-  `client/src/host/row-client-host.ts` (lines 525, 572, 1013) expect one
-  subscription. In way 3 the evidence names the outer instance. In ways 1 and 2
-  the instance is right, but `review_action`
-  (`server/src/directory/application/windows.rs`) looks for the control in the
-  outer plan only, and `review_path` skips `Application`. It works in way 4,
-  where each part has a host of its own.
+- **A press names the subscription that drew the control.** In ways 1 and 2
+  the evidence includes the path of applications. The server checks each
+  template, row and slot in the instance of the subscription. Way 3 needs
+  a subscription for the referenced instance. Way 4 has a host of its own.
 - **The outer pattern cannot read what a person types in a part.** `#dispatch`
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.
@@ -102,7 +99,8 @@ not, the place says that the server is blocked. In `release_links`, where the
 server already asks the kernel about a link that leads outside, `may_open` asks
 whether the people who may see who opened the instance may have this value. The
 labels are those of the reference, of its row and of the condition that chose
-it. The same is asked in one space. If the answer is no, the place shows "Open",
+it. If the server cannot read the instance label, the readers are unknown.
+The same is asked in one space. If the answer is no, the place shows "Open",
 and pressing it is the person's own act. The page has the address, because this
 person may read it, but "Open" has no `href`, so nobody is contacted before the
 press.
@@ -146,12 +144,8 @@ evaluation of other instances inside a page's delivery.
    sub-pattern for that row, as `collect` does. The instance is always the one
    of the subscription, so `Renders` keeps no list of embedded instances. Plans
    3 and 7 need this change.
-3. **The page opens parts.** Repair first: an instance whose label cannot be
-   read counts as one whose readers are unknown, so that the page asks before it
-   opens it. Today it counts as one that nobody watches (`watchers` in
-   `server/src/exec_core/mounts.rs` and in
-   `server/src/directory/application/bindings.rs`). `client/src/host/parts.ts`:
-   `Parts` observes the places and calls `subscribe` and `unmount`.
+3. **The page opens parts.** In `client/src/host/parts.ts`, `Parts` observes
+   the places and calls `subscribe` and `unmount`.
    `#destination` in `renderer.ts` returns the place for the root of a part. The
    page treats all parts alike: it subscribes to each address over its one
    session. The server answers "not supported yet" for an instance on another

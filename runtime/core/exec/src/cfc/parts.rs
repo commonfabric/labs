@@ -179,6 +179,25 @@ impl PartPolicies {
         &self.floors
     }
 
+    /// The declared label of a field of this part, including the floor of
+    /// its relation, as for a column in the browser's world.
+    pub fn field_label(
+        &self,
+        part: &ir::ExecutablePlan,
+        binding: &ir::FieldUse,
+        labels: &mut LabelDictionary,
+    ) -> Option<TimedLabel> {
+        let relation = part.relations.get(&binding.relation)?;
+        let field = relation.fields.get(&binding.field)?;
+        let public = labels.public();
+        let get = |id: Option<ir::PolicyId>| match id {
+            None => Some(&public),
+            Some(id) => self.ceilings.get(&id),
+        };
+        let floor = get(relation.policies.declared_floor)?;
+        super::join(labels, floor, get(field.floor)?).ok()
+    }
+
     /// Gives these policies to the world in which the part runs.
     pub fn enter(&self, world: &mut World) {
         world.policies = self.ceilings.clone();

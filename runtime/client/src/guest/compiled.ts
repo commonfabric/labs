@@ -174,7 +174,10 @@ export function compiledGuestHost(
   instance: InstanceRef,
   index: number,
   values: ReadonlyMap<number, unknown>,
-  submit: SubmitGuest,
+  submit: (
+    event: Omit<RenderEvent, "subId">,
+    signal: AbortSignal,
+  ) => ReturnType<SubmitGuest>,
   signal: AbortSignal,
   files?: FileSession,
   locate?: (hole: number) => FileLocation,
@@ -380,7 +383,10 @@ export function bindGuest(
   hash: string,
   instance: InstanceRef,
   index: number,
-  submit: SubmitGuest,
+  submit: (
+    event: Omit<RenderEvent, "subId">,
+    signal: AbortSignal,
+  ) => ReturnType<SubmitGuest>,
   files: FileSession | undefined,
   locate: (hole: number) => FileLocation,
 ) {
