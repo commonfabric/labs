@@ -4,7 +4,7 @@
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{Text, UnavailableReason},
+    plan::{ExecutablePlan, Text, TypeDef, TypeId, UnavailableReason},
 };
 use commonfabric_core_kernel::{KernelFault, LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::Role;
@@ -13,23 +13,66 @@ use std::rc::Rc;
 use super::{Datum, Reference, Value, World};
 use crate::cfc::Session;
 
+/// The subject in a pattern's membership snapshot. Group names include the
+/// space and the selection within it.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MemberSubject {
+    Group(Text),
+    Principal([u8; 32]),
+    Everyone,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpaceMember {
     pub id: Id,
-    pub subject: Option<[u8; 32]>,
+    pub subject: MemberSubject,
     pub role: Role,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<commonfabric_core_store::members::Subject> for MemberSubject {
+    fn from(subject: commonfabric_core_store::members::Subject) -> Self {
+        use commonfabric_core_store::members::{Group, Side, Subject};
+        match subject {
+            Subject::Everyone => MemberSubject::Everyone,
+            Subject::Principal(p) => MemberSubject::Principal(p.0),
+            Subject::Group(group) => {
+                let name = match group {
+                    Group::Members { space, at_least } => format!(
+                        "members/{}/{}",
+                        MlDsa65Did::from_digest(space),
+                        at_least.name()
+                    ),
+                    Group::List {
+                        space,
+                        instance,
+                        side,
+                        list,
+                    } => {
+                        let side = match side {
+                            Side::Input => "input",
+                            Side::State => "state",
+                            Side::Output => "output",
+                        };
+                        format!(
+                            "list/{}/{}/{side}/{list}",
+                            MlDsa65Did::from_digest(space),
+                            Id::from_bytes(instance)
+                        )
+                    }
+                };
+                MemberSubject::Group(Text::from(name.as_str()))
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl From<commonfabric_core_store::members::MemberEntry> for SpaceMember {
     fn from(entry: commonfabric_core_store::members::MemberEntry) -> Self {
-        use commonfabric_core_store::members::Subject;
         Self {
             id: Id::from_bytes(commonfabric_core_ir::bundle::content_hash(&entry.id)),
-            subject: match entry.member.subject {
-                Subject::Everyone => None,
-                Subject::Principal(p) => Some(p.0),
-            },
+            subject: entry.member.subject.into(),
             role: entry.member.role,
         }
     }
@@ -44,37 +87,78 @@ pub(crate) fn role_value(role: Role) -> Value {
     })
 }
 
+type MemberRows = Vec<(Id, Datum)>;
+
 #[derive(Clone)]
 pub struct MemberSnapshot {
     pub label: TimedLabel,
     pub rows: Rc<[(Id, Datum)]>,
+    two_columns: Rc<std::cell::OnceCell<MemberRows>>,
 }
 
 impl MemberSnapshot {
+    /// Member columns follow name order. A two-column plan uses 0 for role
+    /// and 1 for subject. It must never see a group as `everyone`.
+    pub(crate) fn for_plan(&self, plan: &ExecutablePlan, row: TypeId) -> &[(Id, Datum)] {
+        let groups = match &plan.types[row.0 as usize] {
+            TypeDef::Record { fields } => fields.len() == 3,
+            TypeDef::Row { fields } => fields.len() == 3,
+            _ => false,
+        };
+        if groups {
+            return &self.rows;
+        }
+        self.two_columns.get_or_init(|| {
+            self.rows
+                .iter()
+                .filter_map(|(id, row)| {
+                    let Value::Record(fields) = &*row.value else {
+                        return None;
+                    };
+                    if fields.contains_key(&0) {
+                        return None;
+                    }
+                    let pair = fields.iter().map(|(k, v)| (k - 1, v.clone())).collect();
+                    Some((*id, Datum::new(Value::Record(pair), row.label.clone())))
+                })
+                .collect()
+        })
+    }
+
     /// The rows are in the order of the members' identities, with `everyone`
     /// last. So a change of a role moves no row, and a reader that asks for one
     /// page after the other misses none that stays (READ-21).
     pub fn new(entries: &[SpaceMember], label: TimedLabel) -> Self {
         let datum = |v| Datum::new(v, label.clone());
         let mut entries: Vec<_> = entries.iter().collect();
-        entries.sort_unstable_by_key(|entry| (entry.subject.is_none(), entry.subject));
+        entries.sort_unstable_by_key(|entry| &entry.subject);
         let rows = entries
             .into_iter()
             .map(|entry| {
                 let mut fields = commonfabric_core_ir::plan::PlanTable::new();
-                fields.insert(0, datum(role_value(entry.role)));
-                if let Some(subject) = entry.subject {
-                    fields.insert(
-                        1,
-                        datum(Value::Principal(Text::from(
-                            MlDsa65Did::from_digest(subject).as_str(),
-                        ))),
-                    );
+                fields.insert(1, datum(role_value(entry.role)));
+                match &entry.subject {
+                    MemberSubject::Principal(subject) => {
+                        fields.insert(
+                            2,
+                            datum(Value::Principal(Text::from(
+                                MlDsa65Did::from_digest(*subject).as_str(),
+                            ))),
+                        );
+                    }
+                    MemberSubject::Group(name) => {
+                        fields.insert(0, datum(Value::Text(name.clone())));
+                    }
+                    MemberSubject::Everyone => {}
                 }
                 (entry.id, datum(Value::Record(fields)))
             })
             .collect();
-        Self { label, rows }
+        Self {
+            label,
+            rows,
+            two_columns: Default::default(),
+        }
     }
 }
 
@@ -296,6 +380,7 @@ impl MemberSnapshot {
             if entry.member.role.can_read() {
                 match entry.member.subject {
                     Subject::Everyone => everyone = true,
+                    Subject::Group(_) => {}
                     Subject::Principal(id) => {
                         readers.push(Atom::User(MlDsa65Did::from_digest(id.0).to_string()))
                     }

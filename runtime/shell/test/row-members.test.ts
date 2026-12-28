@@ -88,9 +88,9 @@ async function review(
       }),
       read(view: number, { window }: { window: { cursor: Bytes } }) {
         if (view === 3) {
-          const rows = members.map(([n, value]) =>
+          const rows = members.map(([n, value, length = 32]) =>
             row(n, {
-              subject: { kind: "bytes", value: new Uint8Array(32).fill(n) },
+              subject: { kind: "bytes", value: new Uint8Array(length).fill(n) },
               role: { kind: "enum", value },
             })
           );
@@ -255,6 +255,13 @@ describe("openDirectory()", () => {
 });
 
 describe("membersPanel()", () => {
+  it("reviews the first personal grant after read-only group entries", async () => {
+    const grants = [[1, 1, 34], [2, 1, 70], [1, 1]];
+    const shown = await review("Revoke", "empty", 3, grants);
+    expect(shown.details).toContain(principal);
+    expect(shown.details).toContain("Remove membership");
+  });
+
   for (const more of [false, true]) {
     const test = more
       ? "keeps the order of the server if there are more members"

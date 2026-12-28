@@ -302,6 +302,10 @@ export async function membersPanel(
       throw new Error("Invalid member");
     }
     const name = membershipSubject(subject.value);
+    if (name === undefined) {
+      panel.append(element("p", "Group · " + roles[role.value]));
+      continue;
+    }
     const label = name === "everyone" ? "Everyone" : name;
     const line = element("p");
     line.className = "member";
