@@ -792,22 +792,16 @@ impl Frame {
             labels,
             &mut export.remaining,
         ) {
-            Err(commonfabric_core_exec::Refusal::Limit) => {
+            Err(FailedRead {
+                refusal: commonfabric_core_exec::Refusal::Limit,
+                label,
+            }) => {
                 report_export(decl, export.view, true);
-                // Which references we reached depends on the fields of the rows
-                // already projected. None of those rows go to the reader on failure.
-                let mut label = export.datum.joined_label(labels)?;
-                for row in export.rows.values() {
-                    label = labels.join_ids(&label, &row.existence)?;
-                    for value in row.fields.values() {
-                        let field = value.joined_label(labels)?;
-                        label = labels.join_ids(&label, &field)?;
-                    }
-                }
+                let label = checked(label)?.ok_or("Unlabeled export failure")?;
                 let reason = Datum::new(Value::Reason(UnavailableReason::Error), label);
                 return self.projection(export.view, reason, labels);
             }
-            other => checked(other)?,
+            other => checked(other.map_err(|failed| failed.refusal))?,
         }
         if let Err(handle) = reader {
             member::rename(&mut export.datum, &mut export.rows, handle);

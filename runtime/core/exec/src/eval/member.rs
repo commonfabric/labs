@@ -400,7 +400,7 @@ pub fn carry(
     held: impl Fn(&RowKey) -> bool,
     labels: &mut LabelDictionary,
     remaining: &mut u64,
-) -> Result<(), Refusal> {
+) -> Result<(), FailedRead> {
     let mut pending = Vec::new();
     named_rows(value, &mut pending);
     for row in rows.values() {
@@ -415,7 +415,10 @@ pub fn carry(
         if rows.len() >= MAX_ROWS {
             break;
         }
-        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+        let limit = |labels: &mut LabelDictionary| {
+            FailedRead::after(Refusal::Limit, carried_label(value, next, rows, labels))
+        };
+        *remaining = remaining.checked_sub(1).ok_or_else(|| limit(labels))?;
         if held(&key) || rows.contains_key(&key) || source.world.omitted.contains_key(&key) {
             continue;
         }
@@ -428,12 +431,13 @@ pub fn carry(
         }
         *remaining = remaining
             .checked_sub(relation.fields.len() as u64)
-            .ok_or(Refusal::Limit)?;
+            .ok_or_else(|| limit(labels))?;
         let Some(stored) = source.world.referenced(source.session, &key) else {
             continue;
         };
-        let existence = cfc::row_membership(source.world, &key, labels)?;
-        let existence = join(labels, &existence, &stored.existence)?;
+        let existence =
+            cfc::row_membership(source.world, &key, labels).map_err(FailedRead::unread)?;
+        let existence = join(labels, &existence, &stored.existence).map_err(FailedRead::unread)?;
         let mut fields = PlanTable::new();
         for (&field, definition) in &relation.fields {
             let column = FieldUse {
@@ -464,6 +468,35 @@ pub fn carry(
     Ok(())
 }
 
+/// On exhaustion, retrace only the path through the reference that reached
+/// the limit. A later reference has no say in the failure. The rows already
+/// projected can themselves have supplied references.
+fn carried_label(
+    value: &Datum,
+    mut reached: usize,
+    rows: &Rows,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let mut label = value.label.clone();
+    for item in parts(value) {
+        label = join(labels, &label, &item.label)?;
+        if matches!(*item.value, Value::Reference(Reference::Row(_))) {
+            reached -= 1;
+            if reached == 0 {
+                break;
+            }
+        }
+    }
+    for row in rows.values() {
+        label = join(labels, &label, &row.existence)?;
+        for field in row.fields.values() {
+            let field = read_label(field, labels)?;
+            label = join(labels, &label, &field)?;
+        }
+    }
+    Ok(label)
+}
+
 /// Collects the stored rows that a value refers to. A reference to one field gives
 /// its reader no other field, so it does not count here.
 fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
@@ -484,13 +517,21 @@ fn identities(value: &Datum, keys: &mut Vec<RowKey>) {
 }
 
 fn references(value: &Datum, mut visit: impl FnMut(&Reference)) {
-    let mut stack = vec![value];
-    while let Some(item) = stack.pop() {
+    for item in parts(value) {
         if let Value::Reference(reference) = &*item.value {
             visit(reference);
         }
-        stack.extend(item.value.children());
     }
+}
+
+/// Visits a value in the same order for both the projection and its failure label.
+fn parts(value: &Datum) -> impl Iterator<Item = &Datum> {
+    let mut stack = vec![value];
+    std::iter::from_fn(move || {
+        let item = stack.pop()?;
+        stack.extend(item.children());
+        Some(item)
+    })
 }
 
 /// Gives the rows of another space identities of their own for one reader. An

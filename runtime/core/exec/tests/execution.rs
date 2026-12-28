@@ -2589,6 +2589,7 @@ fn every_delta_and_paint_reconstructs_three_fresh_reads() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_reader_pays_for_each_reference_and_its_fields() {
     use commonfabric_core_exec::{
@@ -2602,6 +2603,13 @@ fn a_reader_pays_for_each_reference_and_its_fields() {
     let mut labels = LabelDictionary::new();
     let viewer = session(&labels, "a", 0);
     let mut world = world(&labels);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("a".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    world.field_labels.insert((REL, KEY), private.clone());
     let mut entries = vec![];
     for n in 1..=2 {
         let target = key(&identity, n);
@@ -2617,7 +2625,7 @@ fn a_reader_pays_for_each_reference_and_its_fields() {
             labels.public(),
         ));
     }
-    let list = Datum::new(Value::Array(entries), labels.public());
+    let list = Datum::new(Value::Array(entries.clone()), labels.public());
     let (bindings, writers) = Default::default();
     let source = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     for (mut fuel, expected, count) in [
@@ -2627,11 +2635,37 @@ fn a_reader_pays_for_each_reference_and_its_fields() {
     ] {
         let mut rows = Rows::new();
         let status = carry(&source, &list, &mut rows, |_| false, &mut labels, &mut fuel);
-        assert_eq!(status, expected);
+        if count == 1 {
+            // The first row's field was projected before the second row reached the limit.
+            assert_eq!(
+                status.as_ref().unwrap_err().label,
+                Ok(Some(private.clone()))
+            );
+        }
+        assert_eq!(status.map_err(|failed| failed.refusal), expected);
         assert_eq!(rows.len(), count);
         for row in rows.values() {
             assert_eq!(*row.fields[&KEY].value, Value::Int(7));
         }
+    }
+
+    // The stack visits the last element first. Only the label of the reference
+    // that reached the limit contributes to the failure here.
+    entries[0].label = private.clone();
+    for expected in [labels.public(), private] {
+        let list = Datum::new(Value::Array(entries.clone()), labels.public());
+        let failed = carry(
+            &source,
+            &list,
+            &mut Rows::new(),
+            |_| false,
+            &mut labels,
+            &mut 1,
+        )
+        .unwrap_err();
+        assert_eq!(failed.refusal, Refusal::Limit);
+        assert_eq!(failed.label, Ok(Some(expected)));
+        entries.reverse();
     }
 }
 
