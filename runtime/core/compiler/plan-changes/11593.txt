@@ -1,0 +1,1 @@
+A row of `members()` can name a group alongside the entries for people and `everyone`.
