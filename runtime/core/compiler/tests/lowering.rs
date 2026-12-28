@@ -2686,6 +2686,7 @@ export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));
     for event in [
         "s.next",
         "()=>s.next()",
+        "(at)=>s.next()",
         r#"()=>s.name("Ada")"#,
         r#"()=>s.note({text:"Ada"})"#,
     ] {
@@ -2696,7 +2697,8 @@ export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));
         ("s.name", "Type error"),
         ("s.note", "Type error"),
         ("()=>{s.next();}", "PLAN-61"),
-        ("(at)=>s.next()", "Type error"),
+        ("(at)=>s.name(at.x)", "Type error"),
+        ("(at)=>s.name(at.y)", "Type error"),
         ("()=>s.name(1)", "Type error"),
         ("()=>s.next(1)", "Type error"),
     ] {
