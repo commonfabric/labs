@@ -251,6 +251,7 @@ const api = {
     const control = document.querySelector(selector)!;
     const gesture = {
       instance: 0,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},
