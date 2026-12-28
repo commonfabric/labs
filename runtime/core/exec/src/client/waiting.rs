@@ -38,7 +38,7 @@ pub(super) struct Waiting {
     /// change.
     pub read: Vec<FieldUse>,
     pub writes: Vec<FieldUse>,
-    pub handler: Option<HandlerId>,
+    pub footprint: Option<Footprint>,
 
     /// The presses that this one waits for.
     pub earlier: Vec<Vec<u8>>,
@@ -72,7 +72,8 @@ impl Waiting {
     pub fn settle(&mut self, rejected: &PlanSet<Vec<u8>>, rekeys: &PlanMap<Id, Id>) {
         self.over |= (self.repeats.as_ref()).is_some_and(|id| rejected.contains(id));
         let shown = self.shown.iter_mut().map(|(_, value)| value);
-        for value in shown.chain([&mut self.argument]) {
+        let kept = self.values.iter_mut().map(|field| &mut field.value);
+        for value in shown.chain([&mut self.argument]).chain(kept) {
             for (&old, &new) in rekeys {
                 rewrite_reference(value, old, new);
             }
@@ -189,7 +190,7 @@ pub(super) enum Sent {
     Computed(FunctionId),
 }
 
-/// The values that the page computes for a press on `control`, each with the
+/// The values that the page computes when a person presses the control, each with the
 /// number of its argument.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn sent(
@@ -299,8 +300,8 @@ impl BrowserCore {
                     reads(earlier, &press.writes)
                         || !changing(plan, policy, earlier.view, &earlier.sent, &press.writes)
                             .is_empty()
-                        || match (earlier.handler, press.handler) {
-                            (Some(a), Some(b)) => meet(plan, a, b),
+                        || match (&earlier.footprint, &press.footprint) {
+                            (Some(a), Some(b)) => !a.independent(b),
                             _ => true,
                         }
                 })
@@ -311,54 +312,6 @@ impl BrowserCore {
         }
         (ids, open)
     }
-}
-
-/// The stored values that a handler uses in one way. A relation whose rows it
-/// lists, creates or removes counts as the field `ROWS`.
-type Uses = Vec<FieldUse>;
-const ROWS: FieldId = FieldId(u32::MAX);
-
-/// Whether one of two handlers changes a stored value that the other one uses.
-/// A handler that does something its plan does not state meets every other.
-fn meet(plan: &ExecutablePlan, a: HandlerId, b: HandlerId) -> bool {
-    let uses = |id: HandlerId| -> Option<(Uses, Uses)> {
-        let def = plan.handlers.get(&id)?;
-        let effects = &def.effects;
-        if !effects.sends.is_empty()
-            || !effects.creates_instances.is_empty()
-            || !effects.effects.is_empty()
-            || !effects.reads.queries.is_empty()
-        {
-            return None;
-        }
-        let rows = |uses: &mut Uses, relations: &PlanKeys<RelationId>| {
-            for &relation in relations {
-                uses.push(FieldUse {
-                    relation,
-                    field: ROWS,
-                });
-            }
-        };
-        let mut writes = through(plan, def, &effects.writes_through_parameters);
-        writes.extend(effects.writes.iter().cloned());
-        rows(&mut writes, &effects.creates);
-        rows(&mut writes, &effects.removes);
-        let mut reads = through(plan, def, &effects.reads.through_parameters);
-        reads.extend(effects.reads.fields.iter().cloned());
-        rows(&mut reads, &effects.reads.relations);
-        Some((reads, writes))
-    };
-    let (Some((reads, writes)), Some((other_reads, other_writes))) = (uses(a), uses(b)) else {
-        return true;
-    };
-    let finds = |writes: &Uses, used: &Uses| {
-        writes.iter().any(|field| {
-            used.contains(field)
-                && (plan.relations.get(&field.relation))
-                    .is_none_or(|def| def.scope != Scope::PerSession)
-        })
-    };
-    finds(&writes, &other_reads) || finds(&writes, &other_writes) || finds(&other_writes, &reads)
 }
 
 /// The fields that a handler uses through its state. The type of a reference
@@ -393,15 +346,72 @@ pub(super) fn queried(
     def: &HandlerDef,
     read: &mut Vec<FieldUse>,
 ) {
+    if def.effects.reads.queries.is_empty() {
+        return;
+    }
+    let mut fields = PlanKeys::new();
+    let mut relations = PlanKeys::new();
+    let mut inputs = PlanKeys::new();
     for id in &def.effects.reads.queries {
-        for input in plan.queries.get(id).iter().flat_map(|query| &query.inputs) {
-            if let ViewInput::Binding { input } = input
-                && let Some(field) = policy.inputs.get(input)
-                && (plan.relations.get(&field.relation))
-                    .is_some_and(|def| def.scope == Scope::PerSession && !def.presence())
-            {
-                read.push(field.clone());
+        let dependencies = plan.queries[id].walk_dependencies(plan, |query, enqueue| {
+            for parameter in &query.parameters {
+                if let ParameterSource::Input { input } = parameter.source {
+                    inputs.insert(input);
+                }
             }
+            for input in &query.inputs {
+                use ViewInput::*;
+                match input {
+                    Binding { input } | MirrorPosition { input } => {
+                        inputs.insert(*input);
+                    }
+                    BindingRelation { input, relation } => {
+                        inputs.insert(*input);
+                        relations.insert(*relation);
+                    }
+                    ThroughField { field, target } => {
+                        fields.insert(field.clone());
+                        relations.insert(*target);
+                    }
+                    Override { field } => {
+                        fields.insert(field.clone());
+                    }
+                    Relation { relation } | NextExpiry { relation } => {
+                        relations.insert(*relation);
+                    }
+                    View { view } => enqueue(&plan.views[view].query),
+                    Members { collection, .. } => match collection {
+                        CollectionSource::Relation { relation } => {
+                            relations.insert(*relation);
+                        }
+                        CollectionSource::Field { field } => {
+                            fields.insert(field.clone());
+                        }
+                        CollectionSource::Binding { input } => {
+                            inputs.insert(*input);
+                        }
+                        CollectionSource::Query { query } => enqueue(query),
+                    },
+                    PolicyPosition | GrantPosition | Viewer | CurrentDate | TimeBucket { .. } => {}
+                }
+            }
+        });
+        for function in plan.reachable(dependencies.functions).into_iter().flatten() {
+            let uses = &plan.functions[function.0 as usize].effects.reads;
+            inputs.extend(uses.inputs.iter().copied());
+            fields.extend(uses.fields.iter().cloned());
+            relations.extend(uses.relations.iter().copied());
+        }
+    }
+    for (input, field) in &policy.inputs {
+        let def = &plan.relations[&field.relation];
+        if def.scope == Scope::PerSession
+            && !def.presence()
+            && (inputs.contains(input)
+                || fields.contains(field)
+                || relations.contains(&field.relation))
+        {
+            read.push(field.clone());
         }
     }
 }
@@ -826,9 +836,9 @@ impl Follow<'_> {
     fn uses(&self, operation: &Operation) -> Option<Found> {
         use Operation::*;
         let mut found = Found::default();
-        for value in operation.operands() {
-            found.values.push(value.0);
-        }
+        operation
+            .clone()
+            .visit_operands(|value| found.values.push(value.0));
         let mut called = Vec::new();
         // The variables and the exits of a called function are its own.
         let mut pending = vec![(operation, false)];

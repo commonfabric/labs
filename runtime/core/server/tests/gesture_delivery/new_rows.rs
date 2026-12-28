@@ -73,6 +73,31 @@ async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) 
     (app, answer)
 }
 
+/// The second press uses the choice that came back with the first answer.
+#[tokio::test]
+async fn a_press_that_waited_names_the_row_that_the_server_chose() {
+    let add = format!(r#"if (s.open) {{ put("mine"); {CHOOSE} }} else put("late");"#);
+    let source = lines("PerSpace", &add);
+    for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let pressed = app.submit(1, click("Strike"));
+        assert!(pressed.event.is_none(), "{list:?}");
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        app.settle(added).await;
+        let answer = app.settle(pressed).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Committed { .. })),
+            "{list:?}: {answer:?}"
+        );
+        assert!(!app.view(1).refused, "{list:?}");
+        assert_eq!(texts(app.view(1), "p"), [line], "{list:?}");
+        app.shutdown().await;
+    }
+}
+
 /// The person is told that the press did not count, and it changed no row.
 fn refused(app: &Harness, answer: &Delivery, class: ReasonClass, name: &str) {
     let Some(Outcome::Refused { reason }) = &answer.outcome else {
@@ -455,29 +480,4 @@ async fn a_name_does_not_tell_which_branch_ran() {
     // The other person's presses are not admitted, so they create no row.
     assert_eq!(texts(app.view(0), "p"), ["new:", "new:struck"]);
     app.shutdown().await;
-}
-
-/// A page of today sends the second press after the answer to the first one.
-#[tokio::test]
-async fn a_press_that_waited_names_the_row_that_the_server_chose() {
-    let add = format!(r#"if (s.open) {{ put("mine"); {CHOOSE} }} else put("late");"#);
-    let source = lines("PerSpace", &add);
-    for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
-        let mut app = Harness::install(compile(&source), &[1, 2]).await;
-        let added = app.submit(1, click("Add"));
-        let pressed = app.submit(1, click("Strike"));
-        assert!(pressed.event.is_none(), "{list:?}");
-        if list == List::Closed {
-            app.fire(0, click("Close")).await;
-        }
-        app.settle(added).await;
-        let answer = app.settle(pressed).await.outcome;
-        assert!(
-            matches!(answer, Some(Outcome::Committed { .. })),
-            "{list:?}: {answer:?}"
-        );
-        assert!(!app.view(1).refused, "{list:?}");
-        assert_eq!(texts(app.view(1), "p"), [line], "{list:?}");
-        app.shutdown().await;
-    }
 }

@@ -72,7 +72,7 @@ const codec = startWithWorker(() => {
   return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
 });
 let submission: PromiseWithResolvers<void> | undefined;
-const actions: string[] = [];
+const gestures = new Set<{ waiting: boolean }>();
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
 let branch: bigint | undefined;
@@ -100,7 +100,6 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
-  dropWaiting();
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -114,7 +113,7 @@ function show(id?: bigint) {
   return baseline.promise;
 }
 
-/** Captures labels before focus changes, including gestures queued behind a delivery. */
+/** Stops accepting gestures while the page waits to reload. */
 class BrowserHost extends RowClientHost {
   override submit(
     gesture: RenderEvent,
@@ -122,46 +121,17 @@ class BrowserHost extends RowClientHost {
     current?: () => boolean,
   ) {
     if (root.inert) return;
-    const element = document.activeElement;
-    actions.push(
-      element?.getAttribute("aria-label")?.trim() ||
-        element?.closest("button,cf-button")?.textContent?.trim() ||
-        gesture.eventType + " " + gesture.bindingIndex,
-    );
-    submission ??= Promise.withResolvers<void>();
-    super.submit(
-      gesture,
-      evidence,
-      current && (() => {
-        const shown = current();
-        // The host drops this gesture, so the worker gives no answer to it.
-        if (!shown) finishGesture();
-        return shown;
-      }),
-    );
+    super.submit(gesture, evidence, current);
   }
 }
 
-/** The labels of presses that wait for the answer to an earlier one. */
-const waiting = new Map<number, string>();
-
-/** The host processes submissions in order, even across asynchronous worker calls. */
-function finishGesture() {
-  actions.shift();
-  checkSubmitted();
-}
-
+/** An update waits for worker replies. The closing server sends no more answers. */
 function checkSubmitted() {
-  if (!actions.length && !waiting.size) {
-    submission?.resolve();
-    submission = undefined;
+  if (gestures.size && !(root.inert && [...gestures].every((g) => g.waiting))) {
+    return;
   }
-}
-
-/** Forgets the presses that ended with their view. */
-function dropWaiting() {
-  waiting.clear();
-  checkSubmitted();
+  submission?.resolve();
+  submission = undefined;
 }
 
 let retry: ReturnType<typeof setTimeout> | undefined;
@@ -205,34 +175,35 @@ export const host = createHost({
   sessionId: config.session,
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
+  onGesture(gesture) {
+    const element = document.activeElement;
+    const label = element?.getAttribute("aria-label")?.trim() ||
+      element?.closest("button,cf-button")?.textContent?.trim() ||
+      gesture.eventType + " " + gesture.bindingIndex;
+    const press = { waiting: false };
+    gestures.add(press);
+    submission ??= Promise.withResolvers<void>();
+    return {
+      waiting(held) {
+        press.waiting = held;
+        checkSubmitted();
+      },
+      finish(result) {
+        if (result?.event) {
+          events.track(result.event, label, undefined, result.independentOf);
+        }
+        gestures.delete(press);
+        checkSubmitted();
+      },
+    };
+  },
   codec: {
     ...codec,
-    encodeGesture(gesture, behind, waited) {
-      const label = waited === undefined ? undefined : waiting.get(waited);
-      if (waited !== undefined && label !== undefined) {
-        waiting.delete(waited);
-        actions.unshift(label);
-      }
-      try {
-        return codec.encodeGesture(gesture, behind, waited);
-      } catch (error) {
-        finishGesture();
-        throw error;
-      }
-    },
     decodeSubmit(bytes) {
       const decoded = codec.decodeSubmit(bytes);
-      const result = decoded.event && branch !== undefined
+      return decoded.event && branch !== undefined
         ? { ...decoded, event: { ...decoded.event, branch } }
         : decoded;
-      if (result.event) {
-        if (result.subId !== subscription) {
-          throw new Error("Retired event binding");
-        }
-        events.track(result.event, actions[0]);
-      } else if (result.wait) waiting.set(result.wait.number, actions[0]);
-      finishGesture();
-      return result;
     },
   },
   onTextEdit(event) {
@@ -276,7 +247,6 @@ export const host = createHost({
     if (id === subscription) loaded = !loading;
   },
   onSubscriptionRefused() {
-    dropWaiting();
     baseline?.reject(new Error("View unavailable at this position"));
   },
   onTick(changes) {
@@ -347,6 +317,7 @@ export const host = createHost({
         !(end.kind === "closing" && end.reason === "features")
       ) return;
       root.inert = true;
+      checkSubmitted();
       clearTimeout(retry);
       // A submitted gesture may still be in the worker when closing arrives.
       if (submission) await submission.promise;

@@ -75,7 +75,10 @@ fn a_browser_decodes_only_the_sorted_window() {
             assert_eq!(
                 request["rows_decoded"],
                 if checked {
-                    size + 20
+                    // The first tab also loads the relation for the space.
+                    let hydration = if tab == 0 { size } else { 0 };
+                    assert_eq!(request["hydration_rows"], hydration);
+                    hydration + size + 20
                 } else if tab == 0 {
                     20
                 } else {

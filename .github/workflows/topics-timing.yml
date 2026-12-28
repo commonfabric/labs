@@ -2,10 +2,9 @@ name: Topics page timing
 
 # Times the Topics page of main against the baseline commit named in
 # runtime/client/bench/topics-timing-baseline.json, both on one machine, and
-# writes the comparison to the run's summary. With --report-only a slowdown is
-# reported and the run passes. Without it, a slowdown is measured again, the
-# commit that caused it is searched for, and the run fails. The Benchmark Topic
-# workflow then reports the finding to the team.
+# writes the comparison to the run's summary. A slowdown is measured again, the
+# commit that caused it is searched for, and the run fails. The Pull Request
+# Comments workflow then comments on the pull request that caused it.
 on:
   schedule:
     - cron: "30 9 * * *" # Every night in the team's time zones
@@ -69,7 +68,7 @@ jobs:
         env:
           PASSED: ${{ steps.passed.outputs.sha }}
         run: >
-          deno task bench-topics-guard --report-only
+          deno task bench-topics-guard
           --output "$RUNNER_TEMP/topics-timing.json"
           --finding "$RUNNER_TEMP/finding.json" --passed="$PASSED"
 
@@ -90,9 +89,14 @@ jobs:
             echo "none=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # The Benchmark Topic workflow reads this step's name. A skipped step tells
-      # it that no slowdown was found.
-      - name: 📤 Upload the slowdowns for the Topic
+      # The table above gives no cause. This lists the commits that can be it.
+      - name: 📊 Add the slowdowns and their cause to the summary
+        if: always() && steps.slowdowns.outputs.none != 'true'
+        run: >
+          deno run --frozen --allow-env --allow-read tasks/benchmark-comment.ts
+          text "$RUNNER_TEMP/finding.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 📤 Upload the slowdowns
         if: always() && steps.slowdowns.outputs.none != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

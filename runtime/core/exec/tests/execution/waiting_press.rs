@@ -1,7 +1,7 @@
 //! Checks which presses wait for the answer to an earlier one, and what they
 //! send afterwards (CLIENT-141).
 
-use super::session_draft::{draft, typed};
+use super::session_draft::{draft, session_change, typed};
 use super::*;
 
 const TOPICS: &str = r#"
@@ -117,20 +117,9 @@ impl Page {
             relation: key.relation,
             field,
         };
-        frame.deltas.push(ConfirmedDelta {
-            session: vec![SessionResult {
-                event: event.id,
-                plan: event.plan,
-                values: vec![(slot, packed)],
-            }],
-            window: None,
-            subscription: 1,
-            space_position: self.sequence,
-            user_position: None,
-            request_id: None,
-            policy: None,
-            edits: vec![],
-        });
+        frame
+            .deltas
+            .push(session_change(self.sequence, &event, slot, packed));
         self.core.frame(frame).unwrap();
         self.now += 1.;
         self.core.tick(self.now).unwrap();

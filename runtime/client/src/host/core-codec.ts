@@ -46,6 +46,9 @@ export type SubmitResult =
       readonly event: EventMessage;
       readonly subId: number;
       readonly wait?: undefined;
+
+      /** The pending events that this one can run before (CLIENT-139). */
+      readonly independentOf?: readonly string[];
     }
   );
 
