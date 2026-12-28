@@ -1046,7 +1046,12 @@ pub(crate) struct Shared {
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
-    pub(super) authority: std::sync::RwLock<()>,
+    /// Orders a withdrawal ahead of a returning reader while the withdrawal
+    /// waits for earlier uses of a delegation.
+    pub(super) withdrawal: Mutex<()>,
+    /// Changes with each withdrawal so that a check made without this lock
+    /// can tell whether it still holds.
+    pub(super) authority: std::sync::RwLock<u64>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
@@ -1376,6 +1381,7 @@ impl Directory {
             commits: Default::default(),
             columns: Default::default(),
             plans: Default::default(),
+            withdrawal: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -3663,5 +3669,5 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
 #[test]
 fn a_space_that_each_step_moves_is_small() {
     let size = size_of::<Live>();
-    assert!(size <= 4096, "{size}");
+    assert!(size <= 2560, "{size}");
 }

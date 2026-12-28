@@ -302,7 +302,9 @@ field had no default. Creation is also refused when its view starts to need
 another index, for example for the first five rows of a list in another order.
 The server's log names the pattern or the list whose fields or indexes changed.
 Creation works again when you save the earlier version. A new list is no
-problem, because it gets a table of its own.
+problem, because it gets a table of its own. When several patterns in the source
+share a list, saving the installed pattern adds every ordered index that
+any of those patterns needs on the list.
 
 If you remove the created pattern from the source, its instances stay too. The
 pages that refer to them still show them. If the server cannot load the version
