@@ -283,12 +283,46 @@ impl LabelPosition {
     }
 }
 
-// Only committed reader snapshots publish this immutable prefix. Writer
-// transactions can still roll back and must never advance a reader's cursor.
-pub(crate) struct GrantCache {
-    identity: DatabaseIdentity,
-    position: u64,
-    state: Arc<GrantState>,
+/// The decoded records of the label tables, which only grow. A connection keeps
+/// them, so the next load reads just the records that follow.
+///
+/// Only committed reader snapshots publish this immutable prefix. Writer
+/// transactions can still roll back and must never advance a reader's cursor.
+/// Provisional classes stay in the [`LabelStore`] that staged them.
+#[derive(Default)]
+pub(crate) struct LabelCache {
+    identity: Option<DatabaseIdentity>,
+    atoms: Vec<StoredAtom>,
+    atom_ids: Arc<BTreeMap<StoredAtom, u32>>,
+    classes: Vec<Arc<Class>>,
+    shapes: Shapes,
+    policies: Arc<PolicySet>,
+    grants: Arc<GrantState>,
+    position: MemoPosition,
+}
+
+impl LabelCache {
+    /// Whether the tables still hold every record of this prefix.
+    fn precedes(&self, db: &binding::ReadOnlyDb<'_>, identity: DatabaseIdentity) -> Result<bool> {
+        if self.identity != Some(identity) {
+            return Ok(false);
+        }
+        let heads: Vec<[u64; 4]> = db.query(
+            "SELECT (SELECT coalesce(max(id)+1,0) FROM label_atoms),
+                    (SELECT coalesce(max(id)+1,0) FROM label_dict),
+                    (SELECT coalesce(max(id),0) FROM policies),
+                    (SELECT coalesce(max(id),0) FROM grants)",
+            [],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )?;
+        let kept = [
+            self.atoms.len() as u64,
+            self.classes.len() as u64,
+            self.position.policy,
+            self.position.grants,
+        ];
+        Ok(kept.iter().zip(&heads[0]).all(|(kept, head)| kept <= head))
+    }
 }
 
 /// The class of each committed label. A projection shares this table while the
@@ -304,15 +338,15 @@ pub struct LabelStore {
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
     shapes: Shapes,
-    atoms: BTreeMap<StoredAtom, u32>,
-    policies: PolicySet,
+    atoms: Arc<BTreeMap<StoredAtom, u32>>,
+    policies: Arc<PolicySet>,
     grant_state: Arc<GrantState>,
     position: MemoPosition,
 }
 
 struct ClassEntry {
     handle: TimedLabel,
-    class: Class,
+    class: Arc<Class>,
 }
 
 impl LabelStore {
@@ -333,7 +367,7 @@ impl LabelStore {
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_cached(&snapshot.db().read_only(), Some(&snapshot.db().grants))
+        Self::load_cached(&snapshot.db().read_only(), Some(&snapshot.db().labels))
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
@@ -348,26 +382,51 @@ impl LabelStore {
 
     fn load_cached(
         db: &binding::ReadOnlyDb<'_>,
-        cache: Option<&std::cell::RefCell<Option<GrantCache>>>,
+        cache: Option<&std::cell::RefCell<LabelCache>>,
     ) -> Result<Self> {
         let identity = db.identity()?;
+        // A load that fails leaves nothing behind.
+        let mut kept = cache.map(|cache| cache.take()).unwrap_or_default();
+        if !kept.precedes(db, identity)? {
+            kept = LabelCache::default();
+        }
         let mut labels = Self {
             identity: Some(identity),
+            shapes: kept.shapes,
+            atoms: kept.atom_ids,
+            policies: kept.policies,
+            grant_state: kept.grants,
+            position: kept.position,
             ..Self::default()
         };
-        let mut atoms = Vec::new();
-        scan(db, "label_atoms", "atom", |record| {
+        // Handles belong to one dictionary, and a caller can add labels to its own.
+        for (id, class) in kept.classes.iter().enumerate() {
+            let handle = labels.dictionary.intern(class.label.clone())?;
+            labels
+                .class_ids
+                .insert(handle.class_id(), id as LabelClassId);
+            labels.classes.push(ClassEntry {
+                handle,
+                class: class.clone(),
+            });
+        }
+        let atoms = &mut kept.atoms;
+        let last = atoms.len().checked_sub(1);
+        scan_after(db, "label_atoms", "atom", last, |record| {
             let id = check_id(record, atoms.len())?;
             let atom = codec::decode_atom(record)?;
-            if labels.atoms.insert(atom.clone(), id).is_some() {
+            let ids = Arc::make_mut(&mut labels.atoms);
+            if ids.insert(atom.clone(), id).is_some() {
                 return Err(record.error(0, "duplicate canonical atom"));
             }
             atoms.push(atom);
             Ok(())
         })?;
-        scan(db, "label_dict", "class", |record| {
+        let classes = &mut kept.classes;
+        let last = classes.len().checked_sub(1);
+        scan_after(db, "label_dict", "class", last, |record| {
             let id = check_id(record, labels.classes.len())?;
-            let class = codec::decode_class(record, &atoms, &labels.atoms)?;
+            let class = codec::decode_class(record, atoms, &labels.atoms)?;
             let handle = labels
                 .dictionary
                 .intern(class.label.clone())
@@ -378,32 +437,25 @@ impl LabelStore {
             if labels.class_ids.contains_key(&handle.class_id()) {
                 return Err(record.error(1, "duplicate canonical class"));
             }
+            let class = Arc::new(class);
+            classes.push(class.clone());
             labels.add_class(id, class, handle);
             Ok(())
         })?;
 
-        scan(db, "policies", "policy", |record| {
+        let after = |position: u64| (position != 0).then_some(position as usize);
+        let last = after(labels.position.policy);
+        scan_after(db, "policies", "policy", last, |record| {
             let position = check_position(record, labels.position.policy)?;
             let (id, policy) = codec::decode_policy(record)?;
-            labels.policies.insert(id, policy);
+            Arc::make_mut(&mut labels.policies).insert(id, policy);
             labels.position.policy = position;
             Ok(())
         })?;
 
         let mut grants = GrantDelta::default();
-        if let Some(cache) = cache
-            && let Some(prefix) = cache.take()
-            && prefix.identity == identity
-            && db.query("SELECT coalesce(max(id),0) FROM grants", [], |r| {
-                r.get::<_, u64>(0)
-            })?[0]
-                >= prefix.position
-        {
-            labels.position.grants = prefix.position;
-            labels.grant_state = prefix.state;
-        }
         let start = labels.position.grants;
-        scan_after(db, "grants", "record", start, |record| {
+        scan_after(db, "grants", "record", after(start), |record| {
             let position = check_position(record, labels.position.grants)?;
             let grant = codec::decode_grant(record)?;
             grants
@@ -418,11 +470,15 @@ impl LabelStore {
             grants.apply(Arc::make_mut(&mut labels.grant_state));
         }
         if let Some(cache) = cache {
-            cache.replace(Some(GrantCache {
-                identity,
-                position: labels.position.grants,
-                state: labels.grant_state.clone(),
-            }));
+            cache.replace(LabelCache {
+                identity: Some(identity),
+                shapes: labels.shapes.clone(),
+                atom_ids: labels.atoms.clone(),
+                policies: labels.policies.clone(),
+                grants: labels.grant_state.clone(),
+                position: labels.position,
+                ..kept
+            });
         }
         labels.dictionary.advance_positions(labels.position)?;
         Ok(labels)
@@ -471,7 +527,7 @@ impl LabelStore {
         let id = self.next_class(0)?;
         let class = Class::from_label(label);
         let handle = self.dictionary.intern(class.label.clone())?;
-        self.add_class(id, class, handle);
+        self.add_class(id, Arc::new(class), handle);
         Ok(id)
     }
 
@@ -735,7 +791,7 @@ impl LabelStore {
         Ok(())
     }
 
-    fn add_class(&mut self, id: LabelClassId, class: Class, handle: TimedLabel) {
+    fn add_class(&mut self, id: LabelClassId, class: Arc<Class>, handle: TimedLabel) {
         self.class_ids.insert(handle.class_id(), id);
         Arc::make_mut(&mut self.shapes).insert(class.label.clone(), id);
         self.classes.push(ClassEntry { handle, class });
@@ -748,10 +804,14 @@ impl LabelStore {
                 .dictionary
                 .intern(class.label.clone())
                 .expect("validated class and ID");
-            self.add_class(id, class, handle);
+            self.add_class(id, Arc::new(class), handle);
         }
-        self.atoms.extend(delta.atoms);
-        self.policies.extend(delta.policies);
+        if !delta.atoms.is_empty() {
+            Arc::make_mut(&mut self.atoms).extend(delta.atoms);
+        }
+        if !delta.policies.is_empty() {
+            Arc::make_mut(&mut self.policies).extend(delta.policies);
+        }
         if delta.position.grants != self.position.grants {
             delta.grants.apply(Arc::make_mut(&mut self.grant_state));
         }
@@ -1114,32 +1174,21 @@ fn check_position(record: Record<'_>, previous: u64) -> Result<u64> {
     Ok(previous + 1)
 }
 
-/// Decodes directly from the row buffer under the caller's stable snapshot.
-fn scan(
-    db: &binding::ReadOnlyDb<'_>,
-    table: &'static str,
-    column: &'static str,
-    visit: impl FnMut(Record<'_>) -> Result<()>,
-) -> Result<()> {
-    scan_after(db, table, column, 0, visit)
-}
-
+/// Decodes the records after ID `last` directly from the row buffer under the
+/// caller's stable snapshot. Without one it reads every record, so that the
+/// caller also finds an ID that is too small.
 fn scan_after(
     db: &binding::ReadOnlyDb<'_>,
     table: &'static str,
     column: &'static str,
-    start: u64,
+    last: Option<usize>,
     mut visit: impl FnMut(Record<'_>) -> Result<()>,
 ) -> Result<()> {
+    let first = last.map_or(i64::MIN, |last| last as i64 + 1);
     let mut rejected = None;
-    let filter = if start == 0 {
-        String::new()
-    } else {
-        format!("WHERE id > {start}")
-    };
     db.scan(
-        &format!("SELECT id, {column} FROM {table} {filter} ORDER BY id"),
-        [],
+        &format!("SELECT id, {column} FROM {table} WHERE id >= ? ORDER BY id"),
+        [first],
         |row| {
             let id = row.get(0)?;
             let result = match row.get_ref(1)? {

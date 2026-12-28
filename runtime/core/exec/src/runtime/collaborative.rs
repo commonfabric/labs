@@ -8,11 +8,19 @@ use std::collections::BTreeMap;
 
 pub type Address = (RowKey, FieldId);
 
+/// Reads the edits after a version from the store, oldest first. `None` if the
+/// store does not have all of them.
+pub type ReadEdits<'a> = dyn Fn(&Address, u64) -> Option<Vec<Edit>> + 'a;
+
 /// History after compaction starts at `floor`. Its labels are those of
 /// the field read that supplied this snapshot.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct TextState {
     pub floor: u64,
+    /// The number of edits after `floor` that the host left out. `edits` starts
+    /// behind them. Only a handler that maps a position from an earlier version
+    /// needs one of them.
+    pub omitted: u64,
     pub edits: Vec<Edit>,
     pub anchors: BTreeMap<(u32, Address, u32), TimedLabel>,
 }
@@ -26,19 +34,35 @@ impl TextState {
     }
 
     pub fn version(&self) -> u64 {
-        self.floor + self.edits.len() as u64
+        self.floor + self.omitted + self.edits.len() as u64
     }
 
-    pub fn position(&self, version: u64, mut offset: u32) -> Result<u32, Error> {
-        let start = version.checked_sub(self.floor).ok_or(Error::Stale)?;
-        if version > self.version() {
-            return Err(Error::Future);
-        }
-        for edit in &self.edits[start as usize..] {
-            offset = edit.position(offset, false)?;
-        }
-        Ok(offset)
+    /// Whether the history has the edits after `version`, but the host left some
+    /// of them out here.
+    pub fn omits(&self, version: u64) -> bool {
+        (self.floor..self.floor + self.omitted).contains(&version)
     }
+
+    /// The edits after `version`, oldest first. `Stale` if some of them are not
+    /// here.
+    pub fn since(&self, version: u64) -> Result<&[Edit], Error> {
+        let start = version
+            .checked_sub(self.floor + self.omitted)
+            .ok_or(Error::Stale)?;
+        let start = usize::try_from(start).map_err(|_| Error::Future)?;
+        self.edits.get(start..).ok_or(Error::Future)
+    }
+
+    pub fn position(&self, version: u64, offset: u32) -> Result<u32, Error> {
+        map_position(self.since(version)?, offset)
+    }
+}
+
+/// Where `offset` is after `edits`.
+pub fn map_position(edits: &[Edit], offset: u32) -> Result<u32, Error> {
+    edits
+        .iter()
+        .try_fold(offset, |offset, edit| edit.position(offset, false))
 }
 
 /// Metadata on a staged ordinary write. The transaction adopts it only
@@ -299,8 +323,54 @@ pub mod durable {
         view: &OverlayView<'_>,
         overlay: &mut EventOverlay,
         entry: &Staged,
+        resolve: impl FnMut(&Address) -> Result<Field>,
+        class: impl FnMut(&TimedLabel) -> Result<u32>,
+    ) -> Result<()> {
+        prepare(entry, resolve, class, |write| write.stage(view, overlay))
+    }
+
+    /// A text operation with permanent field addresses and store label classes.
+    #[derive(Debug, Eq, PartialEq)]
+    pub enum Write {
+        Edit(Field, Edit, Text, u32),
+        Clear(Field),
+        Position(Field, u64, Anchor),
+    }
+
+    impl Write {
+        /// Stages the operation in the same transaction as its row.
+        pub fn stage(&self, view: &OverlayView<'_>, overlay: &mut EventOverlay) -> Result<()> {
+            match self {
+                Self::Clear(holder) => overlay.clear_anchors(*holder),
+                Self::Position(field, version, anchor) => {
+                    view.anchor_text(overlay, *field, Some(*version), *anchor)?
+                        .map_err(|_| Error::Format("Invalid selection version or offset"))?;
+                }
+                Self::Edit(target, edit, next, label) => {
+                    view.edit_text(overlay, *target, None, edit.changes().to_vec())?
+                        .map_err(|_| Error::Format("Invalid handler edit"))?;
+                    let (_, updated) = overlay
+                        .upserts
+                        .last()
+                        .ok_or(Error::Format("Missing text write"))?;
+                    if updated.fields.get(&target.field)
+                        != Some(&commonfabric_core_store::schema::Value::text(next))
+                    {
+                        return Err(Error::Format("Inconsistent text write"));
+                    }
+                    overlay.set_text_label(*target, *label)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Resolves every label while the invocation's dictionary is available.
+    pub fn prepare(
+        entry: &Staged,
         mut resolve: impl FnMut(&Address) -> Result<Field>,
         mut class: impl FnMut(&TimedLabel) -> Result<u32>,
+        mut emit: impl FnMut(Write) -> Result<()>,
     ) -> Result<()> {
         let Some(write) = &entry.text else {
             return Ok(());
@@ -311,29 +381,21 @@ pub mod durable {
             let Value::Text(next) = &*datum.value else {
                 return Err(invalid);
             };
-            view.edit_text(overlay, target, None, edit.changes().to_vec())?
-                .map_err(|_| Error::Format("Invalid handler edit"))?;
-            let (_, updated) = overlay
-                .upserts
-                .last_mut()
-                .ok_or(Error::Format("Missing text write"))?;
-            if updated.fields.get(&target.field)
-                != Some(&commonfabric_core_store::schema::Value::text(next))
-            {
-                return Err(invalid);
-            }
-            overlay.set_text_label(target, class(&datum.label)?)?;
-            return Ok(());
+            return emit(Write::Edit(
+                target,
+                edit.clone(),
+                next.clone(),
+                class(&datum.label)?,
+            ));
         }
         if let (TextWrite::Clear, Change::Set(row, field, _)) = (write, &entry.change) {
-            overlay.clear_anchors(resolve(&(row.clone(), *field))?);
-            return Ok(());
+            return emit(Write::Clear(resolve(&(row.clone(), *field))?));
         }
         let mut position =
             |holder: Address, datum: &Datum, source: &Address, version: u64| -> Result<()> {
                 let field = resolve(source)?;
                 let holder = resolve(&holder)?;
-                overlay.clear_anchors(holder);
+                emit(Write::Clear(holder))?;
                 let writer_label = class(&datum.label)?;
                 let fields = record(datum).ok_or(Error::Format("Expected a stored position"))?;
                 for (&slot, value) in fields {
@@ -341,10 +403,9 @@ pub mod durable {
                         return Err(Error::Format("Expected a text offset"));
                     };
                     let offset = f64::from_bits(n.bits()) as u32;
-                    view.anchor_text(
-                        overlay,
+                    emit(Write::Position(
                         field,
-                        Some(version),
+                        version,
                         Anchor {
                             holder,
                             slot,
@@ -353,8 +414,7 @@ pub mod durable {
                             writer_label,
                             field_label: 0,
                         },
-                    )?
-                    .map_err(|_| Error::Format("Invalid selection version or offset"))?;
+                    ))?;
                 }
                 Ok(())
             };
@@ -398,12 +458,15 @@ pub mod durable {
             resolve,
             holds,
             |_, id, _| label(id),
+            true,
         )
     }
 
     /// Restores positions with a class resolver scoped to each stored field.
     /// Expiry bindings can differ between two holders of the same class.
     /// `holds` tells whether a field can hold a position in this world.
+    /// Without `edits`, the state has only the number of its edits.
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_bound(
         world: &mut World,
         snapshot: &Snapshot<'_>,
@@ -412,16 +475,10 @@ pub mod durable {
         mut resolve: impl FnMut(Field) -> Result<Address>,
         holds: impl Fn(&Address) -> bool,
         mut label: impl FnMut(Field, u32, &mut LabelDictionary) -> Result<TimedLabel>,
+        edits: bool,
     ) -> Result<()> {
         let source = resolve(field)?;
-        let floor = text::floor(snapshot, field)?;
-        let edits = text::since(snapshot, field, floor)?
-            .map_err(|_| Error::Format("Missing text history"))?;
-        let mut state = TextState {
-            floor,
-            edits: edits.into_iter().map(|k| k.edit).collect(),
-            ..Default::default()
-        };
+        let mut state = load(snapshot, field, edits)?;
         for a in text::anchors(snapshot, field)? {
             let holder = resolve(a.holder)?;
             if !world.rows.contains_key(&holder.0) || !holds(&holder) {
@@ -446,6 +503,28 @@ pub mod durable {
         }
         world.text.insert(source, state);
         Ok(())
+    }
+
+    /// The stored history of `field` without its positions. Without `edits`, the
+    /// state has only the number of its edits.
+    pub fn load(snapshot: &Snapshot<'_>, field: Field, edits: bool) -> Result<TextState> {
+        let floor = text::floor(snapshot, field)?;
+        if !edits {
+            return Ok(TextState {
+                floor,
+                omitted: text::version(snapshot, field)?
+                    .checked_sub(floor)
+                    .ok_or(Error::Format("Invalid text history floor"))?,
+                ..Default::default()
+            });
+        }
+        let edits = text::since(snapshot, field, floor)?
+            .map_err(|_| Error::Format("Missing text history"))?;
+        Ok(TextState {
+            floor,
+            edits: edits.into_iter().map(|k| k.edit).collect(),
+            ..Default::default()
+        })
     }
 
     /// Advances text metadata over predecessors whose ordinary rows are
@@ -492,6 +571,7 @@ pub mod durable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_ir::collaborative::Change;
     use commonfabric_core_kernel::{Atom, Label, MemoPosition, make_principal};
 
     #[test]
@@ -525,5 +605,44 @@ mod tests {
             &clearance,
             &field
         ));
+    }
+
+    /// Inserts one unit at the start, `count` times.
+    fn edits(from: u32, count: u32) -> Vec<Edit> {
+        let change = Change {
+            from: 0,
+            to: 0,
+            insert: vec![65],
+        };
+        (from..from + count)
+            .map(|len| Edit::new(len, vec![change.clone()]).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_history_without_its_first_edits_maps_only_the_later_versions() {
+        let whole = TextState {
+            floor: 5,
+            edits: edits(10, 4),
+            ..Default::default()
+        };
+        let short = TextState {
+            floor: 5,
+            omitted: 3,
+            edits: edits(13, 1),
+            ..Default::default()
+        };
+        assert_eq!((whole.version(), short.version()), (9, 9));
+        for state in [&whole, &short] {
+            assert_eq!(state.position(4, 2), Err(Error::Stale));
+            assert_eq!(state.position(8, 2), Ok(3));
+            assert_eq!(state.position(9, 2), Ok(2));
+            assert_eq!(state.position(10, 2), Err(Error::Future));
+        }
+        assert_eq!(whole.position(5, 2), Ok(6));
+        assert_eq!(short.position(5, 2), Err(Error::Stale));
+        let omitted = |state: &TextState| (4..=10).filter(|&v| state.omits(v)).collect::<Vec<_>>();
+        assert!(omitted(&whole).is_empty());
+        assert_eq!(omitted(&short), [5, 6, 7]);
     }
 }

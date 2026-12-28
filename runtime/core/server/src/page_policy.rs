@@ -33,9 +33,10 @@ fn inline_scripts(html: &str) -> Vec<&str> {
     scripts
 }
 
-/// Admits the build's own files and the scripts written in `html`. Patterns
-/// draw images and play media from any server, and components carry their
-/// styles inline. Every other source is this server. `blob:` is no script
+/// Admits the build's own files and the scripts written in `html`. Components
+/// carry their styles inline. The background of `cf-map` is the only thing that
+/// the page loads from another server. A browser requests a picture as soon as
+/// the page names it, so its address could carry data away. `blob:` is no script
 /// source, because files people upload are shown from `blob:` locations. The
 /// page hashes with WebAssembly, and `'wasm-unsafe-eval'` admits no JavaScript.
 pub(crate) fn shell(html: &[u8]) -> HostResult<HeaderValue> {
@@ -53,8 +54,8 @@ pub(crate) fn shell(html: &[u8]) -> HostResult<HeaderValue> {
          worker-src 'self'; \
          connect-src 'self'; \
          style-src 'unsafe-inline'; \
-         img-src * data: blob:; \
-         media-src * data: blob:; \
+         img-src 'self' data: blob: https://tile.openstreetmap.org; \
+         media-src 'self' data: blob:; \
          font-src 'self' data:; \
          frame-src 'self'; \
          object-src 'none'; \
@@ -107,5 +108,15 @@ mod tests {
             assert_eq!(shell(html.replace('\n', end).as_bytes()).unwrap(), policy);
         }
         assert!(shell(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn admits_no_other_server_but_the_one_of_the_map() {
+        let policy = shell(b"<script>one</script>").unwrap();
+        let sources = policy.to_str().unwrap().split([' ', ';']);
+        let others: Vec<_> = sources
+            .filter(|source| source.contains('*') || source.contains("//"))
+            .collect();
+        assert_eq!(others, ["https://tile.openstreetmap.org"]);
     }
 }
