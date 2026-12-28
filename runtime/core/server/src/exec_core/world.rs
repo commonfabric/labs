@@ -338,6 +338,49 @@ impl PageRows {
     }
 }
 
+/// The label classes that each decoded row uses, and the number of rows that
+/// use each class. `check_local` checks every class of a projection, so a class
+/// has to leave the projection together with its last row.
+#[derive(Default)]
+struct ClassUses {
+    rows: BTreeMap<[u8; 32], Box<[u32]>>,
+    counts: BTreeMap<u32, usize>,
+}
+
+impl ClassUses {
+    fn record(&mut self, row: &image::Row) {
+        self.release(&row.id);
+        let classes: BTreeSet<_> = row_classes(row).collect();
+        if classes.is_empty() {
+            return;
+        }
+        for &class in &classes {
+            *self.counts.entry(class).or_default() += 1;
+        }
+        self.rows.insert(row.id, classes.into_iter().collect());
+    }
+
+    /// Removes a row, and returns the classes that no other row uses.
+    fn release(&mut self, id: &[u8; 32]) -> Vec<u32> {
+        let mut classes = self.rows.remove(id).unwrap_or_default().into_vec();
+        classes.retain(|class| {
+            let count = self.counts.get_mut(class).expect("counted class");
+            *count -= 1;
+            let unused = *count == 0;
+            if unused {
+                self.counts.remove(class);
+            }
+            unused
+        });
+        classes
+    }
+
+    fn bytes(&self) -> usize {
+        // Include an allowance for the tree nodes and the list of each row.
+        (self.rows.len() + self.counts.len()) * 128
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
     pub(super) pages: PageRows,
@@ -367,9 +410,7 @@ pub(super) struct Projection {
     existence: BTreeSet<u32>,
     /// Whether a decoded row refers to another one.
     refers: bool,
-    // A session edit can retain its whole class set even when other
-    // collections carry unrelated private labels.
-    local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
+    class_uses: ClassUses,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
@@ -1330,7 +1371,7 @@ impl Worlds {
             + projection.classes.len() * 128
             + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
             + projection.others.len() * 16
-            + projection.local_classes.len() * 128;
+            + projection.class_uses.bytes();
         projection.retained_bytes = projection.world.projection_bytes() + beside;
         let fits =
             |bytes| rows <= MAX_CACHED_PROJECTION_ROWS && bytes <= MAX_CACHED_PROJECTION_BYTES;
@@ -1586,11 +1627,16 @@ impl Worlds {
         self.touched.clear();
     }
 
-    /// The rows of each kept copy with their positions, for a comparison.
+    /// The rows of each kept copy with their positions, and the label classes
+    /// that it checks, for a comparison.
     #[cfg(test)]
     pub(super) fn copies(&self) -> Vec<Vec<String>> {
         let rows = |entry: &Projection| {
-            let mut rows = vec![format!("{:?} {:?}", entry.references, entry.expired)];
+            let classes: BTreeSet<_> = entry.classes.keys().filter(|&&id| id != 0).collect();
+            let mut rows = vec![format!(
+                "{:?} {:?} {classes:?}",
+                entry.references, entry.expired
+            )];
             for relation in &entry.activated {
                 let stored = entry
                     .pages
@@ -1719,6 +1765,7 @@ impl Worlds {
             );
         }
         let mut changed = Vec::new();
+        let mut unused = BTreeSet::new();
         for &(k, id) in &entry.dirty {
             let shared =
                 required.contains(&k.relation) || (!rebuild && entry.loaded.contains(&k.relation));
@@ -1730,6 +1777,7 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
+            unused.extend(entry.class_uses.release(&id));
             let prior = entry.world.rows.remove(&row_key);
             entry.world.partitions.remove(&row_key);
             let current = if self.touched.contains(&(k, id)) {
@@ -1765,17 +1813,15 @@ impl Worlds {
                     });
                 }
             }
-            // Other rows can still refer to a disappearing target. A replaced
-            // row can also be the last user of a class checked by check_local.
-            // Rehydrate when a row-level update cannot retire that state.
+            // Other rows can still refer to a disappearing target. Inspection
+            // takes classes from the store, where a scoped field has a label that
+            // no decoded row uses. Rehydrate when a row-level update cannot
+            // retire that state.
             if was_visible
                 && (current.is_none()
-                    || (entry.classes.keys().any(|&class| class != 0)
-                        && !entry.local_classes.get(&id).is_some_and(|prior| {
-                            current
-                                .as_ref()
-                                .is_some_and(|row| prior.is_subset(&row_classes(row).collect()))
-                        }))
+                    || (entry.inspected.contains_key(&k.relation)
+                        && !cursor::local_fields(plan, k.relation)
+                        && entry.classes.keys().any(|&class| class != 0))
                     || entry.expired.contains(&k.relation))
             {
                 rebuild = true;
@@ -1818,6 +1864,31 @@ impl Worlds {
                 changed.push(row);
             }
         }
+        let directory = reader
+            .selection
+            .directory
+            .as_ref()
+            .filter(|_| changed_input);
+        if !rebuild {
+            if let Some(directory) = directory {
+                // Binding fills missing fields and appends synthetic defaults
+                // for absent singletons. Keep only the actual replacements.
+                let count = changed.len();
+                directory.bind(plan, policy, &mut changed)?;
+                changed.truncate(count);
+            }
+            viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
+            // Both steps can replace the label of a field, so only their result
+            // tells whether a class has lost its last use.
+            for row in &changed {
+                for class in row_classes(&row.row) {
+                    unused.remove(&class);
+                }
+            }
+            rebuild = unused
+                .iter()
+                .any(|class| !policy.bindings.values().any(|bound| bound == class));
+        }
         if rebuild {
             // The new copy has only the shared relations that the caller needs.
             changed.retain(|row| required.contains(&row.relation));
@@ -1849,19 +1920,6 @@ impl Worlds {
                     &mut entry.world,
                 ))?;
             }
-            let directory = reader
-                .selection
-                .directory
-                .as_ref()
-                .filter(|_| changed_input);
-            if let Some(directory) = directory {
-                // Binding fills missing fields and appends synthetic defaults
-                // for absent singletons. Keep only the actual replacements.
-                let count = changed.len();
-                directory.bind(plan, policy, &mut changed)?;
-                changed.truncate(count);
-            }
-            viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
             let ranges = entry.share(plan, reader, root, &missing)?;
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
@@ -2150,9 +2208,8 @@ impl Projection {
     ) -> HostResult<()> {
         for row in &changed {
             self.existence.insert(row.row.labels.existence);
-            if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
-                self.local_classes
-                    .insert(row.row.id, row_classes(&row.row).collect());
+            if incremental {
+                self.class_uses.record(&row.row);
             }
             if let Some(t) = row.row.expiry {
                 if t >= policy.time as i64 {

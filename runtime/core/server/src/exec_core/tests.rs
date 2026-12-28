@@ -1062,7 +1062,11 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
     let relation = key(&fixture(), REL);
     let indexes = store.indexes(relation)?;
     let own = private(&did(&actor.principal.0));
-    let own = labels.intern_labels(&mut store, &[own])?[0];
+    let by = |name: &str| client::supplied_label(name.into());
+    let interned = labels.intern_labels(&mut store, &[own, by("ana"), by("bo")])?;
+    let [own, ana, bo] = interned[..] else {
+        panic!("Missing class")
+    };
     let sibling = [3; 32];
     let mut version = 0;
     // Writes the row with a new content, or removes it if it gets no owner.
@@ -1129,8 +1133,23 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
             (20..40).map(|id| (id, here, None, 0)).collect(),
             Some(1),
         ),
-        ("with a label", vec![(10, here, None, own)], None),
-        ("without its label", vec![(10, here, None, 0)], None),
+        ("with a label", vec![(10, here, None, own)], Some(0)),
+        ("without its label", vec![(10, here, None, 0)], Some(1)),
+        ("by one person", vec![(11, here, None, ana)], Some(0)),
+        (
+            "by two people",
+            vec![(12, here, None, bo), (13, here, None, ana)],
+            Some(0),
+        ),
+        ("again", vec![(12, here, None, bo)], Some(0)),
+        ("by the other person", vec![(11, here, None, bo)], Some(0)),
+        (
+            "in exchange",
+            vec![(11, here, None, ana), (13, here, None, bo)],
+            Some(0),
+        ),
+        ("without the first", vec![(11, here, None, bo)], Some(1)),
+        ("with the first again", vec![(11, here, None, ana)], Some(0)),
     ] {
         let mut changed = vec![];
         for (id, owner, expiry, label) in rows {
@@ -1164,6 +1183,95 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
         if let Some(loads) = loads
             && !cursor::check_loads()
         {
+            assert_eq!(loaded, loads, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A personal value takes the place of the field in the shared row, and its label
+/// takes the place of the field's label. A label that only the shared row still
+/// has leaves the kept copy.
+#[test]
+fn a_kept_list_drops_the_label_of_a_replaced_personal_value() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let column = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    plan.interface
+        .field_scopes
+        .insert(column.clone(), Scope::PerUser);
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let by = |name: &str| client::supplied_label(name.into());
+    let interned = labels.intern_labels(&mut store, &[by("ana"), by("bo")])?;
+    let [ana, bo] = interned[..] else {
+        panic!("Missing class")
+    };
+    let relation = key(&plan, REL);
+    let mut row = empty([1; 32], instance, 0, &store.indexes(relation)?);
+    row.version = 1;
+    row.fields.insert(KEY.0, Stored::Int(1));
+    row.field_labels.insert(KEY.0, ana);
+    store.write(|w| w.upsert(relation, &row))?;
+    let owner = Id::from_bytes(row.id);
+    let state = commonfabric_core_store::instances::StateKey {
+        site: columns::flag_key(&plan, &column),
+        lineage: plan.header.lineage,
+        partition: &actor.principal.0,
+    };
+    let assign = |store: &mut Store, label| {
+        let value = commonfabric_core_store::instances::Labeled {
+            value: Stored::Int(2),
+            label,
+        };
+        store.write(|w| w.handle_state(state, owner, &value, |_, _| Ok(value.clone())))
+    };
+    assign(&mut store, ana)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let now = policy_time(&sequencer)?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+    let mut revision = 0;
+    for (case, label, loads) in [("the same", ana, 0), ("another", bo, 1), ("kept", bo, 0)] {
+        assign(&mut store, label)?;
+        let changed = [(relation, row.id)];
+        worlds.mark_changed(changed.into_iter());
+        worlds.settle();
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let mut copies = |worlds: &mut Worlds| -> HostResult<_> {
+            revision += 1;
+            core.bindings.revisions.insert(relation, revision);
+            world::LOADS.set(0);
+            core.bindings.refresh(
+                actor.id,
+                &sequencer,
+                &mut labels,
+                now,
+                None,
+                vec![],
+                &changed,
+                worlds,
+                &mut BatchDelivery::default(),
+            )?;
+            Ok((worlds.copies(), world::LOADS.get()))
+        };
+        let (kept, loaded) = copies(&mut worlds)?;
+        let (fresh, _) = copies(&mut Worlds::default())?;
+        assert_eq!(kept, fresh, "{case}");
+        assert_eq!(fresh.len(), 1, "{case}");
+        if !cursor::check_loads() {
             assert_eq!(loaded, loads, "{case}");
         }
     }
