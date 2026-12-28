@@ -355,6 +355,8 @@ pub(in crate::directory) struct Action {
     pub disclosed: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
+    /// Optional numeric fields supplied by a pointer press.
+    pub fractions: BTreeSet<u32>,
     pub input_wrappers: BTreeMap<u32, u32>,
     pub captures: BTreeMap<u32, Datum>,
     pub positions: Positions,
@@ -991,6 +993,7 @@ fn action_for(
         return None;
     };
     let mut inputs = BTreeMap::new();
+    let mut fractions = BTreeSet::new();
     let mut input_wrappers = BTreeMap::new();
     let mut captures = BTreeMap::new();
     for (field, argument) in &event.arguments {
@@ -998,9 +1001,8 @@ fn action_for(
             EventArgument::Payload { name } => {
                 // CLIENT-67. The same typed component event as the browser
                 // can carry one signed scalar inside a detail record.
-                if let TypeDef::Record { fields: nested } =
-                    &plan.types[fields.get(field)?.ty.0 as usize]
-                {
+                let input = fields.get(field)?;
+                if let TypeDef::Record { fields: nested } = &plan.types[input.ty.0 as usize] {
                     let (&key, inner) = nested.first_key_value()?;
                     if nested.len() != 1
                         || !matches!(plan.types[inner.ty.0 as usize], TypeDef::String)
@@ -1008,6 +1010,12 @@ fn action_for(
                         return None;
                     }
                     input_wrappers.insert(field.0, key);
+                }
+                if input.optional
+                    && matches!(plan.types[input.ty.0 as usize], TypeDef::Number)
+                    && matches!(name.index_key(), b"fractionX" | b"fractionY")
+                {
+                    fractions.insert(field.0);
                 }
                 inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
             }
@@ -1025,6 +1033,7 @@ fn action_for(
         disclosed,
         bindings,
         inputs,
+        fractions,
         input_wrappers,
         captures,
         positions,

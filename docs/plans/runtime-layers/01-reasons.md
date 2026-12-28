@@ -40,7 +40,7 @@ decision.
 | --- | --- |
 | A verb that runs in another pattern of the same event (`event.rs`, after `verb_access`) | `.map_err(\|_\| Policy)` discards the inner result, so "Enter a title" is lost |
 | A call into another space (`Answer` in `event/calls.rs`, XSPACE-69) | The text is discarded by design, the class stays |
-| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event }`) | It has no reason. `abi/browser-codec.ts` writes `policy` for tag 8. A refused view uses `ViewRefused` (tag 15) with the subscription number, so its place can show the refusal |
+| The browser core (`exec/src/client/mod.rs`, `Change::Refused { event }`) | It has no reason. `abi/browser-codec.ts` writes `policy` for tag 8. A refused view uses `ViewRefused` (tag 16) with the subscription number, so its place can show the refusal |
 | `refusalMessage` in `runtime/lib-shell/src/row/mount.ts` | Nothing. It shows a handler's text, and one sentence for each other class |
 | Command line (`cf/src/main.rs`), files (`runtime/fuse/row-mount/vfs.ts`), agent harness (`harness/fabric/src/events.rs`) | Nothing. Each has a list of the classes: exit statuses, error numbers; the model gets class and detail. There is no MCP code |
 

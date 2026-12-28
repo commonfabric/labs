@@ -66,6 +66,7 @@ impl PublishedRoles {
     /// Applies one committed membership delta while preserving older heads.
     pub fn update(&mut self, subject: Subject, role: Option<Role>) {
         match subject {
+            Subject::Group(_) => {}
             Subject::Everyone => self.everyone = role.map(|r| r.min(Role::Writer)),
             Subject::Principal(id) => match (&mut self.personal, role) {
                 (Some(root), Some(r)) => Node::set(root, 0, id, r),

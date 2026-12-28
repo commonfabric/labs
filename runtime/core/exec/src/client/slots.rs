@@ -435,6 +435,7 @@ impl Trees {
                     Change::Refused { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
+                    | Change::TextLost
                     | Change::Outdated
                     | Change::Threw { .. } => {}
                 },
@@ -900,7 +901,7 @@ impl render::Snapshot for Library<'_> {
             self.state,
             &self.request.space,
             &instance,
-            hash,
+            &verified,
             self.policy.partition,
         );
         let mut arrays = PlanTable::new();

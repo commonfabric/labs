@@ -2,6 +2,10 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import baseline from "../bench/server-timing-baseline.json" with {
+  type: "json",
+};
+import { compareRuns } from "./bench-guard.ts";
 import {
   builtPrograms,
   gateARun,
@@ -85,6 +89,33 @@ describe("bench-server-guard", () => {
   describe("serverBenchmark()", () => {
     it("runs both versions together four times", () => {
       expect(serverBenchmark(10).order).toEqual({ rounds: 4 });
+    });
+
+    it("gives each operation in the baseline file its own limit", () => {
+      const { limitPercent, actionLimitPercent } = baseline;
+      const benchmark = serverBenchmark(limitPercent, actionLimitPercent);
+      const run = (ms: number) => ({
+        values: Object.fromEntries(
+          Object.keys(benchmark.actions).map((action) => [action, { ms }]),
+        ),
+      });
+      const over = (percent: number) =>
+        compareRuns(
+          benchmark,
+          Array(4).fill(run(100)),
+          Array(4).fill(run(100 + percent)),
+        ).filter(({ measures }) => measures.ms.over)
+          .map(({ action }) => action);
+      const own = Object.entries(actionLimitPercent);
+      expect(own.length).toBeGreaterThan(0);
+      const others = Object.keys(benchmark.actions)
+        .filter((action) => !(action in actionLimitPercent));
+      expect(over(limitPercent - 1)).toEqual([]);
+      expect(over(limitPercent + 1)).toEqual(others);
+      for (const [action, limit] of own) {
+        expect(over(limit - 1)).not.toContain(action);
+        expect(over(limit + 1)).toContain(action);
+      }
     });
   });
 });

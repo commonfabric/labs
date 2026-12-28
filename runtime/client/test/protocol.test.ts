@@ -22,6 +22,7 @@ import {
   writeObservation,
   writeResponse,
 } from "../src/protocol/outcome.ts";
+import { textLost } from "../src/render/renderer.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -748,6 +749,25 @@ describe("browserCoreCodec.decodeSubmit", () => {
 });
 
 describe("browserCoreCodec.decodeChanges", () => {
+  it("distinguishes lost text from a refusal of one view", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(2);
+    write.u8(15);
+    write.u8(16);
+    write.u32(7);
+    const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
+    expect(changes).toEqual([
+      { kind: "Refused", event: undefined, reason: textLost },
+      {
+        kind: "Refused",
+        subId: 7,
+        event: undefined,
+        reason: { class: "policy" },
+      },
+    ]);
+  });
+
   it("gives the reason of a list that has no rows", () => {
     // A list that is pending or syncing still loads. The others failed.
     for (
