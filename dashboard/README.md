@@ -70,6 +70,8 @@ dashboard/
   tile-page-client.ts  the browser half of that page
   viewer-times.ts  the times a page marks, shown in the reader's time zone
   texture.ts    the textures behind a box that shows a status
+  router-usage.ts  the Memory routers' hourly usage reports, and what in them is near a limit or past one
+  router-usage-page.ts  the page behind the router usage tile: a chart of each number for each hour
   runners-page.ts  the runners page, and the script it hands the browser
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
   runner-controller.ts what the CI runner controller reports of its passes, from its status stream
@@ -129,7 +131,7 @@ starts the timing again.
 Every tile on the dashboard is 256 pixels wide, and every row of tiles is as
 tall as the tallest tile, so each tile has one shape wherever it is shown.
 `registry.ts` lays the tiles out in several arrangements: three, four, five,
-six and eight tiles across, and a single column. The page lays itself out in
+seven and nine tiles across, and a single column. The page lays itself out in
 each arrangement at its natural size, header and foot included. It then shows
 the arrangement that fits the window at the largest scale, scaled to fit, the
 way a browser zooms a page. A wide window takes a wide arrangement, a tall one
@@ -153,17 +155,18 @@ board that fits whole fills its window at any zoom.
 Every arrangement but the single column keeps related tiles beside each other,
 in a line across or down, in the same order: the tiles of each repository, each
 kind of tile across the repositories (trust, duration, flakes, selection,
-coverage), the two benchmark tiles, the two production tiles, the three spend
-tiles, and the people, which are the onboarding tile and the three counts of
-people. A line can run across in one arrangement and down in another; six across
-is four across turned on its side, and eight across is three across turned on
-its side. A single column cannot keep each kind of tile across the repositories
+coverage), the two benchmark tiles, the three production tiles (the router
+usage tile is the third), the three spend tiles, and the people, which are the onboarding tile and the three counts of
+people. A line can run across in one arrangement and down in another; seven
+across is four across turned on its side, and nine across is three across turned
+on its side. A single column cannot keep each kind of tile across the repositories
 together and each repository's tiles together too. It keeps the kinds: the ci
 tile, then trust, duration, flakes, selection and coverage across the
 repositories, then the benchmarks, production, spend, and the people.
 
-Every arrangement fills every cell. The placeholder fills a cell that the other
-tiles leave over, as they do in five across, and the other arrangements hide it.
+Every arrangement fills every cell. The placeholder fills each cell that the
+other tiles leave over. Five across and the single column leave none, and hide
+it.
 A tile can fill more than one cell: the page then shows copies of it, and an
 arrangement with fewer cells for it hides the rest. `registry.test.ts` checks
 that every arrangement holds every tile but the placeholder once, and keeps
@@ -379,8 +382,8 @@ instead. The page follows its stream with the dashboard's own code
 (`followUpdates` in `stream-client.ts`), reopens it once it has heard nothing
 for three heartbeat periods, and its badge reads OFFLINE while it cannot hear
 the server. A page is rendered only while some browser is showing it. The test
-selection page, the CI jobs page, the repository pages, and the pages of tiles
-shown on their own are live, so a screen left on one follows the manifests as
+selection page, the CI jobs page, the router usage page, the repository pages,
+and the pages of tiles shown on their own are live, so a screen left on one follows the manifests as
 the publisher writes them, or the tiles' collections as they make them.
 
 The tab favicon follows the most urgent tile on the dashboard. It is red when
@@ -1423,6 +1426,7 @@ installation with the same permissions; see [Credentials](#credentials).
 | labs coverage debt, cfs coverage debt | a repository's whole uncovered-line count and what a median day does to it, read from the coverage measurements each `main` run writes into the test-run record store (`docs/development/COVERAGE.md`). A day's figure is the mean over every run of that day that measured it in a run attempt that passed, and the tile opens a coverage object only once the run lists say its attempt passed. A run attempt that failed measured through tests that failed or never ran, and reads high by as much as those tests would have covered, which can be thousands of lines. The store does not say whether a run passed, so the tile reads that from the dashboard's shared lists of the runs of the workflow that writes the measurements, `deno.yml` for labs and `test-fast.yml` for cfs, which carry each `main` run's latest attempt and how it concluded, or, for an attempt newer than the one those lists hold, from GitHub's record of that run. An attempt that a later attempt of its run replaced is passed over, and so is a re-run of a run created more than a day before the day it is filed under, since it measured an older commit. A day holding an attempt not yet known to have finished, or last read before it was two days old, is charted with what it has and read again on every refresh until neither is true. A day on which no attempt passed has no measurement. The headline is the count the newest qualifying run measured. Under it, a signed rate gives the median day's move over the last three weeks, and how long that pace takes to double the debt, or, for a fall, to clear it, as in `+12 per day, doubles in 9mo`. The chart plots each day's mean over eight weeks with the three weeks highlighted. Its vertical scale uses the highlighted days, so older extremes can extend outside the chart. Amber means that pace doubles the debt within a year; a median rise takes more than half the days in the window, so a day that added debt says nothing on its own. Red means five days have passed with nothing measured: the measurement itself has stopped, and the tile does not stand on a stale number. It goes gray until the window holds a week of days to take a median over. A run whose pattern compile cache missed is passed over, because a cold run reaches branches a warm one does not and reads low. It looks for a landing every five minutes, which costs a listing of the store for each of today and yesterday, and a reading of the shared run lists, when none has happened. The tile's cache file keeps the figure of each object of a day that can still change, so a restart opens only objects that are new; with no usable history in the cache file, as when there is no file or its days are in another format, the first collection reads the shared run list back eight weeks and opens the coverage object of every passing `main` run in them; the figure itself cannot exist until the `main` run for a landed commit has finished and the relay has stored its coverage measurements | `GH_TOKEN` (or `GITHUB_TOKEN`) |
 | production | a direct synthetic HTTP check of the public commonfabric.com site, synthetic HTTP checks of `/_health` on estuary and rapids, plus a name or reachability check for all three and for the bastion, the production and staging shells, the LLM gateway, and the sandbox service. When every host is well the headline counts them up. When a host has nothing behind it at all, the headline names that host, as in `bastion down`, and counts them when there is more than one, as in `2 hosts down`. Otherwise it names the worst condition seen, such as a response time or an HTTP status. Estuary and rapids keep their response times in the body while the tile is green or orange. Commonfabric.com stays out of the body while it is good. Hosts without a health request stay out for as long as they answer, and a red tile drops all the green hosts. Red means the tile found nothing at the other end — a name with no A or AAAA record, a tailnet host the proxy cannot reach, or an HTTP request that never connected — and it also means a server health response other than 200, a health response over 1000 ms, or a commonfabric.com 5xx response. Orange means a health response over 500 ms, a commonfabric.com 4xx response or response over 2500 ms, or a resolver that failed, which leaves the tile unable to say either way. Hosts outside the tailnet are looked up by the dashboard itself. Tailnet hosts go through `PROD_PROXY`, because a dashboard that needs that proxy has no view of Tailscale's MagicDNS. Estuary and rapids are covered there by their health requests. The bastion has no health endpoint, so it gets a SOCKS5 connect that leaves the name for the proxy to resolve. The bastion records that connect in its own logs, so a bastion that answers is left alone for an hour and counts as reachable in between. One that does not answer is asked again on the next refresh, since a connect that reaches nothing leaves nothing behind. With no `PROD_PROXY` set, every host is looked up locally | optional `COMMON_FABRIC_URL`, `ESTUARY_URL`, `RAPIDS_URL`, `BASTION_HOST`, `PROD_PROXY`; `PROD_URL` remains an alias for `ESTUARY_URL` |
 | prod errors | SigNoz trace error rate for one service (errored spans / all spans): last-12h headline, with a per-hour sparkline over the retained trace history (~2 weeks) and the last-12h slice that feeds the headline highlighted. Scoped to `PROD_SERVICE` — the same SigNoz holds staging and one-off perf runs, whose rates are not production's. Gray (not red) when SigNoz is unreachable. Pops out to the SigNoz logs explorer | `SIGNOZ_URL`, `SIGNOZ_API_KEY`; optional `PROD_SERVICE`, `SIGNOZ_UI_URL` for the pop-out |
+| router usage → `/router-usage` | the hourly usage reports of the Memory routers, from BigQuery: orange when the busiest client used 80% of a ceiling in a router's last reported hour, red when anything passed a ceiling or a limit on connections in it. A report counts for two hours after it was written. The line under the headline says how old the last report is; an idle router reports late, so an old one is no fault. Gray when no report came in 72 hours. "Near" needs a router that reports its ceilings. The page charts each hour for each deployment and each router. The reports name nobody | `ROUTER_USAGE_TABLES` + GKE Workload Identity (or `GCP_SA_KEY`) |
 | cloud spend | BigQuery billing export, after credits, projected to month-end from the available part of a 14-day daily-cost window early in the month. The header shows actual MTD spend. The highlighted part of the 45-day chart shows the days used for the estimate. Its vertical scale uses the highlighted days, so older extremes can extend outside the chart | `GCP_BILLING_TABLE` (+ Workload Identity, or `GCP_SA_KEY` locally), optional `GCP_DAILY_BUDGET` |
 | github spend | the selected organization's or enterprise's whole metered GitHub bill, projected to month-end in USD: every product its billing report carries, added into one figure. Enterprise collection includes usage without a cost center and usage assigned to every cost center. The 45-day chart labels the line with MTD spend, and the header shows the same total. When two or more days are behind the projection, the chart highlights them and its vertical scale uses those days alone, so older extremes can extend outside the chart. The report carries rows for days GitHub is still billing, today included, so the chart and the rate behind the projection stop two days back, once GitHub has had time to finish those days; a partial day at the end of the chart would read as spend falling away. A report that stopped being written more than four days ago is unavailable rather than a run of $0 days. A month whose report cannot be read breaks the line across those days rather than charting them as $0. "What the GitHub figure covers" below says which spend reaches the API | `GH_BILLING_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`; optional `GH_BILLING_ENTERPRISE`, `GH_BILLING_ORG` |
 | all benchmarks | a scale-invariant index of benchmark performance on `benchmarks.yml` main runs, trended over ~45 days (each run vs the last, geometric mean of per-benchmark changes, so every benchmark weighs the same, divided by the same run's machine calibration so a busy host does not read as a code change): red when the most recent run failed or produced no valid data (the main signal), with a `failed (was <trend>)` headline when cached measurements are available and `failed` otherwise; orange only on a broad across-the-board rise from a CPU measured in the preceding twelve hours. Adding or removing a benchmark is a non-event. Drills through to the per-benchmark history, and its tooltip names `/bench/tiles.json`, where both benchmark tiles' readings and the processor indices behind them are served as JSON (see [Benchmark data as JSON](#benchmark-data-as-json)) | `GH_TOKEN` |
@@ -2215,6 +2219,16 @@ creating one requires an Admin.
 
 Don't use an **ingestion** key (`signoz-ingestion-key`, write-only for telemetry);
 the tile needs the read/query API key.
+
+### `ROUTER_USAGE_TABLES` (+ Workload Identity, or `GCP_SA_KEY`)
+
+Powers **router usage**. It names the BigQuery table of each Memory router
+deployment as `project.dataset.table`, separated by commas. Cloud Logging copies
+the routers' usage reports, and no other log, to that table. The infra
+repository's `tofu/memory-router/usage-dataset.tf` makes the dataset and grants
+the dashboard's service account **roles/bigquery.dataViewer** on it. Cloud
+Logging makes the table when the first report arrives, and until then the tile
+is gray. Access tokens come as for `GCP_BILLING_TABLE` below.
 
 ### `GCP_BILLING_TABLE` (+ Workload Identity, or `GCP_SA_KEY`)
 
