@@ -507,6 +507,11 @@ fault and its code, the fuel a run used, a count of rows read or withheld, a
 timing the engine reports, and an audit record.
 
 - **LABEL-32.** Every observation carries the label of what it depends on.
+  When an argument names an instance of the same space, the server joins
+  the label of its existence to the reference before running the event.
+  A handler can keep the reference only where that label allows it. A sender
+  who may not know of the instance gets the refusal for one that does not
+  exist.
 - **LABEL-33.** A caller who may not read that label receives one uniform
   refusal in the observation's place. The refusal is the same whether the
   cause was a result, a fault, or an assertion.

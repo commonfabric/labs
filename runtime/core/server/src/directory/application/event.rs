@@ -3085,6 +3085,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
+                let mut protected = BTreeMap::new();
                 // An event can name the instance that it is sent to.
                 let trail = Trail::outside();
                 for &(id, interface) in edges.union(&wishes).chain(&kept) {
@@ -3131,9 +3132,11 @@ impl Execution<'_> {
                             (&mut labels, &mut Default::default()),
                             &trail,
                         )
-                        // An argument does not say that its instance is protected.
-                        // A handler could store it where others can read it.
-                        .filter(|_| target.is_some() || wished || labels.is_public(&audience));
+                        // A value of the tab does not say that its instance is
+                        // protected.
+                        .filter(|_| {
+                            before.is_none() || target.is_some() || labels.is_public(&audience)
+                        });
                     // While the other space is closed, a handler can store a
                     // reference that this space has already, or not use it.
                     let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
@@ -3149,6 +3152,9 @@ impl Execution<'_> {
                         continue;
                     }
                     if matches!(projected, Some(Ok(_))) {
+                        if target.is_none() && !wished && !labels.is_public(&audience) {
+                            protected.insert(id, audience);
+                        }
                         continue;
                     }
                     if let Some((world, observed, missing)) = before {
@@ -3171,6 +3177,10 @@ impl Execution<'_> {
                         Some(_) => ReasonClass::Invalid,
                         None => live.unprojected(target),
                     });
+                }
+                if !protected.is_empty() {
+                    super::inputs::observe_instances(&mut argument, &protected, &mut labels)
+                        .ok_or(ReasonClass::Policy)?;
                 }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);
