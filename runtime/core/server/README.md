@@ -86,12 +86,10 @@ configure
 [reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
 Both modes require the person's signed confirmation.
 
-The `record_delegate_authors` flag in `creation.json` defaults to false. An
-agent's session acts for a person, and what it writes never carries that
-person's authorship. Set the flag to true to store a claim that names both of
-them, as
-[Experimental flags](../../../docs/development/EXPERIMENTAL_OPTIONS.md#recording-what-a-delegate-writes)
-describes.
+On a field that declares authorship, a direct write from a person's session
+carries that person's `AuthoredBy` claim. A write from an agent's session
+carries `AuthoredFor`, which names the agent and the person it acts for, even
+when the agent copies the text unchanged (LABEL-112).
 
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
@@ -219,10 +217,12 @@ because an older catalog can lack later revocations.
 
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
-marked writers, interrupted creations and deletions, and pending effects.
-Disabling connectors leaves pending effects marked for recovery. The catalog
-also holds creator counts, revocations, one-shot wake deadlines and follow
-subscriptions. Deleting the catalog loses schedules and subscriptions.
+marked writers, interrupted creations and deletions, and pending effects. A
+pending effect whose service has no entry any more waits until its time is over
+(`request_ms`, one hour by default) and then ends with an error. If the entry
+comes back before that, the server sends it. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -362,18 +362,20 @@ no timer for that page.
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
-bounds, or the events of the rule. It compares no events if a space that the
-narrowed evaluation asked for could not be read in one of the two, for example
-because it was in use. The events can then differ without an error. It also
-evaluates each rule that a commit skips because nothing that its query reads has
-changed, and panics if the rule has an event to send. It also computes pages
-that a commit skips because their inputs did not change. When a change concerns
-only another instance or another person's rows, the comparison leaves out pages
-that depend on another space, which can change between reads. The server panics
-if a skipped page would change or end. The comparison deliberately scans
-relations and disables page reuse. Leave it unset when measuring indexed read
-costs. It does not apply to projections over already resident inputs. The server
-reads the setting once at startup. It has no field in the configuration file.
+bounds, or the events of the rule. For a handler it compares the results and
+omits the set of spaces read, because a full load can read more spaces. For a
+rule it skips the event comparison if either evaluation could not read a space
+that the narrowed evaluation needed, for example because it was in use. The
+events can then differ without an error. It also evaluates each rule that a
+commit skips because nothing that its query reads has changed, and panics if
+that rule has an event to send. It also computes pages that a commit skips
+because their inputs did not change. When a change concerns only another
+instance or another person's rows, the comparison leaves out pages that depend
+on another space, which can change between reads. The server panics if a skipped
+page would change or end. The comparison deliberately scans relations and
+disables page reuse. Leave it unset when measuring indexed read costs. It does
+not apply to projections over already resident inputs. The server reads the
+setting once at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
@@ -404,10 +406,9 @@ setting only when every machine in that tailnet may host pages.
 Install `directory::system::REQUESTS_SOURCE` with the lock from
 `REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
 Register that instance and the workers' signing keys with
-`Registry::register_harness` before opening `Directory::with_effects`. Bind the
-originating executable and effect as for any other M9 site. Use a
-non-repeatable, idempotent sink with a sink integrity stamp and a live send
-grant. Workers also need write access to the instance.
+`Registry::register_harness` under the name that the effect states, before
+opening `Directory::with_effects`. Use a non-repeatable, idempotent sink with a
+sink integrity stamp. Workers also need write access to the instance.
 
 A handler enqueues text. A direct read of a text field of the person's event
 preserves authorship. The server writes the request locally and releases the

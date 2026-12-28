@@ -2099,77 +2099,6 @@ fn enforces_depth_and_total_entry_limits_on_both_paths() {
     assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
 }
 
-// T-LIFE-15. RULING-PENDING(LABEL-97).
-fn succession(bundle_hash: Option<[u8; 32]>) -> Succession {
-    Succession {
-        lineage: LineageId([1; 32]),
-        predecessor_plan_hash: PlanHash([2; 32]),
-        successor_plan_hash: PlanHash([3; 32]),
-        bundle_hash,
-        signer: [5; 32],
-    }
-}
-
-#[test]
-fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
-    for bundle in [None, Some([4; 32])] {
-        let mut expected = b"cf-succession-v2\n".to_vec();
-        expected.extend([1; 32]);
-        expected.extend([2; 32]);
-        expected.extend([3; 32]);
-        if bundle.is_some() {
-            expected.push(1);
-            expected.extend([4; 32]);
-        } else {
-            expected.push(0);
-        }
-        expected.extend([5; 32]);
-        let statement = succession(bundle)
-            .sign(|message| {
-                assert_eq!(message, commonfabric_core_cose::to_be_signed(&expected));
-                ([6; 3_309], [7; 1_952])
-            })
-            .unwrap();
-        let expected = commonfabric_core_cose::SignedRecord {
-            statement: &expected,
-            signature: &[6; 3_309],
-            key: &[7; 1_952],
-        }
-        .encode();
-        assert_eq!(statement.encode().unwrap(), expected);
-        assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
-    }
-}
-
-#[test]
-fn t_life_15_succession_rejects_noncanonical_frames() {
-    let mut frame = succession(None)
-        .sign(|_| ([0; 3_309], [0; 1_952]))
-        .unwrap()
-        .encode()
-        .unwrap();
-    for end in 0..frame.len() {
-        assert!(SuccessionStatement::decode(&frame[..end]).is_err());
-    }
-    frame.push(0);
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::TrailingBytes)
-    );
-    frame.pop();
-    // The payload follows eight bytes of `COSE_Sign1` and a two-byte head.
-    frame[10 + b"cf-succession-v2\n".len() + 96] = 2;
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::UnknownTag(codec::detail(2)))
-    );
-    frame[0] ^= 1;
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::InvalidMagic)
-    );
-}
-
 #[test]
 fn direct_authorship_implies_writing_for_the_same_principal_and_nothing_else() {
     let atom = |kind, value| PolicyAtom {
@@ -3363,6 +3292,26 @@ fn an_instruction_reports_whether_a_view_can_end_there() {
     };
     let writes = Writes::of(&functions, &types, &body);
     assert!(!writes.can_end(&body.instructions[0]));
+    // Calls of the same function in different outer statements do not
+    // share their writes. The second call changes only a list it just made.
+    let mut callee = functions[0].clone();
+    callee.body = body;
+    let remove = || Instruction {
+        result: None,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![value],
+        },
+    };
+    let fresh = list(Operation::ArrayNew { elements: vec![] });
+    let own = inside(&block(vec![fresh, remove()], done()), None);
+    let body = Block {
+        parameters: vec![TypeId(0)],
+        ..block(vec![remove(), own], done())
+    };
+    let writes = Writes::of(&[callee], &types, &body);
+    assert!(writes.changes(&body.instructions[0]));
+    assert!(!writes.changes(&body.instructions[1]));
     // A loop starts with a list of its own and goes on with the received one.
     for (kind, given, expected) in [
         (BranchKind::Continue, 2, false),

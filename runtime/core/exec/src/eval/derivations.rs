@@ -33,7 +33,10 @@ impl Evaluator<'_> {
         labels: &mut LabelDictionary,
     ) -> Option<TimedLabel> {
         let expression = self.plan.static_result(function)?;
-        let bound = self.expression_label(expression, None, &[], labels).ok()?;
+        // The bound also names what a branch not taken would have read.
+        let bound = labels
+            .untraced(|labels| self.expression_label(expression, None, &[], labels))
+            .ok()?;
         if let Some(counters) = self.derivations {
             counters
                 .counts

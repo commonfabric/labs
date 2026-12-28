@@ -28,7 +28,6 @@ pub struct Cutover<'a> {
     pub follow: Follow,
     pub ingress: Hash,
     pub number: u64,
-    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
     pub migration: Option<binding::ReleaseMigration>,
     pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
@@ -438,6 +437,18 @@ impl SpaceInstance {
         }))
     }
 
+    /// The version of the compiler that is known to give the plan of `running`
+    /// from its source. This does not read the source.
+    pub fn compiler_version(&self, running: &Saved) -> binding::Result<Option<String>> {
+        let Some(bundle) = running.bundle_id else {
+            return Ok(None);
+        };
+        match release_compiler(&self.store, running.plan_hash, bundle)? {
+            Some(version) => Ok(Some(version)),
+            None => self.store.compiler_version(running.plan_hash, bundle),
+        }
+    }
+
     /// Returns true if `running` is an installed release whose bundle was kept,
     /// and no compiler is recorded that gives its plan from it (LIFE-97).
     pub fn uncompared_release(&self, running: &Saved) -> binding::Result<bool> {
@@ -613,7 +624,6 @@ impl SpaceInstance {
                     digest,
                     restored_position: offer.restored_position,
                     migration: offer.migration.as_ref(),
-                    evidence: offer.evidence,
                 },
             )?;
             if let Some(previous) = offer.previous

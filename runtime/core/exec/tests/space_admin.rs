@@ -3710,6 +3710,8 @@ fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() 
         matches!(result, Err(AdminError::Save(SaveRefusal::TooLarge))),
         "{result:?}"
     );
+    assert!(result.unwrap_err().to_string().contains("commit-pages"));
+    assert_eq!(SaveRefusal::TooLarge.class(), ReasonClass::Budget);
     assert_eq!(s.running(LINEAGE), Some(first));
     assert_eq!(active_plans(&s), [first.plan_hash]);
     drop(s);

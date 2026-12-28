@@ -134,10 +134,10 @@ pub struct Mount {
     pub changes: Arc<Changes>,
 }
 
-/// The slot of a member that the server could not draw, or of a sub-pattern that
-/// is too deep (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on
-/// the server, so a viewer cannot tell an instance that is missing from one that
-/// is refused.
+/// The slot of an instance or a sub-pattern that the server could not draw
+/// (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on the
+/// server, so a viewer cannot tell an instance that is missing from one that is
+/// refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
@@ -863,8 +863,7 @@ pub fn pack_reference(
     support_row(evaluator, display, key, labels, Some(selected))
 }
 
-// Application references can follow only shared rows. Member views and
-// direct exports select columns in the session's own partition.
+// The row belongs to everybody or to this session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -873,9 +872,7 @@ pub(super) fn support_row(
     selected: Option<&PlanKeys<FieldUse>>,
 ) -> Result<Row, Refusal> {
     let plan = evaluator.plan();
-    if !evaluator.in_scope(key)
-        || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
-    {
+    if !evaluator.in_scope(key) {
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];

@@ -320,7 +320,10 @@ impl Catalog {
                         db.batch(&ddl)?;
                     }
                 }
-                Some(_) => migrate(db, self, key, plan, &schema, retirement, visibility)?,
+                Some(old) => {
+                    crate::sequencer::forget_redefined_indexes(db, key, old, &schema)?;
+                    migrate(db, self, key, plan, &schema, retirement, visibility)?;
+                }
             }
             cover_windows()?;
             db.execute(

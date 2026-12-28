@@ -294,6 +294,14 @@ impl Worker {
         Display(self)
     }
 
+    /// A selected and a complete read share a local snapshot. A space the
+    /// first read used can be busy or closed for just one of them. A space
+    /// that only the complete read asks for cannot prevent comparison.
+    pub(super) fn comparable(&self, asked: &std::collections::BTreeSet<Space>) -> bool {
+        asked.is_disjoint(&self.busy_sources.borrow())
+            && asked.is_disjoint(&self.remote.borrow().closed)
+    }
+
     /// Whether the current event cannot settle before an image arrives, or
     /// needs one from a host that cannot be reached.
     pub(super) fn awaits_image(&self) -> bool {
@@ -1409,9 +1417,9 @@ impl Live {
                 };
                 let labels = &mut LabelDictionary::new();
                 let trail = trail.apart();
-                nested = self
-                    .execution()
-                    .composed(peer, &installed, true, labels, &trail)?;
+                let mut execution = self.execution();
+                execution.capture = Some(Capture::Member);
+                nested = execution.composed(peer, &installed, true, labels, &trail, None)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1676,8 +1684,9 @@ impl Live {
             projection
         } else {
             let labels = &mut LabelDictionary::new();
-            live.execution()
-                .composed(peer, &target, true, labels, &trail.apart())?
+            let mut execution = live.execution();
+            execution.capture = Some(Capture::Member);
+            execution.composed(peer, &target, true, labels, &trail.apart(), None)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1833,8 +1842,7 @@ impl Live {
             let rows = nested.provider_rows.take().unwrap_or_default();
             let classes = nested.portable_classes(&rows)?;
             let entries = if reader.reads_space_members() {
-                let mut current = live.core.store().members().snapshot()?;
-                current.sort_unstable_by_key(|entry| entry.member.changed_at);
+                let current = live.core.store().members().snapshot()?;
                 Some(current.into_iter().map(Into::into).collect())
             } else {
                 None
@@ -2020,6 +2028,8 @@ pub(crate) struct Trail {
     /// instance refers to are not composed for it. What it looks up and the
     /// instances of other spaces are.
     alone: bool,
+    /// What the instances of this space have read of its root.
+    pub(super) root: root::Readings,
     used: std::rc::Rc<Used>,
     /// Compositions whose labels are in the dictionary of this read.
     kept: std::rc::Rc<Results<std::rc::Rc<ComposedInstance>>>,
@@ -2049,6 +2059,7 @@ impl Trail {
             above: 0,
             crossed: false,
             alone: false,
+            root: Default::default(),
             used: Default::default(),
             kept: std::rc::Rc::new(Results::new(Default::default())),
             reaches: Default::default(),
@@ -2059,6 +2070,7 @@ impl Trail {
     pub fn detached(&self) -> Self {
         Self {
             above: self.total(),
+            root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
@@ -2086,6 +2098,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             above: self.above + self.depth(),
+            root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
@@ -2235,6 +2248,7 @@ impl Trail {
         self.fits().then(|| Self {
             levels: vec![instance],
             crossed: true,
+            root: Default::default(),
             ..self.detached()
         })
     }
@@ -2337,7 +2351,7 @@ impl Execution<'_> {
             })
         };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
-            let mut current = self.composed(peer, installed, true, labels, &below)?;
+            let mut current = self.composed(peer, installed, true, labels, &below, None)?;
             let mut frame = current.frame(installed.hash);
             *labels = current.labels;
             let bytes = frame.as_mut().map(|frame| frame.world.projection_bytes());
@@ -2359,6 +2373,7 @@ impl Execution<'_> {
         skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
+        written: Option<[u8; 32]>,
     ) -> Option<Projection> {
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2371,9 +2386,9 @@ impl Execution<'_> {
             labels,
             None,
         )?;
-        let composed = self
-            .live?
-            .compose_handles(peer, installed, skip, &mut current, trail);
+        let live = self.live?;
+        live.attach_exports(peer, installed, written, &mut current, &trail.root);
+        let composed = live.compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
             self.application.failed(current.dependencies);
@@ -3035,6 +3050,8 @@ impl Live {
         }
     }
 
+    /// Reads what `current` takes from the root of the space and from the
+    /// instances it refers to.
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -3043,6 +3060,7 @@ impl Live {
         mut current: Projection,
         trail: &Trail,
     ) -> Option<Projection> {
+        self.attach_exports(peer, installed, None, &mut current, &trail.root);
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
@@ -3050,7 +3068,7 @@ impl Live {
     /// Reads the values that `current` takes from the instances it refers to.
     /// An instance that has no projection is unavailable to it (VIEW-80). So is
     /// the reference that closes a cycle (XSPACE-59).
-    fn compose_handles(
+    pub(super) fn compose_handles(
         &self,
         peer: &Peer,
         installed: &InstancePlan,
@@ -3152,6 +3170,7 @@ impl Live {
         }
         let mut opened = self.open_together(reads);
         let mut execution = self.execution();
+        execution.capture = Some(Capture::Member);
         execution.render_positions = current.historical.as_ref().map(|render| render.positions);
         let reader = Referrer {
             peer,
@@ -3813,6 +3832,8 @@ pub(super) struct Effects {
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The other instances whose lists this event changes, with their plans.
+    pub lenders: Vec<([u8; 32], InstancePlan)>,
     /// A call into another space, which is the event's only change.
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
@@ -3820,6 +3841,8 @@ pub(super) struct Effects {
     /// The first free position of each relation the event appended to and
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
+    /// The former places of the stored rows that the event removes or moves.
+    pub left: BTreeMap<RowKey, super::Place>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
@@ -3858,6 +3881,21 @@ fn same_changes_compares_the_deadlines_of_text_labels_across_dictionaries() {
     assert!(!effects(30).same_changes(&effects(60)));
 }
 
+#[test]
+fn same_changes_compares_the_former_places_of_rows() {
+    let relation = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(1),
+    };
+    let effects = |at| Effects {
+        left: [((relation, [2; 32]), ([3; 32], Some(at)))].into(),
+        ..Default::default()
+    };
+    assert!(effects(4).same_changes(&effects(4)));
+    assert!(!effects(4).same_changes(&effects(5)));
+    assert!(!effects(4).same_changes(&Effects::default()));
+}
+
 impl Effects {
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
@@ -3868,7 +3906,11 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
-        self.removed_owners == other.removed_owners
+        fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
+            effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
+        }
+        self.left == other.left
+            && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
@@ -3878,6 +3920,12 @@ impl Effects {
             && self.flags == other.flags
             && self.call == other.call
             && destination(self) == destination(other)
+            && lenders(self).eq(lenders(other))
+    }
+
+    /// The instances beside the event's own that it changes.
+    pub(super) fn others(&self) -> impl Iterator<Item = &([u8; 32], InstancePlan)> {
+        self.destination.iter().chain(&self.lenders)
     }
 
     /// The instance that this event creates, with its plan.
@@ -4460,6 +4508,9 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
             .borrow()
             .contains(&provider)
     );
+    let worker = &live.application;
+    assert!(!worker.comparable(&[provider].into()));
+    assert!(worker.comparable(&[target].into()));
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
@@ -4820,46 +4871,14 @@ export const Note=pattern((s:PatternState<State>)=>{
 "#,Check::Intersecting).await
 }
 
-#[cfg(test)]
-fn configure_demand(
-    live: &mut Live,
-    hash: PlanHash,
-    instance: Space,
-    ceiling: commonfabric_core_kernel::Confidentiality,
-) -> HostResult<()> {
-    let assets = live.application.assets(live.core.store(), hash)?;
-    let plan = assets.entries[&hash].installed.verified();
-    live.application.effects = Arc::new(model_registry(&plan, instance, ceiling)?);
-    Ok(())
-}
-
-/// Lets the first key send to the sink of [`model_registry`].
-#[cfg(test)]
-fn send_grant() -> commonfabric_core_store::labels::Grant {
-    commonfabric_core_store::labels::Grant {
-        id: [8; 32],
-        kind: "send".into(),
-        resource: [7; 32],
-        grantee: commonfabric_core_kernel::Atom::User(socket::key(1).did().to_string()),
-        deadline: None,
-    }
-}
-
+/// A model service that takes the prompts of these tests and nothing else.
 #[cfg(test)]
 pub(super) fn model_registry(
-    plan: &VerifiedPlan,
-    instance: Space,
     ceiling: commonfabric_core_kernel::Confidentiality,
 ) -> HostResult<crate::connectors::Registry> {
-    use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
-    use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
-    use commonfabric_core_store::events::PrincipalId;
-    use std::time::Duration;
+    use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
+    use commonfabric_core_exec::outbox::SinkSpec;
 
-    let rule = *plan.executable().rules.keys().next().unwrap();
-    let site = Site::from_plan(plan, instance, rule, "model")?;
-    let mut registry = Registry::default();
-    let sink_id = [7; 32];
     struct Model(usize);
     impl Connector for Model {
         fn sink_id(&self) -> [u8; 32] {
@@ -4888,28 +4907,12 @@ pub(super) fn model_registry(
             .contains(&bytes)
         }
     }
-    registry.register(
-        SinkSpec {
-            sink_id,
-            ceiling,
-            integrity: vec![],
-            response_confidentiality: vec![],
-            repeatable: true,
-            idempotent: true,
-            max_retries: 0,
-            max_response_bytes: 4096,
-        },
-        Model(0),
-        vec![SinkBinding {
-            plan: plan.hash(),
-            effect: EffectId(rule.0),
-            name: "model".into(),
-            site: site.call_site,
-            grant: [8; 32],
-            lifetime: Duration::from_secs(60),
-            demand_installer: Some(PrincipalId(socket::key(1).did().digest())),
-        }],
-    )?;
+    let mut registry = Registry::default();
+    let spec = SinkSpec {
+        ceiling,
+        ..test_service(7, true)
+    };
+    registry.register("model", std::time::Duration::from_secs(60), spec, Model(0))?;
     Ok(registry)
 }
 
@@ -5859,7 +5862,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         let mut turn = shared.turn(space).await.unwrap();
         turn.slot.update(|mut live| {
             if !matches!(check, Check::WindowDemand) {
-                configure_demand(&mut live, desc.plan_hash, *id, ceiling.clone())?;
+                live.application.effects = Arc::new(model_registry(ceiling.clone())?);
             }
             let mut store = live.core.into_store()?;
             if viewer != 1 || intersecting {
@@ -5876,8 +5879,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
                 tx.intern_class(Label {
                     confidentiality: vec![vec![who]],
                     ..Default::default()
-                })?;
-                tx.record_grant(send_grant())
+                })
             })?;
             live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
             Ok(live)
@@ -5917,14 +5919,10 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         if matches!(check, Check::WindowDemand) {
             // Introduce a missing response between reads without waiting for
             // the wall clock to cross a freshness boundary.
-            assert_eq!(initial, ["MissingPayer"]);
+            assert_eq!(initial, ["MissingService"]);
             let mut turn = shared.turn(space).await.unwrap();
-            configure_demand(
-                turn.slot.live.as_mut().unwrap(),
-                desc.plan_hash,
-                *id,
-                ceiling,
-            )?;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.effects = Arc::new(model_registry(ceiling)?);
             drop(turn);
             let window = ClientMessage::Window(WindowMessage {
                 sub_id: 1,
@@ -6152,11 +6150,10 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             shared.turn(space(&page)?).await?.slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
                 store.set_member(Subject::Everyone, Some(Role::Reader))?;
-                LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
                 live.core =
                     commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
                 if reads {
-                    configure_demand(&mut live, hash, *instance, ceiling)?;
+                    live.application.effects = Arc::new(model_registry(ceiling)?);
                 }
                 Ok(live)
             })?;
@@ -6267,7 +6264,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             consumer.slot.update(|mut live| {
                 live.application.sources.get_mut().insert(leaf, source);
                 if !reads {
-                    configure_demand(&mut live, hash, *instance, vec![])?;
+                    live.application.effects = Arc::new(model_registry(vec![])?);
                 }
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
                 held = live.application.sources.get_mut().remove(&leaf);
@@ -6646,12 +6643,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         return Ok(());
     }
     if matches!(check, Check::Freshness { .. }) {
-        let hash = client.describe_labeled(&note).await?.plan_hash;
-        let Some(Entity::Row(id)) = note.entity() else {
-            panic!()
-        };
         let mut turn = shared.turn(space(&note)?).await.unwrap();
-        configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id, vec![])?;
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.effects = Arc::new(model_registry(vec![])?);
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);
@@ -7161,12 +7155,6 @@ export default Page;
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        shared.turn(source).await?.slot.update(|mut live| {
-            let mut store = live.core.into_store()?;
-            LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
-            live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
-            Ok(live)
-        })?;
         let mut asking = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
             .await
             .0;

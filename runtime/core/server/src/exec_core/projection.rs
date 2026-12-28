@@ -74,6 +74,8 @@ pub(super) struct Basis {
     positions: Positions,
     policy: BrowserPolicy,
     grants: (usize, usize),
+    /// Which members can make the requests of a page.
+    roles: u64,
     // Includes rows that a query read through an index.
     expiry: ProviderExpiry,
 }
@@ -91,6 +93,42 @@ pub(super) struct Read<'a> {
     pub identity: &'a SpaceIdentity,
     pub revisions: &'a revisions::Revisions,
     pub store: &'a Store,
+}
+
+/// An external read can lose the recipient between loads of a refresh.
+/// Start both again after that transition, which is final.
+fn for_recipient<T>(departed: impl Fn() -> bool, mut load: impl FnMut() -> T) -> T {
+    let left = departed();
+    let result = load();
+    if !left && departed() {
+        return load();
+    }
+    result
+}
+
+#[test]
+fn a_departure_invalidates_both_loads_of_a_refresh() {
+    use std::cell::Cell;
+    let gone = Cell::new(false);
+    let mut reads = 0;
+    let mut loads = 0;
+    let mut load = || {
+        loads += 1;
+        if gone.get() {
+            return None;
+        }
+        reads += 1;
+        gone.set(true);
+        Some(1)
+    };
+    let pair = for_recipient(|| gone.get(), || (load(), load()));
+    assert_eq!(pair, (None, None));
+    assert_eq!(loads, 4);
+    assert_eq!(reads, 1);
+
+    // Without an interrupted read the comparison sees both original values.
+    let pair = for_recipient(|| false, || (Some(1), Some(2)));
+    assert_eq!(pair, (Some(1), Some(2)));
 }
 
 impl Read<'_> {
@@ -291,12 +329,15 @@ impl Read<'_> {
         Ok(false)
     }
 
-    /// The batch of the last change to `relation`. A commit without a list of
-    /// its rows makes the space load its image again, which counts as a change
-    /// to each relation.
+    /// The last change to rows in this reader's collection. Loading a new
+    /// image counts as a change to every collection.
     pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
-        let changed = self.revisions.get(&key(plan, relation)).copied();
-        changed.unwrap_or(0).max(self.host.loaded)
+        let selection = &self.host.installations[&self.policy.instance].selection;
+        let scope = plan.relations[&relation].scope;
+        let key = key(plan, relation);
+        self.revisions
+            .selected(key, selection, scope, self.actor.principal)
+            .max(self.host.loaded)
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
@@ -495,6 +536,7 @@ impl Read<'_> {
             positions,
             policy: self.policy.clone(),
             grants: self.labels.grant_revision(),
+            roles: self.host.publication.role_revision,
             expiry,
         })))
     }
@@ -519,6 +561,7 @@ impl Read<'_> {
             && demand.position == self.policy.position
             && policy == *self.policy
             && basis.grants == self.labels.grant_revision()
+            && basis.roles == self.host.publication.role_revision
             && basis.policy.time <= self.policy.time
             && !basis.expiry.passed(self.policy.time as i64)
             && basis.positions.current(&self.page_positions(plan, demand))
@@ -570,17 +613,48 @@ impl Read<'_> {
         demand: &mut Demand,
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
-        let actual = self.project_at(verified, demand, worlds, ProjectionMode::Live);
-        if cursor::check_loads() {
-            // Compare complete checked windows, including child mounts.
-            let expected = self.fresh(verified, demand);
+        let (actual, expected) = for_recipient(
+            || self.departed(),
+            || {
+                let offers = cursor::check_loads().then(|| self.roots.home_offers(self.actor));
+                let actual = self.to_recipient(|| {
+                    self.project_at(verified, demand, worlds, ProjectionMode::Live)
+                });
+                let expected = offers.map(|before| {
+                    let fresh = self.to_recipient(|| self.fresh(verified, demand));
+                    (before, fresh)
+                });
+                (actual, expected)
+            },
+        );
+        if let Some((before, expected)) = expected {
+            // A Home can publish a new snapshot between loads. That publication
+            // asks for another projection with the new offers.
             assert!(
-                actual.as_ref().map_err(ToString::to_string)
-                    == expected.as_ref().map_err(ToString::to_string),
+                self.roots.offers_changed(self.actor, &before)
+                    || actual.as_ref().map_err(ToString::to_string)
+                        == expected.as_ref().map_err(ToString::to_string),
                 "Incremental projection disagrees with fresh hydration"
             );
         }
         actual
+    }
+
+    fn departed(&self) -> bool {
+        self.host
+            .directory_links
+            .get(&self.actor.id)
+            .is_some_and(|links| links.departed())
+    }
+
+    fn to_recipient(
+        &self,
+        load: impl FnOnce() -> HostResult<world::Output>,
+    ) -> HostResult<world::Output> {
+        if self.departed() {
+            return Err(UnavailableProjection.into());
+        }
+        load()
     }
 
     fn project_at(
@@ -768,7 +842,9 @@ impl Read<'_> {
                     self.labels,
                     &session,
                     &self.host.effects,
-                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                    self.host.installations[&self.policy.instance]
+                        .creator
+                        .map(|creator| (self.roots.space, self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {
@@ -928,6 +1004,7 @@ impl Read<'_> {
                         .collect::<BTreeSet<_>>();
                     let mut evaluate = || {
                         let scoped;
+                        let index;
                         let mut reader = &evaluator;
                         let source = q.nodes.first().and_then(|n| match n.operator {
                             Operator::Scan { relation }
@@ -948,12 +1025,15 @@ impl Read<'_> {
                             scoped = if plan.interface.index_reads.contains_key(&view.query)
                                 && has_indexes(relation)
                             {
-                                evaluator.with_instance_prefix(
-                                    view.query,
+                                index = indexed::InstanceIndex::new(
                                     snapshot,
                                     key(plan, relation),
-                                    &projection.classes,
                                     directory.collection_instance(relation),
+                                );
+                                evaluator.with_instance_prefix(
+                                    view.query,
+                                    &index,
+                                    &projection.classes,
                                 )
                             } else {
                                 evaluator.with_instance_lookup(
@@ -1256,7 +1336,12 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    places: Default::default(),
+                    places: mounts::Places::naming_parts(
+                        self.roots
+                            .sessions
+                            .get(&self.actor.id)
+                            .is_none_or(|verified| verified.failed_parts),
+                    ),
                 };
                 parts = mounts::collect(
                     &mut children,

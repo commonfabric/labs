@@ -12,7 +12,7 @@ use crate::{
     protocol::Choice,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, VerifiedPlan, World,
+    Datum, Reference, Refusal, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected::{self, Owner},
     eval::OutputRow,
@@ -162,14 +162,31 @@ const MAX_WINDOWS: usize = 65_536;
 pub(crate) struct Places {
     mounts: Vec<views::Mount>,
     undrawn: Vec<views::Undrawn>,
-    /// Windows made, including those of members that failed afterwards.
+    /// Browsers without `failed-parts` understand an undrawn sub-pattern
+    /// only at the depth limit (XSPACE-59).
+    pub names_parts: bool,
+    /// Windows made, and places that could not be drawn.
     made: usize,
+    /// The sub-patterns that the log already names.
+    reported: BTreeSet<(PlanHash, SubPlanUseId)>,
 }
 
 impl Places {
+    pub(crate) fn naming_parts(names_parts: bool) -> Self {
+        Self {
+            names_parts,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the subscription has used all the places that it can draw.
+    fn full(&self) -> bool {
+        self.made >= MAX_WINDOWS
+    }
+
     /// Adds a window and returns the ordinal that its own slots name.
     fn push(&mut self, mount: views::Mount) -> Option<u32> {
-        if self.made >= MAX_WINDOWS {
+        if self.full() {
             return None;
         }
         self.made += 1;
@@ -311,10 +328,8 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
     templates.any(|template| !projected::sites(&template.root).is_empty())
 }
 
-/// Collects the windows of every slot on the page, and the addresses of the
-/// instances that the page opens itself. A member that cannot be drawn, and a
-/// part where the trail ends, leaves its own slot without a window. Any other
-/// failure ends the page.
+/// Collects the windows of every slot and the addresses the page opens itself.
+/// An instance or a sub-pattern that cannot be drawn leaves its slot empty.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect(
     source: &mut impl Source,
@@ -392,35 +407,54 @@ fn walk(
             }
             let places = source.places();
             let (mounts, undrawn) = (places.mounts.len(), places.undrawn.len());
-            let drawn = mount(
-                source,
-                eval,
-                request,
-                display,
-                labels,
-                parent,
-                (template, row, slot),
-                node,
-                trail,
-                roster,
-                parts,
-                &selection,
-            );
-            if drawn.is_some() {
+            let mut failure = Failure::new("mount", Refusal::Missing);
+            // A part that fails can cost as much as one that is drawn.
+            if !places.full()
+                && mount(
+                    source,
+                    eval,
+                    request,
+                    display,
+                    labels,
+                    parent,
+                    (template, row, slot),
+                    node,
+                    trail,
+                    roster,
+                    parts,
+                    &selection,
+                    &mut failure,
+                )
+                .is_some()
+            {
                 continue;
             }
-            let TemplateNode::MemberView { .. } = node else {
-                return None;
-            };
             let places = source.places();
+            places.made += 1;
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
-            places.leave(views::Undrawn {
-                parent,
-                template,
-                row: row.id,
-                slot: slot as u32,
-            });
+            if let TemplateNode::Application { sub_plan, .. } = node
+                && places.reported.insert((host.hash(), *sub_plan))
+            {
+                let (plan, view) = (Some(host.hash()), Some(request.view));
+                report(plan, view, "part", "mount", &failure);
+            }
+            let named = match node {
+                // An output that the page reads as a value shows nothing, as
+                // any value that is not available (LANG-92).
+                TemplateNode::Application { sub_plan, .. } => {
+                    places.names_parts && !host.interface.ref_outputs.contains_key(sub_plan)
+                }
+                _ => true,
+            };
+            if named {
+                places.leave(views::Undrawn {
+                    parent,
+                    template,
+                    row: row.id,
+                    slot: slot as u32,
+                });
+            }
         }
     }
     Some(addresses)
@@ -459,6 +493,7 @@ fn mount(
     roster: &Roster,
     parts: &mut SharedParts,
     selection: &Selection,
+    failure: &mut Failure,
 ) -> Option<()> {
     let host = eval.plan();
     let mut selection = Cow::Borrowed(selection);
@@ -567,14 +602,7 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((values, relations)) =
-                captured(eval, &child, row, &captures, configured, labels)
-            else {
-                if matches!(site.target, SubPlanTarget::Reference { .. }) {
-                    return Some(());
-                }
-                return None;
-            };
+            let (values, relations) = captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
             // A value below what the child requires is one (LABEL-92).
             let own = match parts.policies.entry(hash) {
@@ -618,6 +646,7 @@ fn mount(
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
+                                    source.membership();
                                     roster.session(labels)?
                                 } else {
                                     eval.session
@@ -648,20 +677,16 @@ fn mount(
             };
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
-            let Some(world) = world else {
-                if matches!(site.target, SubPlanTarget::Reference { .. }) {
-                    return Some(());
-                }
-                return None;
-            };
+            let world = application(eval, (&part.found, own), &child, row.id, captured, labels)?;
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
                 return Some(());
             }
             nested = &mut part.parts;
             let Some(view) = drawn_view(host, *sub_plan, &child) else {
-                return Some(());
+                // A place that needs an output which the part lacks has failed.
+                let output = host.interface.ref_outputs.contains_key(sub_plan);
+                return (!output).then_some(());
             };
             (
                 hash,
@@ -778,8 +803,12 @@ fn mount(
         // A failed lookup empties only the part that reads it (LANG-92).
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
-        _ if dynamic || looks_up => return Some(()),
-        _ => return None,
+        _ if looks_up => return Some(()),
+        failed => {
+            let error = failed.err().unwrap_or(Refusal::Refused);
+            *failure = Failure::new("read_view", error);
+            return None;
+        }
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
@@ -841,8 +870,9 @@ fn read_lookups(
                 let optional = matches!(ty, TypeDef::Optional { .. });
                 let value = values
                     .entry((input, optional))
-                    .or_insert_with(|| eval.looked_up(input, optional, labels));
-                parameters.push((key, value.clone()));
+                    .or_insert_with(|| eval.looked_up(input, optional, labels).ok());
+                // Without the value, the query of the part reads it and is refused.
+                parameters.extend(value.clone().map(|value| (key, value)));
             }
         }
     }
@@ -925,9 +955,9 @@ fn captured(
             }
             Capture::Constant { constant } => eval.constant(constant, labels).ok()?,
             Capture::Compute { function } => {
-                eval.computed_capture(function, Some(row), labels, 16_777_216)
+                let mut counters = Default::default();
+                eval.computed_capture(function, Some(row), labels, &mut counters, 16_777_216)
                     .ok()?
-                    .0
             }
             Capture::Collection { relation } => {
                 relations.insert(relation);
@@ -1058,6 +1088,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         issue_instance: parent.issue_instance,
         issues: None,
+        lent: Default::default(),
         requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),

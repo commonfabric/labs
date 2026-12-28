@@ -117,6 +117,11 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `failed-parts`, the policy of a browser delivery also names the places
+  of sub-patterns that the server could not draw
+  ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
+  session without it, those places stay empty except at the depth limit
+  (XSPACE-59), where every session gets the same text.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in

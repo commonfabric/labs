@@ -17,8 +17,9 @@ pub(super) const RECOMPILES: u32 = 11;
 const INVALID: Error = Error::Format("Invalid recompile");
 
 /// Whether `plan` has a form that the compiler no longer gives and that a space
-/// serves only in part. Such a plan still runs. Each form is named here when
-/// installed patterns are to get the compiler's correction (LIFE-90).
+/// serves only in part. Such a plan still runs. Name a form here if installed
+/// patterns are to get the compiler's correction (LIFE-90) and most plans do not
+/// have the form. `INSTALLED_FIXES` in the compiler covers every older plan.
 pub fn outdated(plan: &ExecutablePlan) -> bool {
     // A page shows the default of this input and never the response.
     plan.inputs
