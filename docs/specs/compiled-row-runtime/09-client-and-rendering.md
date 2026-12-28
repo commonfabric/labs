@@ -641,12 +641,16 @@ instance of the sub-pattern's template per item.
   reader's minimum interface of DATA-45. A linked web member selects
   `[UI.web]` when present. Its private adapter supplies the row declared
   by the member contract and mounts the presentation with its own fields.
-  The adapter is not a public `[UI]` export.
+  The adapter is not a public `[UI]` export. Where the browser lacks the
+  instance, it can still draw a view that needs none of its fields, even if
+  another view of the plan uses them.
   An instance or a sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
   viewer affects only its own place. The rest of the page is drawn, and the
   place shows a short text. The text is the same whether an instance is missing,
   refused or failed, and the surrounding pattern cannot read it. A page cannot
-  draw a sub-pattern with a stored field of its own yet (DATA-36). A browser that
+  draw a sub-pattern with a stored field of its own yet (DATA-36). A session
+  field can appear beside the instances the page shows. The server draws its
+  declared initial value when the page supplies none. A browser that
   draws the parts itself also cannot draw one with a handler that writes a stored
   field that the page passes to it (LANG-59). An output of a sub-pattern that
   the page reads as a value shows nothing where the sub-pattern cannot be drawn
