@@ -644,10 +644,10 @@ instance of the sub-pattern's template per item.
   field that the page passes to it (LANG-59). An output of a sub-pattern that
   the page reads as a value shows nothing where the sub-pattern cannot be drawn
   (LANG-92). If a sub-pattern gets a row, and the person may not read a field of
-  it, or the field lacks required integrity, only that field is withheld. A
-  sub-pattern that does not read the field is drawn. The browser gets no value and
-  no reference of the field. It learns that the field is unavailable, so that an
-  optional one does not read as absent.
+  it, the field lacks required integrity, or it is a person's own and not loaded,
+  only that field is withheld. A sub-pattern that does not read the field is drawn.
+  The browser gets no value and no reference of the field. It learns that the field
+  is unavailable, so that an optional one does not read as absent.
   In the browser all parts share the page's budget, so reaching a
   limit there refuses the page. The server gives each part a limit of its own,
   and a part that reaches it loses only its place. The server's log names the
@@ -2725,8 +2725,8 @@ run in a native application in place of a browser.
   draws the parts, except that the sub-pattern with the button is drawn there.
   A sub-pattern also gets a row with a field that only one person may read.
   Another person sees what the sub-pattern shows of the other fields. One that
-  reads the field loses only its place. A new value of the field changes nothing
-  that this person gets.
+  reads the field loses only its place. The row that this person gets stays the
+  same for a new value of the field.
 
 ## Interfaces to other modules
 

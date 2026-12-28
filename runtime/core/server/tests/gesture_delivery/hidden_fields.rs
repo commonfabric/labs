@@ -71,7 +71,13 @@ fn pages((field, hint, shown): (&str, &str, &str), body: &str) -> [CompiledPlan;
         .replace("BODY", body)
         .replace("FIELD", field)
         .replace("FIRST", hint)
-        .replace("SECOND", &hint.replace("secret 1", "another secret"))
+        .replace(
+            "SECOND",
+            &match hint {
+                "undefined" => r#""another secret""#.into(),
+                hint => hint.replace("secret 1", "another secret"),
+            },
+        )
         .replace("<i>SHOWN", "<i>{SHOWN}")
         .replace("SHOWN", &format!("({shown})"))
         .replace(
@@ -93,8 +99,8 @@ async fn fire(app: &mut Harness, person: usize, step: &str) {
     assert!(done, "{step}: {:?}", answer.outcome);
 }
 
-/// All that a new session of the second person gets, but for the number of
-/// commits of the space and the identifiers, which name the session.
+/// The page as a new session of the second person gets it. Positions and
+/// identifiers differ between sessions.
 async fn sent(app: &Harness) -> FirstMessage {
     let mut first = app.first(3).await;
     first.positions = Positions::default();
@@ -103,10 +109,12 @@ async fn sent(app: &Harness) -> FirstMessage {
 }
 
 /// The second person gets the rest of the row, while the page is open and in a new
-/// session, and nothing that tells one value of the owner's field from another.
+/// session. The row they get is the same for each value of the owner's field, and
+/// for none.
 #[tokio::test]
 async fn a_drawn_pattern_shows_what_a_person_may_read_of_a_row() {
-    for field in FIELDS {
+    let absent = (FIELDS[1].0, "undefined", FIELDS[1].2);
+    for field in FIELDS.into_iter().chain([absent]) {
         for body in ["<Line note={note} />", "<Outer note={note} />"] {
             for plan in pages(field, body) {
                 let mut app = Harness::everyone_writes(plan, &[1, 3]).await;
@@ -117,9 +125,13 @@ async fn a_drawn_pattern_shows_what_a_person_may_read_of_a_row() {
                     }
                 }
                 let before = sent(&app).await;
-                assert!(!format!("{before:?}").contains("secret"));
                 fire(&mut app, 0, "Hide").await;
                 assert_eq!(sent(&app).await, before, "{field:?} {body}");
+                assert!(!app.received(1, "secret"), "{field:?} {body}");
+                for (signer, own) in [(1, true), (3, false)] {
+                    let got = app.receives(signer, "secret").await;
+                    assert_eq!(got, own, "{field:?} {body}");
+                }
                 for person in [0, 1] {
                     app.reload(person).await;
                     assert_eq!(

@@ -38,7 +38,9 @@ fn graph_plan(scope: Scope) -> ExecutablePlan {
     plan
 }
 
-fn child(scope: Scope) -> ExecutablePlan {
+/// `asks` gives 1 or 2 for whether the field of the target is available, in place
+/// of the field.
+fn child(scope: Scope, asks: bool) -> ExecutablePlan {
     let mut plan = graph_plan(scope);
     plan.header.lineage = LineageId([2; 32]);
     plan.inputs.insert(
@@ -63,20 +65,49 @@ fn child(scope: Scope) -> ExecutablePlan {
             field: COUNT,
         },
     );
-    let target = body.add(
-        LINK,
-        Operation::RowResolve {
-            relation: ITEMS,
-            row: link,
-        },
-    );
-    let value = body.add(
-        INT,
-        Operation::RowGet {
-            row: target,
-            field: KEY,
-        },
-    );
+    let value = if asks {
+        let bool = plan_type(&mut plan, TypeDef::Bool);
+        let missing = body.add(
+            bool,
+            Operation::RowProbe {
+                relation: ITEMS,
+                row: link,
+                field: KEY,
+                reason: None,
+            },
+        );
+        let [no, yes] = [1, 2].map(|answer| {
+            let constant = plan_constant(&mut plan, INT, Literal::Int { value: answer });
+            Box::new(Arm {
+                arguments: vec![],
+                body: Block {
+                    parameters: vec![],
+                    instructions: vec![instruction(Some(INT), Operation::Constant { constant })],
+                    result: Some(INT),
+                    exit: Exit::Yield {
+                        value: Some(ValueId(0)),
+                    },
+                },
+            })
+        });
+        let condition = missing;
+        body.add(INT, Operation::If { condition, yes, no })
+    } else {
+        let target = body.add(
+            LINK,
+            Operation::RowResolve {
+                relation: ITEMS,
+                row: link,
+            },
+        );
+        body.add(
+            INT,
+            Operation::RowGet {
+                row: target,
+                field: KEY,
+            },
+        )
+    };
     let result = body.add(
         ROW,
         Operation::RecordNew {
@@ -133,7 +164,10 @@ impl Fixture {
     }
 
     fn scoped(scope: Scope) -> Self {
-        let child = child(scope);
+        Self::with(child(scope, false), scope)
+    }
+
+    fn with(child: ExecutablePlan, scope: Scope) -> Self {
         let hash = executable_hash(&child).unwrap();
         let child = InstalledPlan::from_executable(child, hash).unwrap();
         let mut parent = graph_plan(scope);
@@ -378,6 +412,42 @@ fn either_clearance_can_withhold_a_field_alone() {
     assert_eq!(field.value, None);
     for packed in packed {
         assert_eq!(packed, lacking);
+    }
+}
+
+/// A child can ask whether the field is there. One that did not arrive is not, for
+/// either reason that the row came without it.
+#[test]
+fn a_child_does_not_take_a_field_that_did_not_arrive_for_an_available_one() {
+    for (withheld, lacking) in [(false, false), (true, false), (false, true)] {
+        let mut f = Fixture::with(child(Scope::PerSpace, true), Scope::PerSpace);
+        let label = f.labels.intern(private()).unwrap();
+        let target = f.world.rows.get_mut(&key(3)).unwrap();
+        if withheld {
+            target.fields.get_mut(&KEY).unwrap().label = label;
+        } else if lacking {
+            target.fields.remove(&KEY).unwrap();
+        }
+        let image = [((VIEW, 0), f.pack("other", "other").unwrap())].into();
+        let mut first = baseline(&f.parent);
+        first.rows.clear();
+        first.plans.push(PlanBytes {
+            hash: f.child.verified().hash(),
+            bytes: encode_executable(f.child.verified().executable()).unwrap(),
+        });
+        let mut core = BrowserCore::default();
+        let views = views::diff(&Default::default(), &image);
+        core.first_with_views(first, vec![], vec![], views).unwrap();
+        let batch = core.tick_composed(0.).unwrap();
+        let expected = if withheld || lacking { 2 } else { 1 };
+        assert!(
+            batch.children.iter().any(|c| matches!(
+                c, Command::Render(Change::SetHole { value, .. })
+                    if *value.value == Value::Int(expected)
+            )),
+            "{withheld} {lacking} {:?}",
+            batch.children
+        );
     }
 }
 
@@ -640,7 +710,7 @@ fn references_in_uncaptured_columns_do_not_start_a_traversal() {
 fn nested_computed_capture(fails: bool, scope: Scope) -> Vec<Command> {
     let mut f = Fixture::scoped(scope);
     let leaf = f.child.verified();
-    let mut middle = child(scope);
+    let mut middle = child(scope, false);
     middle.header.lineage = LineageId([3; 32]);
     let optional = plan_type(&mut middle, TypeDef::Optional { value: LINK });
     let projection = plan_type(
