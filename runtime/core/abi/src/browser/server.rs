@@ -809,6 +809,18 @@ mod tests {
         super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
         let edits = edits.finish();
         assert!(bytes.windows(edits.len()).any(|part| part == edits));
+
+        // The browser joins the two edits before looking up the subscription.
+        // A new core lacks that subscription. A duplicate result fails earlier.
+        let mut core = crate::Core::default();
+        assert!(matches!(core.deliver_message(&bytes), Err(Error::Handle)));
+        let mut duplicate = message;
+        duplicate.deltas[0].session.push(result);
+        let bytes = frame(&duplicate, &[], &Default::default(), &Clone::clone).unwrap();
+        assert!(matches!(
+            core.deliver_message(&bytes),
+            Err(Error::Arguments)
+        ));
     }
 
     #[test]
