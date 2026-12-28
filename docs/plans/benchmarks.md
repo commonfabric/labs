@@ -146,23 +146,25 @@ After a failed comparison, the workflow does these steps:
 1. It repeats the comparison once for the actions that failed. If they pass, the
    run passes and its summary says that it was repeated.
 2. It finds the cause. It builds and times versions from between the last
-   passing night and tonight, and halves the range each time, until one commit is
-   left. A page timing runs a server, a compiler, a browser module and a loader
-   for its data, all built from the version that it times. Only `cf` is published,
-   and not for every commit. When it cannot narrow the range further,
-   for example because the time for the search has run out, the run's
-   summary says why and gives the range that remains. When one commit is left, it
-   times that commit and the version before it once more. If the commit
-   did not add at least half of the slowdown, the whole range remains.
+   passing night and tonight, and halves the range each time, until one commit
+   is left. A page timing runs a server, a compiler, a browser module and a
+   loader for its data, all built from the version that it times. Only `cf` is
+   published, and not for every commit. When it cannot narrow the range further,
+   for example because the time for the search has run out, the run's summary
+   says why and gives the range that remains. When one commit is left, it times
+   that commit and the version before it once more. If the commit did not add at
+   least half of the slowdown, it is not confirmed, and the whole range remains.
 3. It comments on the pull request that merged as that commit. The comment names
-   the action, the timings before and after, the limit and the run, and says what
-   the author can do. When more than one commit is left, it comments nowhere,
-   because all but one of them are innocent. The run's summary holds the finding in
-   both cases.
+   the action, the timings before and after, the limit and the run, and says
+   what the author can do. When more than one commit is left, or the one commit
+   is not confirmed, it comments nowhere, because it can blame an innocent
+   author. The run's summary holds the finding in both cases.
 
-A slowdown that lasts for several nights has one comment, which later runs edit,
-and one reminder, which is posted on the third night in a row. A pull request
-that slows several actions of one benchmark also has one comment.
+A slowdown that lasts for several nights has one comment, which later runs edit.
+When runs find the same cause on three nights in a row, that pull request also
+gets one reminder. A night that passes, or finds no single cause, starts the
+count again. A pull request that slows several actions of one benchmark also has
+one comment.
 
 The job that comments does not run the measured programs. It reads their results as
 data. It needs no stored key and no access to the private network: the token that

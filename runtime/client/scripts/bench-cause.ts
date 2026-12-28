@@ -72,9 +72,8 @@ async function doubt(
     `Timed again, ${parent} has ${percent(before)} of the slowdown, and ` +
       `${commit} has ${percent(after)}.`,
   );
-  const isCause = after.some((value, i) =>
-    isSlow(value) && !isSlow(before[i]) && value - before[i] >= 0.5
-  );
+  const isCause = !before.some(isSlow) &&
+    after.some((value, i) => isSlow(value) && value - before[i] >= 0.5);
   if (!isCause) {
     return found + "a second timing did not show that it caused most of the " +
       "slowdown.";

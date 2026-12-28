@@ -299,9 +299,11 @@ timed, or when no time is left for another version, which takes about 25 minutes
 on the CI machine. A single commit must be confirmed: the task builds and times
 it and the version before it once more. The commit must be slow again, the
 version before it must be fast again, and the commit must add at least half of
-the slowdown. If not, all commits since the baseline remain. That is so when
-several small slowdowns add up. The run's log gives both timings. `--finding
-FILE` receives the slow actions with the commits that remain.
+the slowdown. If this does not confirm the commit, for example because several
+small slowdowns add up, all commits since the baseline remain. A search that
+stops earlier leaves the range that it had reached. The run's log gives both
+timings. `--finding FILE` receives the slow actions with the commits that
+remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated

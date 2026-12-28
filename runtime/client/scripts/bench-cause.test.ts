@@ -102,6 +102,20 @@ describe("bench-cause", () => {
       }
     });
 
+    it("gives the whole range when the version before is slow in any measure", async () => {
+      const cause = await findCause(
+        { accepted: "a", commits },
+        slowFrom(30),
+        {
+          slowness: (commit) =>
+            Promise.resolve(commit === "c30" ? [1, 1] : [0, 0.6]),
+          hasTime: always,
+        },
+      );
+      expect(cause.commits).toEqual(commits);
+      expect(cause.unresolved).toContain("The search ended at c30");
+    });
+
     describe("when each version has a part of the slowdown", () => {
       /** Finds the cause when `parts` gives each version's slowness. */
       const causeOf = (...parts: number[][]) => {
