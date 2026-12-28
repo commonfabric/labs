@@ -39,6 +39,10 @@ pub struct Sent {
     pub failed: Vec<(Id, Failure)>,
     /// How many rows of the list were evaluated.
     pub taken: usize,
+    /// The rows whose response dependencies this turn replaces.
+    pub evaluated: BTreeSet<Id>,
+    /// The responses read once before any row. Every evaluated row depends on them.
+    pub shared_responses: BTreeSet<Id>,
     /// The rows of the list that a later evaluation has to take.
     pub left: Turn,
     /// The responses that rows of the list looked up, whether or not they are
@@ -52,6 +56,8 @@ impl Sent {
         self.events.append(&mut next.events);
         self.failed.append(&mut next.failed);
         self.taken += next.taken;
+        self.evaluated.append(&mut next.evaluated);
+        self.shared_responses.append(&mut next.shared_responses);
         self.left = next.left;
         for (response, mut rows) in next.responses {
             self.responses
@@ -142,7 +148,7 @@ pub fn trigger(
     session: &Session,
     identity: &SpaceIdentity,
     rule: RuleId,
-    turn: &Turn,
+    turn: Turn,
     labels: &mut LabelDictionary,
 ) -> Result<Sent, Failure> {
     let definition = &plan.rules[&rule];
@@ -169,6 +175,8 @@ pub fn trigger(
         events: Vec::new(),
         failed: Vec::new(),
         taken: 0,
+        evaluated: BTreeSet::new(),
+        shared_responses: BTreeSet::new(),
         left: Turn {
             rows: Some(Default::default()),
             after: turn.after,
@@ -197,6 +205,7 @@ pub fn trigger(
     let result = if let Some(steps) = RowSteps::new(plan, rule) {
         let done = |row, read: Result<_, (_, &_)>, labels: &mut _| {
             sent.taken += 1;
+            sent.evaluated.insert(row);
             for response in candidates.responses.take() {
                 sent.responses.entry(response).or_default().insert(row);
             }
@@ -213,7 +222,10 @@ pub fn trigger(
         evaluator
             .each_row((query, &steps), turn, labels, fuel, &mut counts, done)
             .map_err(|refusal| failure(refusal, &counts, labels))
-            .map(|left| sent.left = left)
+            .map(|(left, shared)| {
+                sent.left = left;
+                sent.shared_responses = shared;
+            })
     } else {
         evaluator
             .query(query, &[], labels, fuel, &mut counts)

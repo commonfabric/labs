@@ -16,7 +16,7 @@ mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reads::{Reads, markers, reads, reads_instance};
 #[cfg(not(target_arch = "wasm32"))]
-pub use rows::{RowSteps, Turn};
+pub use rows::{PendingRows, RowSteps, Turn};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, Sent, trigger};
 

@@ -447,7 +447,7 @@ impl Runner<'_> {
             snap.world.requests = host.clone().map(|host| host as Rc<dyn Host>);
             let plan = self.instances[index].plan.verified();
             let due = Allowance::at(&plan.rules[&rule].budget, self.time).renews_at();
-            let mut evaluate = |turn: &_| {
+            let mut evaluate = |turn| {
                 issues::trigger(
                     &plan,
                     &mut snap.world,
@@ -459,11 +459,11 @@ impl Runner<'_> {
                 )
             };
             // A server lets other events run between the turns of a long list.
-            let mut sent = evaluate(&Default::default());
+            let mut sent = evaluate(Default::default());
             while let Ok(rows) = &mut sent
                 && !rows.left.is_over()
             {
-                match evaluate(&rows.left) {
+                match evaluate(std::mem::take(&mut rows.left)) {
                     Ok(next) => rows.append(next),
                     Err(failure) => sent = Err(failure),
                 }

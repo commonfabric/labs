@@ -92,8 +92,9 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
             for input in &plan.queries.get(read)?.inputs {
                 match input {
                     ViewInput::Relation { relation } => reads.referenced.insert(*relation),
-                    ViewInput::ThroughField { field, .. } => {
-                        reads.referenced.insert(field.relation)
+                    ViewInput::ThroughField { field, target } => {
+                        reads.referenced.insert(field.relation);
+                        reads.referenced.insert(*target)
                     }
                     _ => continue,
                 };

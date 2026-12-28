@@ -50,7 +50,15 @@ fn send_turn(tasks: &mut Tasks, turn: &Turn) -> Result<Sent, Failure> {
     let rule = sending_rule(tasks);
     let world = &mut tasks.world;
     let labels = &mut tasks.labels;
-    trigger(&verified, world, &alice, &identity, rule, turn, labels)
+    trigger(
+        &verified,
+        world,
+        &alice,
+        &identity,
+        rule,
+        turn.clone(),
+        labels,
+    )
 }
 
 /// The row and the text of each public event, and the number of the others.
@@ -408,16 +416,38 @@ fn an_evaluation_goes_on_at_the_row_where_the_last_one_stopped() {
     assert_eq!(others, ids(21..=20 + others.len() as u16));
     // Only the named rows have a turn, from the row after the last one on.
     let turn = Turn {
-        rows: Some(ids(2..=12).into_iter().chain([row_id(99)]).collect()),
+        rows: Some(
+            ids(2..=12)
+                .into_iter()
+                .chain([row_id(99)])
+                .collect::<BTreeSet<_>>()
+                .into(),
+        ),
         after: [Some(row_id(6)), None],
     };
     let sent = send_turn(&mut tasks, &turn).unwrap();
     assert_eq!(owners(&sent), [ids(2..=4), ids(7..=12)].concat());
-    let left = Turn {
-        rows: Some(ids(5..=6).into_iter().collect()),
-        after: [Some(row_id(4)), None],
-    };
-    assert_eq!(sent.left, left);
+    assert_eq!(sent.left.after, [Some(row_id(4)), None]);
+    assert_eq!(
+        sent.left.rows.unwrap().ids().collect::<Vec<_>>(),
+        ids(5..=6)
+    );
+}
+
+/// Even a refusal on the first read uses fuel in the circle of private rows.
+#[test]
+fn a_turn_limits_the_rows_whose_existence_the_writer_cannot_read() {
+    let mut tasks = Tasks::new(EACH);
+    tasks.insert(1, PUBLIC, "a", None);
+    for id in 2..=240 {
+        tasks.insert(id, PUBLIC, "b", None);
+        hide(&mut tasks, id, only_bob());
+    }
+    limit_fuel(&mut tasks, 50);
+    let first = send_turn(&mut tasks, &Turn::default()).unwrap();
+    assert_eq!(owners(&first), [row_id(1)]);
+    assert!(first.taken <= 201);
+    assert!(!first.left.is_over());
 }
 
 /// One row can cost more than a circle has left. It still has its turn.
@@ -513,7 +543,7 @@ fn the_changed_rows_give_the_same_events_as_the_whole_list() {
             }
             let whole = send(&mut tasks).map(found);
             let turn = Turn {
-                rows: Some(changed.clone()),
+                rows: Some(changed.clone().into()),
                 after: [Some(row_id(random(30) as u16)), None],
             };
             let turn = send_rows(&mut tasks, &turn);

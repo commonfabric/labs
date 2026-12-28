@@ -1374,7 +1374,7 @@ impl Live {
         peer: Option<&Peer>,
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
-        (rule, turn): (RuleId, &Turn),
+        (rule, turn): (RuleId, Turn),
         whole: bool,
     ) -> Option<(Projection, Result<Sent, Failure>)> {
         let named = (!whole)
@@ -1440,7 +1440,7 @@ impl Live {
         };
         let mut turn = Turn::default();
         while !turn.is_over() {
-            let rows = self.rule_events(verified, peer, actor, place, (rule, &turn), true);
+            let rows = self.rule_events(verified, peer, actor, place, (rule, turn), true);
             let Some((_, Ok(sent))) = rows else {
                 return Ok(());
             };
@@ -1655,13 +1655,14 @@ impl Live {
                 #[cfg(test)]
                 let check = check || between.is_some();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                    let turn = (id, &turn);
-                    let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, turn, whole);
+                    let compare = check.then(|| turn.clone());
+                    let evaluate = |turn, whole| {
+                        self.rule_events(&verified, peer, actor, place, (id, turn), whole)
+                    };
                     let start = std::time::Instant::now();
-                    let rows = evaluate(false);
+                    let rows = evaluate(turn, false);
                     elapsed = start.elapsed();
-                    if check {
+                    if let Some(compare) = compare {
                         #[cfg(test)]
                         if let Some(act) = between {
                             act();
@@ -1671,7 +1672,7 @@ impl Live {
                         let worker = &self.application;
                         let mut asked = worker.remote_dependencies.borrow().clone();
                         asked.extend(&*worker.busy_sources.borrow());
-                        let again = worker.comparable(&asked).then(|| evaluate(true));
+                        let again = worker.comparable(&asked).then(|| evaluate(compare, true));
                         if let Some(again) = again.filter(|_| worker.comparable(&asked)) {
                             let [some, all] = [&rows, &again].map(|rows| {
                                 let (projected, sent) = rows.as_ref()?;
@@ -1758,6 +1759,8 @@ impl Live {
                     events,
                     failed: rows,
                     left,
+                    evaluated,
+                    shared_responses,
                     responses,
                     ..
                 } = match sent {
@@ -1811,7 +1814,14 @@ impl Live {
                 let asked = missing
                     .iter()
                     .filter_map(|m| responses.get(&Id::from_bytes(m.response)));
-                let unsent: BTreeSet<Id> = asked.flatten().copied().collect();
+                let shared = missing
+                    .iter()
+                    .any(|m| shared_responses.contains(&Id::from_bytes(m.response)));
+                let unsent: BTreeSet<Id> = if shared {
+                    evaluated.clone()
+                } else {
+                    asked.flatten().copied().collect()
+                };
                 if let Some(listed) = listed {
                     listed.left = (!left.is_over()).then_some(left.after);
                     let again = rows
@@ -1822,6 +1832,7 @@ impl Live {
                         left,
                         again: again.map(|(row, _)| *row).collect(),
                         unsent: unsent.clone(),
+                        evaluated,
                         responses,
                         elapsed,
                     };

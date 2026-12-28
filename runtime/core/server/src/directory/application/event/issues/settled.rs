@@ -2,11 +2,15 @@
 //! evaluates only the rules, and in a long list only the rows, whose events it
 //! can change.
 use super::*;
-use commonfabric_core_exec::issues::Turn;
-use commonfabric_core_store::log::{PlaneRecord, PriorRowState, read_batch};
+use commonfabric_core_exec::issues::{PendingRows, Turn};
+use commonfabric_core_store::log::{PlaneRecord, PriorRowState, batch_changes};
 
 /// The batches that one check reads before it evaluates the query instead.
 const LIMIT: u64 = 256;
+
+/// Beyond this many row visits, take a turn over the list instead of
+/// reconstructing the changes since the last evaluation.
+const ROW_VISITS: usize = 4096;
 
 /// The rules that one space remembers. Forgetting them costs an evaluation.
 const ENTRIES: usize = 4096;
@@ -65,8 +69,25 @@ struct Rows {
     send_at: u64,
     /// The relations of responses, and the rows that looked up each response.
     responses: (BTreeSet<RelationId>, BTreeMap<Id, BTreeSet<Id>>),
+    /// The reverse index lets a row change its requests without a scan.
+    requested: BTreeMap<Id, BTreeSet<Id>>,
     /// The time in milliseconds at which the next turn of a round may start.
     resume_at: u64,
+}
+
+impl Rows {
+    fn forget_responses(&mut self, row: Id) {
+        if let Some(responses) = self.requested.remove(&row) {
+            for response in responses {
+                if let Some(asked) = self.responses.1.get_mut(&response) {
+                    asked.remove(&row);
+                    if asked.is_empty() {
+                        self.responses.1.remove(&response);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Where the next turn of a list goes on, among its common rows and the others.
@@ -77,7 +98,7 @@ pub(super) type After = [Option<Id>; 2];
 struct Round {
     writer: RuleWriter,
     /// `None` stands for the whole list.
-    unreached: Option<BTreeSet<Id>>,
+    unreached: Option<PendingRows>,
     /// The rows with an event that waits for its allowance or for a space.
     held: BTreeSet<Id>,
 }
@@ -86,7 +107,7 @@ impl Round {
     fn new(writer: &RuleWriter) -> Self {
         Self {
             writer: writer.clone(),
-            unreached: Some(BTreeSet::new()),
+            unreached: Some(PendingRows::default()),
             held: BTreeSet::new(),
         }
     }
@@ -116,6 +137,7 @@ pub(super) struct Taken {
     pub cut: Cut,
     pub left: Turn,
     pub responses: BTreeMap<Id, BTreeSet<Id>>,
+    pub evaluated: BTreeSet<Id>,
     /// The rows that any later evaluation has to take again.
     pub again: BTreeSet<Id>,
     /// The rows with a request that had no answer and was not sent before.
@@ -149,9 +171,22 @@ impl Batches {
         reader: &mut binding::Reader,
         generation: u64,
         batch: u64,
+        remaining: &mut usize,
     ) -> HostResult<Option<&Changes>> {
         if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(batch) {
-            let record = reader.read(|s| read_batch(s, generation, batch))?;
+            // The log also holds replay inputs. Skip oversized records before
+            // decoding them, and remember that this batch needs a full turn.
+            const MAX_RECORD: usize = 1024 * 1024;
+            let record = reader.read(|s| batch_changes(s, generation, batch, MAX_RECORD))?;
+            if let Some(record) = &record {
+                if record.prior_rows.len() > ROW_VISITS {
+                    slot.insert(None);
+                    return Ok(None);
+                }
+                if record.prior_rows.len() > *remaining {
+                    return Ok(None);
+                }
+            }
             slot.insert(
                 record
                     .filter(|r| {
@@ -173,7 +208,16 @@ impl Batches {
                     }),
             );
         }
-        Ok(self.0[&batch].as_ref())
+        let changes = self.0[&batch].as_ref();
+        if let Some(changes) = changes {
+            for rows in changes.values() {
+                let Some(left) = remaining.checked_sub(rows.len()) else {
+                    return Ok(None);
+                };
+                *remaining = left;
+            }
+        }
+        Ok(changes)
     }
 }
 
@@ -232,6 +276,7 @@ impl Settled {
         plan: &ExecutablePlan,
         changes: &Changes,
         found: &mut BTreeSet<Id>,
+        remaining: &mut usize,
     ) -> HostResult<Option<()>> {
         let Some(relations) = &self.relations else {
             return Ok(None);
@@ -250,7 +295,13 @@ impl Settled {
                 found.extend(changed.keys());
             } else if rows.responses.0.contains(&key.relation) {
                 let asked = changed.keys().filter_map(|id| rows.responses.1.get(id));
-                found.extend(asked.flatten());
+                for owners in asked {
+                    let Some(left) = remaining.checked_sub(owners.len()) else {
+                        return Ok(None);
+                    };
+                    *remaining = left;
+                    found.extend(owners);
+                }
             } else if (plan.rules.get(&RuleId(key.relation.0)))
                 .is_some_and(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
             {
@@ -343,10 +394,11 @@ impl Live {
                 && settled.same_rows_live((time / 1000) as i64);
         if known && !goes_on {
             let reader = &mut *self.reader.borrow_mut();
+            let mut remaining = ROW_VISITS;
             for batch in from.batch + 1..=head.batch {
-                known = match batches.read(reader, head.generation, batch)? {
+                known = match batches.read(reader, head.generation, batch, &mut remaining)? {
                     Some(changes) => settled
-                        .touched(reader, &installed.plan, changes, &mut found)?
+                        .touched(reader, &installed.plan, changes, &mut found, &mut remaining)?
                         .is_some(),
                     None => false,
                 };
@@ -369,24 +421,53 @@ impl Live {
         let round = rows.rounds.get(&cause);
         let short = round.is_none_or(|round| {
             let unreached = round.unreached.as_ref();
-            unreached.is_some_and(BTreeSet::is_empty)
+            unreached.is_some_and(PendingRows::is_empty)
         });
         if known {
+            // A deleted row has no next turn. A row that is still present keeps
+            // all its dependencies until its turn, even if one answer just came.
+            let list = RelationKey {
+                lineage: installed.plan.header.lineage,
+                relation: rows.list,
+            };
+            for &row in &found {
+                if rows.requested.contains_key(&row)
+                    && self
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.get(list, row.as_bytes()))?
+                        .is_none()
+                {
+                    rows.forget_responses(row);
+                }
+            }
             // The last change of a row decides whose event it is.
             for (_, round) in rows.rounds.iter_mut().filter(|(other, _)| **other != cause) {
                 if let Some(unreached) = &mut round.unreached {
-                    unreached.retain(|row| !found.contains(row));
+                    for row in &found {
+                        unreached.remove(row);
+                    }
                 }
             }
         } else {
             // One round over the whole list is enough for one writer.
             for round in rows.rounds.values_mut().filter(|r| r.writer == *writer) {
-                round.unreached = Some(BTreeSet::new());
+                round.unreached = Some(PendingRows::default());
             }
             rows.responses.1.clear();
+            rows.requested.clear();
             rows.again.clear();
             rows.unsent.clear();
             settled.relations = None;
+        }
+        // Another act or read of this person can take over a held event
+        // when its session ends. Keep the pin until issue_writers decides.
+        if first && is_personal(&installed.plan.rules[&rule]) {
+            for (other, round) in &rows.rounds {
+                if *other != cause {
+                    found.extend(&round.held);
+                }
+            }
         }
         let round = (rows.rounds.entry(cause)).or_insert_with(|| Round::new(writer));
         if !known || is_new && resumes.is_some() {
@@ -406,15 +487,25 @@ impl Live {
             }
         }
         let turn = if takes {
-            let unreached = round.unreached.replace(BTreeSet::new());
+            let unreached = round.unreached.replace(PendingRows::default());
             unreached.map(|mut rows| {
-                rows.append(&mut found);
+                if goes_on {
+                    // Without a record of what changed, classify the rows again.
+                    found.extend(rows.ids());
+                    return PendingRows::from(found);
+                }
+                rows.change(found);
                 rows
             })
         } else {
-            Some(found)
+            if let Some(unreached) = &mut round.unreached {
+                for row in &found {
+                    unreached.remove(row);
+                }
+            }
+            Some(PendingRows::from(found))
         };
-        if turn.as_ref().is_some_and(BTreeSet::is_empty) {
+        if turn.as_ref().is_some_and(PendingRows::is_empty) {
             let outcome = settled.outcome;
             self.application.settled_rules.insert(key, settled);
             return Ok(Due::Nothing(outcome));
@@ -511,11 +602,18 @@ impl Live {
             unsent: BTreeSet::new(),
             send_at: 0,
             responses: Default::default(),
+            requested: Default::default(),
             resume_at: 0,
         });
         rows.after = taken.left.after;
         rows.responses.0 = reads.map(|reads| reads.responses).unwrap_or_default();
+        for row in taken.evaluated {
+            rows.forget_responses(row);
+        }
         for (response, asked) in taken.responses {
+            for row in &asked {
+                rows.requested.entry(*row).or_default().insert(response);
+            }
             rows.responses.1.entry(response).or_default().extend(asked);
         }
         rows.again.extend(taken.again);
@@ -527,7 +625,7 @@ impl Live {
         rows.resume_at = rows.resume_at.max(self.issue_now() + pause);
         let round = (rows.rounds.entry(cause)).or_insert_with(|| Round::new(writer));
         if let (Some(unreached), Some(left)) = (&mut round.unreached, taken.left.rows) {
-            unreached.extend(left);
+            unreached.merge(left);
         }
         let person = personal.then_some(writer.actor);
         self.remember((instance, rule, person), settled);
@@ -572,7 +670,7 @@ impl Live {
             rows.again.extend(round.held);
             match round.unreached {
                 Some(unreached) => {
-                    rows.again.extend(unreached);
+                    rows.again.extend(unreached.ids());
                     true
                 }
                 // The next evaluation takes the whole list.
@@ -638,7 +736,7 @@ impl Live {
     ) -> Option<BTreeSet<Id>> {
         let rules = &self.application.settled_rules;
         let (mut owed, settled) = match due {
-            Due::Rows(turn, state) => (turn.rows.clone()?, state.as_deref()),
+            Due::Rows(turn, state) => (turn.rows.as_ref()?.ids().collect(), state.as_deref()),
             Due::Nothing(_) => {
                 let mut found = [None, Some(actor)].into_iter();
                 let settled = found.find_map(|person| rules.get(&(instance, rule, person)));
@@ -649,7 +747,7 @@ impl Live {
         owed.extend(&rows.again);
         owed.extend(&rows.unsent);
         for round in rows.rounds.values() {
-            owed.extend(round.unreached.as_ref()?);
+            owed.extend(round.unreached.as_ref()?.ids());
             owed.extend(&round.held);
         }
         Some(owed)

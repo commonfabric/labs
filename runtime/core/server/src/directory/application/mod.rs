@@ -160,6 +160,7 @@ pub(super) struct Worker {
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    checked_sources: RefCell<Option<compose::Comparison>>,
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
@@ -738,6 +739,7 @@ impl Worker {
             catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
+            checked_sources: Default::default(),
             failed_reads: Default::default(),
             busy_sources: Default::default(),
             unmet: Default::default(),
@@ -2767,7 +2769,7 @@ impl Execution<'_> {
                 actor,
                 peer.map(|p| &p.verified),
                 plan,
-                &installed.plan.parts.lookups,
+                &installed.plan.parts.every(),
                 &mut world,
             );
             // A bound input does not read its wish.

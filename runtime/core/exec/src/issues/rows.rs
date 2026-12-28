@@ -8,20 +8,68 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Turn {
     /// `None` stands for every row.
-    pub rows: Option<BTreeSet<Id>>,
+    pub rows: Option<PendingRows>,
     /// The last row that each circle took. The first circle has the rows whose
     /// existence every reader of the list may know, and the second the others.
     pub after: [Option<Id>; 2],
 }
 
 impl Turn {
-    pub(crate) fn takes(&self, row: Id) -> bool {
-        self.rows.as_ref().is_none_or(|rows| rows.contains(&row))
-    }
-
     /// Whether no row is left.
     pub fn is_over(&self) -> bool {
-        self.rows.as_ref().is_some_and(BTreeSet::is_empty)
+        self.rows.as_ref().is_some_and(PendingRows::is_empty)
+    }
+}
+
+/// A change names the rows to classify. A continuation keeps the remaining
+/// rows in the two circles so it can seek directly to each next row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PendingRows {
+    pub(crate) changed: BTreeSet<Id>,
+    pub(crate) circles: [BTreeSet<Id>; 2],
+}
+
+impl PendingRows {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.circles.iter().all(BTreeSet::is_empty)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.changed
+            .iter()
+            .chain(self.circles.iter().flatten())
+            .copied()
+    }
+
+    pub fn remove(&mut self, row: &Id) {
+        self.changed.remove(row);
+        for circle in &mut self.circles {
+            circle.remove(row);
+        }
+    }
+
+    pub fn change(&mut self, rows: BTreeSet<Id>) {
+        for row in rows {
+            self.remove(&row);
+            self.changed.insert(row);
+        }
+    }
+
+    pub fn merge(&mut self, left: Self) {
+        if self.is_empty() {
+            *self = left;
+        } else {
+            self.change(left.ids().collect());
+        }
+    }
+}
+
+impl From<BTreeSet<Id>> for PendingRows {
+    fn from(changed: BTreeSet<Id>) -> Self {
+        Self {
+            changed,
+            ..Self::default()
+        }
     }
 }
 

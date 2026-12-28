@@ -446,7 +446,7 @@ impl Live {
         // Only a contiguous application batch preserves the provider set.
         application
             .plans
-            .advance(report.durable.generation, report.durable.batch);
+            .advance(&store, report.durable.generation, report.durable.batch);
         if !report.removed.is_empty()
             && let Some(directory) = application.directory.upgrade()
         {
@@ -2560,6 +2560,7 @@ impl Execution<'_> {
             if !super::cursor::check_loads() {
                 return prepare(self, false);
             }
+            let _sources = super::compose::CheckedSources::new(self.application);
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
             let worker = self.application;
@@ -5402,8 +5403,9 @@ impl Live {
             more = true;
         }
         self.application.pending |= more;
-        // Nothing follows a single response, so pages show it at once.
-        if replies.len() < 2 {
+        // A single change needs no group. A connector can also publish in
+        // the turn that brings an answer.
+        if replies.len() + publications.len() < 2 {
             return self.apply_responses(settings, &registry, publications, replies);
         }
         let apply = |live: Self| {

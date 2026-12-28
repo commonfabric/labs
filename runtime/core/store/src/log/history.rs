@@ -29,6 +29,37 @@ pub fn read_batch(
     read_batch_from(snapshot.db(), batch, |_| true).map(|r| r.map(|(record, _)| record))
 }
 
+/// Row and plane changes in a retained batch, without its replay inputs.
+pub struct BatchChanges {
+    pub prior_rows: Vec<PriorRowChange>,
+    pub plane_records: Vec<PlaneRecord>,
+}
+
+/// Reads the changes only if the stored record fits the caller's byte budget.
+/// A missing or larger record gives no shortcut over a full evaluation.
+pub fn batch_changes(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    batch: u64,
+    max_bytes: usize,
+) -> Result<Option<BatchChanges>> {
+    let db = snapshot.db();
+    check_generation(db, generation)?;
+    let records = db.query(
+        "SELECT record FROM batch_log WHERE batch = ? AND length(record) <= ?",
+        params![sql_position(batch)?, max_bytes],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let Some(bytes) = records.first() else {
+        return Ok(None);
+    };
+    let (record, _) = decode_at(batch, bytes)?;
+    Ok(Some(BatchChanges {
+        prior_rows: record.prior_rows,
+        plane_records: record.plane_records,
+    }))
+}
+
 /// Checks catalog references and embedded plans before upgrading a store (STORE-71).
 /// Only source installs need their external evidence to recover plan bytes.
 pub(crate) fn check_replay_plans(
@@ -631,12 +662,18 @@ pub(crate) fn head_batch(db: &Database) -> Result<u64> {
     Ok(head)
 }
 
+/// Decodes an optional little-endian u64 metadata counter. An absent key
+/// starts at zero.
+pub(crate) fn decode_meta(value: Option<[u8; 8]>) -> u64 {
+    value.map_or(0, u64::from_le_bytes)
+}
+
 /// Reads the shared little-endian u64 metadata format.
 pub(crate) fn meta(db: &Database, key: &str) -> Result<u64> {
     let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
         row.get::<_, [u8; 8]>(0)
     })?;
-    Ok(values.pop().map_or(0, u64::from_le_bytes))
+    Ok(decode_meta(values.pop()))
 }
 
 /// Checks the signed range of SQLite batch and version columns.

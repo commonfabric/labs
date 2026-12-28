@@ -1,6 +1,6 @@
 //! Runs the steps of a query for one row of its list at a time.
 use super::*;
-use crate::issues::{RowSteps, Turn};
+use crate::issues::{PendingRows, RowSteps, Turn};
 use commonfabric_core_kernel::{FactoredLabel, LabelId};
 use std::collections::BTreeSet;
 
@@ -60,12 +60,12 @@ impl Evaluator<'_> {
     pub(crate) fn each_row(
         &self,
         (query, steps): (QueryId, &RowSteps),
-        turn: &Turn,
+        turn: Turn,
         labels: &mut LabelDictionary,
         (budget, limit): (u64, u64),
         counts: &mut EvalCounters,
         mut done: impl FnMut(Id, Result<TimedLabel, (Refusal, &EvalCounters)>, &mut LabelDictionary),
-    ) -> Result<Turn, Refusal> {
+    ) -> Result<(Turn, BTreeSet<Id>), Refusal> {
         let public = labels.public();
         let mut read = Read {
             evaluator: self,
@@ -91,29 +91,61 @@ impl Evaluator<'_> {
         let mut prepared = prepared.map_err(|refusal| read.refused(refusal))?;
         let shared = read.observation.clone();
         let mut common = Common::new(&shared, read.labels)?;
-        let mut circles = [Vec::new(), Vec::new()];
-        for (key, row) in list {
-            if turn.takes(key.id) {
-                let circle = !common.has(&row.existence, read.labels)?;
-                circles[usize::from(circle)].push((key, row));
+        let responses = self
+            .world
+            .issues
+            .as_ref()
+            .map(|issues| issues.responses.take())
+            .unwrap_or_default();
+        let mut pending = match turn.rows {
+            None => {
+                let mut pending = PendingRows::default();
+                for (key, row) in list {
+                    let circle = !common.has(&row.existence, read.labels)?;
+                    pending.circles[usize::from(circle)].insert(key.id);
+                }
+                pending
             }
-        }
-        let mut left = BTreeSet::new();
+            Some(mut pending) => {
+                for id in std::mem::take(&mut pending.changed) {
+                    let key = RowKey {
+                        relation: steps.relation,
+                        id,
+                    };
+                    if self.in_scope(&key)
+                        && let Some(row) = self.world.rows.get(&key)
+                    {
+                        let circle = !common.has(&row.existence, read.labels)?;
+                        pending.circles[usize::from(circle)].insert(id);
+                    }
+                }
+                pending
+            }
+        };
         let mut last = turn.after;
-        for (circle, after) in circles.iter_mut().zip(&mut last) {
-            circle.sort_by_key(|(key, _)| (after.is_some_and(|after| key.id <= after), key.id));
+        for (circle, after) in pending.circles.iter_mut().zip(&mut last) {
             let mut used = 0;
-            let mut circle = circle.iter();
-            for &(key, row) in &mut circle {
+            while !circle.is_empty() {
+                use std::ops::Bound::{Excluded, Unbounded};
+                let next = after.and_then(|id| circle.range((Excluded(id), Unbounded)).next());
+                let id = *next.or_else(|| circle.first()).expect("nonempty circle");
+                circle.remove(&id);
+                let key = RowKey {
+                    relation: steps.relation,
+                    id,
+                };
+                let Some(row) = self.world.rows.get(&key).filter(|_| self.in_scope(&key)) else {
+                    continue;
+                };
                 read.observation.clone_from(&shared);
                 read.shared.clone_from(&shared);
                 read.row_bytes = 0;
                 *read.counts = EvalCounters::default();
                 read.fuel = Fuel::new(budget);
-                let result = read.scan_row(key, row, true).and_then(|row| {
-                    read.charge(1)?;
-                    read.steps(row, &mut prepared)
-                });
+                let result = read
+                    .charge(1)
+                    .and_then(|()| read.scan_row(&key, row, true))
+                    .and_then(|row| read.steps(row, &mut prepared));
                 match result.map_err(|refusal| read.refused(refusal)) {
                     Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
                     Err(refusal) => done(key.id, Err((refusal, &*read.counts)), read.labels),
@@ -124,12 +156,14 @@ impl Evaluator<'_> {
                     break;
                 }
             }
-            left.extend(circle.map(|(key, _)| key.id));
         }
-        Ok(Turn {
-            rows: Some(left),
-            after: last,
-        })
+        Ok((
+            Turn {
+                rows: Some(pending),
+                after: last,
+            },
+            responses,
+        ))
     }
 }
 
