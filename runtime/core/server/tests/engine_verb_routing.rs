@@ -482,6 +482,7 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }),
     ] {
         browser
@@ -540,6 +541,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                     dependencies: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],
@@ -2467,7 +2469,7 @@ const grow = handler<{{ name: string }}, Pick<Board, "count" | "topics">>(({{ na
 
 // LANG-59. A collection passed by name stays the creator's: its rows are not
 // copied, and the new instance reads the ones added later as well.
-// LANG-59 also lets the new instance write them, which the server refuses.
+// The new instance can write them too, and the creator keeps the new row.
 // Another instance of the same pattern keeps the rows that its creation writes
 // out. Both kinds are rows of one relation and stay apart.
 #[tokio::test]
@@ -2546,21 +2548,24 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         let mut append = click(&page, child, &lock, "append", call);
         append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
         let outcome = settle(&mut page, &append).await;
-        let expected = match &outcome {
-            Outcome::Committed { .. } => kind == "keeps",
-            Outcome::Refused { reason } => {
-                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
-            }
-            _ => false,
-        };
-        assert!(expected, "{kind}: {outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{kind}: {outcome:?}"
+        );
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let stored = stored(dir.path(), &lock, "text");
-    let texts = ["entry 0", "entry 1", "own", "child"].map(|text| Value::Text(text.into()));
+    let texts =
+        ["entry 0", "entry 1", "own", "child", "child"].map(|text| Value::Text(text.into()));
     assert_eq!(stored.len(), texts.len(), "{stored:?}");
-    assert!(texts.iter().all(|text| stored.contains(text)), "{stored:?}");
+    for text in &texts {
+        assert_eq!(
+            stored.iter().filter(|v| *v == text).count(),
+            texts.iter().filter(|v| *v == text).count(),
+            "{stored:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2627,6 +2632,7 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         evidence: None,
         admitted_at_ms: ahead * 1000,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
@@ -3245,6 +3251,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             });
             owner
                 .send(Message::Binary(remove.encode().unwrap().into()))

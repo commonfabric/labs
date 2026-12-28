@@ -335,6 +335,10 @@ impl Read<'_, '_> {
         };
         let outdated = functions.is_some_and(|f| f.outdated(self.evaluator.world));
         if site.scan_only || outdated {
+            // A scan can replace the index only with the whole collection.
+            if self.evaluator.world.partial {
+                return Ok(None);
+            }
             return scan(self);
         }
         if let Some(page) = &page

@@ -332,8 +332,11 @@ impl SessionIds {
         self.table().contains(space, id)
     }
 
-    /// Provisional owners are validated against predecessor receipts by the
-    /// executor. A literal identifier always needs a prior delivery.
+    /// Literal owners need prior delivery. The executor checks provisional
+    /// owners against predecessor receipts. Row references in arguments need
+    /// prior delivery or a row stated in this event's tab lists. Row and field
+    /// references in tab values can come from a previous connection. The
+    /// executor checks what the person may read through them.
     pub fn permits(&self, event: &EventMessage) -> bool {
         self.permits_arguments(event, false)
     }
@@ -1224,6 +1227,7 @@ mod visibility_tests {
             },
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
@@ -1311,6 +1315,7 @@ mod visibility_tests {
             session_values: vec![0; 4],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         assert!(ids.permits(&event));
         let mut delta = 1u32.to_le_bytes().to_vec();

@@ -2493,14 +2493,20 @@ impl Read<'_, '_> {
         if relation != key.relation || !self.evaluator.in_scope(key) {
             return Ok(None);
         }
+        let reader = self.evaluator.session.clearance();
         if let Some(tombstone) = world.tombstones.get(key) {
-            self.observe(tombstone)?;
+            if self
+                .labels
+                .can_access_id(reader, tombstone)
+                .map_err(|_| Refusal::Refused)?
+            {
+                self.observe(tombstone)?;
+            }
             return Ok(None);
         }
         let Some(row) = world.rows.get(key) else {
             return Ok(None);
         };
-        let reader = self.evaluator.session.clearance();
         if !self
             .labels
             .can_access_id(reader, &row.existence)

@@ -169,6 +169,8 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Whether the browser can show that a sub-pattern is not drawn.
+    pub(crate) failed_parts: bool,
     /// Whether the browser can read the rows that a policy names as removed.
     pub(crate) removed_rows: bool,
     pub(crate) list_reason: bool,
@@ -292,6 +294,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        failed_parts: false,
         removed_rows: false,
         list_reason: false,
         parts: false,
@@ -489,6 +492,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        failed_parts: false,
         removed_rows: false,
         list_reason: false,
         parts: false,

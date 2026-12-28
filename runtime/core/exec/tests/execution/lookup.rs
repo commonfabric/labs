@@ -1227,11 +1227,11 @@ fn a_point_read_does_not_observe_a_removal_in_another_collection() {
     };
     w.existence.insert(CHILD, private.clone());
     w.tombstones.insert(target.clone(), private.clone());
-    let args = [Datum::new(
-        Value::Reference(Reference::Row(target)),
-        labels.public(),
-    )];
-    let read = |w: &World, labels: &mut LabelDictionary| {
+    let read = |w: &World, labels: &mut LabelDictionary, target: RowKey| {
+        let args = [Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        )];
         Evaluator::new(
             &verified,
             w,
@@ -1242,10 +1242,33 @@ fn a_point_read_does_not_observe_a_removal_in_another_collection() {
         )
         .query(DETAIL, &args, labels, 10000, &mut EvalCounters::default())
     };
-    let result = read(&w, &mut labels).unwrap();
+    let result = read(&w, &mut labels, target.clone()).unwrap();
     assert_eq!(result.rows.len(), 1);
     assert_eq!(*result.rows[0].record.value, Value::Undefined);
     assert_eq!(result.existence, labels.public());
-    w.existence.insert(REL, private);
-    assert!(matches!(read(&w, &mut labels), Err(Refusal::Refused)));
+    w.existence.insert(REL, private.clone());
+    assert!(matches!(
+        read(&w, &mut labels, target.clone()),
+        Err(Refusal::Refused)
+    ));
+
+    // At a public collection, a private row and its private removal give
+    // the same answer as a row that never existed.
+    w.existence.insert(REL, labels.public());
+    let target = key(&identity, 1);
+    w.rows.insert(
+        target.clone(),
+        Row {
+            existence: private.clone(),
+            fields: Default::default(),
+        },
+    );
+    let live = read(&w, &mut labels, target.clone()).unwrap();
+    w.rows.remove(&target);
+    w.tombstones.insert(target.clone(), private);
+    let gone = read(&w, &mut labels, target).unwrap();
+    for answer in [live, gone] {
+        assert_eq!(*answer.rows[0].record.value, Value::Undefined);
+        assert_eq!(answer.existence, labels.public());
+    }
 }

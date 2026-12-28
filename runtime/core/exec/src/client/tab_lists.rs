@@ -235,18 +235,29 @@ pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDicti
 /// Whether the run of a handler on the server knew every field and list of the
 /// tab that it read.
 pub fn knew_reads(plan: &ExecutablePlan, run: &Run, values: &TabValues) -> bool {
+    knew_inputs(plan, run, &values.fields, &values.lists)
+}
+
+/// A replay may find additional fields in the current tab. It can use only
+/// what the message stated when the person pressed.
+pub(super) fn knew_inputs(
+    plan: &ExecutablePlan,
+    run: &Run,
+    fields: &SessionFields,
+    lists: &TabLists,
+) -> bool {
     let of_tab = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
-    let stated: PlanTable<_, _> = (values.lists.iter())
+    let stated: PlanTable<_, _> = (lists.iter())
         .flat_map(|(&relation, rows)| rows.iter().map(move |row| ((relation, row.id), row)))
         .collect();
     let reads = &run.observations;
     let known = |(row, field): &(RowKey, FieldId)| {
-        values.fields.contains_key(&(row.clone(), *field))
+        fields.contains_key(&(row.clone(), *field))
             || reads.allocations.contains_key(&row.id)
             || (stated.get(&(row.relation, row.id)))
                 .is_some_and(|row| row.fields.contains_key(field))
     };
-    let listed = |id: &RelationId| plan.relations[id].presence() || values.lists.contains_key(id);
+    let listed = |id: &RelationId| plan.relations[id].presence() || lists.contains_key(id);
     let ranges = reads.ranges.iter().map(|range| &range.relation);
     (reads.fields.keys()).all(|read| !of_tab(&read.0.relation) || known(read))
         && (reads.scans.iter().chain(ranges)).all(|id| !of_tab(id) || listed(id))
