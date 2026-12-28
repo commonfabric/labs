@@ -214,25 +214,31 @@ function readOccurrence(r: FrameReader): EditorOccurrence {
   };
 }
 
-function writeOccurrence(w: FrameWriter, at: EditorOccurrence) {
-  const id = (value: string) => {
-    if (!/^[0-9a-f]{64}$/.test(value)) {
-      throw new TypeError("Invalid editor address");
-    }
-    w.bytes(Uint8Array.fromHex(value));
-  };
-  if (at.path.length > maxPath) throw new RangeError("Too many patterns");
-  id(at.space);
-  id(at.instance);
-  w.list(at.path, (step) => {
+function writeId(w: FrameWriter, value: string) {
+  if (!/^[0-9a-f]{64}$/.test(value)) {
+    throw new TypeError("Invalid editor address");
+  }
+  w.bytes(Uint8Array.fromHex(value));
+}
+
+/** Editors and presses use the same path through applied patterns. */
+export function writePatternPath(w: FrameWriter, path: readonly PatternStep[]) {
+  if (path.length > maxPath) throw new RangeError("Too many patterns");
+  w.list(path, (step) => {
     w.u32(step.template);
-    id(step.row);
+    writeId(w, step.row);
     w.u32(step.slot);
   });
-  id(at.planHash);
+}
+
+function writeOccurrence(w: FrameWriter, at: EditorOccurrence) {
+  writeId(w, at.space);
+  writeId(w, at.instance);
+  writePatternPath(w, at.path);
+  writeId(w, at.planHash);
   w.u32(at.template);
   w.bool(at.row !== undefined);
-  if (at.row !== undefined) id(at.row);
+  if (at.row !== undefined) writeId(w, at.row);
   w.u32(at.mount);
 }
 

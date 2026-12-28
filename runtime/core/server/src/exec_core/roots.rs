@@ -659,6 +659,24 @@ fn class_counts(
     Ok(counts)
 }
 
+/// The relations that an export reads if its inputs have one of these columns.
+fn reads_with<'a>(
+    plan: &ExecutablePlan,
+    id: ViewId,
+    instances: impl Iterator<Item = &'a BTreeMap<InputId, FieldUse>> + Clone,
+) -> BTreeSet<RelationId> {
+    let inputs = &plan.views[&id].inputs;
+    let mut reads = demand::collections(plan, inputs.iter().cloned());
+    for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+        if let ViewInput::Binding { input } = dependency {
+            let columns = instances.clone().filter_map(|inputs| inputs.get(&input));
+            reads.extend(columns.map(|f| f.relation));
+        }
+    }
+    demand::include_targets(plan, &mut reads);
+    reads
+}
+
 fn plan_exports_instance_handles(plan: &ExecutablePlan) -> bool {
     plan.interface.outputs.values().any(|output| {
         output
@@ -1288,9 +1306,20 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        store
-            .read_accounted(|snapshot| Ok(self.sees_in(actor, snapshot, labels, instance)))
+        self.visibility(actor, store, labels, instance)
             .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
     }
 
     /// Checks the same instance visibility against the snapshot of a writer turn.
@@ -1301,15 +1330,25 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = snapshot.instance_label(instance) else {
-            return false;
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
+            return Some(true);
         };
-        class.is_none_or(|class| {
-            labels
-                .label(class)
-                .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
-        })
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
+        Some(admits(label))
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
@@ -1616,21 +1655,11 @@ impl BrowserBindings {
                 .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
-    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
-        let inputs = &plan.views[&id].inputs;
-        let mut reads = demand::collections(plan, inputs.iter().cloned());
-        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-            if let ViewInput::Binding { input } = dependency {
-                reads.extend(
-                    self.installations
-                        .values()
-                        .filter(|s| s.lineage == plan.header.lineage)
-                        .filter_map(|s| s.inputs.get(&input).map(|f| f.relation)),
-                );
-            }
-        }
-        demand::include_targets(plan, &mut reads);
-        reads
+    /// The relations that an export reads for any instance of its pattern.
+    pub(super) fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let instances = self.installations.values();
+        let same = instances.filter(|s| s.lineage == plan.header.lineage);
+        reads_with(plan, id, same.map(|s| &s.inputs))
     }
 
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
@@ -1656,20 +1685,7 @@ impl BrowserBindings {
         plan: &ExecutablePlan,
         instance: [u8; 32],
     ) -> HostResult<()> {
-        let mut relations = plan
-            .interface
-            .outputs
-            .keys()
-            .flat_map(|&id| self.export_reads(plan, id))
-            .collect::<BTreeSet<_>>();
-        relations.extend(
-            self.installations
-                .get(&instance)
-                .ok_or("Missing export provider")?
-                .inputs
-                .values()
-                .map(|f| f.relation),
-        );
+        let relations = self.export_relations(plan, instance, plan.interface.outputs.keys())?;
         world::promote(
             &self.publication.dependencies,
             image,
@@ -1677,6 +1693,25 @@ impl BrowserBindings {
             plan,
             relations,
         )
+    }
+
+    /// The relations that some exports of an instance read, and those of its inputs.
+    pub(super) fn export_relations<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+        exports: impl IntoIterator<Item = &'a ViewId>,
+    ) -> HostResult<BTreeSet<RelationId>> {
+        let state = self.installations.get(&instance);
+        let inputs = &state.ok_or("Missing export provider")?.inputs;
+        // A page asks this for each instance that it shows, so the other
+        // instances of the space are not searched.
+        let mut relations = exports
+            .into_iter()
+            .flat_map(|&id| reads_with(plan, id, std::iter::once(inputs)))
+            .collect::<BTreeSet<_>>();
+        relations.extend(inputs.values().map(|f| f.relation));
+        Ok(relations)
     }
 
     /// Offers what the root of the space exports at this commit. The rows that

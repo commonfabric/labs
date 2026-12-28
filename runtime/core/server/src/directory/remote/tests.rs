@@ -14,7 +14,7 @@ use commonfabric_core_abi::administration::Options;
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
-use commonfabric_core_exec::{Datum, Value};
+use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
@@ -157,6 +157,27 @@ const ROOM: &str = r#"
 import {pattern, type PatternState} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{name:string;place:string}>)=>({
     room:{floor:"tiles",name:s.name,place:s.place}
+}));
+"#;
+
+/// Stores lines, and gives the lines of its cards. One verb changes the line that
+/// it gets, and the other reads the cards itself.
+const LINES: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+interface Line {text:string}
+type Entry = {card:InstanceRef<{texts:Line[]}>};
+type State = {lines:Default<Line[],[]>; cards:Default<Entry[],[]>};
+const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+const addCard = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+const mark = handler<{line:Line},State>(({line},_)=>{line.text="marked";});
+const markAll = handler<{text:string},State>(({text},s)=>{
+    for (const row of s.cards) for (const line of row.card.texts) line.text=text;
+});
+export default pattern((s:PatternState<State>)=>({
+    fill:fill(s), addCard:addCard(s), mark:mark(s), markAll:markAll(s),
+    texts:s.lines, own:s.lines.map(line=>line.text),
+    given:s.cards.map(row=>({lines:row.card.texts}))
 }));
 "#;
 
@@ -403,6 +424,10 @@ impl Place {
         for label in crate::exec_core::principal_labels(peer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
+        // The save and instantiation ran outside the row queue. Its first
+        // verb needs the image at the end of both administrative batches.
+        turn.slot
+            .update(|live| live.advance_image(&directory.shared.policy))?;
         Ok(Self {
             home,
             people,
@@ -770,6 +795,50 @@ impl Host {
         Ok(found.remove(0))
     }
 
+    /// Subscribes to an output and returns the one stored row that it names.
+    async fn named(&self, client: &mut Client, output: &str) -> HostResult<RowKey> {
+        let reply = self.answer(client, output).await?;
+        let ServerMessage::First(first) = reply else {
+            panic!("no first delivery: {reply:?}")
+        };
+        let mut found = vec![];
+        for edit in decode_projection(&first.rows, false)
+            .unwrap()
+            .values()
+            .flatten()
+        {
+            let Edit::Update { fields, .. } = edit else {
+                continue;
+            };
+            for field in fields.values().flatten() {
+                let rows = field.references.iter();
+                found.extend(rows.map(|(&id, &relation)| RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                }));
+            }
+        }
+        assert_eq!(found.len(), 1, "{output}: {found:?}");
+        Ok(found.remove(0))
+    }
+
+    /// Returns the texts of a row in the store of the space.
+    async fn stored(&self, row: &RowKey) -> HostResult<Vec<String>> {
+        let turn = self.directory.shared.turn(self.home).await?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let mut found = vec![];
+        for relation in store.read(|s| Ok(s.relations()))? {
+            let rows = store.read(|s| s.scan_relation(relation))?;
+            found.extend(rows.into_iter().filter(|r| r.id == *row.id.as_bytes()));
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        let texts = found[0].fields.values().filter_map(|value| match value {
+            Stored::Text(bytes) => Some(String::from_utf8(bytes.clone()).unwrap()),
+            _ => None,
+        });
+        Ok(texts.collect())
+    }
+
     async fn request(&self, client: &Client, view: ViewId) -> HostResult<()> {
         let request = SubscribeMessage {
             sub_id: 1,
@@ -973,6 +1042,99 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
             .store()
             .log_is_full()?
     );
+    Ok(())
+}
+
+/// The log cannot be emptied while somebody reads for long. A person who saves
+/// meanwhile must not wait because somebody else imports.
+#[tokio::test]
+async fn t_store_36_a_large_event_waits_for_a_long_read_without_the_turn() -> HostResult<()> {
+    use commonfabric_core_store::binding::COMMIT_PAGES;
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let (mut importer, mut other) = (host.connect(), host.connect());
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+    reader.let_commits_end(true);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let read = std::thread::spawn(move || {
+        reader.read(|snapshot| {
+            snapshot.image_positions()?;
+            started.send(()).unwrap();
+            let _ = finished.recv();
+            Ok(())
+        })
+    });
+    ready.await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        store.fill_wal_for_test(COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    drop(turn);
+
+    let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
+    let after = host.send(&importer, host.sign("after", 2));
+    let position = committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    assert!(!import.is_finished() && !after.is_finished());
+    assert!(importer.is_silent());
+
+    // The work in the background leaves the room in the log to such events.
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(live.application.maintain(&mut live.core).is_err());
+    drop(turn);
+
+    drop(finish);
+    assert!(read.join().unwrap().is_ok(), "a large event ended the read");
+    for id in [1, 2] {
+        let (settled, outcome) = importer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        assert_eq!(committed(outcome), position + u64::from(id));
+    }
+    import.await??;
+    after.await??;
+    Ok(())
+}
+
+/// A save waits only until the long read has noticed that it has to end.
+#[tokio::test]
+async fn t_store_36_a_save_ends_a_long_read_that_keeps_the_log_full() -> HostResult<()> {
+    use commonfabric_core_store::binding::{COMMIT_PAGES, Error};
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let mut writer = host.connect();
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+    reader.let_commits_end(true);
+    // A regression that lets the save pass without ending the read must
+    // fail the assertion below, even if the reader could run forever.
+    let (saving, settled) = tokio::sync::oneshot::channel::<()>();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let read = std::thread::spawn(move || {
+        reader.read(|snapshot| {
+            snapshot.image_positions()?;
+            started.send(()).unwrap();
+            while !saving.is_closed() && snapshot.image_positions().is_ok() {}
+            Ok(())
+        })
+    });
+    // Keep the turn until the reader pins the full log.
+    ready.await?;
+    drop(turn);
+
+    committed(host.settle(&mut writer, host.sign("save", 1)).await?);
+    drop(settled);
+    let ended = read.join().unwrap();
+    assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
     Ok(())
 }
 
@@ -2431,6 +2593,91 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
     Ok(())
+}
+
+/// The other server chooses the identities in what it sends, and one of them can be
+/// that of a line here. It does not say the space of the line, so the page takes it as
+/// a line of the other space. A page sends a line that it shows back with an event.
+async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostResult<()> {
+    let host = Host::with(page, RemoteLookup::Refused).await?;
+    let (mut client, mut viewer) = (host.connect(), host.connect());
+    let text = |text: &str| Argument::Text(text.into());
+    let fill = host.event("fill", text("first"), 1);
+    committed(host.settle(&mut client, fill).await?);
+    let own = host.named(&mut client, "texts").await?;
+
+    let line = Value::Reference(Reference::Row(own.clone()));
+    let value = |public| match export {
+        "line" => line,
+        _ => Value::Array(vec![Datum::new(line, public)]),
+    };
+    host.peers.answer(ready(image(card, export, value, 1)));
+    let mut editor = host.connect();
+    committed(host.settle(&mut editor, host.remote("addCard", 2)).await?);
+
+    // The page shows the line of the card and sends it to its handler.
+    let given = host.named(&mut viewer, "given").await?;
+    let mark = |line: &RowKey, id| {
+        let line = Argument::Row(line.relation.0, *line.id.as_bytes());
+        host.event("mark", line, id)
+    };
+    let again = host.named(&mut host.connect(), "given").await?;
+    assert_eq!(again, given);
+    let outcome = host.settle(&mut viewer, mark(&given, 3)).await?;
+    assert_eq!(host.stored(&own).await?, ["first"], "{outcome:?}");
+    let reason = match outcome {
+        Outcome::Rejected { reason } => reason,
+        Outcome::Receipt(receipt) => match receipt.disposition {
+            Disposition::Refused { reason } => reason,
+            other => panic!("the event was not refused: {other:?}"),
+        },
+        other => panic!("the event was not refused: {other:?}"),
+    };
+    assert_eq!(reason.class(), ReasonClass::NotFound);
+    let texts = host.subscribe(&mut host.connect(), "own").await?;
+    assert_eq!(texts, ["first"]);
+    assert_ne!(given, own);
+
+    // A handler that commits reads nothing from another server.
+    let all = host.event("markAll", text("all"), 4);
+    let outcome = host.settle(&mut editor, all).await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+
+    // The same handler changes the line when the page sends its own.
+    committed(host.settle(&mut client, mark(&own, 5)).await?);
+    assert_eq!(host.stored(&own).await?, ["marked"]);
+    let texts = host.subscribe(&mut host.connect(), "own").await?;
+    assert_eq!(texts, ["marked"]);
+    Ok(())
+}
+
+/// The other server also chooses its plan. Lists of a plan that names no record are
+/// compared by position.
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page_without_record_names() -> HostResult<()> {
+    let card = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Line {text:string}
+export default pattern((s:PatternState<{lines:Default<Line[],[]>}>)=>({texts:s.lines}));
+"#;
+    name_a_row_of_the_page(LINES, card, "texts").await
+}
+
+#[tokio::test]
+async fn another_server_cannot_name_a_row_of_the_page_by_itself() -> HostResult<()> {
+    let card = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Line {text:string}
+export default pattern((s:PatternState<{lines:Default<Line[],[]>; line:Line}>)=>({line:s.line}));
+"#;
+    let page = LINES
+        .replace("texts:Line[]", "line:Line")
+        .replace("lines:row.card.texts", "line:row.card.line")
+        .replace(
+            "for (const line of row.card.texts) line.text",
+            "row.card.line.text",
+        );
+    name_a_row_of_the_page(&page, card, "line").await
 }
 
 /// A page with a shared text, whose events the page engine runs. Only `greet`

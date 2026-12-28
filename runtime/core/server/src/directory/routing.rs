@@ -28,6 +28,7 @@ use super::{
     application::RuleRetry,
     catalog::{PendingRule, RuleCut},
     create::{Live, Shared, SpaceSlot, Turn},
+    left::Left,
     views::{self, Demand, target_of},
 };
 use crate::{
@@ -804,6 +805,19 @@ impl Peer {
 
     fn busy_for(&self, request: &Request, retry_after_ms: u32) {
         self.refuse_with(request, Refusal::Busy { retry_after_ms });
+    }
+
+    /// Ends an open view that the client may subscribe to again at once
+    /// (CLIENT-25). It keeps what it shows until the new view arrives.
+    fn end_for_now(&self, space: SpaceId, sub_id: u32, request_id: u32) {
+        self.ids.lock().unwrap().end(space, sub_id);
+        let end = ServerMessage::Refusal(crate::protocol::RefusalMessage {
+            seq: 1,
+            sub_id,
+            request_id,
+            reason: Refusal::Busy { retry_after_ms: 0 },
+        });
+        self.send_for(space, end.encode().expect("bounded refusal"));
     }
 
     /// Answers a request to an instance whose plan the server cannot run.
@@ -1590,6 +1604,8 @@ struct Waiting {
     /// Rises with each event that joins a queue.
     order: u64,
     fetches: Fetches,
+    /// Whether this event has waited for the reads that keep the log full.
+    waited_for_reads: bool,
     /// How often this event has waited for a copy of the space's log.
     log_waits: usize,
 }
@@ -1598,6 +1614,9 @@ struct Waiting {
 enum Aside {
     /// Images of instances on other servers.
     Images(super::remote::Missing),
+    /// The end of the reads that keep the log from being emptied. They drop the
+    /// sender.
+    Reads(tokio::sync::oneshot::Receiver<()>),
     /// The end of a copy of the log, and whether it left almost nothing. A copy
     /// that panics drops the sender.
     Log(tokio::sync::oneshot::Receiver<bool>),
@@ -1677,6 +1696,10 @@ impl Pending {
     /// next one leaves out what others save meanwhile. A third leaves so
     /// little that the event copies the rest in its turn.
     const MAX_LOG_WAITS: usize = 3;
+    /// A read keeps what is written after its start in the log. A large event
+    /// leaves it this long before it fills the room of the small ones.
+    const READS_WAIT: std::time::Duration =
+        std::time::Duration::from_secs(if cfg!(test) { 3600 } else { 30 });
     const MAX_ASIDE_PER_SESSION: usize = 8;
     const MAX_ASIDE: usize = 64;
 
@@ -1860,7 +1883,12 @@ impl Drop for StageGuard {
     }
 }
 
+/// Keeps every delegation from being withdrawn while a session uses its own.
+type AuthorityUse<'a> = std::sync::RwLockReadGuard<'a, u64>;
+
 fn undo_subscribe(slot: &mut SpaceSlot, peer: &Peer, id: SpaceId, sub_id: u32) -> HostResult<()> {
+    // Once the route is gone, a queued unsubscribe cannot reach this space.
+    peer.ids.lock().unwrap().end(id, sub_id);
     let Some(live) = slot.live.as_mut() else {
         return Ok(());
     };
@@ -1939,6 +1967,7 @@ impl Shared {
                 bytes,
                 order,
                 fetches: Fetches::default(),
+                waited_for_reads: false,
                 log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
@@ -1987,7 +2016,7 @@ impl Shared {
                 Some(deadline)
             }
             // The images that it has can lapse meanwhile, so it may fetch again.
-            Aside::Log(_) => {
+            Aside::Reads(_) | Aside::Log(_) => {
                 item.fetches = Fetches::default();
                 None
             }
@@ -2015,6 +2044,10 @@ impl Shared {
                         match lacks {
                             Aside::Images(missing) => {
                                 shared.images(missing).await;
+                                Resume::Again
+                            }
+                            Aside::Reads(ended) => {
+                                let _ = tokio::time::timeout(Pending::READS_WAIT, ended).await;
                                 Resume::Again
                             }
                             Aside::Log(copied) => match copied.await {
@@ -2199,9 +2232,8 @@ impl Shared {
                     next = Next::EmptyLog;
                     break;
                 }
-                let mut item = lane.queue.pop_front().unwrap();
+                let item = lane.queue.pop_front().unwrap();
                 lane.bytes -= item.bytes;
-                item.log_waits += 1;
                 next = Next::Aside(Box::new(item));
                 break;
             }
@@ -2231,6 +2263,20 @@ impl Shared {
                 Next::Batch(batch) => break batch,
                 Next::Aside(mut item) => {
                     turn.permit = item.permit.take();
+                    if !std::mem::replace(&mut item.waited_for_reads, true)
+                        && let Some(live) = &turn.slot.live
+                    {
+                        let (reading, ended) = tokio::sync::oneshot::channel::<()>();
+                        if live
+                            .core
+                            .store()
+                            .after_long_reads(move || !reading.is_closed())
+                        {
+                            self.set_aside(id, *item, Aside::Reads(ended), lookups);
+                            return None;
+                        }
+                    }
+                    item.log_waits += 1;
                     let (done, copied) = tokio::sync::oneshot::channel();
                     self.set_aside(id, *item, Aside::Log(copied), lookups);
                     // A full waiting queue returns `busy` and drops the receiver.
@@ -2372,6 +2418,7 @@ impl Shared {
                 bytes,
                 order,
                 fetches,
+                waited_for_reads,
                 log_waits,
                 ..
             } = batch.pop().unwrap();
@@ -2410,6 +2457,7 @@ impl Shared {
                         bytes,
                         order,
                         fetches,
+                        waited_for_reads,
                         log_waits,
                     };
                     return Some((item, missing));
@@ -2843,6 +2891,10 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         };
+        // The session can leave while its read waits for the turn.
+        if admission.left.as_ref().is_some_and(Left::is_set) {
+            return Ok(());
+        }
         let id = turn.id;
         let slot = &mut turn.slot;
         if !peer.verified.covers(&id) {
@@ -2880,6 +2932,7 @@ impl Shared {
             };
             Admission {
                 aside: admission.aside,
+                left: admission.left,
                 ..admitted
             }
         } else {
@@ -2901,8 +2954,13 @@ impl Shared {
         };
         let revoke = matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::RevokeDelegation as u32 && slot.live.as_ref().is_some_and(|l|m.instance==l.instance));
         // Order cross-space uses with the commit and publication of a revocation.
-        let _exclusive = revoke.then(|| self.authority.write().expect("revocation turn"));
-        let _use = (!revoke
+        let _exclusive = revoke.then(|| {
+            let _turn = self.withdrawal.lock().expect("withdrawal order");
+            let mut epoch = self.authority.write().expect("revocation turn");
+            *epoch += 1;
+            epoch
+        });
+        let mut authority = (!revoke
             && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
         .then(|| self.authority.read().expect("authority turn"));
         let instance = match &request {
@@ -3005,6 +3063,7 @@ impl Shared {
             compiled,
             admission,
             &mut write,
+            &mut authority,
         );
         if let Some(live) = slot.live.as_mut() {
             live.application.writer = Weak::new();
@@ -4702,13 +4761,43 @@ impl Shared {
         write: &mut bool,
     ) -> HostResult<()> {
         self.serve_with_permit(
-            slot, &mut None, peer, request, extensions, compiled, admission, write,
+            slot, &mut None, peer, request, extensions, compiled, admission, write, &mut None,
         )
     }
 
+    /// Evaluates a view without the lock that the withdrawal of a delegation
+    /// waits for, because that can take long and a withdrawal in any space would
+    /// wait. Then takes the lock again, so that nothing is sent after one.
+    /// Returns `None` if the session has lost its authority meanwhile.
+    fn beside_withdrawals<'a, T>(
+        &'a self,
+        peer: &Peer,
+        authority: &mut Option<AuthorityUse<'a>>,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let Some(mut epoch) = authority.take().map(|guard| *guard) else {
+            return Some(read());
+        };
+        let value = read();
+        loop {
+            // The provider may need the network. A withdrawal that overlaps
+            // its answer invalidates only that check, so the view runs once.
+            if !peer.authenticated() {
+                return None;
+            }
+            let _turn = self.withdrawal.lock().expect("withdrawal order");
+            let guard = self.authority.read().expect("authority turn");
+            if *guard == epoch {
+                *authority = Some(guard);
+                return peer.registered().then_some(value);
+            }
+            epoch = *guard;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn serve_with_permit(
-        &self,
+    fn serve_with_permit<'a>(
+        &'a self,
         slot: &mut SpaceSlot,
         permit: &mut Option<WritePermit>,
         peer: &Arc<Peer>,
@@ -4717,6 +4806,7 @@ impl Shared {
         compiled: super::source::Compilations,
         admission: Admission,
         write: &mut bool,
+        authority: &mut Option<AuthorityUse<'a>>,
     ) -> HostResult<()> {
         let presented = admission.presented;
         let Some(live) = slot.live.as_mut() else {
@@ -5319,27 +5409,53 @@ impl Shared {
                     let subs = peer.subs.lock().expect("session subscriptions");
                     match subs.get(&m.sub_id) {
                         None => subs.len() < peer.limits.max_subscriptions_per_session,
-                        // A discontinuity prompts one replacement baseline on the same ID.
+                        // The client asks again on the same ID after a gap in the
+                        // sequence, and after an event for an earlier plan (CLIENT-26).
                         Some(space) => {
                             space == &id
                                 && !options.once
-                                && m.positions.is_none()
                                 && live
                                     .subscribers
                                     .get(&peer.id)
-                                    .and_then(|s| s.demands.get(&m.sub_id))
-                                    .is_some_and(|d| d.resumed)
+                                    .is_some_and(|s| s.demands.contains_key(&m.sub_id))
                         }
                     }
                 };
-                if !available {
-                    None
-                } else if let Some(mut demand) =
-                    Demand::new(live, peer, m, options, branch, presented)
-                {
-                    let mut dictionaries = frame().dictionaries;
-                    let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
-                    else {
+                let mut dictionaries = frame().dictionaries;
+                let left = admission.left.as_ref();
+                let evaluate = || {
+                    let mut demand = available
+                        .then(|| Demand::new(live, peer, m, options, branch, presented))??;
+                    let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
+                    // Both lookups can ask the revocation provider. They
+                    // describe work that starts only after the final check.
+                    let app = demand
+                        .application
+                        .as_ref()
+                        .filter(|_| rows.is_some() && branch.is_none());
+                    let issues = app.and_then(|read| read.user_issues(live, peer));
+                    let activation = app
+                        .filter(|_| !options.once)
+                        .and_then(|read| read.activation(live, peer, &demand.parameters));
+                    Some((demand, rows, issues, activation))
+                };
+                let evaluated = self.beside_withdrawals(peer, authority, || {
+                    Left::during(left.filter(|_| available), evaluate)
+                });
+                let Some(evaluated) = evaluated else {
+                    live.application.forget_reads();
+                    peer.refuse(&request);
+                    return Ok(());
+                };
+                if left.is_some_and(Left::is_set) {
+                    // A statement that ended early can leave a gap in what the
+                    // read has gathered, so that all of it is dropped.
+                    drop(evaluated);
+                    live.application.forget_reads();
+                    return Ok(());
+                }
+                if let Some((mut demand, rows, issues, activation)) = evaluated {
+                    let Some(rows) = rows else {
                         // A view that needs the closed Home for all that it
                         // shows opens when the Home does.
                         let homes = [Some(actor), peer.verified.read_home()];
@@ -5408,18 +5524,7 @@ impl Shared {
                             }
                         }
                     }
-                    let issues = demand
-                        .application
-                        .as_ref()
-                        .filter(|_| branch.is_none())
-                        .and_then(|read| read.user_issues(live, peer));
-                    let mut activation = None;
                     if !options.once {
-                        activation = demand
-                            .application
-                            .as_ref()
-                            .filter(|_| branch.is_none())
-                            .and_then(|read| read.activation(live, peer, &demand.parameters));
                         peer.subs
                             .lock()
                             .expect("session subscriptions")
@@ -5432,8 +5537,20 @@ impl Shared {
                                     peer: Arc::downgrade(peer),
                                     demands: BTreeMap::new(),
                                 });
-                        subscriber.demands.insert(m.sub_id, demand);
+                        let previous = subscriber.demands.insert(m.sub_id, demand);
                         subscriber.refresh_presence(id, peer);
+                        if previous.is_some_and(|old| {
+                            old.view != m.view
+                                || old.parameters != m.parameters
+                                || old.branch != branch
+                                || old
+                                    .application
+                                    .as_ref()
+                                    .map_or(live.instance, |app| app.instance())
+                                    != m.instance.as_slice()
+                        }) {
+                            live.forget_editors(peer, m.sub_id);
+                        }
                     }
                     if let Some((instance, installed, view)) = issues {
                         let mut held = None;
@@ -5500,10 +5617,20 @@ impl Shared {
                 let mut batch = frame();
                 let branch = subscriber.demands.get(&m.sub_id).and_then(|d| d.branch);
                 let mut deferred = false;
+                let left = admission.left.as_ref();
+                let (mut ended, mut withdrawn) = (false, false);
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let was_deferred = d.application.as_ref().is_some_and(|read| read.deferred);
-                    let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
+                    let release = || d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
+                    let bytes =
+                        self.beside_withdrawals(peer, authority, || Left::during(left, release));
+                    withdrawn = bytes.is_none();
+                    ended = withdrawn || left.is_some_and(Left::is_set);
+                    if ended {
+                        return None;
+                    }
+                    let bytes = bytes?;
                     if bytes.is_none() {
                         // The view keeps its earlier window and state.
                         d.window = old;
@@ -5516,6 +5643,17 @@ impl Shared {
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
+                if ended {
+                    // The view has taken over a part of the new window, and its
+                    // session has ended or is about to end the subscription.
+                    live.subscribers.insert(peer.id, subscriber);
+                    live.application.forget_reads();
+                    undo_subscribe(slot, peer, id, m.sub_id)?;
+                    if withdrawn {
+                        peer.refuse(&request);
+                    }
+                    return Ok(());
+                }
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
@@ -6109,6 +6247,11 @@ impl Shared {
                 });
             }
             peer.send(bytes);
+            if matches!(request, Request::View(ClientMessage::Subscribe(_), _))
+                && live.owes_carets()
+            {
+                slot.update(Live::send_carets)?;
+            }
         } else {
             live.refuse(peer, &request, branch);
         }
@@ -6405,6 +6548,7 @@ impl Live {
                 let delivery = deliveries.remove(&peer.id);
                 let mut rows = FrameDelivery::default();
                 let mut ended = departed.remove(&peer.id).unwrap_or_default();
+                let mut replaced = Vec::new();
                 let mut policies = Vec::new();
                 // Preserve atomic multi-demand frames and enqueue each author
                 // before starting the independent recipient checks.
@@ -6518,7 +6662,12 @@ impl Live {
                             if read.current(self, &peer, demand.branch).is_some() {
                                 return true;
                             }
-                            ended.push((sub, demand.request));
+                            let ends = if read.replaced(self, &peer, demand.branch) {
+                                &mut replaced
+                            } else {
+                                &mut ended
+                            };
+                            ends.push((sub, demand.request));
                             return false;
                         }
                         (None, Publication::Application(..) | Publication::Session(..)) => {
@@ -6609,7 +6758,16 @@ impl Live {
                             !spared,
                             "CF_CHECK_LOADS: another person's rows ended a page"
                         );
-                        ended.push((sub, demand.request));
+                        let ends = if demand
+                            .application
+                            .as_ref()
+                            .is_some_and(|read| read.replaced(self, &peer, demand.branch))
+                        {
+                            &mut replaced
+                        } else {
+                            &mut ended
+                        };
+                        ends.push((sub, demand.request));
                         false
                     }
                 });
@@ -6621,20 +6779,21 @@ impl Live {
                     peer.closed.cancel();
                     return false;
                 }
-                if batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
-                    return !subscriber.demands.is_empty();
-                }
                 // Queue the end before another space can reuse the same ID.
                 let mut subs = peer.subs.lock().expect("session subscriptions");
-                for (sub, _) in &ended {
+                for (sub, _) in ended.iter().chain(&replaced) {
                     self.forget_editors(&peer, *sub);
                     subs.remove(sub);
                 }
-                if self
-                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
-                    .is_err()
+                if !(batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty())
+                    && self
+                        .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
+                        .is_err()
                 {
                     peer.closed.cancel();
+                }
+                for (sub, request) in replaced {
+                    peer.end_for_now(self.core.space_id(), sub, request);
                 }
                 !subscriber.demands.is_empty()
             };
@@ -6911,6 +7070,9 @@ pub(crate) struct Admission {
     /// Receives the event if it lacks remote images. A caller that sets none
     /// has the event answered as unavailable.
     pub(super) aside: Option<Arc<Mutex<Option<SetAside>>>>,
+    /// Set while a view is read if its session stops waiting. Only a request
+    /// that opens a view or moves its window has one, never a save or a rule.
+    pub(crate) left: Option<Left>,
 }
 
 impl Shared {
@@ -11905,7 +12067,13 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         Ok((
             instance,
             plan.interface.verbs.first_key_value().unwrap().0.0,
-            plan.interface.outputs.first_key_value().unwrap().0.0,
+            plan.interface
+                .outputs
+                .first_key_value()
+                .map(|(view, _)| *view)
+                .or_else(|| crate::http::web_view(&plan))
+                .unwrap()
+                .0,
             hash,
         ))
     }
@@ -12114,6 +12282,109 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             ServerMessage::decode(&output.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
+        Ok(())
+    }
+
+    /// Only a viewer who can still read the space learns that a save moved
+    /// the instance (CLIENT-25).
+    #[test]
+    fn a_moved_view_ends_for_good_without_the_right_to_read_it() -> HostResult<()> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let source = |title: &str| {
+            r#"
+import {pattern, handler, UI, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">; cards: Default<{card: InstanceRef<{title: string}>}[], []>};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({
+    save:save(s),
+    [UI]: <main>TITLE {s.title}{s.cards.map(row=><p>{row.card}</p>)}</main>,
+}));
+"#
+            .replace("TITLE", title)
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut owner, mut stays) = connect(&host);
+        let (_reader_lease, mut reader, mut leaves) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_sender_lease, mut sender, mut demoted) = connect_as(&host, AuthorityCase::Direct, 6);
+        for browser in [&mut owner, &mut reader, &mut sender] {
+            Arc::get_mut(browser).unwrap().engine = true;
+        }
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            sender_role: true,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, _, view, hash) = install_setter(live, &owner, &source("first"))?;
+        grant_role(live, &owner, 2, &reader, Role::Reader)?;
+        grant_role(live, &owner, 2, &sender, Role::Reader)?;
+        for (peer, output) in [
+            (&owner, &mut stays),
+            (&reader, &mut leaves),
+            (&sender, &mut demoted),
+        ] {
+            subscribe_preview(shared, &mut turn, peer, output, instance, view, 1)?;
+        }
+
+        // Nothing is published between these changes.
+        let live = turn.slot.live.as_mut().unwrap();
+        grant_role(live, &owner, 2, &sender, Role::Sender)?;
+        live.core.invoke(
+            &crate::plans::ReviewCrypto,
+            reader.session,
+            &[88; 32],
+            commonfabric_core_exec::space_instance::SpaceVerb::Leave,
+            None,
+            crate::lifecycle::now() as i64,
+        )?;
+        let hash = commonfabric_core_ir::plan::PlanHash(hash);
+        let lock = crate::exec_core::install::installed_lock(live.core.store(), hash)?.unwrap();
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source("second"))].into(),
+            lock: Some(lock),
+            edits: Default::default(),
+            lock_mode: LockMode::Update,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("the second version compiles")
+        };
+        let lineage = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?
+            .header
+            .lineage;
+        live.save_system(owner.session, lineage, request, compiled)?;
+        live.publication_changed(true)?;
+
+        for (output, reason) in [
+            (&mut stays, Refusal::Busy { retry_after_ms: 0 }),
+            (&mut leaves, Refusal::NotFound),
+            (&mut demoted, Refusal::NotFound),
+        ] {
+            let mut ends = vec![];
+            while let Ok((message, _)) = output.try_recv() {
+                if let Ok(ServerMessage::Refusal(end)) = ServerMessage::decode(&message) {
+                    ends.push((end.sub_id, end.reason));
+                    continue;
+                }
+                let (frame, ended) = FrameMessage::decode_batch(&message)?;
+                assert!(frame.deltas.is_empty(), "{frame:?}");
+                ends.extend(ended.into_iter().map(|end| (end.sub_id, end.reason)));
+            }
+            assert_eq!(ends, [(1, reason)]);
+        }
         Ok(())
     }
 
@@ -13148,21 +13419,33 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
 
     #[test]
     fn a_page_that_closes_takes_its_caret_from_the_other_pages() -> HostResult<()> {
-        last_caret(true)
+        last_caret(Close::Unsubscribe)
     }
 
     #[test]
     fn a_publication_that_ends_an_editor_removes_its_caret_before_the_next_event() -> HostResult<()>
     {
-        last_caret(false)
+        last_caret(Close::Publication)
     }
 
-    fn last_caret(unsubscribe: bool) -> HostResult<()> {
+    #[test]
+    fn replacing_a_page_removes_its_caret() -> HostResult<()> {
+        last_caret(Close::Replace)
+    }
+
+    enum Close {
+        Unsubscribe,
+        Publication,
+        Replace,
+    }
+
+    fn last_caret(close: Close) -> HostResult<()> {
         let source = conditional_editor("<cf-code-editor $value={s.a}/>", "Private", true);
         with_editor_page(
             &source,
             |shared, turn, [(owner, inbox), (other, others)], card| {
                 let live = turn.slot.live.as_mut().unwrap();
+                let space = live.instance;
                 let (page, ..) = install_with_event(live, owner, DIRECTORY_MEMBER_VIEW, 34)?;
                 let plan = live.instance_plan(owner, page, None).unwrap();
                 let root = crate::http::root_view(&plan.plan).unwrap().0;
@@ -13178,14 +13461,18 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                     name: vec![],
                 });
                 ask_editor(shared, turn, owner, inbox, editor, caret)?;
-                // Neither case gets another event to send the empty selection.
-                if unsubscribe {
-                    close_view(shared, turn, owner, inbox, 1)?;
-                } else {
-                    turn.slot.update(|mut live| {
-                        assert!(live.forget_editors(owner, 1));
-                        Ok(live)
-                    })?;
+                // No further event sends the empty selection.
+                match close {
+                    Close::Unsubscribe => close_view(shared, turn, owner, inbox, 1)?,
+                    Close::Replace => {
+                        open_view(shared, turn, owner, inbox, space, 1, 1)?;
+                    }
+                    Close::Publication => {
+                        turn.slot.update(|mut live| {
+                            assert!(live.forget_editors(owner, 1));
+                            Ok(live)
+                        })?;
+                    }
                 }
                 let mut carets = vec![];
                 while let Ok(packet) = others.try_recv() {
@@ -13775,6 +14062,462 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             let message = ServerMessage::decode(&packet.0)?;
             assert!(matches!(message, ServerMessage::First(f) if f.sub_id == 1));
             assert!(peer.subs.lock().unwrap().is_empty());
+        }
+        Ok(())
+    }
+
+    const NEWEST_NOTES: &str = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Note { body: string; at: number; open: boolean }
+interface State { notes: Default<Note[],[]> }
+const add = handler<{body: string},State>(({body},s)=>{
+    for (const at of [3,1,2,5,4]) s.notes.push({body, at, open: at !== 2});
+});
+export const Notes = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    notes: s.notes.filter((n) => n.open).toSorted((a, b) => b.at - a.at),
+}));
+"#;
+
+    /// A read can end at each of its statements. It then sends nothing and
+    /// leaves nothing, and the next read of the view is complete.
+    #[test]
+    fn a_read_whose_session_left_ends_and_leaves_nothing() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
+        let event = |n: u8| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        for n in 0..6 {
+            assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(n))?);
+        }
+        let window = |count| ViewWindow {
+            cursor: vec![],
+            count,
+        };
+        let subscribe = || {
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: window(20),
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            })
+        };
+        let serve = |turn: &mut Turn, message, once, left: Option<Left>| {
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(
+                    message,
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
+                Default::default(),
+                Default::default(),
+                Admission {
+                    left,
+                    ..Default::default()
+                },
+                &mut false,
+            )
+        };
+        // Nothing that an earlier read left in memory helps the next one.
+        let wake = |turn: &mut Turn| {
+            turn.slot.live = None;
+            peer.subs.lock().unwrap().clear();
+            turn.slot.wake(shared, id)
+        };
+        for once in [true, false] {
+            wake(&mut turn)?;
+            serve(&mut turn, subscribe(), once, None)?;
+            let whole = inbox.try_recv()?.0.to_vec();
+            let ServerMessage::First(first) = ServerMessage::decode(&whole)? else {
+                panic!("expected a baseline")
+            };
+            // Each row has at least its identifier of 32 bytes.
+            assert!(first.rows.len() > 20 * 32);
+            for questions in 0.. {
+                wake(&mut turn)?;
+                let left = Left::after(questions);
+                serve(&mut turn, subscribe(), once, Some(left))?;
+                if let Ok(packet) = inbox.try_recv() {
+                    assert_eq!(packet.0.to_vec(), whole);
+                    assert!(questions > 3, "the read asked {questions} times");
+                    break;
+                }
+                assert!(peer.subs.lock().unwrap().is_empty());
+                let live = turn.slot.live.as_mut().expect("the space stays open");
+                assert_eq!(live.active_subscriptions(), 0);
+                serve(&mut turn, subscribe(), once, None)?;
+                assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "{questions} questions");
+            }
+        }
+        // A window that does not move leaves the view as it was.
+        let scroll = || {
+            ClientMessage::Window(crate::protocol::WindowMessage {
+                sub_id: 1,
+                request_id: 2,
+                window: window(24),
+            })
+        };
+        let open = |turn: &mut Turn, inbox: &mut DeliveryQueue| -> HostResult<()> {
+            wake(turn)?;
+            serve(turn, subscribe(), false, None)?;
+            drop(inbox.try_recv()?);
+            Ok(())
+        };
+        open(&mut turn, &mut inbox)?;
+        serve(&mut turn, scroll(), false, None)?;
+        let whole = inbox.try_recv()?.0.to_vec();
+        for questions in 0.. {
+            open(&mut turn, &mut inbox)?;
+            serve(&mut turn, scroll(), false, Some(Left::after(questions)))?;
+            if let Ok(packet) = inbox.try_recv() {
+                assert_eq!(packet.0.to_vec(), whole);
+                break;
+            }
+            assert!(peer.subs.lock().unwrap().is_empty());
+            let live = turn.slot.live.as_mut().expect("the space stays open");
+            assert_eq!(live.active_subscriptions(), 0);
+            if questions == 0 {
+                let mut ids = peer.ids.lock().unwrap();
+                // Evict the first delivery from the recent history. A live
+                // window would still let the session name the instance.
+                for n in 0..65_536_u32 {
+                    let mut other = [0; 32];
+                    other[..4].copy_from_slice(&n.to_le_bytes());
+                    ids.sent(id, other);
+                }
+                assert!(!ids.contains(id, instance));
+            }
+            open(&mut turn, &mut inbox)?;
+            serve(&mut turn, scroll(), false, None)?;
+            assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "{questions} questions");
+        }
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(9))?);
+        Ok(())
+    }
+
+    /// A save waits for the turn that a read holds. It commits when the
+    /// session of the read leaves, and another session still gets the view.
+    #[test]
+    fn a_save_does_not_wait_for_a_read_that_nobody_waits_for() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let (_other_lease, other, mut other_inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
+        let event = |n: u8| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(1))?);
+        let (running, started) = std::sync::mpsc::channel();
+        let left = Left::held(running);
+        let request = Request::View(
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 100,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }),
+            Default::default(),
+        );
+        std::thread::scope(|scope| -> HostResult<()> {
+            let reader = scope.spawn(|| {
+                let mut turn = turn;
+                shared
+                    .serve(
+                        &mut turn.slot,
+                        &peer,
+                        request,
+                        Default::default(),
+                        Default::default(),
+                        Admission {
+                            left: Some(left.clone()),
+                            ..Default::default()
+                        },
+                        &mut false,
+                    )
+                    .map_err(|error| error.to_string())
+            });
+            started.recv()?;
+            assert!(shared.available(id).is_err(), "the read holds the turn");
+            left.set();
+            reader.join().expect("the read ends")?;
+            Ok(())
+        })?;
+        assert!(inbox.try_recv().is_err(), "nobody waits for an answer");
+        let mut turn = shared.available(id).unwrap();
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(2))?);
+        let first = open_view(
+            shared,
+            &mut turn,
+            &other,
+            &mut other_inbox,
+            instance,
+            view,
+            1,
+        )?;
+        let ServerMessage::First(first) = ServerMessage::decode(&first)? else {
+            panic!("expected a baseline")
+        };
+        // Four rows of each event pass the filter.
+        assert!(first.rows.len() > 8 * 32);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Withdrawal {
+        None,
+        Reader,
+        Other,
+    }
+
+    /// T-IDENT-6. A person withdraws the delegation of their agent while the
+    /// server evaluates a view for it. The answer to the withdrawal arrives
+    /// before the evaluation ends, and nothing of the view reaches the agent.
+    /// Withdrawing another delegation makes the server check the reader
+    /// again. The view still arrives once and receives later changes.
+    #[tokio::test]
+    async fn a_withdrawal_does_not_wait_for_a_read_and_ends_it() -> HostResult<()> {
+        for scrolls in [false, true] {
+            for target in [Withdrawal::None, Withdrawal::Reader, Withdrawal::Other] {
+                withdraw_during_a_read(scrolls, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn withdraw_during_a_read(scrolls: bool, withdrawal: Withdrawal) -> HostResult<()> {
+        use commonfabric_core_identity::{Revocation, Target};
+
+        let case = format!("scrolls: {scrolls}, withdrawal: {withdrawal:?}");
+        let withdraws = withdrawal != Withdrawal::None;
+        let loses_access = withdrawal == Withdrawal::Reader;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let mut host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let policy = host.config.delegations.as_mut().unwrap();
+        directory.install_revocations(policy, &host.sessions)?;
+        let (_lease, owner, mut answers) = connect(&host);
+        let (home, home_instance) = create_seeded(&directory, &owner, 2)?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &owner, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
+        let save = |n| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        assert!(send_event(
+            shared,
+            &mut turn,
+            &owner,
+            &mut answers,
+            save(1)
+        )?);
+        drop(turn);
+
+        let (_agent_lease, agent, mut inbox) = connect_as(&host, AuthorityCase::DelegateWriter, 2);
+        let window = |count| ViewWindow {
+            cursor: vec![],
+            count,
+        };
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: window(2),
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        });
+        let scroll = ClientMessage::Window(crate::protocol::WindowMessage {
+            sub_id: 1,
+            request_id: 2,
+            window: window(4),
+        });
+        let serve = |message, left| -> HostResult<()> {
+            let admission = Admission {
+                left,
+                ..Default::default()
+            };
+            shared.dispatch(
+                Some(shared.available(id).unwrap()),
+                admission,
+                &agent,
+                Request::View(message, Default::default()),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let next = |inbox: &mut DeliveryQueue| -> HostResult<ServerMessage> {
+            Ok(ServerMessage::decode(&inbox.try_recv()?.0)?)
+        };
+        // The read has to ask the store.
+        shared.available(id).unwrap().slot.live = None;
+        let message = if scrolls {
+            serve(subscribe.clone(), None)?;
+            let first = next(&mut inbox)?;
+            assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+            scroll
+        } else {
+            subscribe.clone()
+        };
+
+        let key = SigningKey::from_seed(&[2; 32]);
+        let seed = if withdrawal == Withdrawal::Other {
+            5
+        } else {
+            4
+        };
+        let agent_key = SigningKey::from_seed(&[seed; 32]);
+        let target = Target::Delegate(agent_key.did().clone());
+        let proof = Revocation::sign(&key, key.did().clone(), target)?.encode()?;
+        let proof = crate::protocol::call::Value::Bytes(proof);
+        let withdrawal = crate::protocol::EventMessage {
+            space: home.to_vec(),
+            instance: home_instance.to_vec(),
+            handler: SpaceVerbId::RevokeDelegation as u32,
+            arguments: commonfabric_core_abi::space::arguments(&[(1, proof)].into()).unwrap(),
+            session_values: vec![],
+            ..setter_message(2, "")
+        };
+        let (during, meanwhile) = std::sync::mpsc::channel();
+        let withdraw = {
+            let (shared, owner) = (shared.clone(), owner.clone());
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                let _runtime = runtime.enter();
+                let free = shared.authority.try_write().is_ok();
+                let mut outcomes = vec![];
+                if free && withdraws {
+                    shared
+                        .dispatch(
+                            Some(shared.available(home).unwrap()),
+                            Default::default(),
+                            &owner,
+                            Request::View(ClientMessage::Event(withdrawal), Default::default()),
+                            Default::default(),
+                            Default::default(),
+                        )
+                        .unwrap();
+                    while let Ok(packet) = answers.try_recv() {
+                        let (frame, ..) = FrameMessage::decode_batch(&packet.0).unwrap();
+                        outcomes.extend(frame.outcomes);
+                    }
+                }
+                during.send((free, outcomes, answers)).unwrap();
+            }
+        };
+        // Another thread withdraws, as in a server.
+        let act = move || std::thread::spawn(withdraw).join().unwrap();
+        serve(message, Some(Left::meanwhile(act)))?;
+        let (free, outcomes, mut answers) = meanwhile.try_recv().expect("a read of the store");
+        assert!(free, "a withdrawal waits for the read ({case})");
+        if withdraws {
+            let [outcome] = &outcomes[..] else {
+                panic!("expected one outcome: {outcomes:?}");
+            };
+            assert!(matches!(outcome.kind, Outcome::Committed { .. }));
+        }
+
+        let reply = next(&mut inbox)?;
+        let refused = matches!(reply, ServerMessage::Refusal(_));
+        assert_eq!(refused, loses_access, "{case}: {reply:?}");
+        assert!(inbox.try_recv().is_err(), "{case}");
+        // A later save makes a difference only for a view that is still open.
+        let mut turn = shared.available(id).unwrap();
+        assert!(send_event(
+            shared,
+            &mut turn,
+            &owner,
+            &mut answers,
+            save(3)
+        )?);
+        drop(turn);
+        assert_eq!(inbox.try_recv().is_err(), loses_access, "{case}");
+        assert_eq!(
+            agent.subs.lock().unwrap().is_empty(),
+            loses_access,
+            "{case}"
+        );
+        if loses_access {
+            serve(subscribe, None)?;
+            let reply = next(&mut inbox)?;
+            assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+            assert!(inbox.try_recv().is_err(), "{case}");
         }
         Ok(())
     }
@@ -20558,6 +21301,119 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// A view can open another space for what it shows from there, and the rules
+    /// that wait in that space then run in the same read.
+    #[tokio::test]
+    async fn a_reader_who_leaves_does_not_end_the_rules_of_a_space_that_opens() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &peer, code, |_| {}).await?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        for tasks in 1..=30 {
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.leaves_rules = true;
+            space.submit(shared, &mut turn, tasks, &peer, "add")?;
+            turn.slot.live = None;
+            let left = Left::after(usize::from(tasks) - 1);
+            let opened = Left::during(Some(&left), || turn.slot.wake(shared, space.id));
+            if opened.is_err() {
+                turn.slot.wake(shared, space.id)?;
+            }
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let sent = core.store().read(|s| s.scan_relation(marker))?.len();
+            assert_eq!(sent, usize::from(tasks));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_who_leaves_a_view_over_three_spaces_leaves_no_gap_in_it() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let outer = RuleSpace::install(&directory, &peer, RELAY, |_| {}).await?;
+        let inner = RuleSpace::install_seeded(&directory, &peer, 9, RELAY, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 10, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        for (n, space, verb, to) in [
+            (1, &board, "add", None),
+            (2, &inner, "connect", Some(&board)),
+            (3, &outer, "connect", Some(&inner)),
+        ] {
+            let mut turn = shared.turn(space.id).await.unwrap();
+            space.act(shared, &mut turn, (n, &peer), verb, to)?;
+        }
+        let view = outer.plan.interface.outputs.keys().next().unwrap().0;
+        let mut turn = shared.turn(outer.id).await.unwrap();
+        let wake = |turn: &mut Turn| {
+            turn.slot.live = None;
+            peer.subs.lock().unwrap().clear();
+            turn.slot.wake(shared, outer.id)
+        };
+        wake(&mut turn)?;
+        while inbox.try_recv().is_ok() {}
+        let open = |turn: &mut Turn, inbox: &mut DeliveryQueue| {
+            open_view(shared, turn, &peer, inbox, outer.instance, view, 1)
+        };
+        let whole = open(&mut turn, &mut inbox)?;
+        for questions in 0.. {
+            wake(&mut turn)?;
+            crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+            let request = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: outer.id.to_vec(),
+                instance: outer.instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(request, Default::default()),
+                Default::default(),
+                Default::default(),
+                Admission {
+                    left: Some(Left::after(questions)),
+                    ..Default::default()
+                },
+                &mut false,
+            )?;
+            if let Ok(packet) = inbox.try_recv() {
+                assert_eq!(packet.0.to_vec(), whole);
+                assert!(questions > 3, "the read asked {questions} times");
+                break;
+            }
+            let logged = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            assert_eq!(logged, Vec::<String>::new(), "{questions} questions");
+            assert_eq!(open(&mut turn, &mut inbox)?, whole, "{questions} questions");
+        }
+        Ok(())
+    }
+
     /// What happens to a space right after a change.
     #[derive(Clone, Copy, PartialEq)]
     enum AfterChange {
@@ -21685,8 +22541,12 @@ export const Reader=pattern((s:PatternState<State>)=>{
 
     /// The model is asked about a card whose page has a later version by now. All
     /// lines are in one table, which has the fields of that version.
-    #[tokio::test]
-    async fn a_rule_asks_a_model_about_a_card_from_before_a_save() -> HostResult<()> {
+    #[test]
+    fn a_rule_asks_a_model_about_a_card_from_before_a_save() {
+        crate::directory::on_directory_stack(check_card_from_before_a_save);
+    }
+
+    async fn check_card_from_before_a_save() -> HostResult<()> {
         let page = |field: &str| {
             r#"
 import {pattern,handler,type PatternState,type Default,type InstanceRef,type JSX,UI} from "@commonfabric/pattern-language";
@@ -22862,9 +23722,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let test = async {
+        crate::directory::on_directory_stack(async || {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.
@@ -22878,14 +23736,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             check_agent_after_answers(&writers, false, true).await?;
             check_agent_after_answers(&[writer], true, false).await
-        };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
         });
     }
 
@@ -25162,7 +26012,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             journal_gap_gen: 0,
             core,
             application: Box::new(application),
-            reader: reader.into(),
+            reader: Box::new(reader.into()),
             instance: [6; 32],
             generation: 1,
             position: 1,

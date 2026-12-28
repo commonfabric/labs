@@ -215,6 +215,11 @@ fn member(kind: u8) -> Id {
 }
 
 impl Snapshot for Library {
+    // The third instance supplies no state. The reader owns its minimum.
+    fn has_member(&self, instance: Id) -> bool {
+        instance != member(3)
+    }
+
     fn child(
         &self,
         key: &ChildKey,
@@ -1476,14 +1481,22 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
             (place.instance.to_vec(), place.path.to_vec(), place.row)
         };
         let page = batch.roots.changes.iter().find_map(|change| match change {
-            Change::Mount { instance, .. } => Some(*instance),
+            Change::Mount {
+                instance,
+                parent: commonfabric_core_exec::render::Parent::Root(1),
+                ..
+            } => Some(*instance),
             _ => None,
         });
         let (_, path, row) = located(page.unwrap());
         assert_eq!((path, row), (vec![], Some(Id::from_bytes([1; 32]))));
         let shown: Vec<_> = (batch.children.iter())
             .filter_map(|command| match command {
-                Command::MountSlot { instance, .. } => Some(located(*instance)),
+                Command::MountSlot { instance, step, .. } => {
+                    let place = located(*instance);
+                    assert_eq!(step.as_ref(), place.1.last());
+                    Some(place)
+                }
                 _ => None,
             })
             .collect();
@@ -1492,6 +1505,42 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
             [vec![step(1, 0)], inner, vec![step(1, 1)]].map(|path| (vec![4; 32], path, row));
         assert_eq!(shown, expected);
         assert_eq!(core.locate(&InstanceRef::Explicit(u32::MAX)), None);
+    }
+}
+
+#[test]
+fn a_new_owner_of_the_same_slot_replaces_the_path_of_the_control() {
+    let mut first = nested_delivery(Selection::Forwarded);
+    let mut core = BrowserCore::default();
+    core.first(first.clone()).unwrap();
+    let controls = |batch: Vec<Command>| {
+        batch
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::MountSlot { instance, .. } => Some(InstanceRef::Explicit(instance)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = controls(core.tick_composed(0.).unwrap().children);
+    first.sequence = 2;
+    first.request_id = 2;
+    first.space_position = 2;
+    first.rows[0].row.id = [6; 32];
+    for mount in first.policy.mounts.as_mut().unwrap() {
+        if mount.parent == 0 {
+            mount.row = Id::from_bytes([6; 32]);
+        }
+    }
+    core.first(first).unwrap();
+    let after = controls(core.tick_composed(1.).unwrap().children);
+    assert_eq!(after.len(), 3);
+    for target in before {
+        assert!(core.locate(&target).is_none());
+    }
+    for target in after {
+        let place = core.locate(&target).unwrap();
+        assert_eq!(place.path[0].row, Id::from_bytes([6; 32]));
     }
 }
 
@@ -1518,14 +1567,21 @@ fn a_child_that_is_installed_on_its_own_is_located_in_its_own_instance() {
 /// T-CLIENT-40. The text stands in the slot only while no window does.
 #[test]
 fn a_member_without_a_window_shows_a_text_until_it_has_one() {
+    // The second window shows a member, the third one a part of the page.
+    for window in [1, 2] {
+        shows_a_text_without(window);
+    }
+}
+
+fn shows_a_text_without(window: usize) {
     let mut first = nested_delivery(Selection::Member);
     let drawn = first.policy.clone();
-    let member = first.policy.mounts.as_mut().unwrap().remove(1);
+    let place = first.policy.mounts.as_mut().unwrap().remove(window);
     first.policy.undrawn.push(views::Undrawn {
-        parent: member.parent,
-        template: member.template,
-        row: member.row,
-        slot: member.slot,
+        parent: place.parent,
+        template: place.template,
+        row: place.row,
+        slot: place.slot,
     });
     let missing = first.policy.clone();
     let mut core = BrowserCore::default();

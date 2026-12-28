@@ -49,6 +49,7 @@ import {
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
 import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
+import { pageNotice } from "./notice.ts";
 import { unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
@@ -91,8 +92,10 @@ const sessions = {
 
 /**
  * Says why an action was refused. From the server, only the public text of a
- * handler and the name of a limit are shown. A value that a person could not
- * see comes from their own page, which already holds it.
+ * handler and the name of a limit are shown. The message is drawn outside the
+ * pattern's box, so it says that the handler's text comes from the pattern. A
+ * value that a person could not see comes from their own page, which already
+ * holds it.
  */
 export function refusalMessage(reason: Reason): string {
   if (reason === changedReview) {
@@ -107,7 +110,9 @@ export function refusalMessage(reason: Reason): string {
   }
   switch (reason.class) {
     case "handler":
-      return reason.detail || "The pattern refused this action.";
+      return reason.detail
+        ? "The pattern says: " + reason.detail
+        : "The pattern refused this action.";
     case "policy":
       return "This action is not allowed by the space’s policy.";
     case "role":
@@ -197,6 +202,19 @@ export function holderLocation({ guestHolder }: PatternAssets) {
     : new URL(guestHolder, location.origin);
 }
 
+/** Reads the current connection token on each request for this view. */
+export function filesForView(
+  base: URL,
+  token: () => string,
+  { space, instance, branch }: Pick<
+    ViewSubscription,
+    "space" | "instance" | "branch"
+  >,
+) {
+  if (!instance || branch !== undefined) return;
+  return fileSession(base, token, space, instance);
+}
+
 /**
  * Renders one view subscription in `root` on the device engine session,
  * keeping pattern gestures in the session's journal through reconnect and
@@ -221,6 +239,8 @@ export async function mountPattern(
   onSpaceAct?: (
     input: Readonly<Record<string, unknown>>,
     planHash: string,
+    view: ViewSubscription,
+    pageSubId: number,
   ) => Promise<void>,
   callbacks: MountCallbacks & {
     onWithdrawn?: () => void;
@@ -275,16 +295,10 @@ export async function mountPattern(
     registerComponents();
     live.connect(socket, view);
     worker ??= startWorker();
-    // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string) =>
-      fileSession(
-        server.base,
-        () => current.welcome.token.toHex(),
-        sub.space,
-        instance,
-      );
-    const notice = new RefusalNotice(root, document.createElement("p"));
-    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const notice = new RefusalNotice(pageNotice(root));
+    const refused = (reason: Reason) => {
+      if (!closed && root.isConnected) notice.show(refusalMessage(reason));
+    };
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
@@ -322,6 +336,10 @@ export async function mountPattern(
       codec: browserCoreCodec,
       confirmReview: (review) =>
         device.reviewPattern(() => Promise.resolve(review)),
+      onSpaceAct: onSpaceAct &&
+        ((input, plan, origin) => onSpaceAct(input, plan, origin, sub.subId)),
+      files: (view) =>
+        filesForView(server.base, () => current.welcome.token.toHex(), view),
       renderer: {
         onOpenAddress(address, newTab) {
           if (!closed && root.isConnected) {
@@ -344,12 +362,10 @@ export async function mountPattern(
             }
           },
         },
-        onSpaceAct,
+        onPress: () => notice.hide(),
         components: componentBindings,
         guests,
-        files: sub.instance && sub.branch === undefined
-          ? currentFiles(sub.instance)
-          : undefined,
+
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {
@@ -465,7 +481,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         detach();
-        notice.remove();
+        notice.hide();
         if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;
@@ -634,8 +650,9 @@ export interface Mount {
  * interface it designates in `element`. An address that names only a space
  * opens the space's root. The mount leaves the page's location, history and
  * title alone. Beyond `element`, it defines the custom elements patterns
- * draw with, unless the page has, and shows a pattern's review in a dialog
- * on the page. Several mounts can share a page.
+ * draw with, unless the page has, shows a pattern's review in a dialog on
+ * the page, and shows why an action was refused at the top of the window.
+ * Several mounts can share a page.
  *
  * A renewed delegation, a lost connection, a session the server did not
  * renew, and a server restart each move the view onto a new session. The view

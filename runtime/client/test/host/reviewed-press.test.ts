@@ -418,7 +418,7 @@ async function page(
     kind: "Mount",
     instance: 1,
     templateKey: key(1, plan),
-    parent: { kind: "root" },
+    parent: { kind: "root", subId: 1 },
   };
   let templates = screen;
   let changes: Change[] = [
@@ -787,6 +787,7 @@ async function page(
     unrelated() {
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},
@@ -1566,6 +1567,7 @@ describe("a press on a reviewed control", () => {
     f.addRow("Bob");
     f.host.submit({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},

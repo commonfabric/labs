@@ -115,6 +115,10 @@ pub(super) struct Worker {
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Leaves the rules of a commit to the next opening of the space, as a stop
+    /// of the server does.
+    #[cfg(test)]
+    pub(super) leaves_rules: bool,
     /// Asks for the comparison of `CF_CHECK_LOADS` for one trigger query, and
     /// runs between its two evaluations.
     #[cfg(test)]
@@ -149,6 +153,7 @@ pub(super) struct Worker {
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    checked_sources: RefCell<Option<compose::Comparison>>,
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
@@ -632,6 +637,12 @@ impl Worker {
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        // A read can keep the log full for long, and small commits then need the
+        // room that a merge would take.
+        let store = core.store();
+        if store.is_read() && store.log_is_full()? {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
         core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
@@ -686,6 +697,8 @@ impl Worker {
             #[cfg(test)]
             after_rule_read: None,
             #[cfg(test)]
+            leaves_rules: false,
+            #[cfg(test)]
             between_rule_reads: None,
             changed: None,
 
@@ -700,6 +713,7 @@ impl Worker {
             catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
+            checked_sources: Default::default(),
             failed_reads: Default::default(),
             busy_sources: Default::default(),
             unmet: Default::default(),
@@ -883,6 +897,8 @@ thread_local! {
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    // The projection of the pressed application, for this invocation only.
+    applied: Option<Box<std::cell::Cell<Option<windows::Application>>>>,
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
     /// What the handler of a rule's event used, for the label of its refusal.
@@ -1134,6 +1150,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            applied: None,
             render_slice: Default::default(),
             used: Default::default(),
             render_positions: None,
@@ -2729,7 +2746,7 @@ impl Execution<'_> {
                 actor,
                 peer.map(|p| &p.verified),
                 plan,
-                &installed.plan.parts.lookups,
+                &installed.plan.parts.every(),
                 &mut world,
             );
             // A bound input does not read its wish.
