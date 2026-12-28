@@ -136,6 +136,18 @@ struct Lower<'a, 'b> {
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
+    /// The fields that a spread left out of a record type that does not name
+    /// them. JavaScript keeps them.
+    dropped: Set<(TypeId, String)>,
+    /// The record types into which values of a record type were copied. What one
+    /// has lost, the other lacks too.
+    copied_into: Map<TypeId, Set<TypeId>>,
+    /// The optional fields that a conversion took to be absent from a record type
+    /// that does not name them.
+    filled: Set<(TypeId, String)>,
+    /// Whether the copies that are made now go to `JSON.stringify`, so that
+    /// nothing reads a field of them.
+    unread: bool,
     variants: Map<TypeId, Vec<Ty>>,
     /// The types of matches, with the groups of their regular expressions.
     matches: Map<TypeId, Rc<[Group]>>,
@@ -182,6 +194,8 @@ struct Lower<'a, 'b> {
     early_returns: Vec<FunctionId>,
     /// The type of the first `open` that `Lower::opened_type` found.
     opened: Option<TypeId>,
+    /// The functions with a `return` before their last statement.
+    returned: Set<FunctionId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -547,6 +561,10 @@ pub(crate) fn build(
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
+            dropped: Set::new(),
+            copied_into: Map::new(),
+            filled: Set::new(),
+            unread: false,
             variants: Map::new(),
             matches: Map::new(),
             named_groups: Map::new(),
@@ -573,6 +591,7 @@ pub(crate) fn build(
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
+            returned: Set::new(),
             early_returns: vec![],
             opened: None,
             copies: Set::new(),
