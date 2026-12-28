@@ -64,8 +64,8 @@ describe("add-topics-benchmarks", () => {
       expect(
         metrics.get(
           "runtime/client/scripts/bench-demos.ts > " +
-            "topics page, board-a, 4800 topics, 28 ms, 15 Mbps/" +
-            "open the largest topic in the list",
+            "topics page/open the largest topic in the list " +
+            "(4800 topics like board-a, 28 ms round trip, 15 Mbit/s)",
         ),
       ).toEqual({
         min: 1e6,

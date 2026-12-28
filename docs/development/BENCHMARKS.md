@@ -119,16 +119,16 @@ results for 90 days.
   `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. Two of
-  them open the board in the web shell, as a person who is signed in on the
-  device: the first visit, on a server that has just started, and a second one.
-  Read these for what a person waits for. The other times come from the demo
-  client. It does not ask the server for the drawing of the first screen, so
-  opening and reloading the board there leave out what that drawing saves. The
-  benchmark starts the server anew for each sample. "Open the board in the demo client" is the first visit to that
-  server and includes its first read of the board. The timing marked "server
-  already running" is a second person's visit, and is the one to compare with a
-  deployed server.
+  simulated network wait, so read them without the machine calibration. The two
+  times "in the web page" open the board in the web shell, as a person who is
+  signed in on the device: the first visit, on a server that has just started,
+  and a second one. Read these for what a person waits for. The other times come
+  from the test page, which is the demo client. It does not ask the server for
+  the drawing of the first screen, so opening and reloading the board there leave
+  out what that drawing saves. The benchmark starts the server anew for each
+  sample. "Server just started" is the first visit to that server and includes
+  its first read of the board. "Server already running" is a second person's
+  visit, and is the one to compare with a deployed server.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
