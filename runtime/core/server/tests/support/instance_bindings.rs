@@ -1265,6 +1265,41 @@ async fn a_call_with_other_argument_names_than_its_verb_fails() {
     connected.server.stop().await;
 }
 
+#[tokio::test]
+async fn saving_changed_source_keeps_the_value_and_author_and_installs_the_new_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {pattern, handler, principalOf, type PatternState, type AuthoredByCurrentUser,
+    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type State = {name?: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>>};
+const add = handler<void,State>((_,s)=>{ s.name = "Ada"; });
+export const Page = pattern((s: PatternState<State>, {viewer}) => ({
+    add: add(s), name: `${s.name ?? "none"} ${principalOf(s.name, "authored-by") === viewer}`
+}));
+"#;
+    let lock = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &lock, 2, &[]).await;
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let mut writer = server.connect(2).await;
+    invoke_unit(&mut writer, app, "add", 3).await;
+    let changed = source.replace("Ada", "Grace");
+    let next = accepted(upgrade(&mut owner, target, &changed, &lock, 4, 1).await);
+    let view = next.views.active["entry#Page.name"];
+    assert_value(&rows(&mut writer, app, view, None).await, text("Ada true"));
+    assert_value(&rows(&mut owner, app, view, None).await, text("Ada false"));
+    invoke_unit(&mut owner, app, "add", 5).await;
+    assert_value(&rows(&mut owner, app, view, None).await, text("Grace true"));
+    server.stop().await;
+}
+
 // A computed value has no author, even if it equals the stored one.
 #[tokio::test]
 async fn an_optional_export_keeps_its_author_only_if_it_is_unchanged() {

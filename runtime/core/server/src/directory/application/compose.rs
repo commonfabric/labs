@@ -7204,9 +7204,8 @@ export default Page;
         let deadline = |turn: &super::super::create::Turn| {
             let live = turn.slot.live.as_ref().unwrap();
             let cache = live.application.foreign.borrow();
-            let provider = cache.values().next().unwrap();
-            let last = provider.expiry.0.expect("configured demand deadline");
-            (last + 1) as u64 * 1000
+            let last = cache.values().next()?.expiry.0?;
+            Some((last + 1) as u64 * 1000)
         };
         let left = |until: u64| std::time::Duration::from_millis(until.saturating_sub(now()));
 
@@ -7256,13 +7255,14 @@ export default Page;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         let expires = deadline(&shared.turn(consumer).await?);
         let held = shared.turn(source).await?;
-        if expires > end || now() + margin >= end {
+        // The interval can end and evict the provider while the page opens.
+        if now() + margin >= end || expires.is_some_and(|expiry| expiry > end) {
             drop(held);
             stop.cancel();
             server.await??;
             return Err(LATE.into());
         }
-        assert_eq!((expires, shown), (end, vec!["done".to_owned()]));
+        assert_eq!((expires, shown), (Some(end), vec!["done".to_owned()]));
         // Shortly before the end, the page still uses the cached answer.
         tokio::time::sleep(left(end - margin)).await;
         let warm = exchange(&mut socket, window.clone()).await;

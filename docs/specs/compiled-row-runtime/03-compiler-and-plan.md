@@ -919,8 +919,8 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants, and so do an endorsement of its template
-  (CLIENT-70) and a trust statement over the plan (PLAN-59). The verifier
+  guest's code and its grants. An endorsement of the template covers both
+  (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose
   list names a file twice, or whose grants hold a name LANG-133 does not list.
@@ -1002,9 +1002,7 @@ know about a plan without reading its body.
   hash it computed. A hash that arrives with a plan is a claim and is
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
-  signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, which can name the bundle's hash beside it
-  (LABEL-126), and it is evaluated by the kernel.
+  signature that something verifies.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.

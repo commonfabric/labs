@@ -287,8 +287,6 @@ pub struct BrowserBindings {
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
-    /// Invocation sites whose outcomes have delivery requirements.
-    guarded_outcomes: BTreeSet<[u8; 32]>,
     /// Exported verbs that need a reviewed press. A call from another instance
     /// does not carry the evidence of one.
     reviewed: BTreeSet<(PlanHash, VerbId)>,
@@ -531,7 +529,6 @@ impl BrowserBindings {
             unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
-            guarded_outcomes: Default::default(),
             reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
@@ -3540,9 +3537,7 @@ impl BrowserBindings {
             };
             if matches!(stored.disposition, Disposition::Committed { .. })
                 && let Some(result) = session_results.remove(&ingress)
-                && always_shown(resources.sequencer.store(), &request.message, |target| {
-                    self.guarded_outcomes.contains(target)
-                })?
+                && always_shown(resources.sequencer.store(), &request.message)?
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
             {
                 peer.give_back(request.target.instance, result);
@@ -4230,13 +4225,6 @@ impl ExecSpaceCore {
         (asset.bytes.as_ref() == bytes).then_some(asset)
     }
 
-    /// Binds additional delivery requirements to an invocation site. The host
-    /// supplies these with its installation, never from a client request.
-    pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
-        self.bindings.guarded_outcomes.insert(target);
-        self.receipts.policies.insert(target, policy);
-    }
-
     /// Names the exported verbs that the deployment reviews (CLIENT-70).
     pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
         self.bindings.reviewed = verbs;
@@ -4876,30 +4864,6 @@ impl ReceiptIndex {
     }
 }
 
-/// A policy in the target's lineage and an optional read grant on the target.
-/// Both must still be available when the server releases this observation.
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Observation {
-    #[serde(deserialize_with = "deserialize_policy")]
-    pub policy: Option<PolicyId>,
-    pub grant: Option<commonfabric_core_store::labels::GrantId>,
-}
-
-fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<PolicyId>, D::Error> {
-    <Option<u32> as serde::Deserialize>::deserialize(deserializer).map(|v| v.map(PolicyId))
-}
-
-/// Independent ceilings for the verdict and its value or refusal detail.
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutcomePolicy {
-    pub disposition: Observation,
-    pub detail: Observation,
-}
-
 /// Each worker shares its pending keys with readers on all attached sessions.
 /// The writer removes the key after sync, before releasing the reply.
 type Admissions = Arc<std::sync::Mutex<BTreeSet<Retry>>>;
@@ -4910,7 +4874,6 @@ type Admissions = Arc<std::sync::Mutex<BTreeSet<Retry>>>;
 struct ReceiptOwner {
     pending: Admissions,
     handle: ReceiptHandle,
-    policies: BTreeMap<[u8; 32], OutcomePolicy>,
 }
 
 pub(crate) type ReceiptHandle = Arc<std::sync::Mutex<Option<Receipts>>>;
@@ -4925,7 +4888,6 @@ pub(crate) struct Receipts {
     roles: SpaceRoles,
     pub(crate) clock_lead_ms: u64,
     generation: u64,
-    policies: BTreeMap<[u8; 32], OutcomePolicy>,
     pending: Admissions,
     reader: Option<binding::Reader>,
     index: ReceiptIndex,
@@ -4940,7 +4902,6 @@ impl Receipts {
             index: ReceiptIndex::default(),
             clock_lead_ms: 60_000,
             pending: core.receipts.pending.clone(),
-            policies: core.receipts.policies.clone(),
             reader: None,
         })
     }
@@ -4965,7 +4926,6 @@ impl Receipts {
                 index: ReceiptIndex::default(),
                 clock_lead_ms: 60_000,
                 pending: core.receipts.pending.clone(),
-                policies: core.receipts.policies.clone(),
                 reader: Some(reader),
             });
         }
@@ -5021,7 +4981,6 @@ impl Receipts {
             index: ReceiptIndex::default(),
             clock_lead_ms: self.clock_lead_ms,
             pending: self.pending.clone(),
-            policies: self.policies.clone(),
             reader: None,
         }
     }
@@ -5096,7 +5055,6 @@ impl Receipts {
         let instance = target_bytes
             .first_chunk()
             .ok_or(binding::Error::Format("Invalid event target"))?;
-        let target = commonfabric_core_ir::bundle::content_hash(target_bytes);
         if target_bytes
             == (commonfabric_core_store::events::EventTarget {
                 instance: *instance,
@@ -5113,8 +5071,6 @@ impl Receipts {
             &self.roles,
             (authority.access_principal(), Some(authority)),
             *instance,
-            target,
-            &self.policies,
             receipt,
             None,
         )
@@ -5124,7 +5080,6 @@ impl Receipts {
         &mut self,
         authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
-        target: [u8; 32],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
         let reader = self
@@ -5138,8 +5093,6 @@ impl Receipts {
                     &self.roles,
                     (authority.access_principal(), Some(authority)),
                     instance,
-                    target,
-                    &self.policies,
                     receipt,
                     None,
                 ))
@@ -5149,7 +5102,7 @@ impl Receipts {
 
     /// Whether nothing can hide the outcome of `event` when it is delivered.
     pub(crate) fn always_shown(&self, store: &Store, event: &EventMessage) -> HostResult<bool> {
-        always_shown(store, event, |target| self.policies.contains_key(target))
+        always_shown(store, event)
     }
 
     pub(crate) fn deliver_in(
@@ -5157,7 +5110,6 @@ impl Receipts {
         store: &Store,
         authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
-        target: [u8; 32],
         receipt: &mut call::Outcome,
         plans: Option<&SpacePlans>,
     ) -> HostResult<()> {
@@ -5168,8 +5120,6 @@ impl Receipts {
                     &self.roles,
                     (authority.access_principal(), Some(authority)),
                     instance,
-                    target,
-                    &self.policies,
                     receipt,
                     plans,
                 ))
@@ -5188,7 +5138,6 @@ impl Receipts {
         let instance = *target
             .first_chunk()
             .ok_or(binding::Error::Format("Invalid event target"))?;
-        let target = commonfabric_core_ir::bundle::content_hash(target);
         store
             .read(|s| {
                 Ok(check_delivery(
@@ -5196,8 +5145,6 @@ impl Receipts {
                     &self.roles,
                     (actor, None),
                     instance,
-                    target,
-                    &self.policies,
                     receipt,
                     None,
                 ))
@@ -5373,28 +5320,18 @@ impl RowAccess<'_> {
 
 /// Whether nothing can hide the outcome of an event from its sender when it is
 /// delivered (CALL-16).
-fn always_shown(
-    store: &Store,
-    event: &EventMessage,
-    guarded: impl FnOnce(&[u8; 32]) -> bool,
-) -> HostResult<bool> {
+fn always_shown(store: &Store, event: &EventMessage) -> HostResult<bool> {
     let instance = Id::from_bytes(event.instance.as_slice().try_into()?);
-    Ok(event
-        .outcome_target()
-        .is_some_and(|target| !guarded(&target))
-        && store.read(|s| s.instance_label(instance))?.is_none())
+    Ok(event.outcome_target().is_some() && store.read(|s| s.instance_label(instance))?.is_none())
 }
 
 /// Applies the current instance and row ceilings to the observations that
 /// survived execution. A removed reference cannot confer a name on a session.
-#[allow(clippy::too_many_arguments)]
 fn check_delivery(
     snapshot: &binding::Snapshot<'_>,
     roles: &SpaceRoles,
     (actor, authority): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
     instance: [u8; 32],
-    target: [u8; 32],
-    policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
     plans: Option<&SpacePlans>,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
@@ -5430,10 +5367,10 @@ fn check_delivery(
         labels.dictionary(),
     ))?;
     let instance = Id::from_bytes(instance);
-    let Some(installed) = snapshot.instance(instance)? else {
+    if snapshot.instance(instance)?.is_none() {
         receipt.disposition = Disposition::Undisclosed;
         return Ok(now..=through.get());
-    };
+    }
     let allows = |label: &FactoredLabel| {
         observe(label.confidentiality());
         for unit in label.exchange_units() {
@@ -5449,36 +5386,8 @@ fn check_delivery(
                 })
             })
     };
-    let permits = |part: Observation| {
-        let name = subject(actor);
-        let granted = part.grant.is_none_or(|id| {
-            labels.grant(&id).is_some_and(|grant| {
-                grant.kind == "read"
-                    && grant.resource == target
-                    && grant.grantee == Atom::User(name.clone())
-                    && grant.deadline.is_none_or(|deadline| {
-                        if now >= deadline.0 {
-                            return false;
-                        }
-                        limit(deadline.0 - 1);
-                        true
-                    })
-            })
-        });
-        granted
-            && part.policy.is_none_or(|id| {
-                labels
-                    .policies()
-                    .get(&(installed.lineage, id))
-                    .and_then(|def| confidentiality(def, &name).ok())
-                    .and_then(|label| FactoredLabel::try_from(label).ok())
-                    .is_some_and(|label| allows(&label))
-            })
-    };
-    let requirements = policies.get(&target).copied().unwrap_or_default();
     // An outcome with no label is governed by the space (D38, CALL-16).
     if !authority.is_none_or(|authority| authority.admits_space(roles))
-        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)
@@ -5489,30 +5398,20 @@ fn check_delivery(
         receipt.disposition = Disposition::Undisclosed;
         return Ok(now..=through.get());
     }
-    let mut label = observation.map(|o| o.label).unwrap_or_default();
-    if let Some(id) = requirements.detail.policy
-        && let Some(def) = labels.policies().get(&(installed.lineage, id))
-        && let Ok(policy) = confidentiality(def, &subject(actor))
-    {
-        label.confidentiality = commonfabric_core_kernel::join_confidentiality(
-            &label.confidentiality,
-            &policy.confidentiality,
-        );
-    }
+    let label = observation.map(|o| o.label).unwrap_or_default();
     // A handler can use the person's private home input through a
     // reads-for grant. Require the live grant again on every delivery.
-    // It confers no additional access to local rows or outcome policies.
-    let show_detail = permits(requirements.detail)
-        && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-            allows(&shape)
-                || authority.is_some_and(|authority| {
-                    authority.admits_label(&label)
-                        && authority.admits_read_label(&label)
-                        && authority.read_home().is_some_and(|person| {
-                            crate::describe::clearance(person, &labels).allows(&shape)
-                        })
-                })
-        });
+    // It confers no additional access to local rows.
+    let show_detail = FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+        allows(&shape)
+            || authority.is_some_and(|authority| {
+                authority.admits_label(&label)
+                    && authority.admits_read_label(&label)
+                    && authority.read_home().is_some_and(|person| {
+                        crate::describe::clearance(person, &labels).allows(&shape)
+                    })
+            })
+    });
     let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
         for key in snapshot.relations() {
             let Some(row) = snapshot.get(key, id)? else {
