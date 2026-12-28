@@ -136,9 +136,9 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    _A person notices:_ nothing. +100 −2,900.
 3. **Agents are named as the writer.** Plan 8, change 2, adds shared text.
    _Tests:_ `space_admin_wire.rs` checks that a row says that the agent
-   wrote it for Ada. The agent's words do not
-   satisfy a field that asks for Ada's own words. Bea's agent cannot write as
-   Ada's. _A person notices:_ "Ada's agent wrote this". +40 −60.
+   wrote it for Ada. The agent's write cannot satisfy a field that requires a
+   direct write from Ada's session. Bea's agent cannot write as Ada's.
+   _A person notices:_ "Ada's agent wrote this". +40 −60.
 4. **`skip` decides.** Remove the flag, then `CompositionPolicy` and
    `/api/composition-policy` with plan 3. _Tests:_ `composition/members.rs`,
    `workloads/chat-extensions`: with `skip` the other entries appear; without
