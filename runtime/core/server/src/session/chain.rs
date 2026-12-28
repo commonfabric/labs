@@ -173,6 +173,7 @@ pub struct Verified {
     pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
+    pub(crate) tab_list_changes: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -295,6 +296,7 @@ pub(crate) fn direct(
         failed_parts: false,
         list_reason: false,
         parts: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -492,6 +494,7 @@ pub(crate) fn verify_delegated(
         failed_parts: false,
         list_reason: false,
         parts: false,
+        tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -737,6 +740,16 @@ impl Verified {
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
+    }
+
+    /// What an answer tells this session of the lists of its tab.
+    pub(crate) fn told(&self) -> commonfabric_core_exec::client::Told {
+        use commonfabric_core_exec::client::Told;
+        match self.tab_list_changes {
+            true if self.unrestricted() => Told::Places,
+            true => Told::Rows,
+            false => Told::Nothing,
+        }
     }
 
     pub(crate) fn unrestricted(&self) -> bool {

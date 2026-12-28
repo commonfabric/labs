@@ -316,7 +316,7 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                 r.take(36).ok()?;
             }
             3 => ids.views(&mut r).ok()?,
-            4 => ids.0.extend(session_rows(&mut r).ok()?),
+            tag @ (4 | 5) => ids.0.extend(session_rows(tag, &mut r).ok()?),
             _ => return None,
         }
     }
@@ -329,23 +329,26 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
     Some(ids.0)
 }
 
-/// Reads the session values that an event left in its tab, and returns the rows
-/// that they name.
-pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+/// Reads what an event left in its tab, and returns the rows that it names. The
+/// `tag` of the edit is 4 for fields and 5 for lists and for the fields whose
+/// values the tab does not get.
+pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     let len = frame.u32()? as usize;
     let mut r = Reader::payload(frame.take(len)?);
     let mut ids = Identifiers::default();
     crate::payload::identifier(&mut r)?;
     r.take(32)?;
-    for _ in 0..r.count(65536, 9)? {
-        r.take(8)?;
-        ids.field(&mut r)?;
-        for _ in 0..r.count(65536, 4)? {
-            skip_blob(&mut r)?;
+    if tag == 5 {
+        if r.byte()? != 0 {
+            ids.lists(&mut r)?;
         }
-        for _ in 0..r.count(65536, 36)? {
-            ids.0.push(r.fixed()?);
-            r.u32()?;
+        for _ in 0..r.count(65536, 8)? {
+            r.take(8)?;
+        }
+    } else {
+        for _ in 0..r.count(65536, 9)? {
+            r.take(8)?;
+            ids.tab_value(&mut r)?;
         }
     }
     r.finish()?;
@@ -362,6 +365,48 @@ fn skip_blob(r: &mut Reader<'_>) -> Result<()> {
 }
 
 impl Identifiers {
+    /// Reads the changes of the lists of a tab.
+    fn lists(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        for _ in 0..r.count(65536, 13)? {
+            r.take(4)?;
+            skip_blob(r)?;
+            r.byte()?;
+            for _ in 0..r.count(65536, 33)? {
+                let place = r.byte()?;
+                self.0.push(r.fixed()?);
+                match place {
+                    0 => continue,
+                    1 => {}
+                    2 => _ = r.take(40)?,
+                    3 => self.0.push(r.fixed()?),
+                    _ => return Err(Error::Encoding),
+                }
+                for _ in 0..r.count(65536, 5)? {
+                    r.take(4)?;
+                    match r.byte()? {
+                        0 => {}
+                        1 => self.tab_value(r)?,
+                        _ => return Err(Error::Encoding),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a value of the tab with its labels and the rows that it names.
+    fn tab_value(&mut self, r: &mut Reader<'_>) -> Result<()> {
+        self.field(r)?;
+        for _ in 0..r.count(65536, 4)? {
+            skip_blob(r)?;
+        }
+        for _ in 0..r.count(65536, 36)? {
+            self.0.push(r.fixed()?);
+            r.u32()?;
+        }
+        Ok(())
+    }
+
     fn row(&mut self, r: &mut Reader<'_>) -> Result<()> {
         r.u32()?;
         self.0.push(r.fixed()?);

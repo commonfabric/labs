@@ -2,11 +2,13 @@
 
 use super::*;
 use commonfabric_core_exec::client::{
-    SessionResult,
+    ListChange, ListChanges, ListPlace, ListStep, ListValue, SessionResult, TabChanges,
     views::{Changes, Edit, Field},
 };
+use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::Label;
 use commonfabric_core_protocol::payload;
+use commonfabric_core_store::schema::projection::{Creation, Place};
 
 pub(crate) fn write(
     out: &mut Writer,
@@ -103,67 +105,226 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
 }
 
-/// Writes the session values that one event left in its tab (CLIENT-54). They
-/// are one blob, so a reader of the other edits can skip them.
+/// Writes what one event left in its tab (CLIENT-54) as edits of a frame: the
+/// fields with tag 4, and with tag 5 the lists and the fields whose values the
+/// tab does not get. Each is one blob, so a reader of
+/// the other edits can skip it.
 pub(super) fn write_session(
     frame: &mut Writer,
     result: &SessionResult,
     expose: &dyn Fn(&Label) -> Label,
 ) -> Result<()> {
-    let mut body = Writer::payload();
-    let out = &mut body;
-    server::identifier(out, &result.event)?;
-    out.bytes(&result.plan.0)?;
-    count(out, result.values.len())?;
-    for (slot, value) in &result.values {
-        out.u32(slot.relation.0)?;
-        out.u32(slot.field.0)?;
-        field_value(out, value)?;
-        count(out, value.labels.len())?;
-        for label in &value.labels {
-            evidence::encode(out, &expose(label))?;
+    let start = || {
+        let mut body = Writer::payload();
+        server::identifier(&mut body, &result.event)?;
+        body.bytes(&result.plan.0)?;
+        Ok::<_, Error>(body)
+    };
+    if let Some(fields) = &result.changes.fields {
+        let mut body = start()?;
+        count(&mut body, fields.len())?;
+        for (slot, value) in fields {
+            body.u32(slot.relation.0)?;
+            body.u32(slot.field.0)?;
+            tab_value(&mut body, value, expose)?;
         }
-        count(out, value.references.len())?;
-        for (id, relation) in &value.references {
-            out.bytes(id)?;
-            out.u32(relation.0)?;
-        }
+        frame.byte(4)?;
+        blob_out(frame, &body.finish())?;
     }
-    blob_out(frame, &body.finish())
+    if in_lists(&result.changes) {
+        let mut body = start()?;
+        body.byte(u8::from(result.changes.lists.is_some()))?;
+        if let Some(lists) = &result.changes.lists {
+            write_lists(&mut body, lists, expose)?;
+        }
+        count(&mut body, result.changes.kept.len())?;
+        for (slot, _) in &result.changes.kept {
+            body.u32(slot.relation.0)?;
+            body.u32(slot.field.0)?;
+        }
+        frame.byte(5)?;
+        blob_out(frame, &body.finish())?;
+    }
+    Ok(())
 }
 
-pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
+/// The number of edits that [`write_session`] writes.
+pub(super) fn session_edits(result: &SessionResult) -> usize {
+    let changes = &result.changes;
+    usize::from(changes.fields.is_some()) + usize::from(in_lists(changes))
+}
+
+/// Whether there is something to say with tag 5.
+fn in_lists(changes: &TabChanges) -> bool {
+    changes.lists.is_some() || !changes.kept.is_empty()
+}
+
+/// Writes a value of the tab with its labels.
+fn tab_value(out: &mut Writer, value: &Field, expose: &dyn Fn(&Label) -> Label) -> Result<()> {
+    field_value(out, value)?;
+    count(out, value.labels.len())?;
+    for label in &value.labels {
+        evidence::encode(out, &expose(label))?;
+    }
+    count(out, value.references.len())?;
+    for (id, relation) in &value.references {
+        out.bytes(id)?;
+        out.u32(relation.0)?;
+    }
+    Ok(())
+}
+
+fn write_lists(
+    out: &mut Writer,
+    lists: &ListChanges,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Result<()> {
+    count(out, lists.len())?;
+    for (relation, list) in lists {
+        out.u32(relation.0)?;
+        evidence::encode(out, &expose(&list.label))?;
+        out.byte(u8::from(list.withheld.is_some()))?;
+        count(out, list.steps.len())?;
+        for step in &list.steps {
+            let (id, place, fields) = match step {
+                ListStep::Remove { id } => {
+                    out.byte(0)?;
+                    out.bytes(id)?;
+                    continue;
+                }
+                ListStep::Put { id, place, fields } => (id, place, fields),
+            };
+            out.byte(match place {
+                ListPlace::Kept => 1,
+                ListPlace::New(_) => 2,
+                ListPlace::After(_) => 3,
+            })?;
+            out.bytes(id)?;
+            match place {
+                ListPlace::Kept => {}
+                ListPlace::New(made) => {
+                    out.bytes(&made.site.0)?;
+                    out.u64(Place::join(made.place, made.ordinal))?;
+                }
+                ListPlace::After(previous) => out.bytes(previous)?,
+            }
+            count(out, fields.len())?;
+            for (field, value) in fields {
+                out.u32(field.0)?;
+                match value {
+                    ListValue::Withheld(_) => out.byte(0)?,
+                    ListValue::Stated(value) => {
+                        out.byte(1)?;
+                        tab_value(out, value, expose)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads an edit of [`write_session`] behind its tag.
+pub(super) fn read_session(tag: u8, frame: &mut Reader) -> Result<SessionResult> {
     let mut body = Reader::payload(payload::blob(frame)?);
     let input = &mut body;
     let event = identifier(input)?.to_vec();
     let plan = PlanHash(input.fixed()?);
-    let values = ascending(input, 9, |input| {
-        let slot = FieldUse {
+    let mut changes = TabChanges::default();
+    let slot = |input: &mut Reader| {
+        Ok::<_, Error>(FieldUse {
             relation: RelationId(input.u32()?),
             field: FieldId(input.u32()?),
+        })
+    };
+    if tag == 4 {
+        changes.fields = Some(ascending(input, 9, |input| {
+            Ok((slot(input)?, read_tab_value(input)?))
+        })?);
+    } else {
+        changes.lists = match input.byte()? {
+            0 => None,
+            1 => Some(read_lists(input)?),
+            _ => return Err(Error::Encoding),
         };
-        let (wrapped, reason, value) = payload::field_value(input)?;
-        let labels = list(input, evidence::decode)?;
-        if reason.is_some() && labels.len() != 1 {
+        changes.kept = ascending(input, 8, |input| Ok((slot(input)?, Label::default())))?;
+        if !in_lists(&changes) {
             return Err(Error::Encoding);
         }
-        let references = ascending(input, 36, |input| {
-            Ok((input.fixed()?, RelationId(input.u32()?)))
-        })?;
-        let value = Field {
-            wrapped,
-            reason,
-            value,
-            labels,
-            references: references.into_iter().collect(),
-        };
-        Ok((slot, value))
-    })?;
+    }
     body.finish()?;
     Ok(SessionResult {
         event,
         plan,
-        values,
+        changes,
+    })
+}
+
+fn read_tab_value(input: &mut Reader) -> Result<Field> {
+    let (wrapped, reason, value) = payload::field_value(input)?;
+    let labels = list(input, evidence::decode)?;
+    if reason.is_some() && labels.len() != 1 {
+        return Err(Error::Encoding);
+    }
+    let references = ascending(input, 36, |input| {
+        Ok((input.fixed()?, RelationId(input.u32()?)))
+    })?;
+    Ok(Field {
+        wrapped,
+        reason,
+        value,
+        labels,
+        references: references.into_iter().collect(),
+    })
+}
+
+fn read_lists(input: &mut Reader) -> Result<ListChanges> {
+    ascending(input, 13, |input| {
+        let relation = RelationId(input.u32()?);
+        let label = evidence::decode(input)?;
+        let withheld = match input.byte()? {
+            0 => None,
+            1 => Some(Label::default()),
+            _ => return Err(Error::Encoding),
+        };
+        let steps = payload::entries(input, 33, |input| {
+            let tag = input.byte()?;
+            let id = input.fixed()?;
+            let place = match tag {
+                0 => return Ok(ListStep::Remove { id }),
+                1 => ListPlace::Kept,
+                2 => {
+                    let site = SiteId(input.fixed()?);
+                    let (place, ordinal) = Place::split(input.u64()?);
+                    ListPlace::New(Creation {
+                        site,
+                        ordinal,
+                        place,
+                    })
+                }
+                3 => ListPlace::After(input.fixed()?),
+                _ => return Err(Error::Encoding),
+            };
+            let fields = ascending(input, 5, |input| {
+                let field = FieldId(input.u32()?);
+                let value = match input.byte()? {
+                    0 => ListValue::Withheld(Label::default()),
+                    1 => ListValue::Stated(read_tab_value(input)?),
+                    _ => return Err(Error::Encoding),
+                };
+                Ok((field, value))
+            })?;
+            Ok(ListStep::Put { id, place, fields })
+        })?;
+        if withheld.is_some() && !steps.is_empty() {
+            return Err(Error::Encoding);
+        }
+        let list = ListChange {
+            label,
+            steps,
+            withheld,
+        };
+        Ok((relation, list))
     })
 }
 
@@ -298,6 +459,21 @@ fn view_edits_limit_classes_across_view_boundaries() {
     ));
 }
 
+#[cfg(test)]
+fn encoded(result: &SessionResult) -> Vec<u8> {
+    let mut out = Writer::payload();
+    write_session(&mut out, result, &Label::clone).unwrap();
+    out.finish()
+}
+
+#[cfg(test)]
+fn decoded(bytes: &[u8]) -> Result<SessionResult> {
+    let mut input = Reader::payload(bytes);
+    let result = read_session(input.byte()?, &mut input)?;
+    input.finish()?;
+    Ok(result)
+}
+
 #[test]
 fn a_session_result_keeps_its_values_and_labels() {
     use commonfabric_core_kernel::Atom;
@@ -320,38 +496,32 @@ fn a_session_result_keeps_its_values_and_labels() {
     let result = SessionResult {
         event: vec![7; 24],
         plan: PlanHash([5; 32]),
-        values: vec![
-            (
-                slot(1),
-                field(
-                    Some(schema::Value::Ref([9; 32])),
-                    vec![Label::default()],
-                    &[([9; 32], RelationId(2))],
+        changes: TabChanges {
+            fields: Some(vec![
+                (
+                    slot(1),
+                    field(
+                        Some(schema::Value::Ref([9; 32])),
+                        vec![Label::default()],
+                        &[([9; 32], RelationId(2))],
+                    ),
                 ),
-            ),
-            (
-                slot(2),
-                field(Some(schema::Value::Bool(true)), vec![secret], &[]),
-            ),
-        ],
+                (
+                    slot(2),
+                    field(Some(schema::Value::Bool(true)), vec![secret], &[]),
+                ),
+            ]),
+            ..Default::default()
+        },
     };
-    let mut out = Writer::payload();
-    write_session(&mut out, &result, &Label::clone).unwrap();
-    let bytes = out.finish();
-    let mut input = Reader::payload(&bytes);
-    assert_eq!(read_session(&mut input).unwrap(), result);
-    input.finish().unwrap();
-    assert!(read_session(&mut Reader::payload(&bytes[..bytes.len() - 1])).is_err());
+    let bytes = encoded(&result);
+    assert_eq!(decoded(&bytes).unwrap(), result);
+    assert!(decoded(&bytes[..bytes.len() - 1]).is_err());
 
     // Each table has one order.
     let mut turned = result.clone();
-    turned.values.reverse();
-    let mut out = Writer::payload();
-    write_session(&mut out, &turned, &Label::clone).unwrap();
-    assert!(matches!(
-        read_session(&mut Reader::payload(&out.finish())),
-        Err(Error::Encoding)
-    ));
+    turned.changes.fields.as_mut().unwrap().reverse();
+    assert!(matches!(decoded(&encoded(&turned)), Err(Error::Encoding)));
     let references = |ids: [u8; 2]| {
         let mut out = Writer::payload();
         out.u32(2).unwrap();
@@ -369,26 +539,110 @@ fn a_session_result_keeps_its_values_and_labels() {
 
     // A reason has one label, like that of a field in a view.
     let mut failed = result.clone();
-    failed.values[0].1 = Field {
+    failed.changes.fields.as_mut().unwrap()[0].1 = Field {
         wrapped: false,
         reason: Some(UnavailableReason::Error),
         value: None,
         labels: vec![Label::default(); 2],
         references: Default::default(),
     };
-    let mut out = Writer::payload();
-    write_session(&mut out, &failed, &Label::clone).unwrap();
-    assert!(matches!(
-        read_session(&mut Reader::payload(&out.finish())),
-        Err(Error::Encoding)
-    ));
+    assert!(matches!(decoded(&encoded(&failed)), Err(Error::Encoding)));
     // The server allows the tab to name these rows from now on.
     #[cfg(feature = "tooling")]
     {
         let mut delta = 1u32.to_le_bytes().to_vec();
-        delta.push(4);
         delta.extend(&bytes);
         let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
         assert_eq!(named, [[9; 32]; 2]);
+    }
+}
+
+#[test]
+fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::schema;
+    let title = Field {
+        wrapped: false,
+        reason: None,
+        value: Some(schema::Value::Text("Milk".into())),
+        labels: vec![Label::default()],
+        references: Default::default(),
+    };
+    let title = ListValue::Stated(title);
+    let missing = ListValue::Withheld(Label::default());
+    let put = |id, place, fields: &[(u32, &ListValue)]| ListStep::Put {
+        id: [id; 32],
+        place,
+        fields: (fields.iter())
+            .map(|(id, value)| (FieldId(*id), (*value).clone()))
+            .collect(),
+    };
+    let made = Creation {
+        site: SiteId([4; 32]),
+        ordinal: 7,
+        place: Some(Place::new([6; 32])),
+    };
+    let steps = vec![
+        put(1, ListPlace::New(made), &[(1, &title), (2, &missing)]),
+        ListStep::Remove { id: [2; 32] },
+        put(3, ListPlace::After([1; 32]), &[]),
+        put(3, ListPlace::Kept, &[(1, &title)]),
+    ];
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("ada".into())]],
+        ..Default::default()
+    };
+    let list = |id, steps, withheld| {
+        let label = private.clone();
+        let list = ListChange {
+            label,
+            steps,
+            withheld,
+        };
+        (RelationId(id), list)
+    };
+    let result = SessionResult {
+        event: vec![7; 24],
+        plan: PlanHash([5; 32]),
+        changes: TabChanges {
+            fields: None,
+            kept: [(3, 9), (4, 1)]
+                .map(|(relation, field)| {
+                    let slot = FieldUse {
+                        relation: RelationId(relation),
+                        field: FieldId(field),
+                    };
+                    (slot, Label::default())
+                })
+                .into(),
+            lists: Some(vec![
+                list(3, steps, None),
+                list(5, vec![], Some(Label::default())),
+            ]),
+        },
+    };
+    let bytes = encoded(&result);
+    assert_eq!(decoded(&bytes).unwrap(), result);
+    assert!(decoded(&bytes[..bytes.len() - 1]).is_err());
+    let mut turned = result.clone();
+    turned.changes.lists.as_mut().unwrap().reverse();
+    assert!(matches!(decoded(&encoded(&turned)), Err(Error::Encoding)));
+    // The answer can leave out a value and state no lists, and has to say one.
+    let mut alone = result.clone();
+    alone.changes.lists = None;
+    assert_eq!(decoded(&encoded(&alone)).unwrap(), alone);
+    alone.changes.kept.reverse();
+    assert!(matches!(decoded(&encoded(&alone)), Err(Error::Encoding)));
+    // A withheld list says nothing about its rows.
+    let mut told = result.clone();
+    told.changes.lists.as_mut().unwrap()[0].1.withheld = Some(private.clone());
+    assert!(matches!(decoded(&encoded(&told)), Err(Error::Encoding)));
+    // The server allows the tab to name these rows from now on.
+    #[cfg(feature = "tooling")]
+    {
+        let mut delta = 1u32.to_le_bytes().to_vec();
+        delta.extend(&bytes);
+        let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
+        assert_eq!(named, [1, 2, 3, 1, 3].map(|id| [id; 32]));
     }
 }
