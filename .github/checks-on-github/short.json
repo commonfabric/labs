@@ -1,11 +1,9 @@
 [
     {
         "pulls": [
-            "11592",
-            "11593",
-            "11140"
+            "11595"
         ],
-        "main": "c4a329bb53ff08eed350e4c86a83df549dc72e14",
+        "main": "7a06ff3c95f436bb39cae22f5bd2b7dc03c884c2",
         "kinds": [
             "clippy",
             "rust 1/2",
