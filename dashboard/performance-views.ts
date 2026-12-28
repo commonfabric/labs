@@ -7,6 +7,7 @@
  * settings the two history pages' scripts share.
  */
 
+import { HISTORY_ROW_RULES } from "./chart-layout.ts";
 import { DETAIL_PAGE_STYLES } from "./detail-page.ts";
 import type {
   CollectionProgress,
@@ -172,12 +173,8 @@ export const PERFORMANCE_VIEW_STYLES = `
   ${PERFORMANCE_PROGRESS_STYLES}
   .axisrow{display:flex;gap:18px;margin:0 14px 4px}.timeaxis{flex:0 0 42%;display:flex;justify-content:space-between;color:var(--text-faint);font-size:10px}
   .blist,.clist{display:flex;flex-direction:column;gap:7px}
-  .brow,.crow{display:flex;align-items:center;gap:18px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 14px}
+  ${HISTORY_ROW_RULES}
 ${ROW_RULES}
-  .bspark,.cspark{flex:0 0 42%;min-width:0;position:relative}
-  .bspark>div,.bspark>svg,.cspark>div,.cspark>svg{margin-top:0!important}
-  .bmeta,.cmeta{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
-  .bname,.cname{font-size:13px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bval,.cval{color:var(--text);font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}
   .btrend,.ctrend{font-size:11px;font-weight:400;color:var(--text-muted)}
   .refresh-error{color:var(--status-warn-text);font-size:14px}

@@ -216,7 +216,8 @@ impl Read<'_> {
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
         for id in ids {
-            let Some(row) = pages.get(snapshot, key(plan, source), id.as_bytes())? else {
+            let Some(row) = pages.get(self.root, snapshot, key(plan, source), id.as_bytes())?
+            else {
                 return Ok(None);
             };
             if target.is_some() {
@@ -233,7 +234,7 @@ impl Read<'_> {
         }
         if let Some(target) = target {
             for id in targets {
-                let Some(row) = pages.get(snapshot, key(plan, target), &id)? else {
+                let Some(row) = pages.get(self.root, snapshot, key(plan, target), &id)? else {
                     return Ok(None);
                 };
                 if !scope.visible(plan, target, &row)

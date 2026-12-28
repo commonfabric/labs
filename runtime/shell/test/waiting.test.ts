@@ -237,13 +237,13 @@ describe("showWaiting()", () => {
 });
 
 describe("askBeforeLeaving()", () => {
-  /** A session with one change, which the test sends, answers or pauses. */
+  /** A session with one change, which the test sends, answers or replaces. */
   function leaving() {
     const page = new EventTarget();
     const state = {
       waiting: true,
       hasUnsent: true,
-      paused: false,
+      leaving: false,
       received: true,
     };
     const watchers = new Set<() => void>();
@@ -255,8 +255,8 @@ describe("askBeforeLeaving()", () => {
         get hasUnsent() {
           return state.hasUnsent;
         },
-        get paused() {
-          return state.paused;
+        get leaving() {
+          return state.leaving;
         },
         watch(changed) {
           watchers.add(changed);
@@ -291,9 +291,11 @@ describe("askBeforeLeaving()", () => {
     expect(asks({ waiting: false })).toBe(false);
   });
 
-  it("does not ask when an update has stored the changes", () => {
+  it("does not ask once the page is being replaced, and asks until then", () => {
     const { asks } = leaving();
-    expect(asks({ paused: true })).toBe(false);
+    expect(asks()).toBe(true);
+    expect(asks({ leaving: true })).toBe(false);
+    expect(asks({ leaving: false })).toBe(true);
   });
 
   it("stops asking when the page's session ends", () => {
