@@ -401,6 +401,37 @@ describe("Compiled-row shell", () => {
     );
   });
 
+  it("names an action's limit only when the server states it", () => {
+    expect(refusalMessage({
+      class: "budget",
+      detail: { limit: "rows", value: 65_536n },
+    })).toBe("This action reached the limit “rows” (65536).");
+    expect(refusalMessage({ class: "budget" })).toBe(
+      "This action reached a limit of the server.",
+    );
+  });
+
+  it("distinguishes a missing target from a temporary outage", () => {
+    expect(refusalMessage({ class: "not-found" })).toBe(
+      "What this action needs does not exist, or you cannot open it.",
+    );
+    expect(refusalMessage({ class: "unavailable" })).toBe(
+      "Something that this action needs cannot be reached now. Try it again later.",
+    );
+  });
+
+  it("keeps private details of rejected and expired actions out of the notice", () => {
+    expect(refusalMessage({ class: "invalid", detail: 42 })).toBe(
+      "This action does not accept what the page sent.",
+    );
+    expect(refusalMessage({ class: "expired", detail: 42n })).toBe(
+      "This action arrived too late. Try it again.",
+    );
+    expect(refusalMessage({ class: "dependency", detail: "private" })).toBe(
+      "An earlier action did not succeed, so this one was not done.",
+    );
+  });
+
   it("says who may act, and tells a missing sign-in from a missing right", () => {
     expect(refusalMessage({ class: "role", case: "owner" })).toBe(
       "Only an owner of this space can do this.",
