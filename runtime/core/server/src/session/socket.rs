@@ -786,7 +786,8 @@ impl Routing {
             Ok(permit) => permit,
             Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
         };
-        let Some(mut admission) = directory.admit(&peer, &mut request, true) else {
+        let place = queued(&request, &extensions).then(crate::directory::next_place);
+        let Some(mut admission) = directory.admit(&peer, &mut request, true, place) else {
             return Ok(());
         };
         admission.left = left;
