@@ -7,8 +7,6 @@ use super::*;
 #[derive(Clone, Debug)]
 pub enum Translation {
     Copy,
-    /// A reference to a stored row, which has the same number in both plans.
-    Reference,
     /// A record of the provider that holds the fields of one of its stored
     /// rows. The reader gets a reference to the row.
     Row(StoredRow),
@@ -47,7 +45,7 @@ impl Translation {
     /// original value intact.
     pub fn direct(&self) -> bool {
         match self {
-            Self::Copy | Self::Reference => true,
+            Self::Copy => true,
             Self::Array(value) => value.direct(),
             Self::Union(cases) => cases.values().all(Self::direct),
             Self::Optional(_)
@@ -62,27 +60,13 @@ impl Translation {
     /// of a record, so that the value is a new one.
     pub fn selects_fields(&self) -> bool {
         match self {
-            Self::Copy | Self::Reference => false,
+            Self::Copy => false,
             Self::Record(_) | Self::Row(_) => true,
             Self::Array(value)
             | Self::Map(value)
             | Self::Optional(value)
             | Self::OptionalColumn(value) => value.selects_fields(),
             Self::Union(cases) => cases.values().any(Self::selects_fields),
-        }
-    }
-
-    /// Whether the reader gets references to stored rows.
-    fn reads_rows(&self) -> bool {
-        match self {
-            Self::Copy => false,
-            Self::Reference | Self::Row(_) => true,
-            Self::Array(value)
-            | Self::Map(value)
-            | Self::Optional(value)
-            | Self::OptionalColumn(value) => value.reads_rows(),
-            Self::Record(fields) => fields.iter().any(|field| field.value.reads_rows()),
-            Self::Union(cases) => cases.values().any(Self::reads_rows),
         }
     }
 }
@@ -118,12 +102,6 @@ impl MemberResult {
             ) => fields.iter().any(|c| c.source == field.0),
             _ => false,
         }
-    }
-
-    /// Whether the reader gets references to stored rows. It can lack such a
-    /// row, so the host has to supply the row with the value.
-    pub fn reads_rows(&self) -> bool {
-        self.value.reads_rows()
     }
 }
 
@@ -333,6 +311,12 @@ impl PlanSchema<'_> {
                                 .any(|&ty| self.accepts_export(ty, provider, column.ty.ty))
                     })
             })
+    }
+
+    /// A window supplies only the values. When a value can refer to a row,
+    /// the host must bring the row across too, even for a whole-value copy.
+    pub fn can_read_window(&self, field: &ContractField, provider: &PlanSchema<'_>) -> bool {
+        self.array_result(field, provider).is_some() && !self.holds_row_reference(field.ty.ty)
     }
 
     /// Resolves a field that the reader declares as an array.
@@ -644,6 +628,7 @@ impl<'a> Match<'a> {
         let (target, source) = (self.target.plan, self.source.plan);
         let same = imports::compatible_unless(
             &mut self.whole,
+            imports::References::Whole,
             &self.budget,
             (target, to),
             (source, from),
@@ -727,8 +712,7 @@ impl<'a> Match<'a> {
                 if referenced(source.plan, from)? != relation {
                     return None;
                 }
-                self.copy(to, from)?;
-                Some(Translation::Reference)
+                self.copy(to, from)
             }
             // The contract of an instance names its members in both plans.
             (

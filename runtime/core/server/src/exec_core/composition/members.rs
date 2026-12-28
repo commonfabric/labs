@@ -105,6 +105,33 @@ pub struct MemberSelection {
     pub queries: BTreeSet<ExportQueryId>,
 }
 
+/// Admits a session to read one space. There is one only for a session that may read
+/// there, with its own role or for a person who lets it read as the person (IDENT-24).
+#[derive(Clone, Copy)]
+pub struct SpaceAccess {
+    role: Option<Role>,
+}
+
+impl SpaceAccess {
+    /// `role` is the session's own. `for_person` tells that it reads the space for
+    /// somebody who may.
+    pub fn new(role: Option<Role>, for_person: bool) -> Option<Self> {
+        (for_person || role.is_some_and(Role::can_read)).then_some(Self { role })
+    }
+
+    /// Limits the displayed role after establishing access to the space.
+    pub(crate) fn with_role(self, role: Option<Role>) -> Self {
+        Self {
+            role: self.role.min(role),
+        }
+    }
+
+    /// The role that a pattern shows its reader. Reading for a person gives none.
+    pub fn role(self) -> Option<Role> {
+        self.role
+    }
+}
+
 /// What a reader projects of one instance. Several values can name the same
 /// instance, so nothing here depends on the label of one of them. Each read
 /// adds the label of the handle that it used.
@@ -113,7 +140,7 @@ pub struct ReferenceSite {
     /// Fields from one declaring plan, or the whole local interface.
     pub selected: Option<MemberSelection>,
     pub interface: InterfaceId,
-    pub role: commonfabric_core_exec::roles::Role,
+    pub access: SpaceAccess,
     /// The readers of the instance's space, or the label of its existence in the
     /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
@@ -359,10 +386,6 @@ impl Frame {
         if site.selected.is_none() {
             world.member_queries.remove(&key);
         }
-        // A person without access does not learn whether the provider fits.
-        if !site.role.can_read() {
-            return Err("Unavailable instance".into());
-        }
         let mut queries = Vec::new();
         let mut missing = Vec::new();
         for (id, contract) in site.methods(reader) {
@@ -375,10 +398,7 @@ impl Frame {
         }
         for (id, field) in site.windows(reader) {
             // A source cannot give the reader rows, so a list of them is read whole.
-            if reader
-                .array_result(field, &provider.plan)
-                .is_some_and(|shape| !shape.reads_rows())
-            {
+            if reader.can_read_window(field, &provider.plan) {
                 queries.push(Member::Window(id));
             }
         }
@@ -472,15 +492,12 @@ impl Frame {
             selected,
             handle,
             interface,
-            role,
+            access,
             audience: known,
             path,
         } = site;
         let direct = path == Label::default();
         let audience = passed_on(labels, &known, path)?;
-        if !role.can_read() {
-            return Err("Unavailable instance".into());
-        }
         // An instance that passes on the values of others does not declare them. The
         // reader may not be allowed to see where they come from.
         let missing = |audience: &TimedLabel| match provider.interface.delegate {
@@ -502,9 +519,7 @@ impl Frame {
             if fits
                 && sourced
                 && reader.window_only(interface, field)
-                && reader
-                    .array_result(required, provider)
-                    .is_none_or(|shape| !shape.reads_rows())
+                && reader.can_read_window(required, provider)
             {
                 windows.push(slot);
                 continue;
@@ -625,7 +640,7 @@ impl Frame {
         // have been read.
         world
             .instance_roles
-            .insert(handle, (principal.into(), role, known));
+            .insert(handle, (principal.into(), access.role(), known));
         if selected.is_none() {
             Self::project_view(
                 world,
@@ -1044,6 +1059,7 @@ impl Frame {
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    /// `resolve` gives nothing for an instance whose value is unavailable.
     pub fn listing<'a>(
         &mut self,
         reader: &Declaration,
@@ -1162,7 +1178,7 @@ impl Frame {
 /// Whether a reader finds an export unavailable. `value` is absent if the
 /// reader may not read it. The computation of a value that the reader may read
 /// could have failed or not, so either answer has the label of the value.
-fn unavailable(
+pub(crate) fn unavailable(
     value: Option<&Datum>,
     label: &TimedLabel,
     labels: &mut LabelDictionary,

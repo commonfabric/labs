@@ -5,9 +5,11 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-Today no scheduled benchmark times a page or a shipped app. Tests check that some
-views of the Topics app use an index, but no check fails when an action in an app
-does more work or takes longer.
+The Topics page and some server operations are timed every night, and the work of
+a list of pages is compared every four hours. A test compares how the work of a
+press grows in small patterns. Other tests limit what single requests read, and
+check that some views of the Topics app use an index. On a pull request, no check
+compares the work of an action in a shipped app with an accepted number.
 
 ## Goals
 
@@ -60,6 +62,31 @@ make itself pass. The owner sets it for planned work together (CORE-17).
 Work limits do not see a change that does the same work more slowly. The nightly
 comparison does.
 
+A limit at one size does not show whether the work grows with the data. This is
+a common cause of a slow press: it does work for each card, row or person
+that it has nothing to do with. The check therefore also compares two sizes, and
+the accepted number is the work for each added item. A press that has nothing to
+do with the items has the number 0.
+
+What exists:
+
+- `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
+  the pages in its list, at one size, on `main` every four hours.
+- The server test `work_of_a_press` compares how rows, projections, transactions
+  and syncs grow with the cards of a page and with the people who have it open.
+  It uses small patterns written for it. See
+  [How the work of a press grows](../development/BENCHMARKS.md#how-the-work-of-a-press-grows).
+
+What is left:
+
+- The check of the shipped apps on every pull request, at two sizes.
+- That `work_of_a_press` runs on every pull request that changes the server.
+- The queries that a request evaluates over rows in memory. The server does not
+  count them.
+- The drawing in the browser: how many elements a press draws again.
+- More actions: opening a page, search, removing a row, and a press on a page that
+  shows instances of other spaces.
+
 Counting processor instructions could also judge a pull request, because the
 counts stayed within 0.5% on different machines. It is left out at first. Almost
 every change moves the count a little, and the nightly comparison already finds
@@ -110,8 +137,9 @@ timings.
 ### When a check fails
 
 - **Work limit:** the author sees a failed check on the pull request.
-- **Nightly comparison:** CI finds the cause and tells the team. The comparison is
-  a workflow of its own, so a failed run also turns the dashboard's `ci` tile red.
+- **Nightly comparison:** CI finds the cause and comments on the pull request that
+  caused it. The comparison is a workflow of its own, so a failed run also turns the
+  dashboard's `ci` tile red.
 
 After a failed comparison, the workflow does these steps:
 
@@ -122,35 +150,24 @@ After a failed comparison, the workflow does these steps:
    left. A page timing runs a server, a compiler, a browser module and a loader
    for its data, all built from the version that it times. Only `cf` is published,
    and not for every commit. When it cannot narrow the range further,
-   for example because the time for the search has run out, the Topic says
-   that the cause was not found, and why, and gives the range that remains.
-3. It files a Topic on the team board. The Topic names the action, the timings
-   before and after, the commits with their authors, and the run.
+   for example because the time for the search has run out, the run's
+   summary says why and gives the range that remains.
+3. It comments on the pull request that merged as that commit. The comment names
+   the action, the timings before and after, the limit and the run, and says what
+   the author can do. When more than one commit is left, it comments nowhere,
+   because all but one of them are innocent. The run's summary holds the finding in
+   both cases.
 
-The Topic's title names the action and the accepted version. The workflow
-searches for that title first and accepts only a Topic whose whole title is equal.
-Only one run posts at a time. A slowdown that lasts for several nights therefore
-has one Topic.
-It adds a comment only when the action has become slower again by more than its
-limit.
+A slowdown that lasts for several nights has one comment, which later runs edit. A
+pull request that slows several actions of one benchmark also has one comment.
 
-### How CI writes to the team board
+The job that comments does not run the measured programs. It reads their results as
+data. It needs no stored key and no access to the private network: the token that
+GitHub issues for the run may write to pull requests and nothing else.
 
-The board is on the team's private network, which GitHub's machines cannot reach
-by default. A separate job posts the Topic and needs two things:
-
-- **Network access.** The job joins the private network with a login that GitHub
-  issues for that run, as the workflow that deploys Watershed does in
-  `commonfabric/infra`. No network key is stored. The network accepts the login
-  only from this workflow on `main`, and lets it reach only the Watershed server.
-- **A signing key.** Each write to the board is signed. CI has a key of its own,
-  stored as a secret in a GitHub environment that only `main` can use. The key
-  belongs to no person, and its posts carry the name `labs-benchmarks`. The board
-  lets everyone write, so the key needs no special permission.
-
-The job that posts does not run the measured programs. It reads their results as
-data. If it cannot post, it fails and prints the text of the Topic in the run's
-summary, so the red run still holds the finding.
+An author might not notice a comment on a pull request that has merged. The comment
+is the first step, and the red `ci` tile stays until the slowdown is repaired or
+accepted.
 
 ## What to build
 
@@ -158,7 +175,7 @@ The order puts first what people use most and what nothing measures today.
 
 | | Benchmark | Why it is here | Who uses it | Cost |
 | ---: | --- | --- | --- | --- |
-| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages and syncs of each request (`CF_WORK_LOG`). Database steps and messages must be added. |
+| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages, syncs and projections of each request (`CF_WORK_LOG`). Database steps and messages must be added. The growth of a press in small patterns is measured (see "Work limits"). |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
@@ -189,8 +206,8 @@ and the lower-bound programs as they are, run on request.
 
 Each step is one item. Steps on one line can be built at the same time.
 
-1. Let CI file a Topic: the network login in `commonfabric/infra`, the signing
-   key, and the job that posts. A test post to a test board proves it.
+1. Let CI comment on the pull request that caused a slowdown. A comment on one of
+   our own pull requests proves it.
 2. Work limits for the four apps (1). Nightly server timings (3). Compile and
    install timings (6).
 3. Nightly page timings (2), after the Topics check lands. Information-flow

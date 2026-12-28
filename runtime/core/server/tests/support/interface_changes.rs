@@ -408,20 +408,12 @@ async fn a_page_reads_the_lines_that_its_cards_give() {
                 assert_eq!(found, [marked], "{case} {view}");
             }
 
-            // A new line comes to the page. A call to the card itself adds to a list
-            // of the card, and not to the one that the page lent it.
+            // The card adds to the list it received. The page owns that list
+            // only when it lent the card its lines.
             let card = room.card();
-            let text = vec![("text", Argument::Text("noted".into()))];
-            let n = room.next();
-            let refusal = send(&mut room.owner, card, "note", n, text).await;
-            if given == OWN {
-                assert_eq!(refusal, None, "{case}");
-            } else {
-                assert_eq!(refusal, Some(ReasonClass::Policy), "{case}");
-                assert_eq!(room.read("shown", ["noted"]).await, [0], "{case}");
-                let text = Argument::Text("noted".into());
-                room.call("fill", "text", text).await;
-            }
+            room.tell(card, "note", "text", "noted").await;
+            let lent = usize::from(given != OWN);
+            assert_eq!(room.read("mine", ["noted"]).await, [lent], "{case}");
             assert_eq!(room.read("shown", ["noted"]).await, [1], "{case}");
         }
     }

@@ -468,6 +468,13 @@ async fn bounded_reads_allow_public_events_and_outcomes() {
     let mut owner = server.socket(1).await;
     let room = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let app = Inbox::install(&mut owner, room).await;
+    commit(
+        &mut owner,
+        room,
+        29,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     let scope = Scope {
         reads: Some(vec![]),
         ..Scope::ALL

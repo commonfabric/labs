@@ -1,7 +1,6 @@
 //! Structured single-assignment bodies and their declared observations.
 
 use super::*;
-use std::collections::BTreeSet;
 
 identifiers!(u32;
     /// A block-local slot. Parameters precede instruction results.
@@ -561,6 +560,14 @@ impl Operation {
 }
 
 impl Block {
+    /// The type of a value of this block. The parameters have the first numbers,
+    /// followed by the instructions that have a result.
+    pub fn value_type(&self, value: ValueId) -> Option<TypeId> {
+        let results = self.instructions.iter().filter_map(|i| i.result);
+        let mut types = self.parameters.iter().copied().chain(results);
+        types.nth(value.0 as usize)
+    }
+
     /// Visits each instruction, also those of nested blocks.
     pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
         for instruction in &self.instructions {
@@ -608,8 +615,8 @@ impl Block {
     /// The values of this block that a computation, a condition or a result
     /// needs. A value that nested blocks only receive is not used. Every value
     /// that a loop passes to its next turn is.
-    pub fn used_values(&self) -> BTreeSet<ValueId> {
-        let mut used = BTreeSet::new();
+    pub fn used_values(&self) -> PlanKeys<ValueId> {
+        let mut used = Vec::new();
         for instruction in &self.instructions {
             let mut nested = |arguments: &[ValueId], body: &Block| {
                 let inner = body.used_values();
@@ -627,7 +634,7 @@ impl Block {
                 Operation::If { condition, yes, no } => {
                     nested(&yes.arguments, &yes.body);
                     nested(&no.arguments, &no.body);
-                    used.insert(*condition);
+                    used.push(*condition);
                 }
                 Operation::Switch {
                     value,
@@ -637,26 +644,56 @@ impl Block {
                     for arm in arms.values().chain(default.as_deref()) {
                         nested(&arm.arguments, &arm.body);
                     }
-                    used.insert(*value);
+                    used.push(*value);
                 }
                 operation => operation.clone().visit_operands(|id| {
-                    used.insert(*id);
+                    used.push(*id);
                 }),
             }
         }
         match &self.exit {
             Exit::Yield { value } | Exit::Return { value } => used.extend(value),
             Exit::Fault { reason } => {
-                used.insert(*reason);
+                used.push(*reason);
             }
             Exit::Branch { target } => used.extend(&target.arguments),
             Exit::BranchIf { condition, yes, no } => {
-                used.insert(*condition);
+                used.push(*condition);
                 used.extend(yes.arguments.iter().chain(&no.arguments));
             }
             Exit::InvalidValue => {}
         }
-        used
+        used.into_iter().collect()
+    }
+
+    /// Reads an export of the instance that a handle names, or its availability.
+    fn reads_member_export(&self) -> bool {
+        self.contains_op(|op| {
+            matches!(
+                op,
+                Operation::Library { op, .. }
+                    if matches!(
+                        op.member_parts(),
+                        Some((
+                            LibraryOpId::MEMBER_VALUE
+                                | LibraryOpId::MEMBER_UNAVAILABLE
+                                | LibraryOpId::MEMBER_SYNCING
+                                | LibraryOpId::MEMBER_QUERY
+                                | LibraryOpId::MEMBER_WINDOW,
+                            _,
+                            _,
+                        ))
+                    )
+            )
+        })
+    }
+
+    /// Reads anything that the instance that a handle names provides. That
+    /// includes parts of an export and whether the instance can be drawn.
+    fn reads_member(&self) -> bool {
+        self.contains_op(
+            |op| matches!(op, Operation::Library { op, .. } if op.member_parts().is_some()),
+        )
     }
 
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
@@ -748,16 +785,23 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
-        let mut seen = std::collections::BTreeSet::new();
+        self.holds_reference(ty, |kind| matches!(kind, RefKind::Instance { interface: id } if interface.is_none_or(|i| i == *id)))
+    }
+
+    /// Whether a value of this type can refer to a stored row at any depth.
+    pub fn holds_row_reference(&self, ty: TypeId) -> bool {
+        self.holds_reference(ty, |kind| matches!(kind, RefKind::RowRef { .. }))
+    }
+
+    fn holds_reference(&self, ty: TypeId, accepts: impl Fn(&RefKind) -> bool) -> bool {
+        let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
             if !seen.insert(ty) {
                 continue;
             }
             match self.types.get(ty.0 as usize) {
-                Some(TypeDef::Reference {
-                    kind: RefKind::Instance { interface: id },
-                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Reference { kind }) if accepts(kind) => return true,
                 Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
@@ -875,22 +919,88 @@ impl ExecutablePlan {
             .requires
             .values()
             .any(|contract| !contract.outputs.is_empty() || contract.has_member_queries())
-            && self.functions.iter().any(|f| {
-                f.body.contains_op(|op| {
-                    matches!(
-                        op,
-                        Operation::Library { op, .. }
-                            if matches!(
-                                op.member_parts(),
-                                Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_SYNCING | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
-                                    _,
-                                    _,
-                                ))
-                            )
-                    )
-                })
+            && self.functions.iter().any(|f| f.body.reads_member_export())
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads an export of an
+    /// instance that a row names or an input holds, or whether that export is
+    /// available.
+    pub fn shows_member_exports(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
+        (!self.interface.member_inputs.is_empty() || self.reads_member_exports())
+            && self.reaches_member(
+                views,
+                |input| self.interface.member_inputs.contains_key(input),
+                Block::reads_member_export,
+            )
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads anything that an
+    /// instance provides that a row names or an input holds. The viewer's role
+    /// in that instance does not count. `passed` tells the inputs that hold
+    /// such an export. Only the lock of a plan names all of them.
+    pub fn reads_through_references(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+    ) -> bool {
+        self.reaches_member(views, passed, Block::reads_member)
+    }
+
+    /// Whether `views` read an input that `passed` accepts, or reach a function
+    /// that `reads` accepts.
+    fn reaches_member(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+        reads: impl Fn(&Block) -> bool,
+    ) -> bool {
+        let mut shown = false;
+        let mut pending = Vec::from_iter(views);
+        let mut seen = PlanKeys::new();
+        let mut functions = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if let Some(view) = self.views.get(&id)
+                && seen.insert(id)
+                && let Some(query) = self.queries.get(&view.query)
+            {
+                let mut read = |inputs: &PlanKeys<ViewInput>| {
+                    for input in inputs.iter() {
+                        match input {
+                            ViewInput::View { view } => pending.push(*view),
+                            ViewInput::Binding { input } => shown |= passed(input),
+                            _ => {}
+                        }
+                    }
+                };
+                read(&view.inputs);
+                let walk = query.walk_dependencies(self, |query, _| read(&query.inputs));
+                functions.extend(walk.functions);
+            }
+        }
+        shown
+            || self.reachable(functions).is_some_and(|functions| {
+                let mut functions = functions.iter();
+                functions.any(|id| reads(&self.functions[id.0 as usize].body))
             })
+    }
+
+    /// `functions` with every function that they call, also through a query.
+    pub fn reachable(
+        &self,
+        functions: impl IntoIterator<Item = FunctionId>,
+    ) -> Option<PlanKeys<FunctionId>> {
+        let mut pending = Vec::from_iter(functions);
+        let mut seen = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let function = self.functions.get(id.0 as usize)?;
+                pending.extend(&function.calls);
+                for query in &function.effects.reads.queries {
+                    pending.extend(self.queries.get(query)?.dependencies(self).functions);
+                }
+            }
+        }
+        Some(seen)
     }
 }
 
@@ -1027,6 +1137,7 @@ tagged! {
         84 => ArraySplice { [array: ValueId, start: ValueId, delete: ValueId] insert: Vec<ValueId> },
         85 => ArrayReverse { [array: ValueId] },
         86 => ArrayFill { [array: ValueId, value: ValueId, start: ValueId] end: Option<ValueId> },
+        // `compare` takes two elements, and then the captures.
         87 => ArraySort { [array: ValueId, compare: FunctionId] captures: Vec<ValueId> },
         88 => MapClear { [map: ValueId] },
         89 => SetClear { [set: ValueId] },

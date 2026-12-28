@@ -214,7 +214,8 @@ impl SourcePlan for commonfabric_core_verify::InstalledPlan {
     }
 }
 
-/// The queries of one instance. One that it does not have gives the reason.
+/// Where the queries of one instance are answered, or why this reader gets no answer,
+/// as in [`World::member_unavailable`].
 pub type QuerySources = PlanTable<Member, Result<Rc<QuerySource>, Datum>>;
 
 /// The provider's rows, identities and policy snapshot have the lifetime
@@ -287,15 +288,12 @@ fn translate(
 ) -> Result<Datum, Refusal> {
     *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
     let data = match (shape, &*value.value) {
-        (Translation::Copy | Translation::Reference, _)
+        (Translation::Copy, _)
         | (Translation::Optional(_) | Translation::OptionalColumn(_), Value::Undefined) => {
             return Ok(value.clone());
         }
         (Translation::Union(cases), Value::Union { tag, .. })
-            if matches!(
-                cases.get(tag),
-                Some(Translation::Copy | Translation::Reference)
-            ) =>
+            if matches!(cases.get(tag), Some(Translation::Copy)) =>
         {
             return Ok(value.clone());
         }

@@ -963,7 +963,7 @@ fn a_list_of_references_matches_one_of_the_same_relation() {
         provide(&mut provider, "items", &[("items", field(supplied))]);
         let result = reads_lines(&reader, list, &provider);
         assert_eq!(result.is_some(), found, "{supplied:?}");
-        assert!(result.is_none_or(|shape| shape.reads_rows() && shape.value.direct()));
+        assert!(result.is_none_or(|shape| shape.value.direct()));
 
         // The numbers mean something else in another lineage.
         provider.header.lineage = LineageId([1; 32]);
@@ -1020,7 +1020,7 @@ fn records_of_whole_rows_match_references_to_the_rows() {
         let result = reads_lines(&reader, list, &provider);
         assert_eq!(result.is_some(), found, "{before:?}");
         let Some(shape) = result else { continue };
-        assert!(shape.reads_rows() && shape.sequence && !shape.value.direct());
+        assert!(shape.sequence && !shape.value.direct());
         assert!([0, 1, 2].iter().all(|&n| shape.selects(FieldId(n))));
         assert!(!shape.selects(FieldId(3)));
         let Translation::Row(row) = shape.value else {
@@ -1196,48 +1196,28 @@ fn a_reader_needs_each_field_that_its_line_requires() {
 }
 
 #[test]
-fn a_translation_tells_whether_it_gives_references() {
-    let row = || {
-        Box::new(Translation::Row(StoredRow {
-            relation: LINES,
-            columns: vec![],
-        }))
-    };
-    let copy = || Box::new(Translation::Copy);
-    let held = |value: Box<Translation>| {
-        Translation::Record(vec![MemberColumn {
-            source: 0,
-            target: 0,
-            optional: false,
-            value: *value,
-        }])
-    };
-    let union = |second: Box<Translation>| {
-        Translation::Union(PlanTable::from([(0, *copy()), (1, *second)]))
-    };
-    let shape = |value| MemberResult {
-        view: VIEW,
-        sequence: false,
-        wrap: false,
-        column: None,
-        value,
-    };
-    let around: [fn(Box<Translation>) -> Translation; 4] = [
-        Translation::Array,
-        Translation::Map,
-        Translation::Optional,
-        Translation::OptionalColumn,
-    ];
-    for (value, found) in [(row(), true), (copy(), false)] {
-        assert!(
-            around
-                .iter()
-                .all(|a| shape(a(value.clone())).reads_rows() == found)
-        );
-        assert_eq!(shape(held(value.clone())).reads_rows(), found);
-        assert_eq!(shape(union(value.clone())).reads_rows(), found);
-        assert_eq!(shape(*value).reads_rows(), found);
+fn a_window_cannot_supply_rows_inside_a_nullable_value() {
+    fn nullable_lines(plan: &mut ExecutablePlan) -> TypeId {
+        let list = lines(plan);
+        let TypeDef::Array { element } = plan.types[list.0 as usize] else {
+            unreachable!()
+        };
+        let nothing = add(plan, TypeDef::Null);
+        let cases = PlanTable::from([(0, nothing), (1, element)]);
+        let nullable = add(plan, TypeDef::Union { cases });
+        array(plan, nullable)
     }
-    assert!(shape(Translation::Reference).reads_rows());
-    assert!(!Translation::Reference.selects_fields() && row().selects_fields());
+    let mut reader = fixture();
+    let list = nullable_lines(&mut reader);
+    let mut provider = fixture();
+    let own = nullable_lines(&mut provider);
+    provide(&mut provider, "items", &[("items", field(own))]);
+    assert!(
+        reads_lines(&reader, list, &provider)
+            .unwrap()
+            .value
+            .direct()
+    );
+    let items = wants("items", field(list));
+    assert!(!schema(&reader).can_read_window(&items, &schema(&provider)));
 }

@@ -1,5 +1,7 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
+use std::collections::BTreeMap;
+
 use super::{reasons::*, schema::scan_work, *};
 use crate::upgrade::{Arguments, accepts_arguments};
 
@@ -29,6 +31,7 @@ impl<'a> Schema<'a> {
         let mut seen = TypePairs::new();
         compatible_unless(
             &mut seen,
+            References::Whole,
             self.budget,
             (self.plan, local),
             (imported, remote),
@@ -160,15 +163,22 @@ fn compatible(
     remote: TypeId,
 ) -> Check<bool> {
     let mut seen = TypePairs::new();
-    compatible_unless(&mut seen, budget, (plan, local), (imported, remote), true)
+    let (local, remote) = ((plan, local), (imported, remote));
+    compatible_unless(&mut seen, References::Whole, budget, local, remote, true)
 }
 
-/// What a comparison does with the contracts of instance and pattern references.
-#[derive(Clone, Copy, PartialEq)]
-enum Contracts {
-    Compare,
-    /// Each use of a stored reference checks what it needs of it (XSPACE-37).
-    CheckAtUse,
+/// How a comparison treats references.
+#[derive(Clone, Copy)]
+pub(super) enum References<'a> {
+    /// Everything that a reference names is compared.
+    Whole,
+    /// A stored field holds the reference. One to a stored row fits by the
+    /// relation of that row. Each use of an instance or a pattern checks what
+    /// it needs of it (XSPACE-37).
+    Stored(&'a RowOwners),
+    /// Another pattern can supply the types that a stored reference names, so
+    /// a row there is compared. Instances and patterns are checked at each use.
+    Supplied,
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
@@ -176,22 +186,11 @@ enum Contracts {
 /// of record fields count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
+    references: References<'_>,
     budget: &schema::Budget,
     (plan, local): (&ExecutablePlan, TypeId),
     (imported, remote): (&ExecutablePlan, TypeId),
     named: bool,
-) -> Check<bool> {
-    let (local, remote) = ((plan, local), (imported, remote));
-    alike(accepted, budget, local, remote, named, Contracts::Compare)
-}
-
-fn alike(
-    accepted: &mut TypePairs,
-    budget: &schema::Budget,
-    (plan, local): (&ExecutablePlan, TypeId),
-    (imported, remote): (&ExecutablePlan, TypeId),
-    named: bool,
-    contracts: Contracts,
 ) -> Check<bool> {
     let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
@@ -218,7 +217,9 @@ fn alike(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(budget, plan, local, imported, remote, contracts, &mut pairs)? {
+        if !shape(
+            references, budget, plan, local, imported, remote, &mut pairs,
+        )? {
             return Ok(false);
         }
     }
@@ -226,12 +227,12 @@ fn alike(
 }
 
 fn shape(
+    references: References<'_>,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
     imported: &ExecutablePlan,
     remote: &TypeDef,
-    contracts: Contracts,
     pairs: &mut Vec<(TypeId, TypeId)>,
 ) -> Check<bool> {
     match (local, remote) {
@@ -287,9 +288,14 @@ fn shape(
             TypeDef::Reference {
                 kind: RefKind::PatternRef { .. },
             },
-        ) if contracts == Contracts::CheckAtUse => {}
+        ) if !matches!(references, References::Whole) => {}
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(budget, plan, l, imported, r, pairs);
+            return match references {
+                References::Stored(owners) => {
+                    stored_reference(owners, budget, plan, l, imported, r, pairs)
+                }
+                _ => reference(budget, plan, l, imported, r, pairs),
+            };
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -318,6 +324,44 @@ fn fields<K: Ord>(
         pairs.push((l.ty, r.ty));
     }
     true
+}
+
+/// Compares two references that a stored field can hold.
+///
+/// A reference designates a row (DATA-10) and holds nothing of it, so it stays
+/// good while it names rows of the same relations. What may change in those
+/// rows is decided where their relation is compared.
+fn stored_reference(
+    owners: &RowOwners,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> Check<bool> {
+    if let (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r }) = (local, remote)
+        && let Some(same) = owners.same(*l, *r)
+    {
+        return Ok(same);
+    }
+    // It names its owner by a reference to that row.
+    if let RefKind::PerRowRef { .. } = local {
+        return reference(budget, plan, local, imported, remote, pairs);
+    }
+    // Another pattern can supply what any other reference names, and its types
+    // are not compared in this upgrade. So they have to be as before.
+    let (mut named, mut seen) = (Vec::new(), TypePairs::new());
+    if !reference(budget, plan, local, imported, remote, &mut named)? {
+        return Ok(false);
+    }
+    for (l, r) in named {
+        let (l, r) = ((plan, l), (imported, r));
+        if !compatible_unless(&mut seen, References::Supplied, budget, l, r, true)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn reference(
@@ -850,18 +894,63 @@ impl PlanSchema<'_> {
         )
         .unwrap_or(false)
     }
+}
 
-    /// Checks that a stored value of the type `local` is one of the type `remote`
-    /// of the next version. The contract of an instance or a pattern that the value
-    /// refers to can be another one.
-    pub fn keeps_stored(&self, local: TypeId, next: &PlanSchema<'_>, remote: TypeId) -> bool {
-        alike(
+/// The relations that each row type of two versions of one pattern belongs to.
+///
+/// A relation keeps its number through a change of its name or its fields
+/// (LIFE-2). Only relations without fields can share a row type.
+pub(super) struct RowOwners {
+    old: BTreeMap<TypeId, Vec<RelationId>>,
+    new: BTreeMap<TypeId, Vec<RelationId>>,
+}
+
+impl RowOwners {
+    /// Reports whether both row types belong to the same relations. There is
+    /// no answer if neither belongs to one. The store compares a column of
+    /// references in the same way.
+    fn same(&self, before: TypeId, after: TypeId) -> Option<bool> {
+        match (self.old.get(&before), self.new.get(&after)) {
+            (None, None) => None,
+            (before, after) => Some(before == after),
+        }
+    }
+}
+
+/// Compares the types of stored fields between two versions of one pattern.
+pub(crate) struct StoredTypes<'a> {
+    old: &'a PlanSchema<'a>,
+    new: &'a PlanSchema<'a>,
+    owners: RowOwners,
+}
+
+impl<'a> StoredTypes<'a> {
+    pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
+        let owners = |schema: &PlanSchema<'_>| {
+            let mut owners = BTreeMap::<TypeId, Vec<RelationId>>::new();
+            for (id, relation) in &schema.plan.relations {
+                owners.entry(relation.row_type).or_default().push(*id);
+            }
+            owners
+        };
+        let owners = RowOwners {
+            old: owners(old),
+            new: owners(new),
+        };
+        Self { old, new, owners }
+    }
+
+    /// Checks that a value stored in a field of type `before` can be read as `after`.
+    /// The contract of an instance or a pattern that the value refers to can be
+    /// another one.
+    pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
+        compatible_unless(
             &mut TypePairs::new(),
+            References::Stored(&self.owners),
             &schema::Budget::default(),
-            (self.plan, local),
-            (next.plan, remote),
+            (self.old.plan, before),
+            (self.new.plan, after),
             true,
-            Contracts::CheckAtUse,
         )
         .unwrap_or(false)
     }
