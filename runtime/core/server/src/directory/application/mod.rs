@@ -3188,6 +3188,7 @@ fn a_kept_position_is_used_until_somebody_else_writes() {
         let mut page = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
         if writes {
             let event = QueuedEvent {
+                provenance: None,
                 ingress,
                 principal: owner,
                 target: vec![],

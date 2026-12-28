@@ -16,7 +16,7 @@ use crate::{
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
-    lifecycle::now,
+    lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
     queue::rejected,
@@ -363,6 +363,7 @@ impl Live {
             evidence: None,
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
+            provenance: None,
         };
         let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
             self.execution().prepare(
@@ -535,6 +536,7 @@ impl Live {
             if peer.engine
                 || !peer.direct()
                 || peer.provenance().is_some()
+                || statement::read(&m.statement).is_err()
                 || !peer.verified.covers(&self.core.space_id())
                 || m.instance != instance
                 || m.evidence.is_some()
@@ -612,6 +614,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed,
+                provenance: None,
             };
             let signed = peer.verified.invocation_proof(m);
             bytes = bytes.saturating_add(submission_len(queued.byte_len(), signed.as_ref()));
@@ -853,6 +856,9 @@ impl Live {
                 limit: call::Limit::EventBytes,
                 value: limit as u64,
             });
+            return Ok((self, Some(Outcome::Rejected { reason }), None));
+        }
+        if let Err(reason) = statement::read(&message.statement) {
             return Ok((self, Some(Outcome::Rejected { reason }), None));
         }
         let controls = ui.and_then(|_| {
@@ -2278,6 +2284,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         session_values: Default::default(),
         created_at: 1.,
         owning_row: None,
+        provenance: Default::default(),
         dependencies: vec![],
         arguments: [
             (
@@ -4918,6 +4925,7 @@ impl Response {
                 // Set when the event runs, after those before it.
                 admitted_at_ms: 0,
                 random_seed,
+                provenance: None,
             };
             if let Some(row) = &target.owning_row {
                 causes.extend(store.request_causes(row)?);
@@ -5638,6 +5646,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             event_seq: 1,
             created_at_ms: now(),
             action: Action::Event(Box::new(Event {
+                statement: vec![],
                 target: Target {
                     instance,
                     handler: 1,
@@ -5666,6 +5675,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
         signature: vec![0; commonfabric_core_identity::SIGNATURE_LEN],
     };
     let message = EventMessage {
+        statement: vec![],
         client_event_id: vec![1; 32],
         space: vec![2; 32],
         instance: instance.to_vec(),
@@ -5728,6 +5738,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
             &Registry::default(),
             None,
             QueuedEvent {
+                provenance: None,
                 ingress: 1,
                 principal: peer.session.principal.0,
                 target: vec![1],
@@ -5818,6 +5829,7 @@ fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 7,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut effects = Effects::default();
     effects.staged_labels.push(shape);
@@ -6364,6 +6376,7 @@ impl super::Worker {
             } else {
                 vec![]
             },
+            statement: vec![],
         };
         let queued = entry.queue(
             hash.0,
@@ -6545,6 +6558,7 @@ fn oversized_render_slice_is_an_event_budget_refusal() {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let limit = BatchLimits::default().max_bytes;
     for paired in [None, Some(128)] {
@@ -6654,6 +6668,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             evidence: None,
             admitted_at_ms: now() as i64,
             random_seed: [i; 32],
+            provenance: None,
         };
         let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut row = empty([n; 32], [0; 32], 0, &store.indexes(relation)?);

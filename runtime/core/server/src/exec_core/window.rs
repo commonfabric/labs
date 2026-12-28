@@ -626,6 +626,7 @@ impl DeliveryKind {
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
         let view = ViewId(request.view);
+        let shared_editors = plan.shared_editors().next().is_some();
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
         // contract, including child plans and subsequent provider changes.
@@ -640,7 +641,7 @@ impl DeliveryKind {
                 && cursor::mounted(plan, view, false)
                     .is_some_and(|(mounted, _)| mounted.iter().any(|&id| needs_responses(plan, id)))
         {
-            return if plan.interface.text_editors.is_empty() {
+            return if !shared_editors {
                 Self::Demand
             } else {
                 Self::Session
@@ -655,7 +656,7 @@ impl DeliveryKind {
             && (single
                 || root
                     && plan.rules.is_empty()
-                    && plan.interface.text_editors.is_empty()
+                    && !shared_editors
                     && plan.interface.reviewed_writers.is_empty()
                     && cursor::session_independent(plan))
             && plan
@@ -698,9 +699,7 @@ impl DeliveryKind {
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
-        if (member_view || instance || plan.reads_member_exports())
-            && plan.interface.text_editors.is_empty()
-        {
+        if (member_view || instance || plan.reads_member_exports()) && !shared_editors {
             Self::Directory
         } else {
             Self::Session
