@@ -19530,14 +19530,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let mut directory = super::super::Directory::open(dir.path(), policy)?;
         let code = r#"
 import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
-interface State {topics:Default<{topic:string}[],[]>; tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; saved:Default<{note:string}[],[]>}
-const add=handler<void,State>((_,s)=>{s.topics.push({topic:"one"});s.tasks.push({text:"task"});});
+interface State {prefixes:Default<{prefix:string}[],[]>; tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.prefixes.push({prefix:"one"});s.tasks.push({text:"task"});});
 const greet=handler<void,State>((_,s)=>{s.greeting="hello";});
 const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),greet:greet(s),send,
- tasks:s.tasks.map(task=>({pending:once(send,{text:s.topics.map(t=>t.topic).join()+s.greeting+task.text.repeat(100)}).pending}))};
+ tasks:s.tasks.map(task=>({pending:once(send,{text:s.prefixes.map(t=>t.prefix).join()+s.greeting+task.text.repeat(100)}).pending}))};
 });"#;
         let space = RuleSpace::install(&directory, &first, code, |plan| {
             for rule in plan.rules.values_mut() {
