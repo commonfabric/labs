@@ -5829,8 +5829,8 @@ async fn membership_receipt_and_roster_precede_the_insertion_handler_delta() {
     let server = Server::start(dir.path(), 99).await;
     let source = r#"import {members,onInsert,handler,pattern,UI,type Principal,type PatternState,type Default} from '@commonfabric/pattern-language';
     type State={notice:Default<string,"waiting">};
-    type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
-    const record=handler<Entry,State>((_,s)=>{s.notice="recorded";});
+    type Entry={group?:string;role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+    const record=handler<Entry,State>((entry,s)=>{s.notice=entry.group ?? "recorded";});
     export const Page=pattern((s:PatternState<State>)=>{
         onInsert(members(),record(s));
         return {[UI]:<div>{members().length} {s.notice}</div>};
@@ -6758,6 +6758,8 @@ mod named_readers;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/open_again.rs"]
+mod open_again;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]
