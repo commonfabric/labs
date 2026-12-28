@@ -765,6 +765,7 @@ describe("browserCoreCodec.encodeGesture", () => {
   const gesture = (payload: Record<string, unknown>) =>
     ({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},

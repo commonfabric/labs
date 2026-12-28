@@ -11,6 +11,7 @@ import {
 } from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
+import { reviewMounts } from "../protocol/rows.ts";
 import type { Bound } from "../protocol/outcome.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
@@ -69,6 +70,7 @@ import {
   type DomContainer,
   type DomElement,
   type DomHost,
+  type FileSession,
   type PaintedTemplate,
   Renderer,
   type RendererOptions,
@@ -121,8 +123,24 @@ export interface RowClientHostOptions {
   readonly scheduler?: FrameScheduler;
   readonly renderer?: Omit<
     RendererOptions,
-    "onEvent" | "onReview" | "onReviewPress" | "onGuest"
+    | "onEvent"
+    | "onReview"
+    | "onReviewPress"
+    | "onGuest"
+    | "files"
+    | "onSpaceAct"
+    | "isPage"
   >;
+  /** Supplies file access for the subscription that drew the element. */
+  readonly files?: (view: ViewSubscription) => FileSession | undefined;
+
+  /** Receives the proposal and the view that showed it. */
+  readonly onSpaceAct?: (
+    proposal: Readonly<Record<string, unknown>>,
+    plan: string,
+    view: ViewSubscription,
+  ) => Promise<void>;
+
   readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
@@ -325,6 +343,8 @@ interface BoundEditor {
 
 /** The first screen that the page drew from the server's changes. */
 interface ServerDrawing {
+  readonly subId: number;
+
   /** Whether the core rendered another screen, which has replaced this one. */
   replaced: boolean;
 
@@ -407,6 +427,7 @@ export class RowClientHost {
 
   #editorMounts = 0;
   readonly #sourceRequests = new Map<number, PendingSource>();
+  #page?: number;
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
   readonly #recoveringSubs = new Map<number, string>();
@@ -490,6 +511,15 @@ export class RowClientHost {
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      isPage: (id) => id === this.#page,
+      files: (id) => {
+        const view = this.#subscriptions.get(id)?.view;
+        return view && options.files?.(view);
+      },
+      onSpaceAct: options.onSpaceAct && (async (proposal, plan, id) => {
+        const view = this.#subscriptions.get(id)?.view;
+        if (view) await options.onSpaceAct?.(proposal, plan, view);
+      }),
       onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
       onEvent: (event, current) => this.submit(event, undefined, current),
@@ -565,6 +595,7 @@ export class RowClientHost {
       throw new Error("Subscription number already used");
     }
     this.#usedSubIds.add(view.subId);
+    this.#page ??= view.subId;
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
       window: copyWindow(view.window),
@@ -673,7 +704,7 @@ export class RowClientHost {
   // before a subscription request exists for the new connection.
   #reviewReady(sub: Subscription | undefined) {
     return this.#connected && !this.#restoringConnection &&
-      !this.#recoveringSubs.size && this.#subscriptions.size === 1 &&
+      !this.#recoveringSubs.size &&
       !!sub?.confirmedWindow && sub.request?.kind !== "subscribe";
   }
 
@@ -684,7 +715,7 @@ export class RowClientHost {
   #awaitsCore(sub: Subscription | undefined) {
     return this.#drawing !== undefined && this.#connected &&
       !this.#restoringConnection && !this.#recoveringSubs.size &&
-      this.#subscriptions.size === 1 && !!sub;
+      !!sub && sub.view.subId === this.#drawing.subId;
   }
 
   /**
@@ -694,7 +725,9 @@ export class RowClientHost {
    */
   #disclosure(sub: Subscription, target: ReviewTarget) {
     const digests = new Map<string, string>();
-    const drawing = this.#drawing;
+    const drawing = sub.view.subId === this.#drawing?.subId
+      ? this.#drawing
+      : undefined;
     const compare = () => {
       if (!sub.render) return "unconfirmed";
       const bindings: Binding[] = [];
@@ -737,7 +770,7 @@ export class RowClientHost {
   #reviewPress(target: ReviewTarget) {
     if (!this.#connected) return () => false;
     if (!this.#options.transport.welcome?.interaction) return;
-    const sub = this.#subscriptions.values().next().value;
+    const sub = this.#subscriptions.get(target.subId);
     if (!sub) return () => false;
     const disclosure = this.#disclosure(sub, target);
     const unchanged = () => disclosure() !== "changed";
@@ -751,7 +784,7 @@ export class RowClientHost {
     const direct = !!transport.welcome?.interaction &&
       this.#options.document === globalThis.document;
     if (direct && target.onFocus) return;
-    const sub = this.#subscriptions.values().next().value;
+    const sub = this.#subscriptions.get(target.subId);
     const drawing = transport.welcome?.interaction && this.#awaitsCore(sub)
       ? this.#drawing
       : undefined;
@@ -762,7 +795,7 @@ export class RowClientHost {
     }
     if (
       (!confirm && !direct) || !this.#connected ||
-      this.#subscriptions.size !== 1 || !sub?.view.instance
+      !sub?.view.instance
     ) return;
     const { space, instance } = sub.view;
     const pin = () => {
@@ -813,6 +846,7 @@ export class RowClientHost {
     const disclosure = this.#disclosure(sub, target);
     if (direct) disclosure();
     return (event: RenderEvent) => {
+      if (event.subId !== target.subId) return;
       const mounted = activation(event);
       const baselines = this.#baselines;
       const seen = this.#shown;
@@ -879,6 +913,7 @@ export class RowClientHost {
               sub.view,
               positions,
               gesturePayload(review, values, time),
+              target.path,
             );
           };
           const waits = () =>
@@ -944,7 +979,13 @@ export class RowClientHost {
         if (left()) return;
         if (replaced()) return this.#refuseChanged();
         const evidence = render
-          ? templateEvidence(render, sub.view, positions, proof.payload)
+          ? templateEvidence(
+            render,
+            sub.view,
+            positions,
+            proof.payload,
+            target.path,
+          )
           : encodeSignedGestureEvidence(proof);
         submitted = true;
         this.#submit(
@@ -1127,7 +1168,7 @@ export class RowClientHost {
     const texts = this.#renderer.sentTexts;
     const giveBack = () => {
       // A view that has ended has no field for the text.
-      if (this.#subscriptions.size) texts.failed(event);
+      if (this.#subscriptions.has(event.subId)) texts.failed(event);
     };
     const press = proof instanceof Uint8Array ? undefined : proof;
     const order = ++this.#gestures;
@@ -1140,6 +1181,7 @@ export class RowClientHost {
       const first = this.#pressed;
       return first && press && !(first === earlier && answered) &&
           first.last === order - 1 &&
+          first.event.subId === event.subId &&
           first.event.instance === event.instance &&
           first.event.bindingIndex === event.bindingIndex &&
           deepEqual(first.event.payload, event.payload) &&
@@ -1174,7 +1216,7 @@ export class RowClientHost {
             return;
           }
           // A person who left the view needs no message about its button.
-          if (!this.#subscriptions.size) return;
+          if (!this.#subscriptions.has(event.subId)) return;
           return this.#refusePress(press.target);
         }
         entered = { event, target: press.target, last: order };
@@ -1338,6 +1380,12 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(subId);
     if (!sub) return;
     this.#subscriptions.delete(subId);
+    if (this.#page === subId) {
+      // A branch change opens a new page on this host. Existing parts
+      // keep their own subscriptions and cannot take over the document.
+      this.#page = undefined;
+      this.#options.renderer?.onTitleChange?.(undefined);
+    }
     this.#presence?.remove(subId);
     this.#cancelRequest(sub);
     for (const [id, a] of this.#activations) {
@@ -2241,14 +2289,15 @@ export class RowClientHost {
       }
     }
     const fragment = codec.encodeDelivery(passed, ordinal, mode);
-    if (drawn) {
+    if (drawn && delivery.kind === "first") {
       // A press can precede the worker's reply for the page already on screen.
-      if (delivery.kind === "first" && epoch === this.#recoveryEpoch) {
+      if (epoch === this.#recoveryEpoch) {
         const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
         this.#shown = new Map(this.#shown).set(delivery.subId, seq);
       }
       this.#apply(drawn);
       this.#drawing = {
+        subId: delivery.subId,
         replaced: false,
         checks: [],
       };
@@ -2428,7 +2477,12 @@ export class RowClientHost {
     const transport = this.#options.transport;
     const sequence = (projection: Bytes) =>
       this.#renderSequences.get(projection) ?? message.seq;
-    const render = (projection: Bytes, previous?: ReviewLabels) => {
+    let mounts: ReturnType<typeof reviewMounts> | undefined;
+    const render = (
+      subId: number,
+      projection: Bytes,
+      previous?: ReviewLabels,
+    ) => {
       if (
         !transport.welcome?.interaction ||
         (message.kind !== "frame" && message.kind !== "first")
@@ -2436,6 +2490,9 @@ export class RowClientHost {
       const labels = previous ?? new ReviewLabels();
       try {
         labels.apply(projection, message.kind === "frame");
+        mounts ??= reviewMounts(message);
+        const parts = mounts.get(subId);
+        if (parts) labels.mount(parts);
       } catch (error) {
         // Prediction payloads without a confirmed row projection cannot authorize a review.
         if (error instanceof TypeError || error instanceof RangeError) return;
@@ -2458,7 +2515,7 @@ export class RowClientHost {
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
           sub.policyEpoch = epoch;
-          sub.render = render(message.rows);
+          sub.render = render(message.subId, message.rows);
           if (epoch === this.#recoveryEpoch) {
             sub.delivered = sequence(message.rows);
           }
@@ -2489,7 +2546,7 @@ export class RowClientHost {
               sub.policyEpoch = epoch;
             }
           }
-          sub.render = render(delta.delta, sub.render?.labels);
+          sub.render = render(delta.subId, delta.delta, sub.render?.labels);
           if (epoch === this.#recoveryEpoch) {
             sub.delivered = sequence(delta.delta);
           }

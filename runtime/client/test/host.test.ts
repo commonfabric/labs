@@ -182,7 +182,7 @@ const rootTemplate = template({
     element("span", [{ kind: "Hole", hole: 0 }]),
     listNode,
   ],
-}, [{ kind: "Text" }]);
+}, [{ kind: "Text" }, { kind: "Title" }]);
 const itemTemplate = template(element("li", [{ kind: "Hole", hole: 0 }]), [
   { kind: "Text" },
 ]);
@@ -194,7 +194,7 @@ const mountScreen: Change = {
   kind: "Mount",
   instance: 1,
   templateKey: key(1, oldHash),
-  parent: { kind: "root" },
+  parent: { kind: "root", subId: 1 },
 };
 const rootList = { instance: 1, list: 0 };
 
@@ -273,6 +273,7 @@ function fixture(
       | "onTick"
       | "confirmReview"
       | "recoverEvents"
+      | "renderer"
     >
     & {
       callerOwnedCore?: boolean;
@@ -673,6 +674,38 @@ function fixture(
 }
 
 describe("host", () => {
+  it("gives the replacement page the title while a part stays open", async () => {
+    const titles: (string | undefined)[] = [];
+    const f = fixture(undefined, {
+      renderer: { onTitleChange: (title) => titles.push(title) },
+    });
+    f.open();
+    f.stage([mountScreen, setHole(1, 1, "Page")]);
+    f.transport.receive(first(f.transport.subscriptions()[0]!));
+    f.scheduler.paint();
+    f.open(2);
+    f.host.unmount(1);
+    f.open(3);
+    for (const subId of [2, 3]) {
+      f.stage([
+        {
+          kind: "Mount",
+          instance: subId,
+          templateKey: key(1, oldHash),
+          parent: { kind: "root", subId },
+        },
+        setHole(subId, 1, subId === 2 ? "Part" : "Branch"),
+      ]);
+      f.transport.receive(
+        first(f.transport.subscriptions()[subId - 1]!, BigInt(subId)),
+      );
+      f.scheduler.paint();
+    }
+    expect(titles).toEqual(["Page", undefined, "Branch"]);
+    expect(f.errors).toEqual([]);
+    await f.host.close();
+  });
+
   describe("pending displays", () => {
     it("previews on dispatch and sends only after the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
@@ -2967,7 +3000,7 @@ describe("host", () => {
               kind: "Mount",
               instance: 1,
               templateKey: key(1, newHash),
-              parent: { kind: "root" },
+              parent: { kind: "root", subId: 1 },
             },
             setHole(1, 0, "kept"),
           ]);
@@ -4290,6 +4323,7 @@ describe("host", () => {
       expect(counts()).toEqual(["1", "1"]);
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: { bytes: Uint8Array.of(1, 2, 3) },
@@ -4343,6 +4377,7 @@ describe("host", () => {
       expect(counts()).toEqual(["2", "1"]);
       host.submit({
         instance: 999,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},
