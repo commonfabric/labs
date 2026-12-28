@@ -19,6 +19,8 @@ mod bundle;
 mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/hidden_fields.rs"]
+mod hidden_fields;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]

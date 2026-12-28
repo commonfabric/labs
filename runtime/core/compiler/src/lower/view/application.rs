@@ -318,6 +318,7 @@ impl<'a> Lower<'a, '_> {
                 },
                 bindings,
                 element: None,
+                stored: vec![],
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -569,6 +570,7 @@ impl<'a> Lower<'a, '_> {
             .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
         let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
+        let stored = self.stored_fields(f, &app, &args);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -793,10 +795,60 @@ impl<'a> Lower<'a, '_> {
                 bindings: defaults,
                 mode,
                 element: Some((f.file.clone(), span)),
+                stored,
             },
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):
+    /// all but a `PerSession` field that the page does not pass. An instance
+    /// stores its own fields.
+    fn stored_fields(
+        &self,
+        f: &Frame,
+        app: &Application,
+        args: &[(String, ArgumentValue<'a>)],
+    ) -> Vec<StoredField> {
+        let exports = &self.lock.exports.active;
+        let mut found = vec![];
+        for name in &app.handler_fields {
+            let Some(field) = app.inputs.get(name) else {
+                continue;
+            };
+            let passed = args.iter().find(|(arg, _)| arg == name);
+            if matches!(field.ty.present(), Ty::Instance(_))
+                || passed.is_none() && schema::scope(field) == Ok(Scope::PerSession)
+            {
+                continue;
+            }
+            // A handler uses a list through its relation, and another field
+            // through an input.
+            let relation = match passed {
+                Some((_, ArgumentValue::Expression(e))) => match self.binding(f, e) {
+                    Some(Binding::Field(source)) if self.state[&source].field.is_none() => {
+                        Some(self.state[&source].relation)
+                    }
+                    _ => None,
+                },
+                Some(_) => None,
+                None => {
+                    let own = format!("{}.{name}", app.target);
+                    let id = self.lock.relations.active.get(&own);
+                    id.map(|&id| RelationId(id))
+                }
+            };
+            let inputs = ["input", "state"].map(|kind| format!("{kind}:{}.{name}", app.target));
+            found.push(StoredField {
+                name: name.clone(),
+                inputs: (inputs.iter())
+                    .filter_map(|key| exports.get(key).map(|&id| InputId(id)))
+                    .collect(),
+                relation,
+            });
+        }
+        found
     }
 
     /// Whether the expression always gives a list that the view makes. A stored

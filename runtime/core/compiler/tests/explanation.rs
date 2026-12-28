@@ -158,11 +158,15 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button items={s.items}
     else {
         panic!("the child can write when the public guard is false");
     };
+    // The page draws a part whose handler writes its fields.
+    let (of_page, diagnostics): (Vec<_>, Vec<_>) =
+        diagnostics.into_iter().partition(|d| d.rule == "DATA-36");
+    assert_eq!(of_page.len(), 1);
     // The guard can refuse the write. Counting every row requires the server.
     let mut rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
     rules.sort();
     assert_eq!(rules, ["CLIENT-50", "D18"]);
-    assert!(plan.diagnostics.is_empty());
+    assert_eq!(plan.diagnostics, of_page);
     for notice in &diagnostics {
         assert_eq!(notice.severity, Severity::Notice);
         assert!(plan.links[0].diagnostics.contains(notice));
