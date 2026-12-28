@@ -111,8 +111,9 @@ lists what does.
   1. After an instance, one token names an export. A local declaration
      reserves its name. Only an absent name follows a plan's instance
      spread to the authenticated provider, with the same principal and
-     access checks at each step. A refusal, a failed lookup, a repeated
-     instance, or a path requiring more than sixteen edges ends resolution.
+     access checks at each step. A refusal, a failed lookup, an input that
+     the principal may not read, a repeated instance, or a path requiring
+     more than sixteen edges ends resolution.
      The canonical address names the declaring instance. More than one
      token designates nothing.
   2. After a row, each token names a field of the row's type, then a

@@ -70,6 +70,65 @@ describe("cargoSuite()", () => {
     expect(suite.sourcesOf?.("core/none.rs")).toEqual([]);
   });
 
+  it("returns the commands that run its units by hand", () => {
+    const program = "core/other/src/main.rs";
+    const suite = suiteOf({
+      targets: [
+        target(LIB),
+        target(WHOLE, { kind: "test", name: "figures" }),
+        target(OTHER),
+        target(program, {
+          kind: "bin",
+          requiredFeatures: ["tooling"],
+          packageFeatures: { tooling: [], default: ["tooling"] },
+        }),
+      ],
+      builds: [{ bins: ["helper"], for: [WHOLE] }],
+      prepares: [{ command: ["prepare", "fixtures"], for: [WHOLE] }],
+    });
+    const cargo = "(cd core && CARGO_PROFILE_DEV_DEBUG=0 cargo";
+    expect(suite.byHand!([LIB, OTHER, program])).toEqual([
+      `${cargo} test --locked --no-fail-fast -p sums -p other --lib)`,
+      `${cargo} test --locked --no-fail-fast -p other --bin other --features other/tooling)`,
+    ]);
+    expect(suite.byHand!([WHOLE])).toEqual([
+      "CARGO_PROFILE_DEV_DEBUG=0 prepare fixtures",
+      `${cargo} build --locked --workspace --bin helper)`,
+      `${cargo} test --locked --no-fail-fast --workspace --test figures)`,
+    ]);
+    const ignored = suiteOf({ ignored: "only", targets: [target(LIB)] });
+    expect(ignored.byHand!([LIB])).toEqual([
+      `${cargo} test --locked --no-fail-fast -p sums --lib -- --ignored)`,
+    ]);
+  });
+
+  it("returns how far a change is from each target through its crate and what its batch builds", () => {
+    const changed = new Set(["core/sums/src/lib.rs"]);
+    expect(suiteOf().stepsFrom?.(changed)).toEqual(new Map());
+    const steps = (
+      reached: Record<string, number>,
+      units: Record<string, number> = {},
+    ) =>
+      suiteOf({
+        builds: [{ bins: ["till"], packages: ["till"], for: [WHOLE] }],
+        reach: (files) => {
+          expect(files).toBe(changed);
+          return {
+            crates: new Map(Object.entries(reached)),
+            units: new Map(Object.entries(units)),
+          };
+        },
+      }).stepsFrom?.(changed);
+    expect(steps({ sums: 1 })).toEqual(new Map([[LIB, 1], [WHOLE, 1]]));
+    expect(steps({ till: 1 })).toEqual(new Map([[WHOLE, 2]]));
+    expect(steps({ sums: 4, till: 2 })).toEqual(
+      new Map([[LIB, 4], [WHOLE, 3]]),
+    );
+    expect(steps({ sums: 2 }, { [WHOLE]: 1, [LIB]: 3 })).toEqual(
+      new Map([[LIB, 2], [WHOLE, 1]]),
+    );
+  });
+
   it("says a test is written in the files of the nearest module enclosing it that has a file", () => {
     const suite = suiteOf();
     const at = (n: string) =>
@@ -94,6 +153,19 @@ describe("cargoSuite()", () => {
       suite.filesOfTest?.("core/none.rs", { k: "unit", s: "core", n: "a" })
     )
       .toThrow("holds no unit core/none.rs");
+  });
+
+  it("maps a change onto the units it is told the change reaches", () => {
+    const suite = suiteOf({
+      reachedBy: new Map([[WHOLE, ["core/sums/", "!core/sums/tests/*.rs"]]]),
+    });
+    const mapped = (file: string) => suite.unitsForChange?.(new Set([file]));
+    expect(mapped("core/sums/src/extra.rs")).toEqual([WHOLE]);
+    expect(mapped("core/sums/tests/other.rs")).toEqual([]);
+    expect(mapped("core/other/src/lib.rs")).toEqual([]);
+    expect(suiteOf().unitsForChange?.(new Set([LIB]))).toEqual([]);
+    expect(() => suiteOf({ reachedBy: new Map([["core/gone.rs", ["core/"]]]) }))
+      .toThrow("says what reaches core/gone.rs, which it does not run");
   });
 
   it("says which of a target's files hold a test", () => {

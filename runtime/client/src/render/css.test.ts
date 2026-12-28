@@ -2,6 +2,9 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import vectors from "../../../core/verify/vectors/css.json" with {
+  type: "json",
+};
 import { themePropertyNames } from "../../../ui/src/v2/components/theme-context.ts";
 import { testDom } from "../../test/dom.ts";
 import {
@@ -15,6 +18,31 @@ import {
 import { Renderer } from "./renderer.ts";
 
 describe("template styles", () => {
+  // The plan verifier's test reads the same list.
+  for (const [property, { accepted, refused }] of Object.entries(vectors)) {
+    it(`writes the values of \`${property}\` that the verifier accepts`, () => {
+      const { renderer, root } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(element("p", [], [[property, { kind: "Hole", hole: 0 }]]), [{
+          kind: "Style",
+        }]),
+      );
+      renderer.apply([mount(1, 1)]);
+      const { style } = root.elements("p")[0];
+      for (const value of accepted) {
+        expect([value, renderer.apply([setHole(1, 0, value)])])
+          .toEqual([value, []]);
+        expect(style.getPropertyValue(property)).toBe(value);
+      }
+      for (const value of refused) {
+        expect([value, renderer.apply([setHole(1, 0, value)]).length])
+          .toEqual([value, 1]);
+        expect(style.getPropertyValue(property)).toBe("");
+      }
+    });
+  }
+
   it("reduces motion on mount and restores only current, valid transitions", () => {
     const media = Object.assign(new EventTarget(), {
       matches: true,
@@ -38,7 +66,7 @@ describe("template styles", () => {
       ),
     );
     const fades = "opacity .5s, background-color 1s, border-color .3s";
-    const full = "left 1s ease .2s, " + fades;
+    const full = "left 1s ease .2s, transform 1s, " + fades;
     expect(renderer.apply([mount(1, 1), setHole(1, 0, full)])).toEqual([]);
     const button = root.elements("button")[0];
     const current = () => button.style.getPropertyValue("transition");

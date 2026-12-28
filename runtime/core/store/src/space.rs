@@ -3,6 +3,7 @@
 mod delegation;
 pub mod follow;
 pub(crate) mod genesis;
+pub mod leases;
 pub(crate) mod replay;
 pub mod writer_audit;
 
@@ -188,6 +189,7 @@ impl Sequencer<'_> {
                 bytes.extend_from_slice(&review.evidence.digest);
                 bytes
             }),
+            provenance: None,
         };
         attach_provenance(&mut options, admission.ingress(), event.provenance.cloned());
         self.submit_one(

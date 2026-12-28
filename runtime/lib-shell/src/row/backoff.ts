@@ -22,6 +22,7 @@ export class Backoff {
   readonly #now: () => number;
   readonly #random: () => number;
   #delay = 0;
+  #least = 0;
   #started?: number;
 
   /**
@@ -34,18 +35,30 @@ export class Backoff {
   }
 
   /**
-   * Returns how long to wait before the next attempt, and counts it. The
-   * interval is not shorter than `least`, which the server asked for.
+   * Makes the next wait at least `delay` milliseconds long. Of several calls
+   * before that wait, the longest delay counts.
    */
-  next(least = 0): number {
+  postpone(delay = 0) {
+    this.#least = Math.max(this.#least, delay);
+  }
+
+  /**
+   * Returns how long to wait before the next attempt, and counts it. When
+   * `opened` is false, the last connection has shown nothing, and it counts as
+   * a failed attempt however long it lasted.
+   */
+  next(opened = true): number {
     const now = this.#now();
-    const again = this.#started !== undefined && now - this.#started < LASTED;
+    const again = this.#started !== undefined &&
+      (!opened || now - this.#started < LASTED);
     this.#delay = again ? Math.min(LONGEST, this.#delay * 2 || 250) : 0;
-    this.#delay = Math.max(this.#delay, least);
     const wait = Math.min(
       LONGEST_TIMER,
-      Math.round(this.#delay * (1 + this.#random() / 2)),
+      Math.round(
+        Math.max(this.#delay, this.#least) * (1 + this.#random() / 2),
+      ),
     );
+    this.#least = 0;
     this.#started = now + wait;
     return wait;
   }
@@ -69,7 +82,8 @@ export async function whenAvailable<T>(
       return await open();
     } catch (error) {
       if (!(error instanceof ServerUnavailable) || !wanted()) throw error;
-      await pause(backoff.next(error.retryAfterMs));
+      backoff.postpone(error.retryAfterMs);
+      await pause(backoff.next());
       if (!wanted()) throw error;
     }
   }

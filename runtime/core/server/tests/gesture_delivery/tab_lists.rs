@@ -1,0 +1,476 @@
+//! Handlers that read a list of the tab and write stored values (CLIENT-53).
+
+use super::*;
+
+/// `HANDLERS` declares `act`. The first engine serves a page by itself, and the
+/// directory serves a page that shows an answer.
+const LINES: &str = r#"
+import { type Confidential, type CurrentPrincipal, type Default, generateText, handler, members, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+type Mine<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+interface Line { text: string; done: Default<boolean, false> }
+interface State {
+  count: Default<number, 0>;
+  saved: Default<string, "">;
+  note: PerSession<Default<string, "none">>;
+  chosen?: PerSession<Line>;
+  lines: LIST;
+}
+const write = handler<void, State>((_, s) => {
+  s.lines.push({ text: "abc".slice(s.lines.length, s.lines.length + 1) });
+});
+const typed = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  if (detail.value !== "") s.lines.push({ text: detail.value });
+});
+const both = handler<void, State>((_, s) => {
+  s.count = 1;
+  s.lines.push({ text: "both" });
+});
+const finish = handler<void, State>((_, s) => {
+  for (const line of s.lines) if (line.text !== "b") line.done = true;
+});
+const choose = handler<void, State>((_, s) => { s.chosen = s.lines.at(1); });
+const drop = handler<void, State>((_, s) => {
+  const first = s.lines.at(0);
+  if (first !== undefined) s.lines.remove(first);
+});
+const fill = handler<void, State>((_, s) => {
+  for (const text of ["1", "2", "3", "4", "5", "6", "7", "8"]) {
+    s.lines.push({ text: text.repeat(10000) });
+  }
+});
+const act = handler<void, State>((_, s) => { ACT });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value="" oncf-input={typed(s)} /><button onClick={write(s)}>Write</button><button onClick={both(s)}>Both</button>
+  <button onClick={finish(s)}>Finish</button><button onClick={choose(s)}>Choose</button>
+  <button onClick={drop(s)}>Drop</button><button onClick={fill(s)}>Fill</button>
+  <button onClick={act(s)}>Act</button>
+  <p>{s.count}</p><p>{s.saved}</p><i>{s.note}</i>ANSWER
+</main> }));"#;
+
+const LIST: &str = "PerSession<Default<Line[], []>>";
+
+/// The same page, served by the engine and by the directory.
+fn pages(list: &str, act: &str) -> [String; 2] {
+    let page = LINES.replace("LIST", list).replace("ACT", act);
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    ["", answer].map(|answer| page.replace("ANSWER", answer))
+}
+
+fn committed(answer: &Delivery) {
+    let outcome = &answer.outcome;
+    assert!(
+        matches!(outcome, Some(Outcome::Committed { .. })),
+        "{outcome:?}"
+    );
+}
+
+/// Presses `names` on the first page, whose person has another tab, and returns
+/// what both show.
+async fn press(source: &str, names: &[&str]) -> Harness {
+    let mut app = Harness::install(compile(source), &[1, 1]).await;
+    for name in names {
+        let answer = app.fire(0, click(name)).await;
+        if *name == "Act" {
+            committed(&answer);
+        }
+    }
+    app
+}
+
+#[tokio::test]
+async fn a_handler_stores_what_it_reads_from_a_list_of_the_tab() {
+    let write = ["Write", "Write", "Write", "Finish", "Choose"];
+    for (act, count, saved) in [
+        ("s.count = s.lines.length;", "3", ""),
+        (
+            "s.count = s.lines.filter((line) => line.done).length;",
+            "2",
+            "",
+        ),
+        ("s.saved = s.lines.at(-1)?.text ?? \"no line\";", "0", "c"),
+        (
+            "let all = \"\"; for (const line of s.lines) all = all + line.text; s.saved = all;",
+            "0",
+            "abc",
+        ),
+        ("s.saved = s.chosen?.text ?? \"no line\";", "0", "b"),
+        (
+            "if (s.lines.some((line) => line.text === \"b\")) s.count = 1;",
+            "1",
+            "",
+        ),
+    ] {
+        for page in pages(LIST, act) {
+            let mut app = press(&page, &[&write[..], &["Act"]].concat()).await;
+            for tab in 0..2 {
+                assert_eq!(texts(app.view(tab), "p"), [count, saved], "{act}");
+            }
+            // The other tab has no lines, and says so.
+            committed(&app.fire(1, click("Act")).await);
+            let empty = if act.contains("no line") {
+                "no line"
+            } else {
+                ""
+            };
+            let none = if act.contains("some") { "1" } else { "0" };
+            assert_eq!(texts(app.view(0), "p"), [none, empty], "{act}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The server's run decides the values that the tab gets, so it has to know the
+/// list, and what the handler changes in the list stays in the tab.
+#[tokio::test]
+async fn a_handler_changes_the_list_and_stored_values_together() {
+    let act = "const first = s.lines.at(0); if (first !== undefined) s.lines.remove(first); \
+               s.count = s.lines.length; s.note = `${s.lines.length} left`;";
+    for page in pages(LIST, act) {
+        let mut app = press(&page, &["Write", "Write", "Write", "Act"]).await;
+        assert_eq!(texts(app.view(0), "p"), ["2", ""]);
+        assert_eq!(app.view(0).one("i").text, "2 left");
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["1", ""]);
+        assert_eq!(app.view(0).one("i").text, "1 left");
+        assert_eq!(app.view(1).one("i").text, "none");
+        app.shutdown().await;
+    }
+}
+
+/// The space does not keep the change of the line, and both tabs still get what
+/// it stores then and later.
+#[tokio::test]
+async fn a_handler_changes_a_line_and_a_stored_value() {
+    let act = "for (const line of s.lines) line.done = true; s.count = s.count + 1;";
+    for page in pages(LIST, act) {
+        let mut app = press(&page, &["Write", "Act", "Act"]).await;
+        assert_eq!(texts(app.view(0), "p"), ["2", ""]);
+        assert_eq!(texts(app.view(1), "p"), ["2", ""]);
+        committed(&app.fire(1, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["3", ""]);
+        app.shutdown().await;
+    }
+}
+
+/// The labels of what a person typed name the author, and restrict no reader.
+#[tokio::test]
+async fn a_handler_reads_a_line_that_the_person_typed() {
+    for page in pages(
+        LIST,
+        "s.count = s.lines.length; s.saved = s.lines.at(0)?.text ?? \"\";",
+    ) {
+        let mut app = Harness::install(compile(&page), &[1, 2]).await;
+        app.fire(0, edit("Rolls")).await;
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "Rolls"]);
+        app.shutdown().await;
+    }
+}
+
+/// The space does not have the line, so no stored field can refer to it.
+#[tokio::test]
+async fn a_stored_field_takes_no_line_of_the_tab() {
+    for page in pages(LIST, "s.kept = s.lines.at(0); s.count = 5;") {
+        let page = page.replace("interface State {", "interface State {\n  kept?: Line;");
+        let mut app = Harness::install(compile(&page), &[1, 2]).await;
+        app.fire(0, click("Write")).await;
+        let answer = app.fire(0, click("Act")).await;
+        assert!(
+            matches!(answer.outcome, Some(Outcome::Refused { .. })),
+            "{:?}",
+            answer.outcome
+        );
+        assert_eq!(texts(app.view(1), "p"), ["0", ""]);
+        app.shutdown().await;
+    }
+}
+
+/// The page does not hold the stored fields that these handlers write. It
+/// repeats what a committed handler did to its list.
+#[tokio::test]
+async fn a_handler_that_stores_a_value_adds_a_line() {
+    for page in pages(LIST, "s.count = 10 + s.lines.length;") {
+        let app = press(&page, &["Write", "Both", "Act"]).await;
+        assert_eq!(texts(app.view(0), "p"), ["12", ""]);
+        app.shutdown().await;
+    }
+}
+
+/// A page that the directory serves lacks the stored fields and the members, so
+/// its own run could make another line than the server's run made. It then makes
+/// none. The engine sends both.
+#[tokio::test]
+async fn a_page_keeps_no_line_that_depends_on_the_space() {
+    let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
+    for (line, engine) in [
+        ("`${s.saved}!`", "!"),
+        ("`${members().length} people`", "1 people"),
+    ] {
+        for (page, kept) in pages(LIST, act).iter().zip([engine, "no line"]) {
+            let page = page.replace("\"both\"", line);
+            let app = press(&page, &["Both", "Act"]).await;
+            assert_eq!(texts(app.view(0), "p"), ["1", kept], "{line}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// A page from before the update states no list, and a modified page can state
+/// anything.
+#[tokio::test]
+async fn an_event_without_a_valid_list_changes_nothing() {
+    let act = "s.count = s.lines.filter((line) => line.done).length + 1;";
+    for page in pages(LIST, act) {
+        let mut app = press(&page, &["Write", "Write"]).await;
+        // The counts of the fields and the lists, then a relation, the count of
+        // its rows, and two rows that begin with their identifiers.
+        let sent = app.submit(0, click("Act")).event.unwrap().session_values;
+        let row = (sent.len() - 16) / 2;
+        let relation = sent[8..12].to_vec();
+        let mut other = relation.clone();
+        other[0] ^= 1;
+        let fields = sent[48..].to_vec();
+        for (name, at, bytes) in [
+            ("another relation", 8, other),
+            ("no rows", 12, vec![0; 4]),
+            ("the same row twice", 16 + row, sent[16..48].to_vec()),
+            ("a field that is not read", 52, vec![9, 0, 0, 0]),
+            ("the same list twice", 4, vec![2, 0, 0, 0]),
+            ("no list", 0, vec![]),
+        ] {
+            let mut press = app.submit(0, click("Act"));
+            let values = &mut press.event.as_mut().unwrap().session_values;
+            assert_eq!(
+                (&values[8..12], &values[48..]),
+                (&relation[..], &fields[..])
+            );
+            values[at..at + bytes.len()].copy_from_slice(&bytes);
+            match name {
+                "the same list twice" => values.extend(sent[8..].to_vec()),
+                "no list" => values.truncate(4),
+                _ => {}
+            }
+            let answer = app.settle(press).await;
+            assert!(
+                matches!(answer.outcome, Some(Outcome::Refused { .. })),
+                "{name}: {:?}",
+                answer.outcome
+            );
+            assert_eq!(texts(app.view(1), "p"), ["0", ""], "{name}");
+        }
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", ""]);
+        app.shutdown().await;
+    }
+}
+
+/// The person removes a line while the server has not answered. The page repeats
+/// the handler on the list that its event stated, and the line stays removed.
+#[tokio::test]
+async fn a_list_can_change_before_the_answer() {
+    let act = "const first = s.lines.at(0); const last = s.lines.at(-1); \
+               if (first !== undefined && last !== undefined) { \
+                 first.done = true; s.lines.moveAfter(last, first); } \
+               let all = \"\"; for (const line of s.lines) all = all + line.text; \
+               s.saved = all; s.count = s.lines.filter((line) => line.done).length;";
+    for page in pages(LIST, act) {
+        let mut app = press(&page, &["Write", "Write", "Write"]).await;
+        let act = app.submit(0, click("Act"));
+        assert!(app.submit(0, click("Drop")).event.is_none());
+        committed(&app.settle(act).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "acb"]);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["1", "bc"]);
+        app.shutdown().await;
+    }
+}
+
+/// The page sends values without their labels, so it keeps those that only one
+/// person may read, and the server refuses to run without them.
+#[tokio::test]
+async fn a_private_line_is_not_stored_for_everybody() {
+    for act in [
+        "s.count = s.lines.length;",
+        "s.saved = s.lines.at(0)?.text ?? \"no line\";",
+    ] {
+        for page in pages("PerSession<Mine<Default<Line[], []>>>", act) {
+            let mut app = Harness::install(compile(&page), &[1, 2]).await;
+            app.fire(0, click("Write")).await;
+            let answer = app.fire(0, click("Act")).await;
+            assert!(
+                matches!(answer.outcome, Some(Outcome::Refused { .. })),
+                "{act}: {:?}",
+                answer.outcome
+            );
+            assert_eq!(texts(app.view(1), "p"), ["0", ""], "{act}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The directory takes at most 65,536 bytes in an event.
+#[tokio::test]
+async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
+    let act = "s.count = s.lines.filter((line) => line.text !== \"\").length;";
+    let [engine, directory] = pages(LIST, act);
+    let app = press(&engine, &["Fill", "Act"]).await;
+    assert_eq!(texts(app.view(1), "p"), ["8", ""]);
+    app.shutdown().await;
+
+    let mut app = Harness::install(compile(&directory), &[1, 2]).await;
+    app.fire(0, click("Fill")).await;
+    let answer = app.fire(0, click("Act")).await;
+    let Some(Outcome::Refused { reason, .. }) = &answer.outcome else {
+        panic!("{:?}", answer.outcome);
+    };
+    assert_eq!(reason.class(), ReasonClass::Budget);
+    assert!(app.view(0).refused);
+    assert_eq!(texts(app.view(1), "p"), ["0", ""]);
+    // Each line has 20,000 bytes.
+    for _ in 0..6 {
+        app.fire(0, click("Drop")).await;
+    }
+    committed(&app.fire(0, click("Act")).await);
+    assert_eq!(texts(app.view(1), "p"), ["2", ""]);
+    app.shutdown().await;
+}
+
+/// A modified page puts the note of another person into its line. Neither the
+/// session nor its person was ever sent that note.
+#[tokio::test]
+async fn a_stated_line_names_no_note_of_another_person() {
+    let act = "s.saved = s.lines.at(0)?.note?.body ?? \"no note\";";
+    for page in pages(LIST, act) {
+        let page = page
+            .replace(
+                "interface Line {",
+                "interface Note { body: string }\ninterface Line { note?: Note;",
+            )
+            .replace(
+                "interface State {",
+                "interface State {\n  notes: PerUser<Default<Note[], []>>;",
+            )
+            .replace(
+                "const act =",
+                "const remember = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.notes.push({ body: detail.value });
+});
+const link = handler<{ note: Note }, State>(({ note }, s) => {
+  s.lines.push({ text: \"noted\", note });
+});
+const act =",
+            )
+            .replace(
+                "<button onClick={write(s)}>",
+                "<cf-textarea value=\"\" oncf-input={remember(s)} />\
+                 {s.notes.map((note) => <button onClick={() => linked({ note })}>Link</button>)}\
+                 <button onClick={write(s)}>",
+            )
+            .replace(
+                "=> ({ [UI]:",
+                "=> { const linked = link(s); return { [UI]:",
+            )
+            .replace("</main> }));", "</main> }; });");
+        let mut app = Harness::install(compile(&page), &[1, 2]).await;
+        let mut presses = vec![];
+        for (person, body) in [(0, "mine"), (1, "theirs")] {
+            let note = on("cf-textarea", "cf-input", json!({ "value": body }));
+            committed(&app.fire(person, note).await);
+            assert!(app.fire(person, click("Link")).await.outcome.is_none());
+            presses.push(app.submit(person, click("Act")));
+        }
+        let theirs = presses.pop().unwrap();
+        let mut press = presses.pop().unwrap();
+        // Each event states one line, which ends with the identifier of its note.
+        let [own, other] = [&press, &theirs].map(|press| {
+            let values = &press.event.as_ref().unwrap().session_values;
+            values[values.len() - 32..].to_vec()
+        });
+        assert_ne!(own, other);
+        let values = &mut press.event.as_mut().unwrap().session_values;
+        let end = values.len() - 32;
+        values[end..].copy_from_slice(&other);
+        let answer = app.settle(press).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Refused { .. })),
+            "{answer:?}"
+        );
+        assert_eq!(texts(app.view(1), "p"), ["0", ""]);
+
+        committed(&app.settle(theirs).await);
+        assert_eq!(texts(app.view(0), "p"), ["0", "theirs"]);
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(1), "p"), ["0", "mine"]);
+        app.shutdown().await;
+    }
+}
+
+/// The values that an event states come without a label. No handler can put a
+/// value into a field of the tab whose declaration does not say who may read
+/// it, and a list that depends on such a value stays in the browser.
+/// `docs/plans/runtime-layers/02-space-label-and-writes.md` plans in change 5
+/// that such a field stores the value together with its limits. The refusals
+/// here end with that change, and an event then has to state the limits too.
+/// The directory refuses to open a page with these fields.
+#[tokio::test]
+async fn a_tab_loses_no_reader_restriction_of_a_value() {
+    let source = r#"
+import { type AnyOf, type Confidential, type CurrentPrincipal, type Default, handler, type MaxConfidentiality, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+type Me = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
+type Pair = readonly [AnyOf<[Me, { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:other" }]>];
+interface Line { text: string }
+interface State {
+  secret: PerUser<Confidential<Default<string, "">, readonly [Me]>>;
+  team: PerUser<Confidential<Default<string, "team">, Pair>>;
+  plain: PerSession<Default<string, "-">>;
+  wide: PerSession<MaxConfidentiality<Default<string, "-">, readonly [Me]>>;
+  pair: PerSession<Confidential<Default<string, "-">, Pair>>;
+  box?: PerSession<MaxConfidentiality<{ words: string; n: number }, readonly [Me]>>;
+  lines: PerSession<MaxConfidentiality<Default<Line[], []>, readonly [Me]>>;
+  saved: Default<string, "">;
+}
+const type = handler<{ detail: { value: string } }, State>(({ detail }, s) => { s.secret = detail.value; });
+const team = handler<void, State>((_, s) => { s.pair = s.team; });
+const plain = handler<void, State>((_, s) => { s.plain = s.secret; });
+const wide = handler<void, State>((_, s) => { s.wide = s.secret; });
+const pair = handler<void, State>((_, s) => { s.pair = s.secret; });
+const both = handler<void, State>((_, s) => { s.pair = s.team + s.secret; });
+const box = handler<void, State>((_, s) => { s.box = { words: s.secret, n: 1 }; });
+const branch = handler<void, State>((_, s) => { if (s.secret !== "") s.wide = "written"; });
+const line = handler<void, State>((_, s) => { s.lines.push({ text: s.secret }); });
+const save = handler<void, State>((_, s) => { s.saved = s.lines.at(0)?.text ?? "no line"; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value={s.secret} oncf-input={type(s)} />
+  <button onClick={team(s)}>Team</button>
+  <button onClick={plain(s)}>Plain</button><button onClick={wide(s)}>Wide</button>
+  <button onClick={pair(s)}>Pair</button><button onClick={both(s)}>Both</button>
+  <button onClick={box(s)}>Box</button><button onClick={branch(s)}>Branch</button>
+  <button onClick={line(s)}>Line</button><button onClick={save(s)}>Save</button>
+  <p>{s.saved}</p><i>{s.plain}</i><i>{s.wide}</i><i>{s.pair}</i><i>{s.box?.words ?? "-"}</i>
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
+    committed(&app.fire(0, secret).await);
+    // The declaration of this field allows the same readers as the value.
+    app.fire(0, click("Team")).await;
+    let kept = ["-", "-", "team", "-"];
+    assert_eq!(texts(app.view(0), "i"), kept);
+    for name in ["Plain", "Wide", "Pair", "Both", "Box", "Branch"] {
+        let press = app.fire(0, click(name)).await;
+        assert!(
+            !matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{name}: {:?}",
+            press.outcome
+        );
+        assert_eq!(texts(app.view(0), "i"), kept, "{name}");
+    }
+    app.fire(0, click("Line")).await;
+    let save = app.fire(0, click("Save")).await;
+    assert!(
+        matches!(save.outcome, Some(Outcome::Refused { .. })),
+        "{:?}",
+        save.outcome
+    );
+    assert_eq!(texts(app.view(1), "p"), [""]);
+    app.shutdown().await;
+}

@@ -388,6 +388,7 @@ fn event(
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     }
 }
 
@@ -414,13 +415,29 @@ async fn signed(
 }
 
 async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
-    let bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
-    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-    assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
-    frame
+    let mut bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
+    loop {
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        if let Some(outcome) = frame.outcomes.first() {
+            assert_eq!(outcome.client_event_id, m.client_event_id);
+            return frame;
+        }
+        // A frame for a view that was read before can come first.
+        bytes = receive(s).await;
+    }
 }
 async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
-    let m = signed(s, target, n, verb, 1).await;
+    commit_as(s, target, n, verb, 1).await
+}
+/// The same for a session of the person `signer`.
+async fn commit_as(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> FrameMessage {
+    let m = signed(s, target, n, verb, signer).await;
     let f = invoke(s, m).await;
     assert!(
         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),

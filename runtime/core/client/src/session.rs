@@ -127,8 +127,12 @@ pub struct Client {
     reads_for: Option<ReadDelegation>,
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
+    /// Sends this client's writes, where another session has to.
+    pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
     pub(crate) lock_edits: bool,
+    /// Whether the server reads what this client states with an event.
+    pub(crate) statements: bool,
     pub(crate) system_patterns: Option<Arc<Json>>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
@@ -538,6 +542,32 @@ impl Client {
         self.auto_reconnect = false;
     }
 
+    /// Sends every later write on `writer`, a session of the same principal
+    /// with its own bound on reads, and none where it is `None`. This session
+    /// goes on reading, and looks up an outcome that the server does not
+    /// disclose to `writer`. The two share one journal. A `writer` of another
+    /// principal, deployment or branch is refused and changes nothing.
+    pub fn submit_through(&mut self, writer: Option<Self>) -> Result<()> {
+        let Some(mut writer) = writer else {
+            self.writer = None;
+            return Ok(());
+        };
+        if writer.principal != self.principal
+            || writer.deployment != self.deployment
+            || writer.branch != self.branch
+        {
+            return Err("The writing session belongs to another principal or deployment".into());
+        }
+        writer.auto_reconnect = false;
+        writer.writer = None;
+        writer.journal = self.journal.clone();
+        writer.space_keys = self.space_keys.clone();
+        // An outcome is looked up here, by the generation known at the send.
+        writer.generations = self.generations.clone();
+        self.writer = Some(Box::new(writer));
+        Ok(())
+    }
+
     /// Replaces this lease only after authenticating the same deployment.
     /// Handles and subscriptions on the prior lease remain bound to it.
     pub async fn reconnect(&mut self) -> ClientResult<()> {
@@ -560,6 +590,16 @@ impl Client {
         next.auto_reconnect = self.auto_reconnect;
         next.busy_retry = self.busy_retry;
         next.busy_hook.clone_from(&self.busy_hook);
+        if let Some(writer) = &self.writer {
+            let mut writer = next
+                .open_further_session_with_grant(
+                    writer.credentials.clone(),
+                    writer.reads_for.clone(),
+                )
+                .await?;
+            writer.branch = self.branch;
+            next.submit_through(Some(writer))?;
+        }
         Ok(next)
     }
 
@@ -680,8 +720,10 @@ impl Client {
             retry_window_ms: ready.retry_window_ms,
             limits: ready.limits,
             max_sessions: ready.max_sessions,
+            writer: None,
             auto_reconnect: true,
             lock_edits: ready.lock_edits,
+            statements: ready.statements,
             system_patterns: None,
         }
     }
@@ -744,6 +786,18 @@ impl Client {
         Ok(client)
     }
 
+    /// Opens another session on this socket for the same principal, branch and
+    /// grant. The server counts subscriptions by session, so a caller that
+    /// follows many views can spread them over several.
+    pub async fn open_parallel_session(&self) -> Result<Self> {
+        let mut client = self
+            .open_further_session_with_grant(self.credentials.clone(), self.reads_for.clone())
+            .await?;
+        client.branch = self.branch;
+        client.auto_reconnect = self.auto_reconnect;
+        Ok(client)
+    }
+
     /// The lineage the deployment signed for a system pattern.
     pub fn system_lineage(&self, name: &str) -> Option<Id> {
         crate::fixed(self.system_patterns.as_ref()?[name].as_str()?).ok()
@@ -793,6 +847,7 @@ mod tests;
 struct Ready {
     interaction: commonfabric_core_protocol::interaction::Session,
     lock_edits: bool,
+    statements: bool,
     session: u32,
     principal: MlDsa65Did,
     routes: Arc<Routes>,
@@ -1227,6 +1282,8 @@ impl Connection {
                 let ready = Ready {
                     interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
+                    statements: (offers.iter())
+                        .any(|name| name == commonfabric_core_protocol::statement::FEATURE),
                     session: id,
                     principal: proof.principal.clone(),
                     routes: routes.clone(),

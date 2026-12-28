@@ -1,0 +1,1 @@
+A handler can read the fields of the rows of a `PerSession` list.

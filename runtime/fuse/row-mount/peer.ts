@@ -36,7 +36,8 @@ type Code =
   | "EROFS"
   | "ENOTDIR"
   | "EISDIR"
-  | "EFBIG";
+  | "EFBIG"
+  | "ENOTSUP";
 
 /** POSIX failure with the corresponding wire outcome when one arrived. */
 export class MountError extends Error {

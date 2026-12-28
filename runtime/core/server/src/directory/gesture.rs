@@ -140,6 +140,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
+        fractions: Default::default(),
         input_wrappers: Default::default(),
         captures: Default::default(),
         positions: Default::default(),
@@ -202,6 +203,11 @@ impl super::CreationPolicy {
     /// Whether an exported verb needs a gesture for a deployment surface.
     pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
         self.surface(plan, verb.0, None).is_some()
+    }
+
+    /// Whether a setting names plans by their hashes.
+    pub(crate) fn names_plans(&self) -> bool {
+        self.require_plan_endorsement || !self.reviewed_actions.is_empty()
     }
 
     /// The exported verbs for which the deployment configured a surface. The
@@ -412,7 +418,7 @@ struct Lookup<'a> {
 
 // Only signed invocations admitted by the socket can carry this evidence.
 // Resolve the delivery again at commit, after any time in the writer queue.
-fn rendered(
+pub(super) fn rendered(
     peer: &Peer,
     message: &EventMessage,
 ) -> Option<(
@@ -479,6 +485,21 @@ fn signed_slice(
         .then_some(slice)
 }
 
+/// Until when a press can commit (CLIENT-68), if it names a delivery. The next
+/// delivery can have set an end since the press was admitted.
+pub(super) fn deadline(peer: &Peer, message: &EventMessage) -> Option<u64> {
+    peer.verified.render_deadline(message)?;
+    Some(rendered(peer, message).map_or(0, |(_, render)| render.until))
+}
+
+/// Whether the state at the delivery that a refused press names is rebuilt for
+/// the record. A page can stand for hours, and history is walked back to its
+/// delivery on the space's own turn (CLIENT-68).
+pub(super) fn recent(peer: &Peer, message: &EventMessage) -> bool {
+    rendered(peer, message)
+        .is_some_and(|(_, render)| render.is_recent(now(), peer.verified.validity))
+}
+
 pub(super) fn original_slice(
     peer: &Peer,
     message: &EventMessage,
@@ -503,7 +524,11 @@ fn confirmation(
         return None;
     }
     let proof = SignedGesture {
-        payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        payload: std::str::from_utf8(crate::lifecycle::interaction::gesture_payload(
+            message, &review,
+        )?)
+        .ok()?
+        .to_owned(),
         key: peer.verified.public_key.as_deref()?.to_vec(),
         signature: peer.verified.reviewed_signature(message)?,
     };
@@ -542,7 +567,7 @@ fn confirmation(
         claim_class: message.handler,
         nonce: evidence.nonce,
         issued_at: render.at,
-        expires_at: render.at.checked_add(peer.verified.validity)?,
+        expires_at: render.until,
         instance: hex(&review.instance_handle),
         owning_row: hex(&review.row_handle),
         plan_hash: hex(&plan),
@@ -597,7 +622,7 @@ pub(super) fn challenge(
 }
 
 /// Authenticates only the gesture carried inside the verified invocation.
-/// Independent challenges and succession certificates retain their own signatures.
+/// Independent challenges retain their own signatures.
 struct GestureCrypto<'a> {
     verified: Option<&'a SignedGesture>,
     principal: [u8; 32],
@@ -775,6 +800,21 @@ impl Transaction for Approval<'_> {
             }
         }
         let s = self.surface;
+        let mut inputs = s.inputs.clone();
+        if let Some(template) = self.template
+            && !template.fractions.is_empty()
+        {
+            // A keyboard press supplies no place. The signed keys must agree
+            // exactly with the fields present in the invocation.
+            let supplied = commonfabric_core_abi::event_arguments(
+                self.arguments,
+                &commonfabric_core_kernel::LabelDictionary::new().public(),
+            )?;
+            let commonfabric_core_exec::Value::Record(args) = &*supplied.value else {
+                return None;
+            };
+            inputs.retain(|id, _| !template.fractions.contains(id) || args.contains_key(id));
+        }
         Some(ReviewState {
             plan_hash: s.plan.clone(),
             template_hash: s.template.clone(),
@@ -784,9 +824,8 @@ impl Transaction for Approval<'_> {
                 || record.disclosed_bindings.clone(),
                 |t| t.disclosed.clone(),
             ),
-            inputs: s.inputs.values().cloned().collect(),
-            arguments: s
-                .inputs
+            inputs: inputs.values().cloned().collect(),
+            arguments: inputs
                 .values()
                 .map(|v| (v.clone(), Binding::Input(v.clone())))
                 .collect(),
@@ -798,12 +837,6 @@ impl Transaction for Approval<'_> {
     }
     fn authorize(&self, action: &Action<'_>, _: &ReviewState) -> bool {
         use commonfabric_core_store::schema::Value;
-        let fields = self
-            .surface
-            .inputs
-            .iter()
-            .map(|(&id, key)| (id, Value::text(&action.arguments[key].as_str().into())))
-            .collect();
         if let Some(current) = self.template {
             let Some(supplied) = commonfabric_core_abi::event_arguments(
                 self.arguments,
@@ -818,7 +851,27 @@ impl Transaction for Approval<'_> {
             let known = args
                 .keys()
                 .all(|id| current.captures.contains_key(id) || current.inputs.contains_key(id));
+            // The control need not show each value that it sends. The person
+            // chose the action with the values that their page had.
+            let unchanged = current.captures.iter().all(|(id, value)| {
+                args.get(id)
+                    .is_some_and(|sent| sent.value.same_key(&value.value))
+            });
             let confirmed = current.inputs.iter().all(|(id, key)| {
+                if current.fractions.contains(id) {
+                    let signed = action.arguments.get(key);
+                    let Some(arg) = args.get(id) else {
+                        return signed.is_none();
+                    };
+                    let Runtime::Number(n) = &*arg.value else {
+                        return false;
+                    };
+                    let value = f64::from_bits(n.bits());
+                    // The browser clamps at positive zero. Both zeros have
+                    // the same decimal spelling but distinct argument bits.
+                    return !value.is_sign_negative() && value <= 1.0
+                        && signed.is_some_and(|s| commonfabric_core_exec::cfc::review_number(value).as_ref() == Some(s));
+                }
                 let value = match (args.get(id), current.input_wrappers.get(id)) {
                     (Some(arg), Some(field)) => match &*arg.value {
                         Runtime::Record(record) if record.len() == 1 => record.get(field),
@@ -829,8 +882,14 @@ impl Transaction for Approval<'_> {
                 };
                 value.is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
             });
-            return self.peer.active() && known && confirmed;
+            return self.peer.active() && known && unchanged && confirmed;
         }
+        let fields = self
+            .surface
+            .inputs
+            .iter()
+            .map(|(&id, key)| (id, Value::text(&action.arguments[key].as_str().into())))
+            .collect();
         self.peer.active()
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)
     }

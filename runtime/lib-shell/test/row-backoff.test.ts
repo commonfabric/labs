@@ -27,21 +27,52 @@ describe("Backoff", () => {
     expect(attempt()).toBe(0);
   });
 
-  it("waits at least as long as the server asked, and longer each time", () => {
+  it("goes on with a series of connections that opened nothing, however long each lasted", () => {
+    let now = 0;
+    const backoff = new Backoff(() => now, () => 0);
+    const delays = [];
+    for (const opened of [false, false, false, true, false]) {
+      const delay = backoff.next(opened);
+      delays.push(delay);
+      now += delay + 60_000;
+    }
+    expect(delays).toEqual([0, 250, 500, 0, 250]);
+  });
+
+  it("waits for the longest time that the ending sessions name", () => {
     const backoff = new Backoff(() => 0, () => 0);
-    expect([1000, 1000, 5000, 0].map((least) => backoff.next(least)))
-      .toEqual([1000, 2000, 5000, 10_000]);
+    backoff.postpone(3000);
+    backoff.postpone(700);
+    backoff.postpone();
+    expect(backoff.next()).toBe(3000);
+  });
+
+  it("waits once for at least as long as the server asks", () => {
+    let now = 0;
+    const backoff = new Backoff(() => now, () => 0);
+    const attempt = (least?: number) => {
+      backoff.postpone(least);
+      const delay = backoff.next();
+      now += delay;
+      return delay;
+    };
+    expect([attempt(40_000), attempt(), attempt(100), attempt()])
+      .toEqual([40_000, 250, 500, 1000]);
   });
 
   it("stays within the longest delay of a timer", () => {
     for (const least of [2 ** 31 - 1, 3_000_000_000, 2 ** 32 - 1]) {
-      expect(new Backoff(() => 0, () => 0.5).next(least)).toBe(2 ** 31 - 1);
+      const backoff = new Backoff(() => 0, () => 0.5);
+      backoff.postpone(least);
+      expect(backoff.next()).toBe(2 ** 31 - 1);
     }
   });
 
   it("adds up to half of an interval at random", () => {
     for (const [random, wait] of [[0, 1000], [0.5, 1250], [0.998, 1499]]) {
-      expect(new Backoff(() => 0, () => random).next(1000)).toBe(wait);
+      const backoff = new Backoff(() => 0, () => random);
+      backoff.postpone(1000);
+      expect(backoff.next()).toBe(wait);
     }
   });
 });

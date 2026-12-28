@@ -26,12 +26,13 @@ protocol over these primitives, and
 
 ### What gives access
 
-- **SHARE-1.** Three things give a principal access, and nothing else
-  does: a role in a space's member relation
-  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)), a grant to a
-  named principal in the monotone plane
-  ([LABEL-52](08-labels-and-policy.md)), and a delegation
-  ([IDENT-5](22-identity-and-delegation.md#a-delegation)). An address, a
+- **SHARE-1.** The server checks the role in the space's member relation
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) of the
+  principal the session reads for
+  ([IDENT-5](22-identity-and-delegation.md#a-delegation)). A grant to a
+  named principal ([LABEL-52](08-labels-and-policy.md)) can permit a
+  value to reach that principal only within the access that role admits.
+  An address, a
   link, a reference, a name, and an invitation's identifier give none
   ([DATA-8](05-data-model.md#references)). A follow gives the publisher
   it names none either: no role, no read, and no session
@@ -160,7 +161,10 @@ once, and every page that reads it reads it the same way.
   is an hour, or the invitation's expiry once a preview has shown it,
   whichever ends first. The shell reads that copy only on a `/join` page
   that has no query and no fragment, and any other start of the shell in
-  the tab removes it.
+  the tab removes it. A preview or a join that fails, for example because
+  the network is lost, is none of these ends: the page says that it failed
+  and that the invitation may have ended, keeps the link, and lets the person
+  try again.
 - **SHARE-28.** A _carrier_ is a page or server on another origin, such as
   a link domain, that brings a person from a join link to where it is
   redeemed. It is a receiver (SHARE-27), so a messaging app that adds its
@@ -229,8 +233,8 @@ once, and every page that reads it reads it the same way.
 
 ### Redemption
 
-- **SHARE-8.** A principal with no role in a space may do two things that
-  name it: send the verb `redeem` to its space instance, and read the
+- **SHARE-8.** For an invitation, a principal with no role in the space may
+  send the verb `redeem` to its space instance, and read the
   view `invitation` of its space instance with an invitation's identifier
   and secret as parameters. Each returns, on any failure, the refusal a
   missing space gets, in equal bytes, so neither tells whether the space
@@ -410,7 +414,6 @@ from, and what the engine does not hold for it.
 | Tell "joined" from "ready to show" | A committed `redeem` and a role in `me` (SHARE-20), then the first frame of a subscription to the root | Nothing |
 | A room anyone with the link may enter | An open invitation with many uses, or a reviewed `grant` to `everyone` | The link |
 | One room per meeting, whoever asks first | A pattern with a verb that records the first space registered for a key and returns it | The allocator's space and its rows |
-| Share one row or one view with a person who is not a member | A grant to that principal, read through a mirror ([XSPACE-17](12-across-spaces-and-servers.md)) | The rows that list what was shared |
 | Data from a connector visible to a space's members | A label that names the space | The record of what the person consented to |
 | Leave | `leave`, then the removal of the row in the home space that records that membership (SHARE-21) | Nothing |
 | An agent that works in a person's spaces | A delegation (IDENT-13) | Nothing |
@@ -442,6 +445,13 @@ from, and what the engine does not hold for it.
   needs a secret the client does not hold, such as the redemption of an open
   invitation that the person opened on another device, is left as begun, and
   the client says so.
+  The client does not ask again for a leave that the person has confirmed, and
+  a result verb that is gone or refuses does not hold the leave up. A person
+  can dismiss a leave that has not finished, and any interrupted action of a
+  control ([CLIENT-93](09-client-and-rendering.md#trusted-actions)). That ends
+  every run of the action and takes back none of its steps. The dismissal of
+  a control's leave is recorded before those runs end, so that a client which
+  is still resuming the leave stops, and another one can finish the dismissal.
 - **SHARE-21.** The row in a home space that records a space records the
   membership as well: the identifier of the principal's own entry, read from
   `me` ([SPACE-16](21-spaces-and-membership.md#the-space-instance)). The

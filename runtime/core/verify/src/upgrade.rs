@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 
-use crate::{PlanSchema, VerifiedPlan, verify_plan};
+use crate::{PlanSchema, VerifiedPlan, plan::StoredTypes, verify_plan};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
@@ -313,12 +313,37 @@ pub struct ConsumerContract<'a> {
     pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
 }
 
+/// The plan that a loosened label is judged against.
+#[derive(Clone, Copy, Default)]
+pub enum LabelBasis<'a> {
+    /// The installed plan. A label that the candidate loosens is refused,
+    /// whether the source or the compiler loosened it.
+    #[default]
+    Installed,
+
+    /// The installed plan's own source, compiled by the candidate's compiler
+    /// (LIFE-96). A relation whose labels are looser than in the installed plan
+    /// is accepted where none is looser than in this one, because then the
+    /// compiler loosened them and not the new source. This applies only where
+    /// an upgrade to this plan would itself be accepted (§8.15.12.1).
+    ///
+    /// The caller must know that the installed plan is a compile of that
+    /// source. Whoever supplies the two separately could otherwise pair a
+    /// strict plan with source that declares looser labels.
+    Recompiled(&'a VerifiedPlan<'a>),
+}
+
 /// Inputs captured together for one upgrade event. A same-type change of
 /// meaning or a split/merge is declared by supplying its destination mapping.
 pub struct UpgradeCheckInput<'a> {
     pub current: &'a PlanSchema<'a>,
     pub candidate: &'a VerifiedPlan<'a>,
     pub locks: Option<LockUpgradeInput<'a>>,
+
+    /// Decides only which loosened labels are refused. The work on existing
+    /// rows always follows from `current`, the plan they were written under.
+    pub labels: LabelBasis<'a>,
+
     pub migrations: BTreeMap<FieldUse, MigrationFunction<'a>>,
     pub consumers: &'a [ConsumerContract<'a>],
     pub upgraded_consumers: BTreeSet<LineageId>,
@@ -338,6 +363,7 @@ impl<'a> UpgradeCheckInput<'a> {
             current,
             candidate,
             locks: Some(locks),
+            labels: LabelBasis::Installed,
             migrations: BTreeMap::new(),
             consumers: &[],
             upgraded_consumers: BTreeSet::new(),
@@ -355,12 +381,12 @@ pub enum Target {
     Index(RelationId, SearchIndexId),
 }
 
-/// Work on existing rows. A raised floor also requires a header rewrite
-/// and verification by migration or at every read (LABEL-53).
+/// Work on existing rows. A tightened confidentiality label needs none, because
+/// each read adds the installed declaration to the labels that a row stores.
+/// A raised floor needs evidence that a row may lack (LABEL-53).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowWork {
     NoRowRewrite,
-    RewriteRowHeaders,
     RequiresIntegrityVerification,
     RequiresTransformingMigration,
 }
@@ -380,6 +406,13 @@ pub enum Change {
     Transform,
     TightenedConfidentiality,
     RaisedIntegrityFloor,
+
+    /// Only a runtime update can loosen a label. The looser declaration also
+    /// applies to existing rows. A label that a row stores with its value,
+    /// because the value came from other data, stays.
+    LoosenedConfidentiality,
+    LoosenedIntegrity,
+
     ReauthorizedWriters {
         before: Vec<WriterBinding>,
         after: Vec<WriterBinding>,
@@ -398,12 +431,14 @@ impl SchemaChange {
     pub fn row_work(&self) -> RowWork {
         match self.change {
             Change::Transform => RowWork::RequiresTransformingMigration,
-            Change::TightenedConfidentiality => RowWork::RewriteRowHeaders,
             Change::RaisedIntegrityFloor => RowWork::RequiresIntegrityVerification,
             Change::AddedRelation
             | Change::AddedField { .. }
             | Change::BuildIndexInBackground
             | Change::Renamed
+            | Change::TightenedConfidentiality
+            | Change::LoosenedConfidentiality
+            | Change::LoosenedIntegrity
             | Change::ReauthorizedWriters { .. }
             | Change::RetiredForMaintenance => RowWork::NoRowRewrite,
         }
@@ -415,6 +450,16 @@ impl SchemaChange {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct UpgradePlan {
     pub changes: Vec<SchemaChange>,
+
+    /// The label changes among `changes` that the compiler made. The source
+    /// made the others. Empty where the basis is the installed plan, which
+    /// does not tell the two apart.
+    pub by_runtime: Vec<SchemaChange>,
+
+    /// Shared fields and lists that now name the current reader for the first
+    /// time. That rule alone keeps nobody from a row.
+    pub open_to_reader: Vec<Target>,
+
     pub kept_sites: BTreeSet<SiteId>,
     pub added_sites: BTreeSet<SiteId>,
     pub retired_sites: BTreeSet<SiteId>,
@@ -438,6 +483,30 @@ pub enum UpgradeRejection {
 /// The resulting changes can be previewed without authority. Installing them
 /// requires admission of this exact transition at the writer (§8.15.12).
 pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, UpgradeRejection> {
+    let recompiled = match input.labels {
+        LabelBasis::Installed => None,
+        LabelBasis::Recompiled(plan) => {
+            // The stored lock gives an identifier the same meaning in both.
+            let locks = input.locks.ok_or(InvalidLock)?;
+            let locks = LockUpgradeInput {
+                current: locks.current,
+                candidate: locks.current,
+            };
+            let mut update = UpgradeCheckInput::new(input.current, plan, locks);
+            update.consumers = input.consumers;
+            update.max_supported_fn_version = input.max_supported_fn_version;
+            compare_plans(&update, Some(plan)).is_ok().then_some(plan)
+        }
+    };
+    compare_plans(input, recompiled)
+}
+
+/// Compares the plans of `input`. `recompiled` decides which loosened labels
+/// are refused.
+fn compare_plans(
+    input: &UpgradeCheckInput<'_>,
+    recompiled: Option<&VerifiedPlan<'_>>,
+) -> Result<UpgradePlan, UpgradeRejection> {
     let (old, new) = (input.current, input.candidate);
     if old.header.lineage != new.header.lineage {
         return Err(LineageMismatch);
@@ -458,6 +527,8 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
     let after: BTreeSet<_> = locks.candidate.sites.values().copied().collect();
     let mut report = UpgradePlan {
         changes: Vec::new(),
+        by_runtime: Vec::new(),
+        open_to_reader: Vec::new(),
         kept_sites: before.intersection(&after).copied().collect(),
         added_sites: after.difference(&before).copied().collect(),
         retired_sites: before.difference(&after).copied().collect(),
@@ -483,8 +554,10 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
             }
         }
     }
+    let stored = StoredTypes::new(old, new);
     for &id in new.relations.keys() {
-        report.relation(input, locks, id, transformed.contains(&id))?;
+        let moved = transformed.contains(&id);
+        report.relation(input, recompiled, locks, &stored, id, moved)?;
     }
     Ok(report)
 }
@@ -493,7 +566,9 @@ impl UpgradePlan {
     fn relation(
         &mut self,
         input: &UpgradeCheckInput<'_>,
+        recompiled: Option<&VerifiedPlan<'_>>,
         locks: LockUpgradeInput<'_>,
+        stored: &StoredTypes<'_>,
         id: RelationId,
         transformed: bool,
     ) -> Result<(), UpgradeRejection> {
@@ -506,24 +581,9 @@ impl UpgradePlan {
                 return Err(InvalidLock);
             }
             self.rename(locks, Target::Relation(id), LockScope::Relation, id.0)?;
-            let (a, b) = (&base.policies, &relation.policies);
-            self.labels(
-                input,
-                Target::Existence(id),
-                &[(a.existence, b.existence)],
-                None,
-            )?;
-            self.labels(
-                input,
-                Target::Relation(id),
-                &[
-                    (a.declared_floor, b.declared_floor),
-                    (a.write_ceiling, b.write_ceiling),
-                    (a.authorship, b.authorship),
-                    (a.represented_principal, b.represented_principal),
-                ],
-                Some((a.authorized_writers, b.authorized_writers)),
-            )?;
+            judge_labels(input, recompiled, id)?;
+            self.labels(input, recompiled, Target::Existence(id));
+            self.labels(input, recompiled, Target::Relation(id));
             for field in base.fields.keys() {
                 if !relation.fields.contains_key(field) {
                     locks.candidate.retired(field.0)?;
@@ -560,19 +620,11 @@ impl UpgradePlan {
                 if !fixed {
                     self.rename(locks, target, LockScope::Fields(id), field.0)?;
                 }
-                self.labels(
-                    input,
-                    target,
-                    &[
-                        (base.floor, slot.floor),
-                        (base.ty.requires_integrity, slot.ty.requires_integrity),
-                    ],
-                    Some((base.write_ceiling, slot.write_ceiling)),
-                )?;
+                self.labels(input, recompiled, target);
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
-                        || !old.accepts_export(base.ty.ty, new, slot.ty.ty))
+                        || !stored.accepts(base.ty.ty, slot.ty.ty))
                 {
                     return Err(IncompatibleTypeWithoutMigration(target));
                 }
@@ -595,9 +647,12 @@ impl UpgradePlan {
                 }
                 // A default or transformed value gets the destination label
                 // on first use. A floor alone supplies no writer evidence.
-                if [slot.floor, slot.ty.requires_integrity]
-                    .into_iter()
-                    .any(|id| !requires(None, policy(new, id)))
+                // A row that has no value in the field claims nothing. The
+                // value of a nested field can be there already.
+                if (mapped || slot.default.is_some() || slot.nested_path.is_some())
+                    && [slot.floor, slot.ty.requires_integrity]
+                        .into_iter()
+                        .any(|id| !requires(None, policy(new, id)))
                 {
                     self.push(target, Change::RaisedIntegrityFloor);
                 }
@@ -631,56 +686,264 @@ impl UpgradePlan {
         Ok(())
     }
 
+    /// Records the changes to the labels of a target that both the installed
+    /// plan and the candidate have.
     fn labels(
         &mut self,
         input: &UpgradeCheckInput<'_>,
+        recompiled: Option<&VerifiedPlan<'_>>,
         target: Target,
-        pairs: &[(Option<PolicyId>, Option<PolicyId>)],
-        writers: Option<(Option<PolicyId>, Option<PolicyId>)>,
-    ) -> Result<(), UpgradeRejection> {
-        let mut confidentiality = false;
-        let mut integrity = false;
-        let mut compare = |old: Option<&PolicyDef>, new: Option<&PolicyDef>| {
-            if old == new {
-                return Ok(());
-            }
-            let a = old.map(|p| &p.confidentiality);
-            let b = new.map(|p| &p.confidentiality);
-            if !restricts(a, b) {
-                return Err(LoosenedConfidentiality(target));
-            }
-            confidentiality |= !restricts(b, a);
-            if !requires(new, old) {
-                return Err(LoosenedIntegrity(target));
-            }
-            integrity |= !requires(old, new);
-            Ok(())
-        };
-        for &(from, to) in pairs {
-            compare(policy(input.current, from), policy(input.candidate, to))?;
+    ) {
+        let total = label_changes(input.current, input.candidate, target);
+        let source = recompiled
+            .filter(|plan| Declared::of(plan, target).is_some())
+            .map(|plan| label_changes(plan, input.candidate, target));
+        if total.contains(&Change::TightenedConfidentiality)
+            && names_current_reader(input.candidate, target)
+            && !names_current_reader(input.current, target)
+        {
+            self.open_to_reader.push(target);
         }
-        if let Some((from, to)) = writers {
-            let old = policy(input.current, from);
-            let new = policy(input.candidate, to);
-            if let (Some(a), Some(b)) = (old, new)
-                && let Some(residual) = writers::compare(input, target, a, b)?
+        for change in total {
+            let kind = std::mem::discriminant(&change);
+            if source
+                .as_ref()
+                .is_some_and(|s| s.iter().all(|c| std::mem::discriminant(c) != kind))
             {
-                compare(Some(&residual.before), Some(&residual.after))?;
-                if let Some(change) = residual.change {
-                    self.push(target, change);
-                }
-            } else {
-                compare(old, new)?;
+                self.by_runtime.push(SchemaChange {
+                    target,
+                    change: change.clone(),
+                });
+            }
+            self.push(target, change);
+        }
+    }
+}
+
+/// Refuses a relation whose labels the source loosens. The relation and its
+/// fields are judged together against one plan. A compiler can move a
+/// restriction from a field to its relation, or replace one kind by another,
+/// so a judgment that mixed two plans could accept labels that are weaker than
+/// in both.
+fn judge_labels(
+    input: &UpgradeCheckInput<'_>,
+    recompiled: Option<&VerifiedPlan<'_>>,
+    id: RelationId,
+) -> Result<(), UpgradeRejection> {
+    let (Some(old), Some(new)) = (
+        input.current.relations.get(&id),
+        input.candidate.relations.get(&id),
+    ) else {
+        return Ok(());
+    };
+    let kept: Vec<_> = old
+        .fields
+        .keys()
+        .copied()
+        .filter(|field| new.fields.contains_key(field))
+        .collect();
+    let loosened = |plan: &ExecutablePlan| {
+        [Target::Existence(id), Target::Relation(id)]
+            .into_iter()
+            .chain(kept.iter().map(|&field| Target::Field(id, field)))
+            .find_map(|target| {
+                label_changes(plan, input.candidate, target)
+                    .into_iter()
+                    .find_map(|change| match change {
+                        Change::LoosenedConfidentiality => Some(LoosenedConfidentiality(target)),
+                        Change::LoosenedIntegrity => Some(LoosenedIntegrity(target)),
+                        _ => None,
+                    })
+            })
+    };
+    let Some(refusal) = loosened(input.current) else {
+        return Ok(());
+    };
+    if let Some(plan) = recompiled
+        && let Some(relation) = plan.relations.get(&id)
+        && kept.iter().all(|field| relation.fields.contains_key(field))
+    {
+        return loosened(plan).map_or(Ok(()), Err);
+    }
+    Err(refusal)
+}
+
+/// How the labels of stored rows differ between two plans.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LabelDifference {
+    /// Every label is as strict as before.
+    None,
+
+    /// Some labels are stricter, and none is looser.
+    Stricter,
+
+    /// At least one label is looser.
+    Looser,
+}
+
+/// Compares how strict the labels of stored rows are. A host uses it to prepare
+/// `LabelBasis::Recompiled` only where the comparison can depend on it.
+pub fn label_difference(old: &ExecutablePlan, new: &ExecutablePlan) -> LabelDifference {
+    let targets = old.relations.iter().flat_map(|(&r, relation)| {
+        [Target::Existence(r), Target::Relation(r)]
+            .into_iter()
+            .chain(relation.fields.keys().map(move |&f| Target::Field(r, f)))
+    });
+    targets
+        .flat_map(|target| label_changes(old, new, target))
+        .map(|change| match change {
+            Change::LoosenedConfidentiality | Change::LoosenedIntegrity => LabelDifference::Looser,
+            Change::ReauthorizedWriters { .. } => LabelDifference::None,
+            _ => LabelDifference::Stricter,
+        })
+        .max()
+        .unwrap_or(LabelDifference::None)
+}
+
+/// Lists each kind of change to the labels of one target once. Empty where
+/// either plan lacks the target.
+fn label_changes(old: &ExecutablePlan, new: &ExecutablePlan, target: Target) -> Vec<Change> {
+    Declared::of(old, target)
+        .zip(Declared::of(new, target))
+        .map_or_else(Vec::new, |(old, new)| old.changes(&new, target))
+}
+
+/// The policies that a plan declares for stored rows at one target.
+struct Declared<'a> {
+    plan: &'a ExecutablePlan,
+    policies: Vec<Option<&'a PolicyDef>>,
+
+    /// Compared apart, because an owner may replace one writer by another.
+    writers: Option<&'a PolicyDef>,
+}
+
+impl<'a> Declared<'a> {
+    fn of(plan: &'a ExecutablePlan, target: Target) -> Option<Self> {
+        let (Target::Relation(r)
+        | Target::Existence(r)
+        | Target::Field(r, _)
+        | Target::Index(r, _)) = target;
+        let relation = plan.relations.get(&r)?;
+        let p = &relation.policies;
+        let (policies, writers) = match target {
+            Target::Existence(_) => (vec![p.existence], None),
+            Target::Relation(_) => (
+                vec![
+                    p.declared_floor,
+                    p.write_ceiling,
+                    p.authorship,
+                    p.represented_principal,
+                ],
+                p.authorized_writers,
+            ),
+            Target::Field(_, field) => {
+                let slot = relation.fields.get(&field)?;
+                (
+                    vec![slot.floor, slot.ty.requires_integrity],
+                    slot.write_ceiling,
+                )
+            }
+            Target::Index(..) => return None,
+        };
+        Some(Self {
+            plan,
+            policies: policies.into_iter().map(|id| policy(plan, id)).collect(),
+            writers: policy(plan, writers),
+        })
+    }
+
+    fn changes(&self, next: &Self, target: Target) -> Vec<Change> {
+        let mut pairs: Vec<_> = self
+            .policies
+            .iter()
+            .copied()
+            .zip(next.policies.iter().copied())
+            .collect();
+        let mut changes = Vec::new();
+        let mut unauthorized = false;
+        let residual;
+        if let (Some(old), Some(new)) = (self.writers, next.writers)
+            && let Some(found) = writers::compare(self.plan, next.plan, target, old, new)
+        {
+            changes.extend(found.change);
+            unauthorized = found.unauthorized;
+            residual = (found.before, found.after);
+            pairs.push((Some(&residual.0), Some(&residual.1)));
+        } else {
+            pairs.push((self.writers, next.writers));
+        }
+        pairs.retain(|(old, new)| old != new);
+        fn confidentiality(policy: Option<&PolicyDef>) -> Option<&Confidentiality> {
+            policy.map(|p| &p.confidentiality)
+        }
+        let restricts = |old, new| restricts(confidentiality(old), confidentiality(new));
+        for (found, change) in [
+            (
+                pairs.iter().any(|&(old, new)| !restricts(old, new)),
+                Change::LoosenedConfidentiality,
+            ),
+            (
+                unauthorized || pairs.iter().any(|&(old, new)| !requires(new, old)),
+                Change::LoosenedIntegrity,
+            ),
+            (
+                pairs.iter().any(|&(old, new)| !restricts(new, old)),
+                Change::TightenedConfidentiality,
+            ),
+            (
+                pairs.iter().any(|&(old, new)| !requires(old, new)),
+                Change::RaisedIntegrityFloor,
+            ),
+        ] {
+            if found {
+                changes.push(change);
             }
         }
-        if confidentiality {
-            self.push(target, Change::TightenedConfidentiality);
-        }
-        if integrity {
-            self.push(target, Change::RaisedIntegrityFloor);
-        }
-        Ok(())
+        changes
     }
+}
+
+/// Whether a shared field or list names the current reader in any clause.
+/// State of one person or of one session has no other reader.
+fn names_current_reader(plan: &ExecutablePlan, target: Target) -> bool {
+    let (relation, field) = match target {
+        Target::Relation(r) | Target::Existence(r) | Target::Index(r, _) => (r, None),
+        Target::Field(r, field) => (r, Some(field)),
+    };
+    let scoped = field.is_some_and(|field| {
+        let column = FieldUse { relation, field };
+        plan.interface.field_scopes.contains_key(&column)
+    });
+    let Some(relation) = plan
+        .relations
+        .get(&relation)
+        .filter(|relation| relation.scope == Scope::PerSpace && !scoped)
+    else {
+        return false;
+    };
+    let id = match target {
+        Target::Existence(_) => relation.policies.existence,
+        Target::Relation(_) => relation.policies.declared_floor,
+        Target::Field(..) => field.and_then(|field| relation.fields.get(&field)?.floor),
+        Target::Index(..) => None,
+    };
+    policy(plan, id)
+        .into_iter()
+        .flat_map(|policy| &policy.confidentiality.clauses)
+        .any(names_actor)
+}
+
+fn names_actor(clause: &PolicyClause) -> bool {
+    clause.alternatives.iter().any(|atom| {
+        atom.parameters.iter().any(|parameter| {
+            matches!(
+                parameter,
+                AtomParameter::Context {
+                    value: ContextValue::Principal
+                }
+            )
+        })
+    })
 }
 
 // The kernel compares atoms by equality except for absolute expiry. Intern
@@ -978,40 +1241,127 @@ fn migration_label(
     }
 }
 
+/// The arguments of one verb in one plan.
+#[derive(Clone, Copy, Debug)]
+pub struct Arguments<'a> {
+    pub row: TypeId,
+
+    /// The names in the order of the numbers. `None` stands for a plan that
+    /// was compiled before plans stated them, and for a verb without arguments
+    /// the list is empty.
+    pub names: Option<&'a [Text]>,
+}
+
+impl<'a> Arguments<'a> {
+    /// The arguments of a row for which the plan states no names.
+    pub fn unnamed(row: TypeId) -> Self {
+        Self { row, names: None }
+    }
+
+    /// The arguments of a verb that `plan` exports.
+    pub fn exported(plan: &'a ExecutablePlan, verb: VerbId) -> Option<Self> {
+        let interface = &plan.interface;
+        let row = interface.verbs.get(&verb)?.argument_row_type;
+        Some(Self::stated(plan, row, interface.verb_arguments.get(&verb)))
+    }
+
+    fn stated(plan: &'a ExecutablePlan, row: TypeId, names: Option<&'a Vec<Text>>) -> Self {
+        // A plan states no names for a verb without arguments.
+        let none = matches!(
+            plan.types.get(row.0 as usize),
+            Some(TypeDef::Row { fields }) if fields.is_empty()
+        );
+        let names = names.map(Vec::as_slice);
+        Self {
+            row,
+            names: names.or(none.then(Default::default)),
+        }
+    }
+
+    /// The arguments of a handler, with their names where it is a verb.
+    pub fn received(plan: &'a ExecutablePlan, handler: HandlerId) -> Option<Self> {
+        let handler = plan.handlers.get(&handler)?;
+        let exported = handler.exported_verb;
+        let exported = exported.and_then(|verb| Self::exported(plan, verb));
+        Some(exported.unwrap_or(Self::unnamed(handler.argument_row_type)))
+    }
+
+    /// The arguments of a verb in an interface that `plan` requires.
+    pub fn required(plan: &'a ExecutablePlan, id: InterfaceId, verb: VerbId) -> Option<Self> {
+        let interface = &plan.interface;
+        let row = interface.requires.get(&id)?.verbs.get(&verb)?;
+        let names = interface.member_arguments.get(&id);
+        let names = names.and_then(|verbs| verbs.get(&verb));
+        Some(Self::stated(plan, row.argument_row_type, names))
+    }
+
+    /// Returns the number in `received` of the argument that `self` calls
+    /// `id`. A number belongs to one plan, so the two plans match by name
+    /// (XSPACE-38). Where one of them states no names, both have to use one
+    /// number, because nothing else says which argument is meant.
+    pub fn slot(&self, id: FieldId, received: &Arguments<'_>) -> Option<FieldId> {
+        let (Some(names), Some(others)) = (self.names, received.names) else {
+            return Some(id);
+        };
+        let name = names.get(id.0 as usize)?;
+        let slot = others.iter().position(|other| other == name)?;
+        Some(FieldId(slot as u32))
+    }
+}
+
+/// Checks a connection when either plan is updated (XSPACE-37). One that fits
+/// by numbers alone stays, although a call through it that does not fit by name
+/// is refused. A save would otherwise fail because of another pattern.
+pub fn keeps_arguments(
+    old: &PlanSchema<'_>,
+    sent: Arguments<'_>,
+    next: &PlanSchema<'_>,
+    received: Arguments<'_>,
+) -> bool {
+    let [from, to] = [sent, received].map(|side| Arguments::unnamed(side.row));
+    accepts_arguments(old, sent, next, received) || accepts_arguments(old, from, next, to)
+}
+
 /// Checks that a handler accepts every argument the caller can supply.
 pub fn accepts_arguments(
     old: &PlanSchema<'_>,
-    sent: TypeId,
+    sent: Arguments<'_>,
     next: &PlanSchema<'_>,
-    received: TypeId,
+    received: Arguments<'_>,
 ) -> bool {
     accepts_arguments_with(old, sent, next, received, |other, ty| {
         accepts_field(next, other, old, ty)
     })
 }
 
-/// Matches the permanent argument IDs and presence requirements. Dispatch
-/// resolves instance and pattern types through the two installed locks.
+/// Matches the arguments and their presence requirements. Dispatch resolves
+/// instance and pattern types through the two installed locks.
 pub fn accepts_arguments_with(
     old: &PlanSchema<'_>,
-    sent: TypeId,
+    sent: Arguments<'_>,
     next: &PlanSchema<'_>,
-    received: TypeId,
+    received: Arguments<'_>,
     accepts: impl Fn(&FieldType, &FieldType) -> bool,
 ) -> bool {
     let (TypeDef::Row { fields: args }, TypeDef::Row { fields: accepted }) = (
-        &old.types[sent.0 as usize],
-        &next.types[received.0 as usize],
+        &old.types[sent.row.0 as usize],
+        &next.types[received.row.0 as usize],
     ) else {
         return false;
     };
-    args.iter().all(|(id, ty)| {
-        accepted
-            .get(id)
-            .is_some_and(|other| (other.optional || !ty.optional) && accepts(other, ty))
-    }) && accepted
+    let supplied: Option<BTreeSet<_>> = args
         .iter()
-        .all(|(id, ty)| ty.optional || args.contains_key(id))
+        .map(|(&id, ty)| {
+            let slot = sent.slot(id, &received)?;
+            let other = accepted.get(&slot)?;
+            ((other.optional || !ty.optional) && accepts(other, ty)).then_some(slot)
+        })
+        .collect();
+    supplied.is_some_and(|supplied| {
+        accepted
+            .iter()
+            .all(|(id, ty)| ty.optional || supplied.contains(id))
+    })
 }
 
 impl ConsumerContract<'_> {
@@ -1025,7 +1375,13 @@ impl ConsumerContract<'_> {
                 else {
                     return false;
                 };
-                accepts_arguments(old, a.argument_row_type, next, b.argument_row_type)
+                let (Some(sent), Some(received)) = (
+                    Arguments::exported(old, *id),
+                    Arguments::exported(next, *id),
+                ) else {
+                    return false;
+                };
+                keeps_arguments(old, sent, next, received)
                     && old.accepts_export(a.result, next, b.result)
                     && old.interface.owner_handlers.contains(&a.handler)
                         == next.interface.owner_handlers.contains(&b.handler)
@@ -1165,30 +1521,61 @@ pub fn same_parameters(
         })
 }
 
+/// The order of the rows is not part of the contract (XSPACE-37).
 fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
-    a.identity == b.identity
-        && a.row_set_mode == b.row_set_mode
+    a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
-        && order(old, a).eq(order(new, b))
+        && same_identity(old, a, new, b)
 }
 
-#[derive(PartialEq)]
-enum OrderingRule<'a> {
-    Window(&'a [OrderKey], &'a Direction),
-    Sort(&'a Function),
-}
-
-// Compare the order independently of the input edge's local row type.
-fn order<'a>(
-    plan: &'a ExecutablePlan,
-    query: &'a QueryDef,
-) -> impl Iterator<Item = OrderingRule<'a>> {
-    query.nodes.iter().filter_map(|node| match &node.operator {
-        Operator::Window { spec, .. } => Some(OrderingRule::Window(&spec.order, &spec.direction)),
-        Operator::Sort { compare, .. } => {
-            Some(OrderingRule::Sort(&plan.functions[compare.0 as usize]))
-        }
-        _ => None,
-    })
+/// Compares what identifies the rows of two queries. A row that comes from a
+/// stored one has its identity, whichever step of the query reads it. If a union
+/// has the row again, that one gets a new identity when the step moves. A
+/// computed key is compared by its type. The numbers of steps and functions move
+/// when the pattern changes elsewhere.
+fn same_identity(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
+    use ElementIdentity::*;
+    let reads = |plan: &PlanSchema<'_>, query: &QueryDef, node: &NodeId| {
+        query.nodes.get(node.0 as usize).is_some_and(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { .. }
+                    | Operator::PointRead { .. }
+                    | Operator::CollectionPointRead { .. }
+                    | Operator::Input { .. }
+                    | Operator::Union { .. }
+            ) || plan.member_scan(&node.operator).is_some()
+        })
+    };
+    let same_key = |x: &FunctionId, y: &FunctionId| {
+        let made = |plan: &PlanSchema<'_>, id: &FunctionId| {
+            let signature = plan.functions.get(id.0 as usize)?.signature;
+            match plan.types.get(signature.0 as usize)? {
+                TypeDef::Signature { result, .. } => Some(*result),
+                _ => None,
+            }
+        };
+        made(old, x)
+            .zip(made(new, y))
+            .is_some_and(|(x, y)| old.accepts_export(x, new, y) && new.accepts_export(y, old, x))
+    };
+    match (&a.identity, &b.identity) {
+        (Input { from: x }, Input { from: y }) => x == y || reads(old, a, x) && reads(new, b, y),
+        (Group { key: x, site: s }, Group { key: y, site: t })
+        | (Distinct { key: x, site: s }, Distinct { key: y, site: t }) => s == t && same_key(x, y),
+        (
+            SubKey {
+                from: v,
+                key: x,
+                site: s,
+            },
+            SubKey {
+                from: w,
+                key: y,
+                site: t,
+            },
+        ) => v == w && s == t && same_key(x, y),
+        (x, y) => x == y,
+    }
 }

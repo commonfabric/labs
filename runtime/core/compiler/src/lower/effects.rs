@@ -249,8 +249,7 @@ impl<'a> Lower<'a, '_> {
         // Sources precede the scalar arguments of the applied function.
         let (lists, scalars): (Vec<_>, Vec<_>) = parameters.into_iter().partition(|p| {
             matches!(p.source, ParameterSource::Input { input }
-                if self.plan.inputs[&input].wish.is_none()
-                    && self.state.values().any(|s| s.input == input && s.field.is_none()))
+                if self.state.values().any(|s| s.input == input && s.field.is_none()))
         });
         let mut args = Map::new();
         for p in lists {
@@ -580,7 +579,15 @@ impl<'a> Lower<'a, '_> {
             .sites
             .get(&(f.file.clone(), c.span.start))
             .cloned()
-            .ok_or_else(|| f.fail("enqueue fetch in a handler"))?;
+            .ok_or_else(|| {
+                self.graph.error(
+                    &f.file,
+                    c.span,
+                    "PLAN-61",
+                    "A function outside a handler cannot call `fetch`. Declare the function in \
+                     the handler.",
+                )
+            })?;
         let opts = request_options(f, c)?;
         if opts.contains_key("responseHeaders") {
             return Err(f.fail(
