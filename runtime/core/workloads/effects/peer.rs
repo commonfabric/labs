@@ -76,12 +76,14 @@ impl Model {
         let context: Value = serde_json::from_str(system.lines().nth(1).unwrap()).unwrap();
         let handle = context["handles"][0].as_str().unwrap();
         let last = rows.last().unwrap();
-        let call = |name: &str| json!({"name":name,"input":"Capture Log","handle":handle});
+        let call = |name: &str, text: &str| json!({"name":name,"input":text,"handle":handle});
         match last["content"].as_str().unwrap() {
-            "File notes" => {
-                json_reply(json!({"text":"Draft","calls":[call("createNote"), call("publish")]}))
+            "File notes" => json_reply(
+                json!({"text":"Draft","calls":[call("createNote", "Capture Log"), call("publish", "Capture Log")]}),
+            ),
+            "Ask me" => {
+                json_reply(json!({"text":"Review","calls":[call("confirm", "Approved draft")]}))
             }
-            "Ask me" => json_reply(json!({"text":"Review","calls":[call("confirm")]})),
             "Hello" | "Committed" => {
                 if last["role"] == "tool" {
                     assert!(rows.iter().any(|row| row["content"] == "Ask me"));
