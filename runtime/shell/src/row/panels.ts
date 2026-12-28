@@ -165,7 +165,7 @@ export type MountInline = (
  * Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces.
  * `retry` opens those again that failed, and `stop` closes all of them.
  */
-function watchInlineSpaces(
+export function watchInlineSpaces(
   app: HTMLElement,
   hostSpace: string,
   connect: Connect,

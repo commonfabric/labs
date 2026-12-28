@@ -76,6 +76,7 @@ import {
   registrationStatus,
   reservedInstance,
   resolveOpening,
+  watchInlineSpaces,
   whenRunnable,
   whileLoading,
 } from "../src/row/panels.ts";
@@ -132,6 +133,7 @@ class Control {
   }
 
   setAttribute() {}
+  addEventListener() {}
 
   querySelector() {
     return null;
@@ -764,6 +766,47 @@ describe("previewExport()", () => {
     const exports = [...api.exports, data];
     expect(previewExport({ ...api, exports })).toBe(data);
     expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
+  });
+});
+
+describe("watchInlineSpaces()", () => {
+  it("forgets only the missing inline space and drops its notice on close", async () => {
+    using _browser = browser();
+    const page = new SigningKey().did;
+    const target = new SigningKey().did;
+    const address = `cf://shell.invalid/${target}/~space`;
+    const host = Object.assign(new Control(), { getAttribute: () => address });
+    const app = { querySelectorAll: () => [host] };
+    const forgotten = Promise.withResolvers<string>();
+    const requests: string[] = [];
+    const connect = (did: string) => {
+      requests.push(did);
+      return Promise.resolve({
+        driver: {
+          resolve(url: string) {
+            requests.push(url);
+            return Promise.resolve({ kind: "notFound" });
+          },
+        },
+        forgetPlans: forgotten.resolve,
+      } as unknown as DeviceConnection);
+    };
+    const views = watchInlineSpaces(
+      app as unknown as HTMLElement,
+      page,
+      connect,
+      () => Promise.reject(new Error("A missing page cannot mount")),
+    );
+    try {
+      expect(await forgotten.promise).toBe(spaceDigest(target));
+      expect(requests).toEqual([target, address]);
+      expect(host.children[0].children[0].textContent).toBe(
+        "Inline space unavailable.",
+      );
+    } finally {
+      await views.stop();
+    }
+    expect(host.children).toEqual([]);
   });
 });
 
