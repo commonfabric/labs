@@ -26,6 +26,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import type { PatternStep } from "../protocol/collaborative.ts";
 import type { Reason } from "../protocol/outcome.ts";
 import { observeTransitions } from "./css.ts";
 import { describeControl } from "./described.ts";
@@ -190,6 +191,8 @@ interface List {
 }
 
 interface Mounted {
+  readonly subId: number;
+  readonly path: readonly PatternStep[];
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
 
   /** Tells a screen reader what each reviewed control discloses. */
@@ -293,22 +296,30 @@ interface Prepared {
 }
 
 interface Destination {
+  readonly subId: number;
+  readonly step?: PatternStep;
   readonly owner?: Mounted;
   readonly slot?: Slot | Region;
   readonly list?: List;
 }
 
-/**
- * Whether a template mounted here belongs to an instance that the page shows or
- * to a pattern nested in it, and not to the page's own plan.
- */
-function embedded({ owner, slot }: Destination): boolean {
-  while (slot?.kind !== "slot" && owner) ({ owner, slot } = owner);
-  return slot?.kind === "slot";
+/** A template on the page, which the core can find by `instance`. */
+export interface PaintedTemplate {
+  readonly instance: InstanceRef;
+  readonly key: TemplateKey;
+
+  /** Whether it is the template of the page itself, inside no other one. */
+  readonly top: boolean;
 }
 
 /** A mounted control that asks for a review, with the values that it shows. */
 export interface ReviewTarget {
+  /** The delivery stream that owns the control. */
+  readonly subId: number;
+
+  /** The application sites from that subscription to the control. */
+  readonly path: readonly PatternStep[];
+
   planHash: string;
   templateHash: string;
 
@@ -377,6 +388,7 @@ export interface RendererOptions {
   readonly onSpaceAct?: (
     proposal: Readonly<Record<string, unknown>>,
     plan: string,
+    subId: number,
   ) => Promise<void>;
 
   /** Captures the confirmed disclosure while a browser control is pressed. */
@@ -395,9 +407,7 @@ export interface RendererOptions {
    * `current`, which says whether the element that made it is still shown.
    */
   readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
-  readonly onUnavailable?: (
-    change: Extract<Change, { kind: "SlotError" }>,
-  ) => void;
+
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes that waited for a composition, a report or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
@@ -405,19 +415,16 @@ export interface RendererOptions {
   readonly components?: ComponentBindingRegistry;
 
   /** Uploads selections and reads files for the mounted session. */
-  readonly files?: FileSession;
+  readonly files?: FileSession | ((subId: number) => FileSession | undefined);
 
-  /**
-   * Binds a code editor to the coordinates of its value hole. `embedded` says
-   * that the template belongs to an instance or a pattern inside the page, whose
-   * views and holes are counted separately from the page's own.
-   */
+  /** Identifies the page even when a part draws its root first. */
+  readonly isPage?: (subId: number) => boolean;
+
+  /** Binds a code editor to the value hole it has in a painted template. */
   readonly bindEditor?: (
     element: DomElement,
-    planHash: string,
-    view: number,
+    painted: PaintedTemplate,
     hole: HoleId,
-    embedded: boolean,
   ) => (() => void) | undefined;
 }
 
@@ -639,12 +646,6 @@ export class Renderer {
     switch (change.kind) {
       case "Mount":
         return this.#mount(change, report);
-      case "SlotError":
-        if (!this.#instance(change.instance)?.slots[change.slot]) {
-          return "unknown-target";
-        }
-        this.#options.onUnavailable?.(change);
-        return;
       case "Minimum": {
         const slot = this.#instance(change.instance)?.slots[change.slot];
         if (!slot?.anchor.parentNode) return "unknown-target";
@@ -713,18 +714,25 @@ export class Renderer {
   }
 
   #destination(parent: MountParent): Destination | undefined {
-    if (parent.kind === "root") return {};
+    if (parent.kind === "root") return { subId: parent.subId };
     if (parent.kind === "list-item") {
       const owner = this.#instance(parent.list.instance);
       const list = owner?.lists[parent.list.list];
-      if (list) return { owner, list };
+      if (list && owner) return { owner, list, subId: owner.subId };
       return;
     }
     const owner = this.#instance(parent.instance);
     const slot = parent.kind === "region"
       ? owner?.regions[parent.region]
       : owner?.slots[parent.slot];
-    if (slot) return { owner, slot };
+    if (slot && owner) {
+      return {
+        owner,
+        slot,
+        subId: owner.subId,
+        step: parent.kind === "slot" ? parent.step : undefined,
+      };
+    }
   }
 
   #mount(
@@ -815,6 +823,11 @@ export class Renderer {
     cleanups: (() => void)[],
     report: Report,
   ): Prepared {
+    const { subId, step } = destination;
+    const fileSource = this.#options.files;
+    const files = typeof fileSource === "function"
+      ? fileSource(subId)
+      : fileSource;
     const { view } = definition;
     const fragment = this.#document.importNode?.(blueprint.tree, true) ??
       blueprint.tree.cloneNode(true);
@@ -854,12 +867,13 @@ export class Renderer {
         ) return;
         pending = true;
         element.setAttribute("aria-busy", "true");
-        void act(structuredClone(proposal), templateKey.planHash).finally(
-          () => {
-            pending = false;
-            element.setAttribute("aria-busy", "false");
-          },
-        );
+        void act(structuredClone(proposal), templateKey.planHash, subId)
+          .finally(
+            () => {
+              pending = false;
+              element.setAttribute("aria-busy", "false");
+            },
+          );
       };
       element.addEventListener("click", invoke);
       cleanups.push(() => element.removeEventListener("click", invoke));
@@ -887,7 +901,7 @@ export class Renderer {
         element,
         urlParameterWriter(
           name,
-          () => mounted.owner ? undefined : this.#options.urlParameters,
+          () => this.#page(mounted) ? this.#options.urlParameters : undefined,
           (value) =>
             // An event cannot be sent while a delivery is being applied.
             queueMicrotask(() => {
@@ -896,6 +910,7 @@ export class Renderer {
               if (!current()) return;
               this.#options.onEvent?.({
                 instance,
+                subId,
                 bindingIndex: change,
                 eventType,
                 handles: inputs(handles, value),
@@ -918,10 +933,12 @@ export class Renderer {
           if (element.localName !== "cf-code-editor") continue;
           const release = this.#options.bindEditor(
             element,
-            templateKey.planHash,
-            view,
+            {
+              instance,
+              key: templateKey,
+              top: destination.owner === undefined,
+            },
             hole,
-            embedded(destination),
           );
           if (release) cleanups.push(release);
         }
@@ -929,8 +946,9 @@ export class Renderer {
     }
     const fileLocation = (hole: number) => {
       let owner = this.#instance(instance);
+      // An applied pattern inherits the nearest list row for file reads.
       while (owner && !owner.item) owner = owner.owner;
-      const row = owner ? String(owner.item!.key) : "0".repeat(64);
+      const row = owner?.item ? String(owner.item.key) : "0".repeat(64);
       return { view, row, column: definition.holes.get(hole)!.field };
     };
     for (const [hole, targets] of blueprint.holes) {
@@ -952,7 +970,7 @@ export class Renderer {
               ? fileWriter(
                 node,
                 name,
-                this.#options.files,
+                files,
                 () => fileLocation(hole),
               )
               : proposed(node, name) ?? urlValue(node, name) ?? makeWriter(
@@ -994,8 +1012,8 @@ export class Renderer {
         templateKey.planHash,
         instance,
         index,
-        onGuest,
-        this.#options.files,
+        (event, signal) => onGuest({ ...event, subId }, signal),
+        files,
         fileLocation,
       );
       cleanups.push(guest.close);
@@ -1042,9 +1060,10 @@ export class Renderer {
         element.localName === "cf-file" && eventType === "cf-files" &&
         payload.includes("files")
       ) {
-        cleanups.push(bindPicker(element, this.#options.files, (files) => {
+        cleanups.push(bindPicker(element, files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
           const gesture: RenderEvent = {
+            subId,
             instance,
             bindingIndex,
             eventType,
@@ -1061,7 +1080,9 @@ export class Renderer {
       const target = (onFocus: boolean) => {
         if (!review || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
-        while (owner && !owner.item) owner = owner.owner;
+        while (owner && !owner.item && owner.slot?.kind !== "slot") {
+          owner = owner.owner;
+        }
         const disclosed: Record<string, string> = {};
         const columns = new Map<string, number>();
         const cases = new Map<string, ReadonlyMap<number, string>>();
@@ -1075,12 +1096,14 @@ export class Renderer {
         }
         return {
           ...review,
+          subId,
+          path: mounted.path,
           onFocus,
           form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
           get owningRow() {
-            return owner?.item?.key.toString();
+            return owner?.item?.key.toString() ?? mounted.path.at(-1)?.row;
           },
           disclosed,
           view,
@@ -1259,7 +1282,7 @@ export class Renderer {
         node: first,
         editingValue: false,
         write: (value: unknown): boolean => {
-          if (!mounted.owner) {
+          if (this.#page(mounted)) {
             this.#options.onTitleChange?.(
               typeof value === "string" && value ? value : undefined,
             );
@@ -1271,7 +1294,10 @@ export class Renderer {
     const last = this.#document.createComment("");
     fragment.insertBefore(first, fragment.childNodes[0] ?? null);
     fragment.insertBefore(last, null);
+    const around = destination.owner?.path ?? [];
     const mounted: Mounted = {
+      subId,
+      path: step ? [...around, step] : around,
       shown: new Map(),
       describe,
       instance,
@@ -1323,12 +1349,17 @@ export class Renderer {
     return true;
   }
 
+  /** The subscription root that owns the document title and URL. */
+  #page(mounted: Mounted): boolean {
+    return !mounted.owner && (this.#options.isPage?.(mounted.subId) ?? true);
+  }
+
   /** Unlinks an instance and releases its listeners, bindings, and children. */
   #unmount(mounted: Mounted, rollbackNodes?: readonly DomNode[]): void {
     if (typeof mounted.instance === "number") {
       this.#instances.delete(mounted.instance);
     }
-    if (!mounted.owner) this.#options.onTitleChange?.(undefined);
+    if (this.#page(mounted)) this.#options.onTitleChange?.(undefined);
     (mounted.owner?.children ?? this.#roots).delete(mounted);
     if (mounted.slot) {
       mounted.slot.child = undefined;
@@ -1498,7 +1529,11 @@ export class Renderer {
     if (templateId === undefined) {
       if (region.child) this.#unmount(region.child);
     } else {
-      const destination = { owner: mounted, slot: region };
+      const destination = {
+        owner: mounted,
+        slot: region,
+        subId: mounted.subId,
+      };
       const prepared = this.#prepare(
         { instance: mounted.instance, region: change.region },
         { planHash: mounted.templateKey.planHash, templateId },
@@ -1700,7 +1735,10 @@ export class Renderer {
         !(principal ? parseDid(picked) : picked)
       ) return;
     }
+    const origin = this.#instance(instance);
+    if (!origin) return;
     const gesture: RenderEvent = {
+      subId: origin.subId,
       instance,
       bindingIndex,
       eventType: event.type,

@@ -23,7 +23,7 @@ pub fn open(store: &Store, capacity: usize) -> Result<ReaderPlans> {
     ))
 }
 
-/// Native services for the portable gesture and succession checks.
+/// Native services for the portable gesture checks.
 pub struct ReviewCrypto;
 
 impl SessionCrypto for ReviewCrypto {

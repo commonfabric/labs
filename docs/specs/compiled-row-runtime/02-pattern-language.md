@@ -298,6 +298,9 @@ State is declared by TypeScript types, and by nothing else.
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+  A child input that its page leaves out reads as the child's default. So
+  does one for which the page's view passes an absent value, subject to the
+  child's integrity requirement on the value that the page passes (LABEL-92).
 
   On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row
@@ -936,6 +939,10 @@ ends.
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
   JSX element. Its result is its outputs, its verbs, and its views.
+  `pattern` takes one option after the function,
+  `{ runtimeUpdates: "never-relax" }`, written out at the declaration. With
+  it, the source states that a runtime update never loosens the pattern
+  ([LIFE-91](13-lifecycle-and-migration.md#saving-a-pattern)).
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -1048,9 +1055,11 @@ ends.
 - **LANG-114.** A wished input is read as an input from another space is.
   An expression that uses no guard waits or propagates, and a guard tells
   apart a value that is pending, refused, or in error (LANG-92). An offer
-  that is empty reads as `undefined` where `T` includes it. That is not
-  the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. While the server
+  that is empty reads as `undefined` where `T` includes it. In a view or
+  query an offer below the wish's integrity requirement also reads as
+  `undefined` then (DATA-93). A view can use `undefined` to offer to make a
+  missing profile if its wish has no integrity requirement. An offer the
+  person may not read is unavailable in the view. While the server
   cannot open the home, the input reads as syncing, and an event whose
   handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
   the view does not need the wish and is shown. An event whose handler uses

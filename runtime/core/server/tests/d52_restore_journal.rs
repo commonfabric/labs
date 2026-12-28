@@ -483,7 +483,6 @@ async fn check_rule_origins(deferred: bool, files: Files) {
         conn.execute("UPDATE events SET batch=42,outcome=(SELECT outcome FROM events WHERE ingress=102) WHERE ingress=103",[]).unwrap();
     }
     let binding = Binding {
-        grant: [3; 32],
         idempotent: false,
         response_label: Default::default(),
         instance: site.instance,

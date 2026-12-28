@@ -92,20 +92,20 @@ pub(super) fn commands(
                 plan,
                 template,
                 parent,
+                step,
                 ..
             } => {
                 write.byte(0)?;
                 write.u32(*id)?;
                 write.bytes(&plan.0)?;
                 write.u32(template.0)?;
-                write.byte(2)?;
+                write.byte(if step.is_some() { 3 } else { 2 })?;
                 instance(write, &parent.instance)?;
                 write.u32(parent.slot)?;
-            }
-            Command::SlotError { parent } => {
-                write.byte(10)?;
-                instance(write, &parent.instance)?;
-                write.u32(parent.slot)?;
+                if let Some(step) = step {
+                    write.u32(step.template.0)?;
+                    write.bytes(step.row.as_bytes())?;
+                }
             }
             Command::Minimum { parent, text } => {
                 write.byte(9)?;
@@ -137,7 +137,10 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             write.bytes(&plan.0)?;
             write.u32(template.0)?;
             match parent {
-                Parent::Root => write.byte(0),
+                Parent::Root(subscription) => {
+                    write.byte(0)?;
+                    write.u32(*subscription)
+                }
                 Parent::ListItem(list) => {
                     write.byte(1)?;
                     list_ref(write, list)
