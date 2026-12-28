@@ -326,6 +326,10 @@ impl Live {
         peer: Option<&Peer>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
+        #[cfg(test)]
+        if self.application.leaves_rules {
+            return Ok((self, false));
+        }
         let pending = self.reader.borrow_mut().read(pending_internal)?;
         let scans: Vec<_> = pending
             .iter()
@@ -1267,7 +1271,9 @@ impl Live {
         let mut projected = match peer {
             Some(peer) => {
                 let windows = Default::default();
-                self.projection_of(peer, instance, installed, false, named, &windows, None)
+                self.projection_of(
+                    peer, instance, installed, false, named, &windows, None, true,
+                )
             }
             None => {
                 let labels = &mut LabelDictionary::new();
@@ -1280,7 +1286,7 @@ impl Live {
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
         if let Some(requests) = &projected.requests {
-            requests.wait_over_rate();
+            requests.wait_for_requests();
         }
         let sent = issues::trigger(
             verified,
@@ -1444,20 +1450,10 @@ impl Live {
                             // The full load asks for the space again.
                             self.notes.foreign.borrow_mut().clear();
                         }
-                        let notes = &self.notes;
-                        let mut asked = notes.remote_dependencies.borrow().clone();
-                        asked.extend(&*notes.busy_sources.borrow());
-                        // A space that the first evaluation asked for can be unreadable
-                        // in one of the two. It is in use, closed, or refused, or it has
-                        // changed in between. The events can then differ without an
-                        // error. A space that only the full load asks for does not count.
-                        let unreadable = || {
-                            !asked.is_disjoint(&notes.busy_sources.borrow())
-                                || !asked.is_disjoint(&notes.remote.borrow().closed)
-                        };
-                        // Without a comparison, the full load would only record reads.
-                        let again = (!unreadable()).then(|| evaluate(true));
-                        if let Some(again) = again.filter(|_| !unreadable()) {
+                        let mut asked = self.notes.remote_dependencies.borrow().clone();
+                        asked.extend(&*self.notes.busy_sources.borrow());
+                        let again = self.notes.comparable(&asked).then(|| evaluate(true));
+                        if let Some(again) = again.filter(|_| self.notes.comparable(&asked)) {
                             let [some, all] = [&rows, &again].map(|rows| {
                                 let (projected, sent) = rows.as_ref()?;
                                 Some(comparable(plan, id, sent, &projected.labels))

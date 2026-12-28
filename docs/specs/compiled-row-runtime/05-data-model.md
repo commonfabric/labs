@@ -184,6 +184,10 @@ A _reference_ is a value that names something. There are seven kinds:
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
+  An identifier that another server sends does not say which space its row is
+  in. Until such a reference names its space, the reader takes it as a row of
+  the sender's space, and gives it a name derived from both. That name is no
+  secret.
 
 - **DATA-60.** A value that arrives from outside takes the data path. A
   connector's response and a client's argument never become a reference
@@ -454,9 +458,13 @@ core reads the wish from a _root instance_.
   input's type. A handler, an effect, and a rule go on without an offer that the
   reader may not read: there the input is `undefined` if its type includes
   that. An offer without the integrity that the wish requires reads as
-  `undefined` in a view if the input's type includes that, and refuses an
-  event whose handler uses it. All of this ends when a commit changes the
-  source, with nothing done by the wisher.
+  `undefined` in a view and in a query if the input's type includes that, and
+  refuses an event whose handler uses it. Such an `undefined`, and the reason
+  that a guard reads, have the label of every value that the evaluation of the
+  offer used and that the reader may read. So they cover what decided the
+  answer. They do not have the label of a value that the reader may not read,
+  also where that label joins several and the reader meets one of them. All of
+  this ends when a commit changes the source, with nothing done by the wisher.
 - **DATA-95.** What a root offers may be a reference to a row or an
   instance in another space, as a home offers a profile that is kept in
   a space of its own. A reference that a handler takes from a wished

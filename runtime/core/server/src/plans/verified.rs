@@ -71,10 +71,12 @@ impl PlanAsset {
         self.installed.verified()
     }
 
-    /// The wishes of the plan and of its parts.
+    /// The wishes of the plan, of its parts, and of the instances that their
+    /// handlers make.
     pub(crate) fn wishes(&self) -> impl Iterator<Item = &WishSpec> {
         let own = self.inputs.values().filter_map(|input| input.wish.as_ref());
-        own.chain(self.parts.lookups.iter().map(|lookup| &lookup.wish))
+        let others = self.parts.lookups.iter().chain(&self.parts.made);
+        own.chain(others.map(|lookup| &lookup.wish))
     }
 
     /// Whether the plan or a part of it looks up something in the viewer's home.
@@ -208,8 +210,16 @@ impl VerifiedPlans {
     }
 }
 
-/// The generation, the batch and the changes of other connections.
-type Position = (u64, u64, i64);
+/// The durable position and the local transactions of the connection
+/// that read it. SQLite's data version only covers other connections.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Position {
+    generation: u64,
+    batch: u64,
+    data: i64,
+    connection: u64,
+    epoch: u64,
+}
 
 /// What the store says about roots and their imports at one position.
 #[derive(Default)]
@@ -486,7 +496,15 @@ impl SpacePlans {
 
     /// Returns a root with its imports and the configured providers.
     pub(crate) fn imports(&self, store: &Store, root: PlanHash) -> HostResult<Arc<PlanAssets>> {
-        let position = store.plan_cache_position()?;
+        let (generation, batch, data) = store.plan_cache_position()?;
+        let (connection, epoch) = store.plan_cache_epoch();
+        let position = Position {
+            generation,
+            batch,
+            data,
+            connection,
+            epoch,
+        };
         let mut roots = self.roots.borrow_mut();
         if roots.position != Some(position) {
             *roots = Roots {
@@ -547,13 +565,16 @@ impl SpacePlans {
 
     /// Moves what is known of the store past a batch that leaves the
     /// installations as they are.
-    pub(crate) fn advance(&self, generation: u64, batch: u64) {
-        let position = &mut self.roots.borrow_mut().position;
-        if let Some((known, last, _)) = position
-            && *known == generation
-            && last.checked_add(1) == Some(batch)
+    pub(crate) fn advance(&self, store: &Store, generation: u64, batch: u64) {
+        let (connection, epoch) = store.plan_cache_epoch();
+        if let Some(last) = &mut self.roots.borrow_mut().position
+            && last.connection == connection
+            && last.generation == generation
+            && last.batch.checked_add(1) == Some(batch)
+            && last.epoch.checked_add(2) == Some(epoch)
         {
-            *last = batch;
+            last.batch = batch;
+            last.epoch = epoch;
         }
     }
 

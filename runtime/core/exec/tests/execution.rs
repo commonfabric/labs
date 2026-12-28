@@ -6849,6 +6849,15 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
 fn try_compile_pattern(
     source: &str,
 ) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
+    compile_version(source, None)
+}
+
+/// Compiles a new pattern or updates the pattern with this lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_version(
+    source: &str,
+    lock: Option<commonfabric_core_compiler::PlanLock>,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -6860,9 +6869,12 @@ fn try_compile_pattern(
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules,
-        lock: None,
+        lock_mode: match lock {
+            Some(_) => LockMode::Update,
+            None => LockMode::Init,
+        },
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -6893,6 +6905,10 @@ mod public_first;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/updated_pattern.rs"]
+mod updated_pattern;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]
@@ -6944,6 +6960,10 @@ mod lookups;
 
 #[path = "execution/new_baseline.rs"]
 mod new_baseline;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provenance.rs"]
+mod provenance;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/provider_calls.rs"]
@@ -7251,7 +7271,7 @@ fn t_label_4_participant_changes_and_expiry_gate_row_and_field_delivery() {
 }
 
 #[test]
-fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
+fn instance_readers_resolve_as_alternatives_and_a_missing_role_refuses() {
     use commonfabric_core_exec::cfc::resolve_readers;
     let role = |input| PolicyAtom {
         kind: atom_kind::USER,
@@ -7277,8 +7297,10 @@ fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
     for name in ["sender", "recipient", "delegate"] {
         assert!(clauses[0].contains(&Atom::User(name.into())))
     }
+    // A role without people adds nobody.
     roles.insert(InputId(2), vec![]);
-    assert!(resolve_readers(&policy, "viewer", &roles).is_err());
+    let clauses = resolve_readers(&policy, "viewer", &roles).unwrap();
+    assert_eq!(clauses, [[Atom::User("sender".into())]]);
     roles.remove(&InputId(2));
     assert!(resolve_readers(&policy, "viewer", &roles).is_err());
 }

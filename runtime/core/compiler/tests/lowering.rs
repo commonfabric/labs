@@ -1054,6 +1054,43 @@ fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
 }
 
 #[test]
+fn a_pattern_states_that_no_runtime_update_loosens_it() {
+    let page = |options: &str| {
+        let render = "(s: PatternState<{ title: string }>) => ({ [UI]: <p>{s.title}</p> })";
+        format!(
+            "import {{ pattern, type PatternOptions, type PatternState, UI }} from '@commonfabric/pattern-language';\n\
+             const render = {render};\n\
+             const stated: PatternOptions = {{ runtimeUpdates: 'never-relax' }} as const;\n\
+             export const Page = pattern({options});"
+        )
+    };
+    let (plain, mut expected) = accepted(&request(&page("render")));
+    assert!(!expected.interface.never_relax);
+    expected.interface.never_relax = true;
+    let mut stated = request(&page(
+        "render, { runtimeUpdates: 'never-relax' } satisfies PatternOptions",
+    ));
+    stated.lock = Some(plain.updated_lock.clone());
+    stated.lock_mode = LockMode::Check;
+    let (compiled, plan) = accepted(&stated);
+    assert_eq!(plan, expected);
+    assert_ne!(compiled.plan_hash, plain.plan_hash);
+
+    for options in [
+        "{}",
+        "{ runtimeUpdates: 'allow' }",
+        "{ updates: 'never-relax' }",
+        "stated",
+    ] {
+        let source = page(&format!("render, {options}"));
+        let CompileResponse::Rejected(errors) = parity(&request(&source)) else {
+            panic!("accepted {options}")
+        };
+        assert!(!errors.is_empty(), "{options}");
+    }
+}
+
+#[test]
 fn local_names_and_verb_roles_outputs_leave_writer_admission_unchanged() {
     let local = COUNTER.replacen("handler<void", "handler<AdmitsSender<void>", 1);
     let (_, plan) = accepted(&request(&format!("type AdmitsSender<T> = T;\n{local}")));
@@ -1247,6 +1284,37 @@ fn unknown_space_roles_cannot_become_public_labels() {
             "PLAN-50",
         );
     }
+}
+
+/// The people of a role are a list of its instance. A part that gets only a copy
+/// of the list, or a pattern that reads it from another instance, cannot write it.
+#[test]
+fn a_list_can_be_written_only_where_its_field_is_lent() {
+    let part = r#"
+import {handler, pattern, UI, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type PartState = {people: Principal[]};
+const take = handler<void, PartState>((_, s, {issuer}) => { s.people = [issuer]; });
+export const Part = pattern((s: PatternState<PartState>) => ({
+    [UI]: <button onClick={take(s)}>Take</button>
+}));
+export default pattern((s: PatternState<{bakers: Principal[]}>) => ({
+    [UI]: <div><Part people={LIST}/></div>
+}));
+"#;
+    for copy in ["[...s.bakers]", "s.bakers.filter(() => true)"] {
+        let source = part.replace("LIST", copy);
+        let message = "pass a stored field of this page";
+        refused_with(&request(&source), message, copy);
+    }
+    let other = r#"
+import {handler, pattern, UI, type InstanceRef, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type State = {card: InstanceRef<{bakers: Principal[]}>};
+const take = handler<void, State>((_, s, {issuer}) => { s.card.bakers = [issuer]; });
+export default pattern((s: PatternState<State>) => ({
+    take: take(s), [UI]: <p>{s.card.bakers.length}</p>
+}));
+"#;
+    refused_with(&request(other), "expected a stored row", "another instance");
 }
 
 #[test]
@@ -2594,6 +2662,50 @@ fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
         }));
     "#,
     ));
+}
+
+#[test]
+fn a_part_calls_a_verb_with_no_data_or_with_one_value() {
+    let source = |props: &str, body: &str| {
+        format!(
+            r#"import {{UI,pattern,handler,type Default,type PatternState,type Verb}} from '@commonfabric/pattern-language';
+type State = {{ n:Default<number,0>; label:Default<string,""> }};
+type Props = {{ next:Verb<void>; name:Verb<string>; note:Verb<{{text:string}}>; typed:Verb<{{detail:{{value:string}}}}> }};
+const next = handler<void,State>((_,s)=>{{s.n=s.n+1;}});
+const name = handler<string,State>((text,s)=>{{s.label=text;}});
+const typed = handler<{{detail:{{value:string}}}},State>(({{detail}},s)=>{{s.label=detail.value;}});
+const note = handler<{{text:string}},State>(({{text}},s)=>{{s.label=text;}});
+export const Part = pattern((s:PatternState<Props>)=>({{[UI]:
+  {body}
+}}));
+export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));"#
+        )
+    };
+    let props = "next={next(s)} name={name(s)} note={note(s)} typed={typed(s)}";
+    let button = |event: &str| source(props, &format!("<button onClick={{{event}}}>Go</button>"));
+    for event in [
+        "s.next",
+        "()=>s.next()",
+        r#"()=>s.name("Ada")"#,
+        r#"()=>s.note({text:"Ada"})"#,
+    ] {
+        linked(&request(&button(event)));
+    }
+    // Each refusal names the event of the button, or a place in it.
+    for (event, rule) in [
+        ("s.name", "Type error"),
+        ("s.note", "Type error"),
+        ("()=>{s.next();}", "PLAN-61"),
+        ("(at)=>s.next()", "Type error"),
+        ("()=>s.name(1)", "Type error"),
+        ("()=>s.next(1)", "Type error"),
+    ] {
+        let error = refused(&request(&button(event)), rule);
+        assert_eq!(error.line, 9, "{event}: {error:?}");
+        assert!(error.column >= 19, "{event}: {error:?}");
+    }
+    let input = "<cf-input oncf-input={s.typed}/>";
+    linked(&request(&source(props, input)));
 }
 
 #[test]
@@ -5043,6 +5155,44 @@ fn written_handler_and_identical_inherited_policy_link_to_the_writer() {
             .values()
             .any(|p| p.authorized_writers.is_some())
     );
+}
+
+/// LABEL-103. A page can name the writers of a list and give the list to a card. No
+/// handler of the card's plan is one of them.
+#[test]
+fn a_card_gets_a_list_whose_writer_is_a_handler_of_the_page() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let source = r#"
+        import {UI,handler,pattern,type InstanceRef,type JSX,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        interface Line {text:string}
+        interface Shown {[UI]:JSX.Element}
+        type Given = {lines:Line[]};
+        const add = handler<{text:string},Given>(({text},s)=>{s.lines.push({text});});
+        const Card = pattern((s:PatternState<Given>)=>({add:add(s),[UI]:<p>{s.lines.length}</p>}));
+        type State = {lines:WriteAuthorizedBy<Line[],typeof own>;card?:InstanceRef<Shown>};
+        const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+        const make = handler<void,State>((_,s)=>{const card:InstanceRef<Shown>=Card({lines:s.lines});s.card=card;});
+        export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),[UI]:<p>{s.card}</p>}));
+    "#;
+    let (compiled, page) = linked(&request(source));
+    let writers = |plan: &ExecutablePlan| {
+        let policies = plan.policies.values();
+        let mut writers = policies.filter_map(|p| p.authorized_writers.clone());
+        let found = writers.next().expect("the list names its writers");
+        assert_eq!(found.clauses.len(), 1);
+        found.clauses.first().unwrap().alternatives.clone()
+    };
+    let own = writers(&page);
+    assert_eq!(own.len(), 1);
+    assert_eq!(own.iter().next().unwrap().kind, atom_kind::HANDLER);
+    let card = &compiled.links[0];
+    let (card, _) = decode_hashed_executable(&card.plan_bytes).unwrap();
+    assert!(writers(&card).is_empty());
+
+    // The list of a pattern itself has to name one of its own handlers.
+    let mut own = source.replace("own:own(s),", "");
+    own = own.replace("Card({lines:s.lines})", "Card({lines:[]})");
+    refused(&request(&own), "PLAN-50");
 }
 
 #[test]
@@ -11155,6 +11305,127 @@ const Board"#)
     }
 }
 
+/// A page that creates a card and shares a list with it. A verb of each looks a
+/// line up, by the field `page` or `card`. The card shows the list as `view`
+/// selects it, and the page shows the five lines with the highest rank.
+fn shared_lines(page: &str, card: &str, view: &str) -> CompileRequest {
+    request(&format!(
+        r#"import {{handler,pattern,type Default,type InstanceRef,type JSX,type PatternState,type Verb,UI}} from "@commonfabric/pattern-language";
+        interface Bare {{}}
+        interface Line {{key:string; text:string; rank:number}}
+        type CardInput = {{lines:Line[]}};
+        const bump = handler<string,CardInput>((name,s)=>{{
+            for (const line of s.lines.filter(l=>l.{card}===name)) line.rank += 1;
+        }});
+        interface CardShown {{bump:Verb<string>; lines:Line[]; [UI]:JSX.Element}}
+        export const Card = pattern<CardInput,CardShown>((s:PatternState<CardInput>)=>({{
+            bump:bump(s), lines:s.lines{view}, [UI]:<p>card</p>,
+        }}));
+        type Page = {{lines:Line[]; cards:Default<{{piece:InstanceRef<Bare>}}[],[]>}};
+        const make = handler<string,Page>((name,s)=>{{
+            if (s.lines.some(l=>l.{page}===name)) return;
+            const piece:InstanceRef<Bare> = Card({{lines:s.lines}});
+            s.cards.push({{piece}});
+        }});
+        export default pattern((s:PatternState<Page>)=>({{
+            make:make(s), last:s.lines.toSorted((a,b)=>b.rank-a.rank).slice(0,5),
+        }}));"#
+    ))
+}
+
+/// The indexes of the list that the page and the card share, first the page's.
+/// The verifier has checked that each read names an index with its key.
+fn shared_indexes(
+    req: &CompileRequest,
+) -> [commonfabric_core_ir::plan::PlanTable<
+    commonfabric_core_ir::plan::SearchIndexId,
+    commonfabric_core_ir::plan::IndexDef,
+>; 2] {
+    let (app, page) = linked(req);
+    let [card] = app.links.as_slice() else {
+        panic!("one card")
+    };
+    let card = decode_hashed_executable(&card.plan_bytes).unwrap().0;
+    let mut lines = page
+        .relations
+        .iter()
+        .filter_map(|(id, list)| Some([list, card.relations.get(id)?]));
+    let [page, card] = lines.next().unwrap();
+    assert!(lines.next().is_none());
+    [page.indexes.clone(), card.indexes.clone()]
+}
+
+#[test]
+fn t_plan_25_patterns_that_share_a_list_declare_the_same_indexes() {
+    let latest = ".filter(l=>l.text===\"a\").toSorted((a,b)=>a.rank-b.rank).slice(0,5)";
+    let [alone, _] = shared_indexes(&shared_lines("key", "key", ""));
+    assert_eq!(alone.len(), 1);
+    // The lookup of the card compares another field than the one of the page,
+    // or the same. Each lookup is the first one of its pattern.
+    for (card, view) in [("text", ""), ("text", latest), ("key", latest)] {
+        let [page, card] = shared_indexes(&shared_lines("key", card, view));
+        assert_eq!(page, card);
+        // The page's own index keeps its number, and a read that both have
+        // needs one index.
+        for (number, index) in &alone {
+            assert_eq!(page.get(number), Some(index));
+        }
+        assert!(page.len() > alone.len());
+        for index in page.values() {
+            assert_eq!(page.values().filter(|other| *other == index).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_pattern_names_a_shared_index_by_its_new_number_in_nested_blocks() {
+    use commonfabric_core_ir::plan::IndexDef;
+    let mut req = shared_lines("key", "text", "");
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace(
+        "for (const line of s.lines.filter(l=>l.text===name)) line.rank += 1;",
+        r#"if (name !== "") {
+            for (const part of [name, "b"]) {
+                switch (part) {
+                    case "a": {
+                        const found = s.lines.find(l=>l.text===part);
+                        if (found) found.rank = 2;
+                        break;
+                    }
+                    default: for (const line of s.lines.filter(l=>l.text===part)) line.rank += 1;
+                }
+            }
+        }"#,
+    );
+    let (app, _) = linked(&req);
+    let card = decode_hashed_executable(&app.links[0].plan_bytes)
+        .unwrap()
+        .0;
+    let mut seeks = vec![];
+    for function in &card.functions {
+        function.body.operations(&mut |operation| {
+            if let Operation::RowSeek {
+                relation, index, ..
+            } = operation
+            {
+                seeks.push((*relation, *index));
+            }
+        });
+    }
+    assert_eq!(seeks.len(), 2);
+    for (relation, index) in seeks {
+        let list = &card.relations[&relation];
+        let IndexDef::Ordered { keys } = &list.indexes[&index] else {
+            panic!()
+        };
+        let TypeDef::Row { fields } = &card.types[list.row_type.0 as usize] else {
+            panic!()
+        };
+        assert_eq!((keys.len(), fields.len()), (3, 3));
+        assert_ne!(index.0, 0, "the page's index has this number");
+    }
+}
+
 #[test]
 fn t_plan_25_equality_indexes() {
     let (compiled, plan) = accepted(&request(
@@ -11245,8 +11516,67 @@ fn t_plan_25_mail_thread_uses_the_conversation_and_sent_time() {
             plan.queries[&id]
         );
         let read = commonfabric_core_verify::row_lookup(&plan, id).unwrap();
-        assert_eq!(read.equality.is_some(), name == "thread");
+        assert_eq!(read.filter.tests.len(), usize::from(name == "thread"));
         assert!(read.sort.is_some());
+    }
+}
+
+/// The key of an index has a column for each test of a filter. A verifier that
+/// knows filters of one test only refuses a declared read of the others.
+#[test]
+fn t_plan_101_a_filter_of_several_tests_has_one_key() {
+    use commonfabric_core_ir::plan::IndexDef;
+    let source = |filter: &str| {
+        format!(
+            r#"import {{pattern,UI,type PatternState,type Default}} from "@commonfabric/pattern-language";
+            type Item={{room:string,rank:number,open:boolean,tag?:string,kind:"a"|"b"}};
+            export default pattern((s:PatternState<{{items:Default<Item[],[]>,room:Default<string,"">,on:Default<boolean,true>}}>)=>({{
+                [UI]:<div>{{s.items.{filter}.map((r)=><i>{{r.rank}}</i>)}}</div>
+            }}));"#
+        )
+    };
+    let keys = |filter: &str| {
+        let (_, plan) = accepted(&request(&source(filter)));
+        assert!(plan.interface.index_reads.is_empty(), "{filter}");
+        let (relation, _) = plan
+            .relations
+            .iter()
+            .find(|(_, r)| r.fields.len() == 5)
+            .unwrap();
+        let ordered = plan.relations[relation].indexes.values();
+        let mut keys = ordered.filter_map(|index| match index {
+            IndexDef::Ordered { keys } => Some(keys.len()),
+            _ => None,
+        });
+        let first = keys.next();
+        assert_eq!(keys.next(), None, "{filter}");
+        first
+    };
+    // Each has the tested fields and the row's identity.
+    for (filter, columns) in [
+        ("filter((r)=>r.room===s.room)", 2),
+        ("filter((r)=>r.open)", 2),
+        ("filter((r)=>r.rank===0&&r.open)", 3),
+        ("filter((r)=>r.rank===-0&&r.open)", 3),
+        ("filter((r)=>r.rank===NaN&&r.open)", 3),
+        ("filter((r)=>r.tag===undefined)", 2),
+        ("filter((r)=>r.tag===s.room)", 2),
+        ("filter((r)=>s.on&&r.room===s.room)", 2),
+        ("filter((r)=>r.room===s.room&&!r.open)", 3),
+        ("filter((r)=>r.room===s.room).filter((r)=>r.open)", 3),
+        ("filter((r)=>r.room===s.room&&r.open&&r.kind==='a')", 4),
+    ] {
+        assert_eq!(keys(filter), Some(columns), "{filter}");
+    }
+    for filter in [
+        "filter((r)=>r.room===s.room||r.open)",
+        "filter((r)=>r.room!==s.room)",
+        "filter((r)=>r.rank>1&&r.open)",
+        "filter((r)=>r.tag!==undefined)",
+        "filter((r)=>r.room===s.room&&r.room==='x')",
+        "filter(()=>s.on)",
+    ] {
+        assert_eq!(keys(filter), None, "{filter}");
     }
 }
 
@@ -12441,6 +12771,29 @@ export const App = pattern((s: PatternState<{}>) => {
     assert!(d.message.contains("fetch()") && d.message.contains("handler"));
 }
 
+/// The lock names each `fetch` of a handler, and several handlers can call a
+/// function that is outside of them.
+#[test]
+fn a_function_outside_a_handler_cannot_call_fetch() {
+    let send = "const send = (text: string) => { fetch({ url: 'https://example.com/', method: 'POST', body: text }); };";
+    let source = |top: &str, inside: &str| {
+        request(&format!(
+            r#"import {{ fetch, handler, pattern, type PatternState }} from '@commonfabric/pattern-language';
+{top}
+const submit = handler<{{ text: string }}, {{}}>(({{ text }}) => {{ {inside} send(text); }});
+export default pattern((s: PatternState<{{}}>) => ({{ submit: submit(s) }}));"#
+        ))
+    };
+    let found = refused(&source(send, ""), "PLAN-61");
+    assert_eq!(found.line, 2, "{found:?}");
+    assert_eq!(
+        found.message,
+        "A function outside a handler cannot call `fetch`. Declare the function in the handler."
+    );
+    let (_, plan) = accepted(&source("", send));
+    assert_eq!(plan.effects.len(), 1);
+}
+
 #[test]
 fn diagnostic_locates_an_array_conversion_in_a_declaration() {
     let src = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
@@ -13542,6 +13895,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 mod arrays;
 #[path = "lowering/required_authors.rs"]
 mod required_authors;
+
+#[path = "lowering/parameters.rs"]
+mod parameters;
 
 #[path = "lowering/matches.rs"]
 mod matches;
@@ -16135,3 +16491,8 @@ mod loops;
 
 #[path = "lowering/statements.rs"]
 mod statements;
+
+#[path = "lowering/part_handlers.rs"]
+mod part_handlers;
+#[path = "lowering/tab_lists.rs"]
+mod tab_lists;

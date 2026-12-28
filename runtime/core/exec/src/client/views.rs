@@ -49,8 +49,8 @@ pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
-/// Visits list windows in the plan's slot order, rightmost child first.
-fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+/// Visits regions and lists in slot order, rightmost child first.
+fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
     let mut nodes = vec![root];
     std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
@@ -58,11 +58,18 @@ fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. } => nodes.extend(children),
-                TemplateNode::List { window, .. } => return Some(window),
+                TemplateNode::Region { .. } | TemplateNode::List { .. } => return Some(node),
                 _ => {}
             }
         }
         None
+    })
+}
+
+fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+    regions_and_lists(root).filter_map(|node| match node {
+        TemplateNode::List { window, .. } => Some(window),
+        _ => None,
     })
 }
 
@@ -134,10 +141,10 @@ pub struct Mount {
     pub changes: Arc<Changes>,
 }
 
-/// The slot of a member that the server could not draw, or of a sub-pattern that
-/// is too deep (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on
-/// the server, so a viewer cannot tell an instance that is missing from one that
-/// is refused.
+/// The slot of an instance or a sub-pattern that the server could not draw
+/// (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on the
+/// server, so a viewer cannot tell an instance that is missing from one that is
+/// refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
@@ -634,6 +641,65 @@ pub fn withhold_outside_links(
     }
 }
 
+/// The label of an optional value and of its wrappers.
+fn wrapped_label(datum: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
+    let mut value = datum;
+    let mut label = datum.label.clone();
+    while let Value::Some(child) = &*value.value {
+        label = crate::cfc::join(labels, &label, &child.label)?;
+        value = child;
+    }
+    Ok(label)
+}
+
+/// A list supplies the template of its items on the list node itself.
+fn row_templates(plan: &ExecutablePlan, id: ViewId) -> Vec<TemplateId> {
+    let mut roots: Vec<_> = plan.views[&id].template.into_iter().collect();
+    for template in plan.templates.values() {
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::List { view, item, .. } = node
+                && *view == id
+            {
+                roots.push(*item);
+            }
+        }
+    }
+    roots
+}
+
+/// The arms of a conditional event share a column. Only the selected arm
+/// can say which field the control edits.
+fn selected_templates(
+    plan: &ExecutablePlan,
+    roots: &[TemplateId],
+    row: &OutputRow,
+) -> Result<PlanSet<TemplateId>, Refusal> {
+    let fields = row.fields()?;
+    let mut pending = roots.to_vec();
+    let mut selected = PlanSet::new();
+    while let Some(id) = pending.pop() {
+        if !selected.insert(id) {
+            continue;
+        }
+        let template = &plan.templates[&id];
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::Region {
+                selector,
+                arms,
+                default,
+            } = node
+            {
+                let field = template.holes[selector].field;
+                let arm = fields
+                    .get(&field.0)
+                    .map_or(*default, |value| render::selected(value, arms, *default));
+                pending.extend(arm);
+            }
+        }
+    }
+    Ok(selected)
+}
+
 fn pack_output(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -664,7 +730,10 @@ fn pack_output(
     }
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
-    let mut restricted = PlanTable::new();
+    let mut restricted = PlanTable::<_, Vec<_>>::new();
+    let mut edited = PlanSet::new();
+    let mut bindings = PlanTable::new();
+    let mut conditional = PlanSet::new();
     let mut display_only = PlanSet::new();
     let mut members = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
@@ -682,25 +751,37 @@ fn pack_output(
             if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
-                restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
             }
-            if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
-                && plan.text_editor(template_id, *key).is_none()
-                && !targets
+            if matches!(hole.sink, SinkClass::ComponentProperty { .. })
+                && targets
                     .get_or_insert_with(|| render::hole_targets(&template.root))
                     .get(key)
-                    .is_some_and(|target| target.local)
+                    .copied()
+                    .unwrap_or_default()
+                    .text_control(plan, hole)
             {
-                let mut ty = hole.ty;
-                while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
-                    ty = value;
-                }
-                if plan.types[ty.0 as usize] == TypeDef::String {
-                    restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
+                if let Some(editor) = plan.text_editor(template_id, *key) {
+                    edited.insert(hole.field);
+                    let slot = (editor.input, editor.field);
+                    if bindings
+                        .insert(hole.field, slot)
+                        .is_some_and(|other| other != slot)
+                    {
+                        conditional.insert(hole.field);
+                    }
                 }
             }
         }
     }
+    let roots = (!conditional.is_empty()).then(|| row_templates(plan, id));
     let rows: Vec<Row> = output
         .rows
         .iter()
@@ -713,6 +794,10 @@ fn pack_output(
                     return Err(crate::cfc::Cause::Clearance.refused());
                 }
             }
+            let selected = roots
+                .as_deref()
+                .map(|templates| selected_templates(plan, templates, row))
+                .transpose()?;
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
@@ -736,11 +821,28 @@ fn pack_output(
                     continue;
                 }
                 let blank;
-                let datum = if let Some(&(template, hole)) = restricted.get(&FieldId(id))
-                    && render::Target::default()
+                // The arms of a conditional control share one column. The
+                // renderer checks the value again for the arm that it mounts.
+                let targets = restricted.get(&FieldId(id));
+                let mut shown = targets.is_none();
+                for &(template, hole) in targets.into_iter().flatten() {
+                    if conditional.contains(&FieldId(id))
+                        && selected
+                            .as_ref()
+                            .is_some_and(|active| !active.contains(&template))
+                    {
+                        continue;
+                    }
+                    let target = render::Target::default();
+                    if target
                         .display(template, hole, datum, evaluator, display, labels)?
-                        .is_none()
-                {
+                        .is_some()
+                    {
+                        shown = true;
+                        break;
+                    }
+                }
+                let datum = if !shown {
                     let value = if ty.optional
                         || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     {
@@ -750,7 +852,14 @@ fn pack_output(
                     } else {
                         Value::Text("".into())
                     };
-                    blank = Datum::new(value, labels.public());
+                    // The column of an editor keeps its label. A session that
+                    // may read public data only then gets the same answer with
+                    // and without a stored text.
+                    let mut label = labels.public();
+                    if edited.contains(&FieldId(id)) {
+                        label = wrapped_label(datum, labels)?;
+                    }
+                    blank = Datum::new(value, label);
                     &blank
                 } else {
                     datum
@@ -863,8 +972,7 @@ pub fn pack_reference(
     support_row(evaluator, display, key, labels, Some(selected))
 }
 
-// Application references can follow only shared rows. Member views and
-// direct exports select columns in the session's own partition.
+// The row belongs to everybody or to this session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -873,9 +981,7 @@ pub(super) fn support_row(
     selected: Option<&PlanKeys<FieldUse>>,
 ) -> Result<Row, Refusal> {
     let plan = evaluator.plan();
-    if !evaluator.in_scope(key)
-        || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
-    {
+    if !evaluator.in_scope(key) {
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];
@@ -910,27 +1016,37 @@ pub(super) fn support_row(
         if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
         }
-        if plan.interface.field_scopes.contains_key(&address)
-            && !evaluator.world.scoped_fields.contains(&address)
-        {
-            return Err(Refusal::Refused);
-        }
         let ty = &column.ty;
-        let mut value = crate::cfc::project_field(
+        let loaded = !plan.interface.field_scopes.contains_key(&address)
+            || evaluator.world.scoped_fields.contains(&address);
+        let value = match crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
             target.fields.get(&field),
             labels,
-        )?;
-        for c in clearances {
-            if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+        ) {
+            Ok(value) if loaded => {
+                let mut admitted = true;
+                for c in clearances {
+                    admitted &=
+                        crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)?;
+                }
+                admitted.then_some(value)
             }
-        }
-        if crate::cfc::lost(plan, address, Some(&value)) {
-            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
-        }
+            Ok(_) | Err(Refusal::Refused) => None,
+            Err(error) => return Err(error),
+        };
+        let value = match value {
+            Some(value) if crate::cfc::lost(plan, address, Some(&value)) => {
+                Datum::new(Value::Reason(UnavailableReason::Error), value.label)
+            }
+            Some(value) => value,
+            None if selected.is_some() => return Err(Refusal::Refused),
+            // Only what reads the field goes without it. Leaving the field out would
+            // say that an optional value is absent.
+            None => Datum::new(Value::Reason(UnavailableReason::Error), existence.clone()),
+        };
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
     Ok(Row {
@@ -1914,8 +2030,9 @@ pub(super) fn needs_empty_room(
     })
 }
 
-/// Keep the checked projection only where a local query lacks inputs.
-/// Its room observations must still match at the time of painting.
+/// Keep the checked projection of a query that reads a room or a list of the
+/// tab only where a local query lacks inputs. Its room observations must still
+/// match at the time of painting.
 pub(super) fn projected_rooms(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
@@ -1925,13 +2042,15 @@ pub(super) fn projected_rooms(
     outputs.retain(|(id, _), _| {
         let query = &plan.queries[id];
         let fields = query.presence_fields(plan);
-        if fields.is_empty() {
+        if fields.is_empty() && !tab_lists::reads_list(plan, policy, query) {
             return true;
         }
         if local_inputs(plan, policy, query) {
             return false;
         }
-        guarded.insert(*id, fields);
+        if !fields.is_empty() {
+            guarded.insert(*id, fields);
+        }
         true
     });
     guarded
@@ -1953,11 +2072,7 @@ pub(super) fn overlay(
     // browser cannot replay its writes. A synthesized default is not a draft.
     let edited: PlanSet<_> = local
         .iter()
-        .filter(|state| {
-            state.space == request.space
-                && state.instance == request.instance
-                && state.plan == request.plan
-        })
+        .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),
