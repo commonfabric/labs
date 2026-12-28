@@ -44,6 +44,24 @@ impl Selection {
         self.directory.is_some() || !self.excluded.is_empty()
     }
 
+    /// The sole owner whose rows the selection can include. A configured
+    /// collection can contain shared rows from many owners.
+    pub(super) fn owner(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> Option<[u8; 32]> {
+        if let Some(inputs) = &self.directory {
+            let instance = inputs.collection_instance(relation);
+            Some(crate::directory::application::owner(
+                instance, actor.0, scope,
+            ))
+        } else {
+            (scope == Scope::PerUser).then_some(actor.0)
+        }
+    }
+
     pub fn visible(
         &self,
         relation: RelationId,
@@ -52,8 +70,7 @@ impl Selection {
         owner: [u8; 32],
         actor: PrincipalId,
     ) -> bool {
-        if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
+        if self.directory.is_some() {
             scope != Scope::PerSession
                 && part
                     == if scope == Scope::PerSpace {
@@ -61,7 +78,7 @@ impl Selection {
                     } else {
                         partition(actor)
                     }
-                && owner == crate::directory::application::owner(instance, actor.0, scope)
+                && Some(owner) == self.owner(relation, scope, actor)
         } else {
             !self.excluded.contains(&owner) && visible_to(scope, part, owner, actor)
         }
@@ -78,6 +95,21 @@ pub(super) struct DirectoryInputs {
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
+}
+
+/// Reads a plan for its declarations, from the loaded plans if it is one of them.
+fn declared_plan(
+    assets: &PlanAssets,
+    snapshot: &binding::Snapshot<'_>,
+    hash: PlanHash,
+) -> binding::Result<Option<Declared>> {
+    Ok(match assets.installed_plan(hash) {
+        Some(asset) => Some(Declared::Verified(asset.clone())),
+        None => {
+            commonfabric_core_exec::space_instance::following::executable_bytes(snapshot, hash)?
+                .and_then(|bytes| declared(hash, &bytes))
+        }
+    })
 }
 
 impl DirectoryInputs {
@@ -158,14 +190,15 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether `reader`, whose session has the labels that `admits` holds, may have
-    /// every input.
+    /// Whether the reader can use these inputs. A wish checks each linked
+    /// field later, with the session that reads the export.
     pub fn readable(
         &self,
         reader: &str,
         admits: impl Fn(&FactoredLabel) -> bool,
         labels: &LabelStore,
         time: u64,
+        root_read: bool,
     ) -> bool {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
@@ -173,9 +206,66 @@ impl DirectoryInputs {
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| r.readable(reader, &admits, time)),
+                .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
             _ => inputs::readable(b, labels, &admits).is_some(),
         })
+    }
+
+    /// A wish reads one export. Keep the other exports when a linked value
+    /// is withheld. An expired role cannot authorize any read through it.
+    pub(super) fn for_wishes(
+        &self,
+        plan: &ExecutablePlan,
+        reader: PrincipalId,
+        time: u64,
+        admits: impl Fn(&FactoredLabel) -> bool,
+    ) -> HostResult<std::borrow::Cow<'_, Self>> {
+        let references = self
+            .references
+            .as_ref()
+            .ok_or("Instance input unavailable")?;
+        if references.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let policies = plan.policies.values().collect::<Vec<_>>();
+        if !inputs::current(&policies, references, time) {
+            return Err("Expired role input".into());
+        }
+        let reader = subject(reader);
+        let mut selected = std::borrow::Cow::Borrowed(self);
+        for (input, reference) in references {
+            if !reference.readable(&reader, &admits, time) {
+                let link = selected
+                    .to_mut()
+                    .references
+                    .as_mut()
+                    .and_then(|links| links.get_mut(input))
+                    .ok_or("Missing reference input")?;
+                link.withhold().ok_or("Invalid reference label")?;
+                // The replacement carries no readable value and remains withheld.
+                link.expiry = None;
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn reference_expiry(&self, time: u64) -> ProviderExpiry {
+        self.references
+            .as_ref()
+            .map_or_else(ProviderExpiry::default, |links| {
+                inputs::reference_expiry(links, time)
+            })
+    }
+
+    /// The last second at which a linked value became unavailable.
+    pub(super) fn reference_clock(&self, time: u64) -> u64 {
+        self.references
+            .iter()
+            .flat_map(|links| links.values())
+            .filter_map(|link| u64::try_from(link.expiry?).ok())
+            .filter(|end| *end < time)
+            .max()
+            .map_or(0, |end| end + 1)
     }
 
     fn resolve(
@@ -185,14 +275,7 @@ impl DirectoryInputs {
         assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
-        let plan = |hash| {
-            Ok(match assets.installed_plan(hash) {
-                Some(asset) => Some(Declared::Verified(asset.clone())),
-                None => snapshot
-                    .plan_bytes(hash)?
-                    .and_then(|bytes| declared(hash, &bytes)),
-            })
-        };
+        let plan = |hash| declared_plan(assets, snapshot, hash);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
             let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
@@ -284,6 +367,8 @@ impl DirectoryInputs {
 
 pub(super) struct State {
     pub lineage: LineageId,
+    /// Who made the instance, if the space lists it.
+    pub creator: Option<PrincipalId>,
     pub selection: Arc<Selection>,
     pub members: BTreeMap<u32, MemberInput>,
     pub owner: [u8; 32],
@@ -640,6 +725,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.creator = space.instance_creator(owner);
             state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
@@ -675,15 +761,22 @@ impl BrowserBindings {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) = inputs::collection_owner(
+                    if let Some(lender) = inputs::collection_owner(
                         snapshot,
                         &plan,
                         relation,
                         &mut bindings,
                         labels.as_ref(),
+                        |hash| {
+                            // Only the directory applies OwnerReaders to an unreadable
+                            // declaration. The engine would load the supplier's rows.
+                            let plan = declared_plan(&self.assets, snapshot, hash)?;
+                            plan.map(Some)
+                                .ok_or(binding::Error::Format("the list owner cannot run"))
+                        },
                         |id| space.live_instance(id),
                     )? {
-                        borrowed.insert(relation, id);
+                        borrowed.insert(relation, lender.instance);
                     }
                 }
                 Ok((bindings, borrowed))
@@ -733,6 +826,7 @@ impl BrowserBindings {
                 owner,
                 State {
                     lineage,
+                    creator: Some(view.created_by),
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
@@ -1100,6 +1194,7 @@ impl BrowserBindings {
                     owner,
                     State {
                         lineage,
+                        creator: None,
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,

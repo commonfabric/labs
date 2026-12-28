@@ -1,8 +1,6 @@
 //! Explicit LIFE-61 recompilation and LIFE-62 installation history.
-//! Only authenticated statements can carry trust across installations.
 
 mod history;
-mod trust;
 
 use std::ops::Deref;
 
@@ -10,7 +8,6 @@ use commonfabric_core_store::binding::{SourceBundleRecord, SourceFiles, SourcePl
 
 use super::*;
 pub use history::{AdmittedBy, Installation};
-pub use trust::*;
 
 /// LIFE-59 and LIFE-60. The authenticated space supplies the membership.
 /// A direct save requires a current owner. The host checks no role when it
