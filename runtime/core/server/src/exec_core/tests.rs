@@ -2331,4 +2331,23 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
     // The required ones keep the name of the row, and no read finds it.
     let absent = "2 - [1] [some(1),-] {2,-} case(2) case(-)";
     assert_eq!(read(&gone, Some(false)), (absent.into(), 1));
+
+    // A plan of another compiler can have a second list with the same row type. A
+    // stored field cannot name a row of a list that a tab keeps.
+    let second = RelationId(10);
+    let answers = [Some(true), Some(false), None];
+    for scope in [Scope::PerSpace, Scope::PerUser, Scope::PerSession] {
+        let def = RelationDef {
+            scope,
+            ..plan.relations[&REL].clone()
+        };
+        plan.relations.insert(second, def);
+        for (first, other) in answers.map(|a| answers.map(|b| (a, b))).concat() {
+            let absent = first == Some(false) && (scope == Scope::PerSession || other == first);
+            let found = |relation| if relation == second { other } else { first };
+            assert_eq!(world::gone(&plan, ROW, found), absent, "{scope:?}");
+        }
+    }
+    plan.relations.remove(&REL);
+    assert!(!world::gone(&plan, ROW, |_| unreachable!()));
 }
