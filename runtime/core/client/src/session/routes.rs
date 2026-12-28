@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_protocol::{
     describe::{DESCRIBED, Described},
     outcome_query::{SETTLED, Settled},
-    protocol::{ClientMessage, FrameMessage, UnsubscribeMessage},
+    protocol::{ClientMessage, FrameMessage, SUBSCRIBE, UnsubscribeMessage},
     resolve::{RESOLVED, ResolvedMessage},
     space::{CREATED, Created, NONCE, Nonce},
     wire::Reader,
@@ -167,7 +167,10 @@ pub(crate) struct Inbox {
     routes: Arc<Routes>,
     key: Key,
     rx: mpsc::Receiver<Packet>,
+    /// Sent when this is dropped. A read of one answer has it until then, so
+    /// that the deployment does not evaluate a view for nobody.
     unsubscribe: Option<(mpsc::Sender<Command>, Command, tokio::runtime::Handle)>,
+    follow: bool,
     /// Held until the first reply.
     unanswered: Option<OwnedSemaphorePermit>,
 }
@@ -175,6 +178,9 @@ pub(crate) struct Inbox {
 impl Inbox {
     pub(crate) async fn receive(&mut self) -> Packet {
         let packet = self.rx.recv().await;
+        if !self.follow {
+            self.unsubscribe = None;
+        }
         self.unanswered = None;
         packet.ok_or_else(|| {
             if self.routes.state.lock().unwrap().closed {
@@ -255,12 +261,13 @@ impl Client {
         bytes: Vec<u8>,
         follow: bool,
     ) -> Result<Inbox> {
+        let opens_view = session::kind(&bytes) == Some(SUBSCRIBE);
         let command = self.command(bytes)?;
         // This fails once the session has closed, which is reported below.
         let unanswered = self.routes.unanswered.clone().acquire_owned().await.ok();
         let permit = self.commands.reserve().await.map_err(|_| disconnected())?;
         let unsubscribe = match key {
-            Key::Request(sub_id) if follow => Some((
+            Key::Request(sub_id) if opens_view => Some((
                 self.commands.clone(),
                 self.command(ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id }).encode()?)?,
                 tokio::runtime::Handle::current(),
@@ -285,6 +292,7 @@ impl Client {
             key,
             rx,
             unsubscribe,
+            follow,
             unanswered,
         })
     }

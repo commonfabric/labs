@@ -343,6 +343,7 @@ pub(crate) use engine::EngineWorlds;
 mod federation;
 mod fence;
 mod gesture;
+mod left;
 mod receipts;
 pub mod remote;
 mod requests;
@@ -394,6 +395,7 @@ pub mod measurement {
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use create::{Shared, Turn, retry_ms, rewind_files};
+pub(crate) use left::Left;
 pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
 mod admin;
 mod branch;

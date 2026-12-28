@@ -609,6 +609,10 @@ pub struct StreamMessage {
     pub text: Text,
 }
 
+/// Message kinds that let a session track a read without decoding its rows.
+pub const SUBSCRIBE: u8 = 0;
+pub const UNSUBSCRIBE: u8 = 2;
+
 /// The client-to-server CRAB messages.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMessage {
@@ -735,7 +739,7 @@ impl ClientMessage {
                 w.optional(instance.as_deref(), Writer::identifier)?;
             }
             Self::Subscribe(m) => {
-                w.kind(0)?;
+                w.kind(SUBSCRIBE)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
                 w.identifier(&m.space)?;
@@ -761,7 +765,7 @@ impl ClientMessage {
                 write_window(&mut w, &m.window)?;
             }
             Self::Unsubscribe(m) => {
-                w.kind(2)?;
+                w.kind(UNSUBSCRIBE)?;
                 w.u32(m.sub_id)?;
             }
             Self::Event(m) => {
@@ -1136,7 +1140,7 @@ fn read_client_scoped(
             space: r.identifier()?,
             instance: r.optional(Reader::identifier)?,
         },
-        0 => ClientMessage::Subscribe(SubscribeMessage {
+        SUBSCRIBE => ClientMessage::Subscribe(SubscribeMessage {
             sub_id: r.u32()?,
             request_id: positive(r.u32()?)?,
             space: r.identifier()?,
@@ -1154,7 +1158,7 @@ fn read_client_scoped(
             request_id: positive(r.u32()?)?,
             window: read_window(r)?,
         }),
-        2 => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
+        UNSUBSCRIBE => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
         3 => {
             let mut event = EventMessage {
                 plan: None,
