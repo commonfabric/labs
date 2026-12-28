@@ -704,6 +704,10 @@ impl<'a> Library<'a> {
 }
 
 impl render::Snapshot for Library<'_> {
+    fn has_member(&self, instance: Id) -> bool {
+        self.policy.members.contains_key(&instance)
+    }
+
     fn slot_input(&self, hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
         self.plans
             .get(&hash)?
