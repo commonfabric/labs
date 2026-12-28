@@ -6,6 +6,7 @@ import { minOf } from "@commonfabric/collections/math";
 import { didFromDigest } from "@commonfabric/identity/peer";
 
 import { bindFixture } from "../integration/browser.ts";
+import { encodeAddressComponent } from "../src/address/mod.ts";
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { decodeServerMessage, textHandler } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
@@ -907,12 +908,17 @@ export async function shellSample(
       selector: "aside li:nth-of-type(50) button",
       total: demo.topicCount,
     });
-    const did = didFromDigest(Uint8Array.fromHex(demo.space));
-    const address = `cf://${new URL(url).host}/${did}/~root`;
+    const { hostname, port } = new URL(url);
+    const board = encodeAddressComponent({
+      authority: { host: hostname, port: Number(port) },
+      space: didFromDigest(Uint8Array.fromHex(demo.space)),
+      entity: { kind: "root" },
+      tokens: [],
+    });
     const open = async () => {
       await page.goto("about:blank");
       sent = incoming = 0;
-      await page.goto(url + "/" + encodeURIComponent(address));
+      await page.goto(url + "/" + board);
       const ms = await page.evaluate(async () =>
         await document.rowBench.paint - performance.timeOrigin
       );
