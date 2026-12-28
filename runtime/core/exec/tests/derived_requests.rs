@@ -395,6 +395,58 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
 }
 
 #[test]
+fn standing_embedding_counts_visitors_together_and_a_member_separately() {
+    use commonfabric_core_exec::effects::embed::{EmbeddingBinding, EmbeddingIndex, EmbeddingText};
+    use commonfabric_core_ir::identity::Id;
+
+    let mut f = Fixture::new();
+    f.outbox
+        .store_mut()
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
+    let model = EmbeddingBinding {
+        sink_id: SINK,
+        model_id: [7; 32],
+        dimension: 256,
+    };
+    f.binding.charge_limit = f.binding.charge_per_request;
+    let mut index = EmbeddingIndex::new(f.site.clone(), model, f.binding.clone()).unwrap();
+
+    for (person, word, expected) in [(7, "first", 1), (8, "second", 0), (1, "member", 1)] {
+        let mut event = f.event(1);
+        f.ingress += 1;
+        event.principal = [person; 32];
+        let text = EmbeddingText {
+            position: 1,
+            existence: 0,
+            class: 0,
+            text: word.into(),
+        };
+        let report = index
+            .write(
+                [(Id::from_bytes([person; 32]), Some(text))],
+                &mut f.outbox,
+                &OutboxCheck { sinks: &f.sinks },
+                event,
+            )
+            .unwrap();
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.outbox.len(), expected, "{word}");
+        if let [sent] = report.outbox.as_slice() {
+            assert_eq!(sent.principal, [person; 32]);
+        }
+    }
+    let rows = f.rows();
+    assert_eq!(rows.len(), 2);
+    for payer in [INSTANCE, WRITER.0] {
+        assert!(
+            rows.iter()
+                .any(|row| row.fields[&7] == Value::Bytes(payer.to_vec()))
+        );
+    }
+}
+
+#[test]
 fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
     let mut f = Fixture::new();
     assert!(f.fire(0).outbox.is_empty());
