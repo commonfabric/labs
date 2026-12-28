@@ -2196,7 +2196,7 @@ mod tests {
         Ok(())
     }
 
-    const LINKS: RelationId = RelationId(1);
+    const NAMING: RelationId = RelationId(1);
 
     /// A plan with a list whose rows name rows of the other one.
     fn linked() -> ExecutablePlan {
@@ -2208,7 +2208,7 @@ mod tests {
         source.types.push(TypeDef::Row {
             fields: [(fixture::KEY, reference)].into(),
         });
-        source.relations.insert(LINKS, relation);
+        source.relations.insert(NAMING, relation);
         source
     }
 
@@ -2230,7 +2230,7 @@ mod tests {
             fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
             ..Default::default()
         };
-        for (r, row) in [(fixture::REL, there.then_some(target)), (LINKS, Some(link))] {
+        for (r, row) in [(fixture::REL, there.then_some(target)), (NAMING, Some(link))] {
             let columns = client::storage_columns(source, r).unwrap();
             let data = image
                 .accounting()
@@ -2312,7 +2312,7 @@ mod tests {
                 let mut directory =
                     super::super::install::DirectoryInputs::unbound([7; 32], person, plan.hash());
                 let notes = lender.map(|lender| (fixture::REL, lender));
-                directory.borrowed = [(LINKS, PAGE)].into_iter().chain(notes).collect();
+                directory.borrowed = [(NAMING, PAGE)].into_iter().chain(notes).collect();
                 directory.unlent = demand::unlent(&source, &directory.borrowed);
                 let mut viewer = columns::Viewer::from(person);
                 Arc::make_mut(&mut viewer.reader.selection).directory = Some(directory);

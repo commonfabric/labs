@@ -233,7 +233,7 @@ impl TabValues {
         for (relation, field, value) in own.chain(listed) {
             let ty = &plan.relations[&relation].fields[&field].ty;
             let gone = |key: &RowKey, labels: &mut LabelDictionary| {
-                looked_for(key) && !evaluator.may_name_row(key, labels)
+                looked_for(key) && evaluator.has_row(key, labels) == Ok(false)
             };
             forget_gone(plan, ty, value, gone, &mut kept, labels)?;
         }

@@ -819,12 +819,12 @@ impl Read<'_> {
                 let id = row.id.as_bytes();
                 let found = world::header(self.root, plan, &reader, row.relation, id);
                 found.is_some_and(|labels| {
-                    !labels.is_some_and(|labels| {
+                    labels.is_none_or(|labels| {
                         let label = portable_class(self.labels, labels.existence).ok();
                         label
                             .and_then(|label| dictionary.intern(label).ok())
                             .is_some_and(|label| {
-                                dictionary.can_access_id(session.clearance(), &label) == Ok(true)
+                                dictionary.can_access_id(session.clearance(), &label) == Ok(false)
                             })
                     })
                 })

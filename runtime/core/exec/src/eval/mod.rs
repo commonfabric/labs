@@ -8,7 +8,7 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -346,10 +346,19 @@ impl<'a> Evaluator<'a> {
     }
 
     pub(crate) fn may_name_row(&self, key: &RowKey, labels: &mut LabelDictionary) -> bool {
-        self.in_scope(key)
-            && self.world.rows.get(key).is_some_and(|row| {
-                labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-            })
+        self.has_row(key, labels) == Ok(true)
+    }
+
+    /// Whether the person has the row. An unreadable label does not say so.
+    pub(crate) fn has_row(
+        &self,
+        key: &RowKey,
+        labels: &mut LabelDictionary,
+    ) -> Result<bool, KernelFault> {
+        let row = self.world.rows.get(key).filter(|_| self.in_scope(key));
+        row.map_or(Ok(false), |row| {
+            labels.can_access_id(self.session.clearance(), &row.existence)
+        })
     }
 
     /// Returns the verified executable used for this snapshot.

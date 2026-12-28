@@ -813,8 +813,8 @@ pub(super) fn apply_controls(
         // A tab can name a row that somebody has removed since.
         let gone = |row: &commonfabric_core_exec::RowKey, labels: &mut LabelDictionary| {
             looked_for.has(row.relation, row.id.as_bytes())
-                && !world.rows.get(row).is_some_and(|row| {
-                    labels.can_access_id(session.clearance(), &row.existence) == Ok(true)
+                && world.rows.get(row).is_none_or(|row| {
+                    labels.can_access_id(session.clearance(), &row.existence) == Ok(false)
                 })
         };
         client::forget_gone(plan, ty, &mut value, gone, &mut world.gone, labels).ok()?;
