@@ -1780,6 +1780,23 @@ describe("Compiled-row shell", () => {
     );
   }
 
+  it("stores the actions of a session that ended without an update, and loads the page once", async () => {
+    const test = run(disk());
+    await test.original.boot();
+    test.submit();
+    expect(await test.original.end({ kind: "closing", reason: "authority" }))
+      .toBe(false);
+    expect(test.snapshots).toEqual([]);
+    expect(await test.original.reload()).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
+      test.events.map(encodeMessage),
+    );
+    // The session takes no more actions, so that nothing is left to store.
+    expect(await test.original.reload()).toBe(false);
+    expect(test.snapshots).toHaveLength(1);
+  });
+
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
     const test = run(disk(), true);
     test.submit();

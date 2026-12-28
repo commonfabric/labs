@@ -273,6 +273,7 @@ export {
   newestBuild,
   reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "./reload.ts";
 export {
   PendingEventsStore,
