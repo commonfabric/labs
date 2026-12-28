@@ -1791,9 +1791,9 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-`members()` lists who belongs to the space, with the role of each. If everyone
-has a role in the space, one more entry says so. Its `subject` is `undefined`,
-so it matches no person in your own rows. The entries have a fixed order that
+`members()` lists the entries in the space and their roles. A person's entry
+has a `subject` and a group's entry has a `group` string. Only an entry where
+both are `undefined` names everyone. The entries have a fixed order that
 means nothing to a person, with the entry for everyone last. Sort them before
 you show them, for example by role and then by the name that your own rows hold.
 The [Loom](../../../patterns/system/loom/main.tsx) does this for its roster.

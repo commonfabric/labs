@@ -122,8 +122,11 @@ enum CreateResult {
 ### Members and roles
 
 - **SPACE-9.** A space's _member relation_ holds its members. Each entry has
-  a subject, which is one principal or `everyone`, and one role. A subject
-  has at most one entry. The relation is the access-control list of
+  one subject and one role. A subject is a principal, `everyone`, or a group.
+  A group names the members of a space at or above a role, or a list in
+  an instance. Servers read group entries in the relation and its journal.
+  Such an entry gives nobody a role. A subject has at most one entry.
+  The relation is the access-control list of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation): it is part of
   the monotone plane, and no recovery, undo, restore, or upgrade reverts it.
   An entry has an identifier, 16 bytes that the core mints when the entry is
@@ -190,7 +193,12 @@ enum CreateResult {
 
 ```rust
 // Shown for illustration only.
-enum Subject { Principal(PrincipalId), Everyone }
+enum Subject { Principal(PrincipalId), Everyone, Group(Group) }
+enum Group {
+    Members { space: SpaceId, at_least: Role },
+    List { space: SpaceId, instance: InstanceId, side: Side, list: FieldId },
+}
+enum Side { Input, State, Output }
 enum Role { Sender, Reader, Writer, Owner }
 
 struct Member { subject: Subject, role: Role, changed_at: Position }
@@ -240,8 +248,8 @@ struct MembershipChange {
 
   | Verb | Arguments | Effect |
   | --- | --- | --- |
-  | `grant` | Subject, role | Sets the subject's entry to the role, adding the entry when there is none |
-  | `revoke` | Subject | Removes the subject's entry |
+  | `grant` | Principal or `everyone`, role | Sets the subject's entry to the role, adding the entry when there is none |
+  | `revoke` | Principal or `everyone` | Removes the subject's entry |
   | `leave` | None | Removes the acting principal's own entry |
   | `delete` | The space's identifier | Ends the space (SPACE-22) |
 
