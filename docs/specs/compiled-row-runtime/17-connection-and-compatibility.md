@@ -150,8 +150,12 @@ named features.
   set of updates into several messages. Without the feature, a message
   has one update for one editor, an address names an editor in the page's own
   view and in no part of it, and the server refuses it if a part has an
-  editor at the same hole. The optional `replica` feature covers the fields
-  and the message that [Client replica](30-client-replica.md) adds: a
+  editor at the same hole. The optional `event-provenance` feature adds
+  what the client states about the origin of the values to an event and to a
+  subscription ([CLIENT-140](09-client-and-rendering.md)). A server without the
+  feature ignores the field of an unsigned event. A signed event carries it only
+  if the server offers the feature. The optional `replica` feature covers the
+  fields and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a

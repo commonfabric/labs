@@ -29,6 +29,8 @@ mod own_rows;
 mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/shown_tab_lists.rs"]
+mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
 
@@ -2860,6 +2862,7 @@ async fn reviewed_commit(case: Reception) {
                     session_values: if mounted { vec![0; 4] } else { vec![] },
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 };
                 let reply = exchange(ws, ClientMessage::Event(m).encode().unwrap()).await;
                 let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {

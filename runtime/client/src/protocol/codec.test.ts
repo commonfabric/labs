@@ -25,6 +25,7 @@ import {
   encodeSettled,
   outcomeQuery,
   outcomeTarget,
+  withoutDelivery,
 } from "./codec.ts";
 import {
   decodeTextEdit,
@@ -725,6 +726,52 @@ describe("codec", () => {
       ).toThrow();
       expect(() => decodeClientMessage(withFields(frame, 1, [1, 0, 0, 0, 0])))
         .toThrow();
+    });
+
+    it("requires session values with subscription provenance in either field order", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 0)!;
+      const sub = decodeClientMessage(frame);
+      if (sub.kind !== "subscribe") throw new Error("Expected subscription");
+      const provenance = new Uint8Array(16);
+      const field = [12, 16, 0, 0, 0, ...provenance];
+      expect(() => encodeMessage({ ...sub, provenance })).toThrow();
+      expect(() => decodeClientMessage(withFields(frame, 1, field))).toThrow();
+      const paired = { ...sub, provenance, sessionValues: Uint8Array.of(1) };
+      expect(decodeClientMessage(encodeMessage(paired))).toEqual(paired);
+      expect(
+        decodeClientMessage(
+          withFields(frame, 2, [...field, 10, 1, 0, 0, 0, 1]),
+        ),
+      ).toEqual(paired);
+    });
+
+    it("carries what the core states with an event, and removes its delivery number", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 3)!;
+      const event = decodeClientMessage(frame);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const statement = Uint8Array.of(7, 1, 0, 0, 0, 0, 0, 0, 2, 3);
+      const stated = { ...event, statement };
+      const bytes = encodeMessage(stated);
+      const field = [12, 10, 0, 0, 0, ...statement];
+      expect(bytes).toEqual(withFields(frame, 1, field));
+      expect(decodeClientMessage(bytes)).toEqual(stated);
+      // The bytes can be a part of a larger buffer.
+      const part = new Uint8Array(bytes.length + 3);
+      part.set(bytes, 3);
+      const again = withoutDelivery(part.subarray(3));
+      expect(again).toEqual(encodeMessage({
+        ...event,
+        statement: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 2, 3),
+      }));
+      expect(part.subarray(3)).toEqual(bytes);
+      expect(withoutDelivery(frame)).toBe(frame);
+      expect(() =>
+        decodeClientMessage(withFields(frame, 1, [12, 1, 0, 0, 0, 0]))
+      )
+        .toThrow();
+      expect(() =>
+        decodeClientMessage(withFields(frame, 2, [...field, ...field]))
+      ).toThrow();
     });
 
     it("skips an unknown field of a text stream with the tag of an editor's place", () => {

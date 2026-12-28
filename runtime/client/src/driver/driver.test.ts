@@ -30,6 +30,7 @@ import {
   encodeDescription,
   encodeMessage,
   encodeResolution,
+  eventProvenance,
   FrameWriter,
 } from "../protocol/mod.ts";
 import { decodeSigned, spaceDigest, verify } from "../trusted/interaction.ts";
@@ -118,12 +119,18 @@ async function runServer(
 }
 
 /** Opens the principal's own space on a device socket. */
-function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
+function signedDirectory(
+  socket: WebSocket,
+  key: SigningKey,
+  shared = false,
+  offers?: readonly string[],
+) {
   const binding = { sessionSlot: 0, sessionAnchor: new Uint8Array(32) };
   bindSigningSocket(
     socket,
     {
       kind: "welcome",
+      offers,
       principal: key.did,
       expires: 60000n,
       renewalNonce: new Uint8Array(16),
@@ -146,7 +153,7 @@ function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
 }
 
 /** Lets a test choose the delivery order across two spaces on one session. */
-function directoryPair(shared = false) {
+function directoryPair(shared = false, offers?: readonly string[]) {
   const sent: Bytes[] = [];
   const socket = Object.assign(new EventTarget(), {
     url: "wss://home.test/ws",
@@ -165,6 +172,7 @@ function directoryPair(shared = false) {
     socket,
     key,
     shared,
+    offers,
   );
   socket.addEventListener("close", (event) => socket.onclose?.(event));
   socket.addEventListener("message", (event) => socket.onmessage?.(event));
@@ -932,6 +940,39 @@ describe("RowDriver", () => {
         ]);
         await target.close();
       });
+
+      for (const offered of [false, true]) {
+        const action = offered ? "signs" : "omits";
+        it(`${action} the statement when the server ${offered ? "offers" : "lacks"} event provenance`, async () => {
+          const { home, sent, deliver } = directoryPair(
+            false,
+            offered ? [eventProvenance] : [],
+          );
+          const clientEventId = "ac".repeat(32);
+          const empty = new Uint8Array();
+          const event = home.event(1, empty, clientEventId, {
+            instance: "11".repeat(32),
+            planHash: "22".repeat(32),
+          });
+          const statement = new Uint8Array(25);
+          const receipt = home.invoke({ ...event, statement });
+          const signed = decodeSigned(sent[0]);
+          expect(signed.kind === "event" && signed.statement).toEqual(
+            offered ? statement : undefined,
+          );
+          deliver(encodeMessage({
+            kind: "frame",
+            seq: 1n,
+            plans: empty,
+            identifiers: empty,
+            labels: empty,
+            deltas: [],
+            outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+          }));
+          await receipt;
+          await home.close();
+        });
+      }
 
       it("reserves a receipt ID across spaces only until settlement", async () => {
         const { home, target, targetKey, sent, deliver } = directoryPair();

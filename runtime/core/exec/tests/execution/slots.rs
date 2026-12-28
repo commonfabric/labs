@@ -850,6 +850,22 @@ fn local_child_gesture_checks_the_ancestor_selector_before_repaint() {
         }
     }
     let [sibling, nested] = instances.map(Option::unwrap);
+    // That the nested button is there tells what the selector is.
+    let limit = vec![Atom::Expires(2)];
+    for (instance, limited) in [(nested, true), (sibling, false)] {
+        let event = core.submit(click(instance), 2000.).unwrap().event.unwrap();
+        let control = event.provenance.control.unwrap();
+        // A child with an instance of its own is a root and no part of a path.
+        assert_eq!((control.plan, &control.instance), (hash, &event.instance));
+        assert_eq!(event.instance, [0x57; 32]);
+        assert!(control.path.is_empty());
+        let editor = core.locate(&InstanceRef::Explicit(instance)).unwrap();
+        assert_eq!(
+            (editor.instance, editor.path),
+            (&event.instance[..], &[][..])
+        );
+        assert_eq!(event.provenance.trigger.contains(&limit), limited);
+    }
     assert!(matches!(
         core.submit_with(click(nested), 3000., |_| -> Result<(), Refusal> {
             panic!("published an expired gesture")
