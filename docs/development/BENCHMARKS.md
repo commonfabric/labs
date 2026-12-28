@@ -116,16 +116,21 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds eight of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
-  simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell, so they leave
-  out the time to load the shell's files. The benchmark starts the server anew
-  for each sample. "Open the board in the demo client" is the first visit to that
-  server and includes its first read of the board. The timing marked "server
-  already running" is a second person's visit, and is the one to compare with a
-  deployed server.
+  simulated network wait, so read them without the machine calibration. The two
+  times "in the web page" open the board in the web shell, as a person who has
+  already signed in there. Read these for what a person waits for. "Server just
+  started" is the first opening of the board on a new server, so it includes the
+  server's first read of the board. "Second visit" opens it again in the same
+  session. The other times come from the test page, which is the demo client. It
+  does not ask the server for the drawing of the first screen, so opening and
+  reloading the board there leave out what that drawing saves. In the test page,
+  "server just started" is the first visit to a new server and also includes the
+  first read of the board. "Server already running" is a second person's visit,
+  and is the one to compare with a deployed server. The benchmark starts the
+  server anew for each sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
@@ -168,7 +173,9 @@ is not timed.
 - "Finished" is the drawing of the last change. A press can show one style at
   once and the rest with the server's answer, so compare both.
 - "Answer" is the server's first message after the press.
-- The line "first" is the first opening after the server started.
+- The line "first" is the first opening after the server started. The browser
+  keeps the plans of that opening, and the other openings do not receive them
+  again.
 
 `"visitors": 10` repeats the rounds while ten other people have the page open.
 Each has a key made for the run and may write to the space. They connect without
@@ -292,11 +299,18 @@ only prints the comparison. A run that is cut off before the repeat ends does
 not succeed, but it leaves no finding, even when the first comparison exceeded a
 limit.
 
-It then searches for the cause. It builds and times versions between the baseline
-and `main`, starting at the last version that passed, and halves the range each
-time. The search ends at one commit, or when a version cannot be timed, or when
-no time is left for another version, which takes about 25 minutes on the CI
-machine. `--finding FILE` receives the slow actions with the commits that remain.
+It then searches for the cause. It builds and times versions between the
+baseline and `main`, starting at the last version that passed, and halves the
+range each time. The search ends at one commit, or when a version cannot be
+timed, or when no time is left for another version, which takes about 25 minutes
+on the CI machine. A single commit must be confirmed: the task builds and times
+it and the version before it once more. The commit must be slow again, the
+version before it must be fast again, and the commit must add at least half of
+the slowdown. If this does not confirm the commit, for example because several
+small slowdowns add up, all commits since the baseline remain. A search that
+stops earlier leaves the range that it had reached. The run's log gives both
+timings. `--finding FILE` receives the slow actions with the commits that
+remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
@@ -309,7 +323,6 @@ for the server's operations, and `deno task bench-server-guard` runs it locally.
 Both checks share `runtime/client/scripts/bench-guard.ts`, so the repeat, the
 search for the cause and `--finding` work alike. These parts differ:
 
-- The workflow passes `--report-only`, so a slowdown does not fail it.
 - It compares the Topics engine timings that the dashboard charts, and
   operations of the `gate-a` program. Operations that take about a microsecond,
   the one that applies a single handler, and adding a favorite to a Home are left
@@ -327,7 +340,10 @@ search for the cause and `--finding` work alike. These parts differ:
 - A search runs each older version beside `main`. One more version takes at most
   about 40 minutes.
 - `runtime/client/bench/server-timing-baseline.json` names the baseline commit
-  and the limit.
+  and the limits. Computing the activity list of 10,000 topics and the join of
+  2,000 topics, comments and mentions have wider limits, because single runs of
+  unchanged code can differ by more than 15% in them. Their smaller sizes have
+  the general limit.
 
 The baseline commit runs its own copy of the benchmark. After a change to what an
 operation does, move the baseline to a commit that contains the change. A
@@ -340,7 +356,8 @@ compiling, checking and installing a small and a large pattern, the steps that
 `deno task bench-patterns` times. `deno task bench-patterns-guard` runs it
 locally. It orders the runs, repeats a failure and searches for the cause as the
 comparison of the server does. `runtime/client/bench/pattern-timing-baseline.json`
-names its baseline commit and its limit. Its workflow passes `--report-only` too.
+names its baseline commit and its limit. Its workflow passes `--report-only`, so
+a slowdown does not fail it.
 
 Both versions use the patterns of the baseline, so a pattern that grows does not
 count as a slower compiler. The `bench-patterns.ts` of this checkout times both.
@@ -360,11 +377,11 @@ replaced baseline does not fail a run.
 
 A nightly comparison that fails because of a slowdown lists the slow actions in
 its run's summary, with the commits that can be the cause. When the search ended
-at one commit, the Pull Request Comments workflow also comments on the pull
-request that merged as that commit. When several commits are left, or the commit
-has no pull request, it comments nowhere. `tasks/benchmark-comment.ts` writes both
-texts. A comparison that runs with `--report-only` searches for no cause, so it
-gets neither text.
+at one commit and confirmed it, the Pull Request Comments workflow also comments
+on the pull request that merged as that commit. When several commits are left,
+or the commit has no pull request, it comments nowhere.
+`tasks/benchmark-comment.ts` writes both texts. A comparison that runs with
+`--report-only` searches for no cause, so it gets neither text.
 
 The comment names the version that the run compared with. For the patterns, that is
 not the version in the file when the run had to replace it.
@@ -372,6 +389,12 @@ not the version in the file when the run had to replace it.
 A pull request gets one comment for each benchmark. A later run that finds the
 same cause edits the comment, and GitHub notifies nobody of an edit. The comment
 stays when the slowdown is repaired.
+
+When runs find the same cause on three nights in a row, the workflow posts one
+reminder, so that GitHub notifies the author again. Later runs edit the reminder.
+A night on which the run passes, or finds no single cause, starts the count again.
+The count is per pull request and benchmark, so the slow actions can differ
+between nights. A hidden line in the first comment holds it.
 
 If your pull request got such a comment, do one of these:
 
@@ -384,7 +407,7 @@ If your pull request got such a comment, do one of these:
   `pattern-timing-baseline.json` in `runtime/client/bench/`. State the timings
   before and after in the pull request.
 - **Say that it is not the cause**, in a reply. The search names the first version
-  over the limit, and the limit is measured from the accepted version. Smaller
+  that is nearer to the slow one, and the limit is measured from the accepted version. Smaller
   slowdowns that merged earlier can therefore be part of the change.
 
 ## Constraints on bench files

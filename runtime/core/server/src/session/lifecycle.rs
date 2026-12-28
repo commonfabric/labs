@@ -609,6 +609,7 @@ impl Deployment {
             first_drawing,
             list_reason,
             release_session,
+            held_plans: Default::default(),
             parts,
             interaction,
             presence,
@@ -806,6 +807,7 @@ impl Deployment {
             first_drawing: false,
             list_reason: false,
             release_session: false,
+            held_plans: Default::default(),
             parts: false,
             interaction,
             presence: None,
@@ -838,6 +840,8 @@ pub(crate) struct Lease {
     /// The page can show why a list has no rows.
     pub list_reason: bool,
     pub release_session: bool,
+    /// The plans whose bytes the socket leaves out of each `first`.
+    pub held_plans: crate::http::socket::HeldPlans,
     pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
