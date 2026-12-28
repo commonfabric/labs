@@ -243,7 +243,6 @@ async function withPatterns(
     const reviewed = new Map<string, { lock: string; hash: string }>();
     if (enableSenders || reviewedSources.length) {
       const settings = join(dir, "data", "creation.json");
-      const actions = [];
       for (const source of reviewedSources) {
         const out = await Deno.makeTempDir({ dir });
         const artifact = await compileRust(
@@ -251,19 +250,16 @@ async function withPatterns(
           out,
           source === chatRoom ? systemPatterns : undefined,
         );
-        expect(artifact.reviewedActions.length).toBeGreaterThan(0);
         reviewed.set(source, {
           lock: join(out, "instance.lock"),
           hash: artifact.plans[0].hash,
         });
-        for (const action of artifact.reviewedActions) actions.push(action);
       }
       await Deno.writeTextFile(
         settings,
         JSON.stringify({
           ...JSON.parse(await Deno.readTextFile(settings)),
           sender_role: enableSenders,
-          reviewed_actions: actions,
           max_file_bytes: 1024,
           max_pending_file_bytes: 4096,
           upload_lifetime_ms: 60000,

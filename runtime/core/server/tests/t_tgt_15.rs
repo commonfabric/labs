@@ -158,11 +158,7 @@ async fn setup_source(
     }
     let (lock, plan, hash) = board::seed_members(dir, 7, source, people, members);
     board::populate_members(dir, &plan, &lock, size, members).await;
-    fs::write(
-        dir.join("creation.json"),
-        json!({"endorsed_plans":[hex::encode(hash.0)]}).to_string(),
-    )
-    .unwrap();
+    fs::write(dir.join("creation.json"), "{}").unwrap();
     (lock, plan, hash)
 }
 
@@ -688,37 +684,27 @@ async fn scale(
 
 // The browser signs the rendered action directly, without requesting a nonce.
 #[tokio::test]
-async fn direct_signed_action_checks_the_deployment_policy_at_commit() -> HostResult<()> {
-    for settings in [json!({}), json!({"require_plan_endorsement":true})] {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
-        let (lock, plan, hash) = setup_board(dir, 100, &[1]).await;
-        let instance = installed::root(dir, 7, &key(1), &plan);
-        fs::write(dir.join("creation.json"), settings.to_string())?;
-        let server = Server::start(dir, 99).await;
-        let (browser, session) = signed_socket(&server).await;
-        let (mut browser, first) = socket::subscription(
-            browser,
-            id(7).to_vec(),
-            instance.to_vec(),
-            false,
-            lock.views.active["entry#default.[UI]"],
-        )
-        .await;
-        let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
-        let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
-        let outcome = &frame.outcomes[0].kind;
-        if settings["require_plan_endorsement"] == true {
-            assert!(
-                matches!(outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
-                "{frame:?}"
-            );
-        } else {
-            assert!(matches!(outcome, Outcome::Committed { .. }), "{frame:?}");
-        }
-        drop(browser);
-        server.stop().await;
-    }
+async fn direct_signed_action_uses_the_installed_template() -> HostResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let (lock, plan, hash) = setup_board(dir, 100, &[1]).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let server = Server::start(dir, 99).await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
+    let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
+    let outcome = &frame.outcomes[0].kind;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{frame:?}");
+    drop(browser);
+    server.stop().await;
     Ok(())
 }
 
@@ -870,7 +856,7 @@ async fn install_editor(dir: &Path, source: &str) -> Editor {
 
     fs::write(
         dir.join("creation.json"),
-        json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]}).to_string(),
+        json!({"creators":{did(&id(1)):2}}).to_string(),
     )
     .unwrap();
     // Count syncs and verifications independently of host scheduling

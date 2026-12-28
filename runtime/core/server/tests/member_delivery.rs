@@ -77,20 +77,11 @@ async fn missing_provider_caller_integrity_rolls_back_the_parent() {
     timeout(LIMIT, exercise(Call::Unproved)).await.unwrap();
 }
 
-// CLIENT-70. The deployment lists the member's verb as one that needs a
-// reviewed press.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_member_call_does_not_skip_the_review_that_a_verb_needs() {
-    timeout(LIMIT, exercise(Call::Unreviewed)).await.unwrap();
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Call {
     Admitted,
     /// The verb requires integrity that the caller does not have.
     Unproved,
-    /// The verb needs a reviewed press.
-    Unreviewed,
 }
 
 async fn exercise(kind: Call) {
@@ -152,19 +143,10 @@ async fn exercise(kind: Call) {
         &[1, 2],
         serde_json::from_value(seed).unwrap(),
     );
-    let reviewed = match kind {
-        Call::Unreviewed => vec![serde_json::json!({
-            "plan": hex(&child.0), "verb": 0, "template": hex(&[9; 32]),
-            "action": "confirm", "purpose": "add", "inputs": {}
-        })],
-        Call::Admitted | Call::Unproved => vec![],
-    };
-    let policy = serde_json::json!({ "reviewed_actions": reviewed });
-    let policy = serde_json::from_value(policy).unwrap();
     fs::create_dir_all(dir.path().join("spaces")).unwrap();
     let parking = r#"{"idle_ms":0,"sweep_ms":10}"#;
     fs::write(dir.path().join("spaces/parking.json"), parking).unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(child.0);
@@ -206,12 +188,7 @@ async fn exercise(kind: Call) {
         Outcome::Refused { .. }
     ));
     let receipt = call(&mut sender, parent, 42, child_id).await;
-    if kind == Call::Unreviewed {
-        assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-            "{receipt:?}"
-        );
-    } else if kind == Call::Unproved {
+    if kind == Call::Unproved {
         assert!(matches!(receipt, Outcome::Refused { .. }), "{receipt:?}");
     } else {
         assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");

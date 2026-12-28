@@ -919,7 +919,7 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants. An endorsement of the template covers both
+  guest's code and its grants. The gesture names that plan hash
   (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose

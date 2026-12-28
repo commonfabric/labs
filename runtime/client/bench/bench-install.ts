@@ -768,7 +768,6 @@ export async function install(
     const session = app.relation("/PerSession");
     const metadata: {
       send: { template: string; action: string; verb: number };
-      actions: object[];
       rows: string[];
       holes: number[];
       title: { view: number; column: number };
@@ -791,7 +790,7 @@ export async function install(
     };
     await Deno.writeTextFile(
       creation,
-      JSON.stringify({ creators, reviewed_actions: metadata.actions }),
+      JSON.stringify({ creators }),
     );
   } else if (!home) {
     await load(bootstrap);

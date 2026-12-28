@@ -2305,7 +2305,7 @@ export default pattern((s: PatternState<State>) => ({
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
 
-    let settings = json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]});
+    let settings = json!({"creators":{did(&id(1)):2}});
     fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
     let config = SessionConfig {
         render_validity_ms: press.validity_ms,

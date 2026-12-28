@@ -168,10 +168,8 @@ fn wanted(
     {
         return Ok(None);
     }
-    // What names a plan by its hash would not apply to the new one, until
-    // LABEL-126 is built.
-    if dir.policy.names_plans() || dir.policy.supplied.proposals(running.plan_hash).is_some() {
-        kept("this server has rules that name plans by their hashes");
+    if dir.policy.supplied.proposals(running.plan_hash).is_some() {
+        kept("the server recognizes proposal decisions by plan hash");
         return Ok(None);
     }
     if keep_release(live, running, cause)? {

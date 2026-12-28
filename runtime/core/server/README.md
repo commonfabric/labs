@@ -79,12 +79,9 @@ can join existing spaces but cannot create one.
 The optional booleans `sender_role` and `invitation_by_secret` default to false.
 Set `invitation_lifetime_ms` to a positive bound for invitations.
 
-The temporary `require_plan_endorsement` flag in `creation.json` defaults to
-false. Any pattern can declare a trusted action in its verified template. To
-restrict these actions to approved plans or bindings, set the flag to true and
-configure
-[reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
-Both modes require the person's signed confirmation.
+A pattern declares
+[reviewed actions](../../../docs/development/cf.md#reviewed-pattern-actions) in
+its verified template. Each action requires the person's signed confirmation.
 
 The `record_delegate_authors` flag in `creation.json` defaults to false. An
 agent's session acts for a person, and what it writes never carries that

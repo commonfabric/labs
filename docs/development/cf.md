@@ -923,50 +923,24 @@ the server to confirm the view before accepting a new activation. A fresh
 press then works directly. A separate shell decision, such as granting
 space access, still requires its own confirmation.
 
-The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
-allows any pattern to declare these controls in its own verified templates,
-even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
+The verified template declares the control and binds its inputs. A signed
+gesture gives no space permissions or authority to release private data.
 
 For example, a reviewer can approve a private order for the same team.
 Copying it to a public field also requires authority to widen its audience.
 See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
 for the authoring limits and the checks to run.
 
-For independent approval, set `require_plan_endorsement` to `true` in
-`creation.json` and restart the server. List each approved plan's lowercase
-hex hash in `endorsed_plans` or approve individual bindings below. A server
-with this flag set and neither kind of approval refuses the action.
+Calling an exported verb with `cf call` cannot supply a mounted control's
+gesture. Calls from other instances and rules that run when a member joins
+also carry no gesture. A handler that has to run this way must accept an event
+without a gesture and write only fields that allow such a write. If the rule
+fails, the person still joins and the space records the refused event.
 
-A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
-installed pattern again by itself, because the new plan has another hash. A plan
-that this server refuses stays unavailable until an owner saves the pattern
-again. The settings then have to list the new plan's hash.
-
-To endorse a single binding, add a `reviewed_actions` entry with
-`"kind": "template"`. Set `verb` to the handler ID and name the exact plan
-hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
-selects an exported verb by ID and requires review even when the browser
-addresses its handler directly. Its `action` is the text that the review
-shows as its title and that the gesture signs. An explicit template
-binding takes precedence in both modes. If its inputs differ from the
-mounted control's inputs, the directory refuses the action. Calling the
-exported verb with `cf call` cannot supply a mounted control's gesture. When
-another instance calls a listed verb, in the same space or from another one, the
-directory refuses the call, because a call does not carry the evidence of a
-press yet. No press causes the run of a rule either, so a rule cannot run a
-listed verb or write a reviewed field. A `once` call returns the error. If the
-rule is for new members, the person joins, the space records the refused event,
-and the server logs it. A rule that has to run without a review needs a handler
-that is not a listed verb and writes no reviewed field.
-
-Each plan can have one entry per exported verb ID and one per distinct
-combination of handler ID, template hash, and action node. The directory
-rejects duplicate entries at startup. It has a rule of its own for the
-decisions of the `Proposals` pattern. It rejects an entry for one of them if
-the entry names the plan that this server compiles. An entry for a decision of
-an earlier release that it published has no effect. A handler and an exported
-verb can share a number. A review nonce is valid only for the kind that issued
-it.
+The shell asks for a signed decision on a proposal in Home. The server
+recognizes those decisions in each supplied release of the `Proposals`
+pattern. A handler and an exported verb can share a number. A review nonce
+is valid only for the kind that issued it.
 
 ### Surveying trust decisions
 
@@ -974,7 +948,7 @@ Start with the controls under `patterns/` that implement a protected
 write. Each row below describes a question for an independent reviewer.
 The names are author-chosen and can recur in unrelated plans. Review the
 plan hash, template hash, action node, handler and disclosure bindings
-together before endorsing a particular use.
+together when checking a particular use.
 
 | Controls | Actions | What would an independent verifier need to establish? |
 | --- | --- | --- |
@@ -990,7 +964,7 @@ For a new survey, follow each `data-ui-action` to its writer contract.
 A name on its own can also be ordinary metadata. Home's `SetDefaultProfile`
 uses an owner check and has no trusted-action write. Conversely, Authorized
 Save's host shortcut binds the protected handler without a declaration.
-It cannot supply evidence. Neither control belongs in the endorsement set.
+It cannot supply evidence.
 
 ## Membership and sharing
 

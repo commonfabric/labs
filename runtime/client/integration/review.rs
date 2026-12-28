@@ -6,7 +6,7 @@ mod installed;
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::plan::{ViewId, decode_executable, template_hash};
+use commonfabric_core_ir::plan::{ViewId, decode_executable};
 use commonfabric_core_server::{
     auth::{Auth, hex},
     http::serve_directory,
@@ -91,15 +91,7 @@ fn main() {
         .unwrap();
     let instance = store.configured_instance(plan.header.lineage).unwrap();
     store.park().unwrap();
-    let commonfabric_core_ir::plan::EventBindingTarget::Reviewed { handler, .. } =
-        &template.reviewed(0).unwrap().target
-    else {
-        panic!("Expected reviewed submitter");
-    };
-    let settings=serde_json::from_value(json!({"reviewed_actions":[{
-        "plan":hex(&output.plan_hash),"kind":"template","verb":handler.0,
-        "template":hex(&template_hash(template).unwrap()),"action":"0","purpose":"add note","inputs":{"0":"text"}
-    }]})).unwrap();
+    assert!(template.reviewed(0).is_some());
     let key = SigningKey::from_seed(&[99; 32]);
     std::fs::write(
         dir.join("room.json"),
@@ -125,7 +117,7 @@ fn main() {
                 dir.join("public"),
                 Auth::new(key, Default::default()).unwrap(),
                 dir.join("spaces"),
-                settings,
+                Default::default(),
                 Default::default(),
                 std::future::pending(),
             )

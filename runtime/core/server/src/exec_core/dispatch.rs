@@ -661,10 +661,6 @@ impl Transaction<'_, '_> {
                 let class = ReasonClass::missing_role(person, Role::Owner);
                 return Ok(Some(refused(class)));
             }
-            let verb = definition.handlers[&handler].exported_verb;
-            if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
-                return Ok(Some(refused(ReasonClass::Evidence)));
-            }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
             let dictionary = &mut projection.dictionary;
