@@ -160,6 +160,7 @@ pub fn language() -> Table {
         ("PathValue", "type", &[2][..]),
         ("Pattern", "type", &[2][..]),
         ("PatternContext", "interface", &[0][..]),
+        ("PatternOptions", "interface", &[0][..]),
         ("PatternRef", "interface", &[2][..]),
         ("PatternState", "type", &[1][..]),
         ("PerRowRef", "type", &[2][..]),
@@ -1087,7 +1088,6 @@ pub fn language() -> Table {
                 ("author", "?CfcBinding"),
                 ("$author", "?CfcBinding"),
                 ("authorName", "?string"),
-                ("avatar", "?string"),
                 ("badgePlacement", r#"?"start" | "end""#),
                 ("data-badge-placement", r#"?"start" | "end""#),
                 ("data-authorship-surface", "?string"),
@@ -1109,11 +1109,6 @@ pub fn language() -> Table {
             "cf-empty-state",
             "CFEmptyState",
             vec![("message", "?string | CellLike<string>")],
-        ),
-        (
-            "cf-link-preview",
-            "CFLinkPreview",
-            vec![("url", "?CellLike<string> | string")],
         ),
         (
             "cf-message-input",

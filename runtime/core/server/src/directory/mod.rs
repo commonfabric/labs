@@ -318,6 +318,9 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub use application::COMPOSITIONS;
 pub use application::{Child, attach, label_absent, wish_columns};
 mod calls;
 pub mod catalog;
@@ -365,6 +368,8 @@ pub mod measurement {
         ),
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
+        /// A page computed by the queue for this principal after a change.
+        QueuedProjection([u8; 32]),
         Checkpoint(usize),
         JournalAppend(bool),
         JournalMaintenance(bool),

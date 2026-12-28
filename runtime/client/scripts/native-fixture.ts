@@ -118,6 +118,7 @@ async function link(
         "commonfabric_core_server",
         "commonfabric_core_kernel",
         "commonfabric_core_exec",
+        "commonfabric_core_fetch",
         "tokio",
         "serde_json",
       ].includes(name)
@@ -166,6 +167,7 @@ if (import.meta.main) {
     const path of [
       "runtime/client/demo/fixtures.rs",
       "runtime/client/integration/members.rs",
+      "runtime/client/integration/pictures.rs",
       "runtime/client/integration/review.rs",
       "runtime/client/integration/source.rs",
       "runtime/client/scripts/rust-compiler.rs",

@@ -298,6 +298,9 @@ State is declared by TypeScript types, and by nothing else.
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+  A child input that its page leaves out reads as the child's default. So
+  does one for which the page's view passes an absent value, subject to the
+  child's integrity requirement on the value that the page passes (LABEL-92).
 
   On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row
@@ -563,10 +566,11 @@ ends.
   after a `break`, a `continue`, a `return`, the test of a loop, or a
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
-  A handler that gives a value returns only in its last statement. It can
-  return the call of a function, which can return in several places. A handler
-  without a value can stop early with `return;`, or with a call that gives no
-  value, as in `if (s.open) return close(s);`.
+  A handler returns a value in the same places. Its result has the joined type
+  of all its ends, and an end without a value adds `undefined` to it. Such an
+  end is `return;`, `return undefined`, the end of the body, or the call of a
+  function that gives no value, as in `if (s.open) return close(s);`. A handler
+  that gives a value elsewhere cannot return an assignment or a change itself.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -905,7 +909,11 @@ ends.
   other caller, a rule, another handler, a row client, or an agent, the result
   is the reference and nothing more. `open` is written only as the operand of
   a handler's `return`. Anywhere else it is a compile error, so a derived
-  value, a rule, and a handler that does not return it open nothing.
+  value, a rule, and a handler that does not return it open nothing. A handler
+  can return `open` in several places and end without a value in others. The
+  result type is then `Opened<T | undefined>`. If one of its `return`
+  statements has `open`, every other one with a value has it too, with a row
+  of the same list or an instance of the same type.
 - **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
   record it returns, beside `[UI]`: a derived `string`, or `undefined` for
   none. Like `[UI]`, it is a key of an object literal and of no written type.
@@ -931,10 +939,19 @@ ends.
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
   JSX element. Its result is its outputs, its verbs, and its views.
+  `pattern` takes one option after the function,
+  `{ runtimeUpdates: "never-relax" }`, written out at the declaration. With
+  it, the source states that a runtime update never loosens the pattern
+  ([LIFE-91](13-lifecycle-and-migration.md#saving-a-pattern)).
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
   and write the same field.
+  An input whose type is an `interface` refers to a row if a pattern that
+  uses this one has rows of that `interface`, in a list or in an input.
+  Otherwise it is a record if a use of the pattern gives it, or if a pattern
+  reference leaves it to be given. An input that no use gives is a row of
+  the pattern's own.
 - **LANG-60.** An input may be typed as a function from parameters to rows.
   The caller passes a closure over its own collections, such as
   `(route) => orders.filter((o) => o.route === route)`. The recipient calls
@@ -1038,9 +1055,11 @@ ends.
 - **LANG-114.** A wished input is read as an input from another space is.
   An expression that uses no guard waits or propagates, and a guard tells
   apart a value that is pending, refused, or in error (LANG-92). An offer
-  that is empty reads as `undefined` where `T` includes it. That is not
-  the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. While the server
+  that is empty reads as `undefined` where `T` includes it. In a view or
+  query an offer below the wish's integrity requirement also reads as
+  `undefined` then (DATA-93). A view can use `undefined` to offer to make a
+  missing profile if its wish has no integrity requirement. An offer the
+  person may not read is unavailable in the view. While the server
   cannot open the home, the input reads as syncing, and an event whose
   handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
   the view does not need the wish and is shown. An event whose handler uses
@@ -1174,14 +1193,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   R>` on an input, on a field of a row type a query reads, or on an event
   argument. A value that does not carry `R` is withheld from that reader
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
-  row falls under the read's row mode, so a list typed
-  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. A pattern that a view applies shows nothing at its position
-  where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  row falls under the read's row mode, so a list of rows typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed kinds
+  only. An array of values is one value with the join of its elements' labels
+  (LABEL-90), so for a `T` that is no row `RequiresIntegrity<T, R>[]` requires
+  the same as `RequiresIntegrity<T[], R>`: one element without `R` withholds
+  the array. A pattern that a view applies shows nothing at its position where
+  the view gives its input a value without `R`, and the rest of the view is
+  shown. An author is a claim about one value, as every claim except a
+  certificate is, so no array of values that a view makes has it. The compiler
+  refuses such an array where the input requires such a claim (PLAN-63).
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases: it
+  is true when the value carries `R`, and where it is true the value's type is
+  `Integrity<T, R>`. Its spelling is a placeholder. This requirement is
+  proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`
@@ -1237,7 +1262,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
-  the reference names. If its label is unavailable, the result stays
+  the reference names. A reference shows at most the role that the session's
+  delegation allows. If its label is unavailable, the result stays
   confidential to the viewer. The reference's own label joins the result
   in every case. A call in a handler or in a rule is a compile error.
   What a principal may send is the role its verb declares
@@ -1254,10 +1280,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
-  keyed by it keeps a row's state while the entry's role changes. A
-  view, a derived value, a handler, and a rule read it as they read any
-  collection, each as its reader: the viewer in a view, and the acting
-  principal in a handler and in a rule. A commit that changes the member
+  keyed by it keeps a row's state while the entry's role changes. The
+  rows have a stable order: no change of a role moves a row, so a view of
+  them can be read in pages (READ-21). The order means nothing to a person,
+  and a pattern that shows members sorts them itself. A view, a derived
+  value, a handler, and a rule read it as they read any collection, each
+  as its reader: the viewer in a view, and the acting principal in a
+  handler and in a rule. A commit that changes the member
   relation is a change to it for every view, derived value, and rule
   that reads it. For a reader whose role in that space is below `reader`
   it is unavailable as `refused` (XSPACE-56), and a handler that reads

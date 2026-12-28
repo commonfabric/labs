@@ -17,6 +17,16 @@ enum Lookup {
     Scan(&'static str),
 }
 
+/// What there was before a body that can be lowered more than once.
+pub(super) struct Checkpoint {
+    plan: ExecutablePlan,
+    applications: Map<(String, u32), Application>,
+    allocation: usize,
+    sinks: usize,
+    notices: usize,
+    returns: usize,
+}
+
 /// Whether a value is only read, from what the handler holds or from one row.
 /// Such a value costs the same at any size of the collection.
 fn reads_held_values(instructions: &[Instruction]) -> bool {
@@ -393,9 +403,6 @@ impl<'a> Lower<'a, '_> {
         carried: &mut Option<Value>,
         mut step: impl FnMut(&mut Self, &mut Frame, Option<&Value>) -> Result<(Trace, Option<Value>)>,
     ) -> Result<(Frame, Trace, Option<Value>)> {
-        // Reuse allocation and function IDs on every pass, which emits the
-        // same instructions.
-        let site = inner.next_allocation.get();
         // Every assignment includes the entry branch, which is already
         // present at every guard in the body. Seeding just that part of
         // the join preserves each guard's difference with its arms. Derive
@@ -420,10 +427,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let start = replay.then(|| (self.plan.clone(), self.applications.clone()));
-        let sinks = self.sinks.len();
-        let notices = self.notices.len();
-        let returns = self.early_returns.len();
+        let start = replay.then(|| self.checkpoint(&inner));
         let mut grew = false;
         let result = loop {
             self.graph.budget.charge(
@@ -436,7 +440,7 @@ impl<'a> Lower<'a, '_> {
                 body.refresh(acc);
             }
             let (reads, update) = step(self, &mut body, carried.as_ref())?;
-            let Some((entry, applications)) = start.as_ref().filter(|_| !body.ended()) else {
+            let Some(start) = start.as_ref().filter(|_| !body.ended()) else {
                 break (body, reads, update);
             };
             let mut changed = inner.merge_bindings(&body, self.graph.budget)? && feeds;
@@ -457,13 +461,13 @@ impl<'a> Lower<'a, '_> {
                     // The next pass would add these reads to its writes and to
                     // what its function returns. A value that a helper returned
                     // can go anywhere in the pass.
-                    let returned = &self.early_returns[returns..];
+                    let returned = &self.early_returns[start.returns..];
                     changed = returned.iter().any(|&id| id != inner.id);
                     if !changed {
                         if !returned.is_empty() {
                             body.return_trace.extend(new.iter().cloned());
                         }
-                        self.follow_passes(sinks, &new)?;
+                        self.follow_passes(start.sinks, &new)?;
                     }
                 }
                 if !new.is_empty() {
@@ -492,26 +496,43 @@ impl<'a> Lower<'a, '_> {
                 .budget
                 .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
             grew = true;
-            // A body can emit rules and handlers that refer to new
-            // functions. Restore them together. Interned types keep their
-            // IDs because the name and variant tables also refer to them.
-            inner.next_allocation.set(site);
-            let types = std::mem::take(&mut self.plan.types);
-            self.plan = entry.clone();
-            self.plan.types = types;
-            // The use of a library pattern takes its application.
-            self.applications = applications.clone();
-            let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
-            self.operations.retain(|&id, _| kept(id));
-            self.dates.retain(|_, date| kept(date.function));
-            self.sinks.truncate(sinks);
-            self.notices.truncate(notices);
-            self.early_returns.truncate(returns);
+            self.restore(&inner, start);
         };
         if !nested {
             self.loop_assignments = None;
         }
         Ok(result)
+    }
+
+    pub(super) fn checkpoint(&self, f: &Frame) -> Checkpoint {
+        Checkpoint {
+            plan: self.plan.clone(),
+            applications: self.applications.clone(),
+            allocation: f.next_allocation.get(),
+            sinks: self.sinks.len(),
+            notices: self.notices.len(),
+            returns: self.early_returns.len(),
+        }
+    }
+
+    /// Drops what was lowered since `before`. The next lowering uses the same
+    /// allocation and function IDs, so it emits the same instructions.
+    pub(super) fn restore(&mut self, f: &Frame, before: &Checkpoint) {
+        // A body can emit rules and handlers that refer to new functions.
+        // Restore them together. Interned types keep their IDs because the name
+        // and variant tables also refer to them.
+        f.next_allocation.set(before.allocation);
+        let types = std::mem::take(&mut self.plan.types);
+        self.plan = before.plan.clone();
+        self.plan.types = types;
+        // The use of a library pattern takes its application.
+        self.applications = before.applications.clone();
+        let kept = |id: FunctionId| (id.0 as usize) < before.plan.functions.len();
+        self.operations.retain(|&id, _| kept(id));
+        self.dates.retain(|_, date| kept(date.function));
+        self.sinks.truncate(before.sinks);
+        self.notices.truncate(before.notices);
+        self.early_returns.truncate(before.returns);
     }
 
     /// Adds what the earlier passes of a loop read to each write of a pass. The

@@ -258,9 +258,11 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.failed_parts, "failed-parts"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
+            (lease.parts, session::PARTS),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -327,7 +329,10 @@ impl Request {
 
     pub(crate) fn refused(&self) -> Option<Vec<u8>> {
         let view = match self {
-            Self::Editor(m) => return m.refusal().encode(),
+            Self::Editor(m) => {
+                use commonfabric_core_abi::collaborative::End;
+                return m.refusal(End::Withheld).encode();
+            }
             Self::Create(m) => {
                 return Created {
                     seq: 1,
@@ -1033,7 +1038,9 @@ pub(crate) fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.failed_parts = lease.failed_parts;
     verified.list_reason = lease.list_reason;
+    verified.parts = lease.parts;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.
@@ -1281,6 +1288,7 @@ impl Edits {
                     session_values: vec![],
                     dependencies: vec![],
                     evidence: None,
+                    statement: vec![],
                 };
                 if let Some(prior) = b.after_burst_id
                     && !routing
@@ -1930,6 +1938,29 @@ async fn write(
         .ok()
 }
 
+/// How many requests of any size can wait for a session's worker.
+const MAILBOX: usize = 32;
+/// How many can wait if each one past `MAILBOX` has at most `SMALL_REQUEST`
+/// bytes. A page opens all of its editors at once with two requests for each,
+/// and at the same time it can leave as many others.
+const SMALL_MAILBOX: usize = MAILBOX + 4 * commonfabric_core_abi::collaborative::MAX_STREAMS;
+/// Holds a request for an editor with the longest address.
+const SMALL_REQUEST: usize = 2048;
+
+/// Requests that wait for the worker behind a mailbox of `SMALL_MAILBOX`.
+fn waiting(mailbox: &mpsc::Sender<Bytes>) -> usize {
+    mailbox.max_capacity() - mailbox.capacity()
+}
+
+/// Leaves a request for the worker. Returns whether the mailbox had room.
+fn post(mailbox: &mpsc::Sender<Bytes>, request: Bytes) -> bool {
+    (waiting(mailbox) < MAILBOX || request.len() <= SMALL_REQUEST)
+        && !matches!(
+            mailbox.try_send(request),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+}
+
 async fn multiplex(
     state: &Arc<HttpState>,
     authority: &str,
@@ -1960,7 +1991,7 @@ async fn multiplex(
                 let bytes = welcome.encode_with_presence(lease.presence)?;
                 let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
                 write(socket, number, Some(limit), bytes).await?;
-                let (tx, rx) = mpsc::channel(32);
+                let (tx, rx) = mpsc::channel(SMALL_MAILBOX);
                 let inbox = first_view::Inbox::new(rx, first, lease.first_drawing);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, inbox, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
@@ -2053,12 +2084,12 @@ async fn multiplex(
                         return write(socket, 0, None, end_message(End::Protocol)?).await;
                     };
                     if let Some((tx, worker)) = sessions.get(&number) {
-                        if kind == commonfabric_core_protocol::presence::PRESENT && tx.capacity() <= 1 {
+                        if kind == commonfabric_core_protocol::presence::PRESENT && waiting(tx) + 1 >= MAILBOX {
                             continue;
                         }
                         // Waiting on a full mailbox here would also block the
                         // writer that drains it and every sibling on the socket.
-                        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(bytes) {
+                        if !post(tx, bytes) {
                             worker.abort();
                             sessions.remove(&number);
                             write(socket, number, None, closing(Closing::Restart).encode()?).await?;
@@ -2273,7 +2304,7 @@ pub(super) async fn routed(
         let _ = recv.stop(refused);
         return;
     };
-    let (incoming, mailbox) = mpsc::channel(32);
+    let (incoming, mailbox) = mpsc::channel(MAILBOX);
     let (outgoing, mut packets) = mpsc::channel::<Packet>(1);
     let worker = tokio::spawn(run(
         state.clone(),
@@ -2346,6 +2377,61 @@ pub(super) async fn routed(
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn many_small_requests_and_few_large_ones_can_wait_for_a_worker() {
+        let (tx, mut rx) = mpsc::channel(SMALL_MAILBOX);
+        let small = || Bytes::from(vec![0; SMALL_REQUEST]);
+        let large = || Bytes::from(vec![0; SMALL_REQUEST + 1]);
+        assert!((0..MAILBOX).all(|_| post(&tx, large())));
+        assert!(!post(&tx, large()));
+        assert!((MAILBOX..SMALL_MAILBOX).all(|_| post(&tx, small())));
+        assert!(!post(&tx, small()));
+        rx.try_recv().unwrap();
+        assert!(!post(&tx, large()));
+        assert!(post(&tx, small()));
+        // A worker that has ended reports its own reason.
+        drop(rx);
+        assert!(post(&tx, small()));
+    }
+
+    #[test]
+    fn an_editor_with_the_longest_address_can_open_in_a_small_request() {
+        use commonfabric_core_abi::collaborative::{Action, Editor, Occurrence, Request, Step};
+        let step = Step {
+            template: 1,
+            row: [2; 32],
+            slot: 3,
+        };
+        let at = |steps| Occurrence {
+            space: [4; 32],
+            instance: [5; 32],
+            path: vec![step; steps],
+            plan: [6; 32],
+            template: 7,
+            row: Some([8; 32]),
+            mount: 9,
+        };
+        let open = |steps| {
+            let editor = Editor {
+                sub_id: 1,
+                view: 2,
+                hole: 3,
+                at: Some(at(steps)),
+            };
+            let event = Some(vec![1; 32]);
+            let action = Action::Resume { base: 1, event };
+            Request { editor, action }.encode()
+        };
+        let longest = open(32).unwrap();
+        assert!(Request::decode(&longest).is_some());
+        assert!(open(33).is_none());
+        let route = Route {
+            session: u16::MAX.into(),
+            ..Default::default()
+        };
+        assert!(route.attach(longest).unwrap().len() <= SMALL_REQUEST);
+    }
 
     #[test]
     fn only_signed_descriptions_need_room_for_the_space_key() {

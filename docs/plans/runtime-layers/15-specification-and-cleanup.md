@@ -105,11 +105,11 @@ that CFC already forbids needs neither a ruling nor a marker.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
 3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the label
-   of the row", not "the grant check"), and DATA-57 (the owner of a space
-   removes a statement if the pattern declares it). Remove the repeats LANG-24,
-   EFFECT-2, XSPACE-42 and VIEW-28. The other texts change in the pull request
-   that changes the code:
+   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the role
+   of the viewer in the space, and the label of the row", not "the grant
+   check"), and DATA-57 (the owner of a space removes a statement if the pattern
+   declares it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28.
+   The other texts change in the pull request that changes the code:
 
    | With | Requirement | New text |
    | --- | --- | --- |

@@ -12,6 +12,7 @@ const crates = [
   "cf",
   "client",
   "address",
+  "fetch",
   "cose",
   "identity",
   "kernel",

@@ -31,11 +31,10 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 | Link in Markdown | The site | Not checked. `#link` in `ui/src/v2/components/cf-markdown/render.ts` makes an `<a href>`, and `viewer_property` admits private text. A pattern can put a private value into the address behind the word "Help" | 2 | The same |
 | `mailto`, `tel` | A program on the device | `may_follow` admits them for whoever may read the address | None: the person sees the draft or the number before anything is sent | Nothing changes |
 | Link to an instance or row, `open(ref)`, a wish that opens something | The server that stores it | The address is resolved for the reader (`link_address`) | None: that server has the thing. The reference is a value and is withheld as one | "This page does not exist, or you cannot open it" |
-| `img`, `audio`, `video` | Nobody | Stored files only (`BlobSource`, `client/src/render/files.ts`). The page's policy still says `img-src *` and `media-src *` (`core/server/src/page_policy.rs`) | 1 | The `alt` text, and "Picture not available" |
-| Face in `cf-profile-badge` | **Any site that the address names** | `avatarSource` (`client/src/bindings/controls.ts`) loads any `https:` address when the page opens. The site learns who looks, and when | 1 | The initial |
+| `img`, `audio`, `video` | Nobody | Stored files only (`BlobSource`, `client/src/render/files.ts`). The page's policy admits its own server only (`core/server/src/page_policy.rs`) | 1 | The `alt` text, and "Picture not available" |
+| Face in `cf-profile-badge` | Nobody | The badge draws an initial, or a picture that the host names on its own server (`ownPicture`, `client/src/bindings/people.ts`) | 1 | The initial |
 | Map background | `tile.openstreetmap.org` | `map-layer.ts` in `ui/src/v2/components/cf-map/` loads it. The positions have to be public, but data of a private space counts as public there | 1, with the exception | The pins on a plain grid, and "No map background: this place is private" |
-| Link preview | Nobody | `cf-link-preview` passes the compiler and the verifier, but no such element exists | Remove | - |
-| Picture in Markdown | Nobody | Drawn as its `alt` text (`webLinksOnly`). `sink_at` (`core/exec/src/cfc/sinks.rs`) still withholds a whole private text that contains `![` | 1 | The `alt` text |
+| Picture in Markdown | Nobody | Drawn as its `alt` text (`webLinksOnly`) | 1 | The `alt` text |
 | Styles, fonts, drawings, `target`, `ping`, `download`, form targets | Nobody | Nothing that loads or opens is admitted: `core/verify/src/css.rs`, `client/src/render/svg.ts`, `attribute_sink` and `element-attributes.txt` in `core/verify/src/plan/` | Stays | The usual font |
 | Referrer | The site, or another server | None: the page sends `no-referrer`. A request for a map tile sends the origin of the page, without the path (`map-layer.ts`) | Stays | - |
 | The address of a page, pasted into a messenger or a mail | The robot that fetches a preview, without a session | `navigation` (`core/server/src/http.rs`) answers every address with the same empty shell | The answer holds no title, name or picture, and a `GET` changes nothing | - |
@@ -99,28 +98,10 @@ from Ana's private address is `Shown`. A link that Ben pasted into the family's
 chat is `Typed`, and so is Ana's private bookmark. One that a model wrote into
 Ana's notes is `Shown`. An agent's web tool asks `may_send` instead (plan 6).
 
-No longer present: `may_follow`, `constant_column`,
-`avatarSource`, `safe_preview_url`, and the public-only rule that change 5 of
-plan 3 keeps for two properties.
+No longer present: `may_follow`, `constant_column`, and the public-only rule
+that change 5 of plan 3 keeps for two properties.
 
 ## Changes
-
-**2. A page loads from its own server only.** In `page_policy.rs`: `img-src
-'self' data: blob: https://tile.openstreetmap.org` and `media-src 'self' data:
-blob:`. `cf-profile-badge` takes no address for a face: `avatarSource` and the
-property `avatar` that it reads go (`client/src/bindings/controls.ts`). No
-pattern in the repository sets that property. Profiles store `picture` as a
-file. Their own page draws it, and labs#11033 draws it in the badge. A pattern
-outside the repository that passes an address shows the initial until it passes
-the file. Remove `cf-link-preview` and the property `avatar` of
-`cf-cfc-authorship`, which nothing draws, from `table.rs`, `sections.rs`,
-`viewer.rs`, `sinks.rs` and `sinks.ts`, with the test for `![`. The patterns
-`bookmarks`, `link-preview` and `cfc-authorship-chat` change with it. _Tests:_
-`page_policy.rs`; a face with an outside address causes no request; `<svg>` with
-`<a href>`, `<image href>` or `<use href>` does not verify
-(`verify/vectors/svg.json`); a `GET` without a session holds no title or name.
-_A person notices:_ a face from an outside address is an initial. +120 −350.
-Depends on nothing.
 
 **3. The address is shown.** `follow` in the kernel, and `Value::Outbound`. The
 server sends an outside address as a value with its label, like any other, and
@@ -164,8 +145,7 @@ and `img-src` loses the last outside host. It follows the site's
 
 ## Stored data and running clients
 
-Stored rows need nothing. The three patterns of change 2 need an update where
-they are installed. Open pages reload after change 3.
+Stored rows need nothing. Open pages reload after change 3.
 
 ## Cost
 
@@ -180,7 +160,6 @@ A pattern can encode a private text, and the page shows
 
 - LABEL-109: the table under [Target](#target) replaces the part on composed
   addresses. CLIENT-110: the client gets an address that its viewer may read.
-  CLIENT-92, CLIENT-133: the page's own server and the map site are the sources.
 - CFC §8.10.8 in specs#172 states the rule: following a link in a person's own
   browser is that person's act, and which addresses it releases. An alternative
   that names nobody, such as an expiry or a caveat, is not lifted by the click.

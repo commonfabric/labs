@@ -362,11 +362,29 @@ fn scope(f: &Field) -> std::result::Result<Scope, String> {
     Ok(scope.unwrap_or(Scope::PerSpace))
 }
 
+/// Adds the interfaces of all records in the type of a value.
+fn named_records(ty: &Ty, found: &mut Set<Key>) {
+    match ty {
+        Ty::Row(key, fields) => {
+            if found.insert(key.clone()) {
+                fields.values().for_each(|f| named_records(&f.ty, found));
+            }
+        }
+        Ty::Record(fields) => fields.values().for_each(|f| named_records(&f.ty, found)),
+        Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => named_records(t, found),
+        Ty::Tuple(ts) | Ty::Union(ts) => ts.iter().for_each(|t| named_records(t, found)),
+        _ => {}
+    }
+}
+
+/// Lists the rows that the pattern `root` stores or takes from its callers.
+/// `given` names the inputs that some caller in the program gives.
 pub(super) fn inventory(
     owners: &Owners,
     root: &str,
     state: &Fields,
     d: &mut Declarations,
+    given: &Set<String>,
     needs_owner: bool,
 ) -> std::result::Result<Vec<Row>, String> {
     let mut rows = Map::new();
@@ -538,6 +556,10 @@ pub(super) fn inventory(
         .filter_map(referenced_row)
         .cloned()
         .collect::<Set<_>>();
+    let mut taken = Set::new();
+    for (_, field) in state.iter().filter(|(name, _)| given.contains(*name)) {
+        named_records(&field.ty, &mut taken);
+    }
 
     let mut pending = rows
         .keys()
@@ -563,7 +585,12 @@ pub(super) fn inventory(
                 nested.push(owner);
                 continue;
             }
-            if !standalone.contains(key) {
+            // An input that a caller gives takes the caller's value, and that
+            // is a record where no caller has rows of this type. An input that
+            // no caller gives, as in the installed pattern, has a row here.
+            // An interface has one form in a pattern, so a record of it inside
+            // another given input counts too.
+            if !standalone.contains(key) || taken.contains(key) {
                 continue;
             }
             known.insert(key.clone());
@@ -743,6 +770,17 @@ impl Field {
     }
 }
 
+/// Whether the field requires a claim that belongs to one value, such as its
+/// author. Only a certificate passes from several values to a computed one.
+pub(super) fn requires_own_claim(field: &Field) -> bool {
+    let claims = match attribute(field, "RequiresIntegrity") {
+        Some(Ty::Tuple(claims)) => claims.as_slice(),
+        Some(claim) => std::slice::from_ref(claim),
+        None => &[],
+    };
+    claims.iter().any(|claim| certification(claim).is_none())
+}
+
 /// String IDs and the structured PolicyCertified form denote the same witness.
 fn certification(item: &Ty) -> Option<AtomParameter> {
     let policy = match item {
@@ -913,8 +951,9 @@ impl Lower<'_, '_> {
         path: &str,
         f: &Field,
         base: Option<PolicyId>,
+        lent: bool,
     ) -> Result<Option<PolicyId>> {
-        let mut id = self.writer(path, f, base)?;
+        let mut id = self.writer(path, f, base, lent)?;
         for role in ["ownerPrincipal", "uiContract", "AddIntegrity"] {
             let paired = role == "uiContract" && attribute(f, "pairedContract").is_some();
             let Some(value) = attribute(f, if paired { "pairedContract" } else { role }) else {
@@ -960,11 +999,16 @@ impl Lower<'_, '_> {
     }
 
     /// Resolves each writer by lexical binding into one clause of alternatives.
+    ///
+    /// The rows of another pattern can name a handler that this plan does not have. A
+    /// card gets such rows, and a part gets the record of its page. This plan leaves that
+    /// handler out. A clause without alternatives admits none of its handlers.
     fn writer(
         &mut self,
         path: &str,
         f: &Field,
         base: Option<PolicyId>,
+        lent: bool,
     ) -> Result<Option<PolicyId>> {
         let Some(t) = attribute(f, "WriteAuthorizedBy") else {
             return Ok(None);
@@ -984,10 +1028,11 @@ impl Lower<'_, '_> {
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
                 return Err(fail());
             };
-            let handler = self
-                .handlers
-                .get(&(key.0.clone(), call.span.start))
-                .ok_or_else(fail)?;
+            let handler = match self.handlers.get(&(key.0.clone(), call.span.start)) {
+                Some(handler) => handler,
+                None if lent => continue,
+                None => return Err(fail()),
+            };
             let mut parameters = vec![AtomParameter::Int {
                 value: i64::from(handler.0),
             }];
@@ -1248,18 +1293,29 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
-                let mut cases = Map::new();
-                for (i, item) in items.iter().enumerate() {
-                    cases.insert(i as u32, self.scalar(item)?);
+                let mut cases = Vec::new();
+                for item in items.iter() {
+                    // The functions of `dates.ts` use the plain types.
+                    cases.push((item.undated(), self.scalar(item)?));
                 }
-                let definition = TypeDef::Union { cases };
-                // The functions of `dates.ts` use the plain types.
-                let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if *variants == items {
+                    if variants.len() == cases.len()
+                        && cases.iter().all(|(item, _)| variants.contains(item))
+                    {
                         return Ok(*id);
                     }
                 }
+                // The type of a call's result can list the cases of the handler's
+                // result in another order. Both have to number them alike.
+                let items: Vec<_> = cases.iter().map(|(item, _)| item.clone()).collect();
+                if let Some(order) = self.variants.values().find_map(|v| same_tags(&items, v)) {
+                    let mut order = order.into_iter();
+                    cases.sort_by_cached_key(|_| order.next());
+                }
+                let (items, types): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+                let definition = TypeDef::Union {
+                    cases: (0..).zip(types).collect(),
+                };
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
                 self.variants.insert(id, items);
@@ -1461,6 +1517,8 @@ impl Lower<'_, '_> {
         });
         for row in rows {
             let relation = RelationId(self.lock.relations.active[&row.path]);
+            let within = row.path.strip_prefix(root);
+            let lent = within.is_none_or(|rest| !rest.starts_with(['.', '/']));
             let mut fields = Map::new();
             let mut policies = RelationPolicies::default();
             for (name, f) in &row.fields {
@@ -1529,7 +1587,12 @@ impl Lower<'_, '_> {
                     None
                 };
                 let write_ceiling = self
-                    .write_conditions(&path, policy.as_ref().unwrap_or(f), write_ceiling.or(floor))?
+                    .write_conditions(
+                        &path,
+                        policy.as_ref().unwrap_or(f),
+                        write_ceiling.or(floor),
+                        lent,
+                    )?
                     .or(write_ceiling);
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
@@ -1573,7 +1636,7 @@ impl Lower<'_, '_> {
                     .unwrap_or(row.floor);
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
-                policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
+                policies.authorized_writers = self.write_conditions(&row.path, &f, None, lent)?;
                 policies.write_ceiling = self
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);
@@ -1937,6 +2000,29 @@ impl Lower<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Finds the place of each record in `variants`, if both lists name the same
+/// records with the same tags.
+fn same_tags(items: &[Ty], variants: &[Ty]) -> Option<Vec<usize>> {
+    if items.len() != variants.len() {
+        return None;
+    }
+    items.first()?.fields()?.keys().find_map(|key| {
+        let place = |item: &Ty| {
+            let fields = item.fields()?;
+            let Ty::Literal(tag) = &fields.get(key)?.ty else {
+                return None;
+            };
+            Ty::tagged_case(items, key, tag)?;
+            let place = Ty::tagged_case(variants, key, tag)?;
+            fields
+                .keys()
+                .eq(variants[place].fields()?.keys())
+                .then_some(place)
+        };
+        items.iter().map(place).collect()
+    })
 }
 
 #[cfg(test)]
