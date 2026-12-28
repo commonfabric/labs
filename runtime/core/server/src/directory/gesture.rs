@@ -204,6 +204,11 @@ impl super::CreationPolicy {
         self.surface(plan, verb.0, None).is_some()
     }
 
+    /// Whether a setting names plans by their hashes.
+    pub(crate) fn names_plans(&self) -> bool {
+        self.require_plan_endorsement || !self.reviewed_actions.is_empty()
+    }
+
     /// The exported verbs for which the deployment configured a surface. The
     /// decisions on agent proposals, which `reviews` includes, are not in it.
     pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
@@ -412,7 +417,7 @@ struct Lookup<'a> {
 
 // Only signed invocations admitted by the socket can carry this evidence.
 // Resolve the delivery again at commit, after any time in the writer queue.
-fn rendered(
+pub(super) fn rendered(
     peer: &Peer,
     message: &EventMessage,
 ) -> Option<(
@@ -479,6 +484,21 @@ fn signed_slice(
         .then_some(slice)
 }
 
+/// Until when a press can commit (CLIENT-68), if it names a delivery. The next
+/// delivery can have set an end since the press was admitted.
+pub(super) fn deadline(peer: &Peer, message: &EventMessage) -> Option<u64> {
+    peer.verified.render_deadline(message)?;
+    Some(rendered(peer, message).map_or(0, |(_, render)| render.until))
+}
+
+/// Whether the state at the delivery that a refused press names is rebuilt for
+/// the record. A page can stand for hours, and history is walked back to its
+/// delivery on the space's own turn (CLIENT-68).
+pub(super) fn recent(peer: &Peer, message: &EventMessage) -> bool {
+    rendered(peer, message)
+        .is_some_and(|(_, render)| render.is_recent(now(), peer.verified.validity))
+}
+
 pub(super) fn original_slice(
     peer: &Peer,
     message: &EventMessage,
@@ -542,7 +562,7 @@ fn confirmation(
         claim_class: message.handler,
         nonce: evidence.nonce,
         issued_at: render.at,
-        expires_at: render.at.checked_add(peer.verified.validity)?,
+        expires_at: render.until,
         instance: hex(&review.instance_handle),
         owning_row: hex(&review.row_handle),
         plan_hash: hex(&plan),
@@ -597,7 +617,7 @@ pub(super) fn challenge(
 }
 
 /// Authenticates only the gesture carried inside the verified invocation.
-/// Independent challenges and succession certificates retain their own signatures.
+/// Independent challenges retain their own signatures.
 struct GestureCrypto<'a> {
     verified: Option<&'a SignedGesture>,
     principal: [u8; 32],
@@ -818,6 +838,12 @@ impl Transaction for Approval<'_> {
             let known = args
                 .keys()
                 .all(|id| current.captures.contains_key(id) || current.inputs.contains_key(id));
+            // The control need not show each value that it sends. The person
+            // chose the action with the values that their page had.
+            let unchanged = current.captures.iter().all(|(id, value)| {
+                args.get(id)
+                    .is_some_and(|sent| sent.value.same_key(&value.value))
+            });
             let confirmed = current.inputs.iter().all(|(id, key)| {
                 let value = match (args.get(id), current.input_wrappers.get(id)) {
                     (Some(arg), Some(field)) => match &*arg.value {
@@ -829,7 +855,7 @@ impl Transaction for Approval<'_> {
                 };
                 value.is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
             });
-            return self.peer.active() && known && confirmed;
+            return self.peer.active() && known && unchanged && confirmed;
         }
         self.peer.active()
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)

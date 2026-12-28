@@ -5,6 +5,7 @@ mod session;
 pub use session::SessionIds;
 pub(crate) use session::{
     MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
+    valid_tab_values,
 };
 
 use crate::{
@@ -126,6 +127,8 @@ pub(crate) struct Passed<T> {
     /// The wrapper whose input the reader may not read, if the path ends there.
     /// Only `Live::member_owner` states it.
     pub hidden: Option<T>,
+    /// The wrappers that the path goes through.
+    pub path: std::collections::BTreeSet<Identifier>,
 }
 
 impl<'a> ExportPath<'a> {
@@ -151,6 +154,7 @@ impl<'a> ExportPath<'a> {
             owner,
             label: self.label,
             hidden: None,
+            path: self.seen,
         }
     }
 
@@ -314,12 +318,31 @@ impl Target {
 }
 
 impl Resolver<'_> {
-    pub(crate) fn access(&self, store: &Store) -> Option<Role> {
+    /// The role a write is admitted under. A bound on reads does not limit
+    /// it, since a write only moves data upward.
+    pub(crate) fn writes_as(&self, store: &Store) -> Option<Role> {
         let role = role(
             self.actor,
             &self.roles.clone().with_members(store.members()),
         )?;
         Some(self.verified.map_or(role, |a| role.min(a.cap())))
+    }
+
+    /// The role under which the session is sent what an address names. A bound
+    /// below the space's readers leaves none (IDENT-17).
+    pub(crate) fn access(&self, store: &Store) -> Option<Role> {
+        let role = self.writes_as(store)?;
+        let Some(verified) = self.verified else {
+            return Some(role);
+        };
+        let members = self.roles.clone().with_members(store.members());
+        // A resolver for the person a read delegation names uses its bound.
+        let admitted = if self.actor == verified.access_principal() {
+            verified.admits_space(&members)
+        } else {
+            verified.admits_read_space(&members)
+        };
+        admitted.then_some(role)
     }
 
     /// RULING-PENDING(ADDR-15) All absent and unreadable designations have

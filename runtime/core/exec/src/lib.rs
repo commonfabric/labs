@@ -12,6 +12,7 @@ pub mod demand;
 pub mod eval;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod firing;
+mod footprint;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod instances;
 pub mod issues;
@@ -28,8 +29,6 @@ pub mod render;
 pub mod requests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod roles;
-#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-pub mod rules;
 pub mod runtime;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod scalar;
@@ -204,28 +203,3 @@ pub mod remote;
 pub mod space_instance;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod upgrade;
-
-/// TEMPORARY: names the line at which a page was given up.
-pub(crate) trait Traced: Sized {
-    fn tr(self) -> Self;
-}
-
-impl<T> Traced for Option<T> {
-    #[track_caller]
-    fn tr(self) -> Self {
-        if self.is_none() {
-            eprintln!("TRACE none at {}", std::panic::Location::caller());
-        }
-        self
-    }
-}
-
-impl<T, E: std::fmt::Debug> Traced for Result<T, E> {
-    #[track_caller]
-    fn tr(self) -> Self {
-        if let Err(error) = &self {
-            eprintln!("TRACE {error:?} at {}", std::panic::Location::caller());
-        }
-        self
-    }
-}

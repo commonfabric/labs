@@ -1,6 +1,7 @@
 //! Signed loopback sessions share one socket and reuse the same request IDs.
 
 use super::*;
+use crate::Label;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
 use commonfabric_core_protocol::lifecycle::open_bytes;
 use commonfabric_core_protocol::protocol::ClientMessage;
@@ -1140,6 +1141,268 @@ async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn a_refused_writing_session_leaves_the_previous_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, _peer) = journal_session(journal.clone()).await?;
+    let (writer, _writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let (mut other, _other_peer) = journal_session(journal).await?;
+    other.branch = Some(1);
+    assert!(client.submit_through(Some(other)).is_err());
+    assert!(client.writer.is_some());
+    client.submit_through(None)?;
+    assert!(client.writer.is_none());
+    Ok(())
+}
+
+/// Answers the resolution and description of a space, whose existence has
+/// `label`.
+async fn describe_space(peer: &mut Socket, space: Id, label: Option<Label>) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::{
+        describe::{Describe, Described},
+        outcome::ObservationLabel,
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    assert!(target.address.ends_with("/~space"), "{}", target.address);
+    let (lineage, plan) = (LineageId([4; 32]), PlanHash([5; 32]));
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let description = Described {
+        origins: None,
+        seq: 2,
+        request_id: request.request_id,
+        lineage,
+        plan_hash: plan,
+        system: false,
+        exports: vec![],
+        existence: label.map(|label| ObservationLabel { id: 1, label }),
+        indexes: vec![],
+    };
+    send(peer, 0, description.encode().unwrap()).await
+}
+
+#[tokio::test]
+async fn the_label_of_a_space_is_the_one_the_server_states() -> Result<()> {
+    let readers = Label {
+        confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("did:ada".into())]],
+        ..Default::default()
+    };
+    for stated in [Some(Label::default()), Some(readers), None] {
+        let dir = tempfile::tempdir()?;
+        let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+        let row = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["items".into()],
+        )?;
+        let space = client.principal().digest();
+        let respond = describe_space(&mut peer, space, stated.clone());
+        let ask = async { Ok(client.space_label(&row).await.ok()) };
+        // A space with no stated label is an error, not a public space.
+        assert_eq!(tokio::try_join!(ask, respond)?.0, stated);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result<()> {
+    use commonfabric_core_protocol::{
+        outcome::{self, Disposition, Shown, Value},
+        outcome_query::{OutcomeQuery, Settled, SettledState},
+        protocol::{EventOutcome, FrameMessage, Outcome},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let (writer, mut writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let instance = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let verb = crate::at(&instance, crate::Entity::Row([6; 32]), vec!["reset".into()])?;
+    let id = [7; 32];
+    assert_eq!(client.journaled_target(id)?, None);
+    let space = client.principal().digest();
+    let receipt = |disposition| outcome::Outcome {
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition,
+        observation: None,
+    };
+    let respond = async {
+        describe_target(&mut peer, space).await?;
+        let signed = interaction::Signed::decode(&binary(&mut writer_peer).await?).unwrap();
+        let interaction::Body::Invoke(event) = signed.body else {
+            panic!("Expected a signed verb call")
+        };
+        assert_eq!(event.client_event_id, id);
+        let hidden = FrameMessage {
+            seq: 1,
+            replies: vec![EventOutcome {
+                client_event_id: id.to_vec(),
+                kind: Outcome::Receipt(Box::new(receipt(Disposition::Undisclosed))),
+            }],
+            ..Default::default()
+        };
+        send(&mut writer_peer, 0, hidden.encode_batch(1, &[]).unwrap()).await?;
+        let query = OutcomeQuery::decode(&binary(&mut peer).await?).unwrap();
+        assert_eq!(query.client_event_id, id);
+        let settled = Settled {
+            seq: 3,
+            request_id: query.request_id,
+            state: SettledState::Found(receipt(Disposition::Committed {
+                positions: Default::default(),
+                result: Shown::Value(Value::Unit),
+                minted: vec![],
+            })),
+        };
+        send(&mut peer, 0, settled.encode().unwrap()).await
+    };
+    let call = async { client.call(&verb, json!({}), id, &mut |_| Ok(false)).await };
+    let (outcome, ()) = tokio::try_join!(call, respond)?;
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+    assert_eq!(client.journaled_target(id)?, Some(instance));
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+/// Accepts a client of the deployment `server` at `listener`: its request for
+/// the description, its session, and a further session for its writes.
+async fn accept_with_writer(
+    listener: &TcpListener,
+    server: &SigningKey,
+    person: &Credentials,
+) -> Result<Socket> {
+    let authority = listener.local_addr()?.to_string();
+    let description = signed_description(server, &authority, "/ws".into())?;
+    serve_description(listener, &description).await?;
+    let (mut peer, _) = accept_socket(listener).await?;
+    let open = challenge_for(&authority, &mut peer, server, 1, person, None).await?;
+    welcome(&mut peer, server, open, person.signer.did(), 0, 60000).await?;
+    assert_eq!(binary(&mut peer).await?, Further.encode());
+    let open = challenge_for(&authority, &mut peer, server, 2, person, None).await?;
+    welcome(&mut peer, server, open, person.signer.did(), 1, 60000).await?;
+    Ok(peer)
+}
+
+/// Loses the connection of a writing session after it sent a call. The server
+/// has recorded the call if `recorded`.
+async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
+    use commonfabric_core_protocol::{
+        outcome::{self, Disposition, Shown, Value},
+        outcome_query::{OutcomeQuery, Settled, SettledState},
+        protocol::{EventOutcome, FrameMessage, Outcome},
+    };
+
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let id = [7; 32];
+    let receipt = || outcome::Outcome {
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition: Disposition::Committed {
+            positions: Default::default(),
+            result: Shown::Value(Value::Unit),
+            minted: vec![],
+        },
+        observation: None,
+    };
+    let respond = async {
+        let mut peer = accept_with_writer(&listener, &server, &person).await?;
+        describe_target(&mut peer, person.signer.did().digest()).await?;
+        let sent = binary(&mut peer).await?;
+        assert_eq!(interaction::Signed::decode(&sent).unwrap().session_slot, 1);
+        drop(peer);
+
+        let mut peer = accept_with_writer(&listener, &server, &person).await?;
+        // The session that reads asks before anything is sent again.
+        let asked = binary(&mut peer).await?;
+        assert_eq!(Routing::decode(&asked).unwrap().session, 0);
+        let query = OutcomeQuery::decode(&asked).unwrap();
+        assert_eq!(query.client_event_id, id);
+        let state = if recorded {
+            SettledState::Found(receipt())
+        } else {
+            SettledState::NotRecorded {
+                trimmed_before_ms: 0,
+            }
+        };
+        let settled = Settled {
+            seq: 1,
+            request_id: query.request_id,
+            state,
+        };
+        send(&mut peer, 0, settled.encode().unwrap()).await?;
+        if !recorded {
+            let resent = binary(&mut peer).await?;
+            assert_eq!(
+                interaction::Signed::decode(&resent).unwrap().session_slot,
+                1
+            );
+            let frame = FrameMessage {
+                seq: 1,
+                replies: vec![EventOutcome {
+                    client_event_id: id.to_vec(),
+                    kind: Outcome::Receipt(Box::new(receipt())),
+                }],
+                ..Default::default()
+            };
+            send(&mut peer, 1, frame.encode_batch(1, &[]).unwrap()).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(peer)
+    };
+    let call = async {
+        let mut client = Client::connect(&endpoint, person.clone(), journal.clone(), None).await?;
+        let writer = client.open_further_session(person.clone()).await?;
+        client.submit_through(Some(writer))?;
+        let verb = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["reset".into()],
+        )?;
+        let outcome = client
+            .call(&verb, json!({}), id, &mut |_| Ok(false))
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((client, outcome))
+    };
+    let both = async { tokio::try_join!(call, respond) };
+    let ((client, outcome), _peer) = timeout(TIMEOUT, both).await??;
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+    // Later writes go through a writing session of the new connection.
+    assert!(client.writer.as_ref().is_some_and(|w| w.is_connected()));
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn call_10_a_lost_writing_session_learns_of_a_recorded_call() -> Result<()> {
+    call_through_a_lost_writer(true).await
+}
+
+#[tokio::test]
+async fn call_10_a_lost_writing_session_sends_an_unrecorded_call_again() -> Result<()> {
+    call_through_a_lost_writer(false).await
+}
+
 /// Journals a call whose connection ends before the server answers it.
 async fn cut_off_call(journal: &Journal, id: Id) -> Result<()> {
     let (mut client, mut peer) = journal_session(journal.clone()).await?;
@@ -2156,5 +2419,29 @@ async fn a_session_on_another_host_authenticates_the_deployment_authority() -> R
     )?;
     assert_eq!(client.endpoint, endpoint);
     assert_eq!(client.authority.to_string(), authority);
+    Ok(())
+}
+
+/// The peer answers nothing, so only the bound lets through a further request.
+#[tokio::test]
+async fn a_session_leaves_room_in_the_mailbox_of_its_server() -> Result<()> {
+    let (client, _peer) = journal_session(Journal(Default::default())).await?;
+    let bytes =
+        ClientMessage::Unsubscribe(commonfabric_core_protocol::protocol::UnsubscribeMessage {
+            sub_id: 1,
+        })
+        .encode()?;
+    let mut waiting = Vec::new();
+    for id in 1..=routes::MAX_UNANSWERED as u32 {
+        waiting.push(
+            client
+                .start_request(Key::Request(id), bytes.clone(), false)
+                .await?,
+        );
+    }
+    let mut next = Box::pin(client.start_request(Key::Request(100), bytes.clone(), false));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(waiting.pop());
+    next.await?;
     Ok(())
 }

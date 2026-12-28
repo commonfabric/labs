@@ -102,6 +102,64 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
     }
 }
 
+/// The verifier checks the same order of parameters. The compiler gives no plan
+/// with captures here, so the test adds one.
+#[test]
+fn the_comparison_of_a_sort_gets_two_elements_and_then_its_captures() {
+    let mut app =
+        app("const a = [-3, 1, 2]; a.sort((x, y) => x - y); s.written = JSON.stringify(a);");
+    app.change_plan(|plan| {
+        let sort = plan
+            .functions
+            .iter_mut()
+            .flat_map(|f| &mut f.body.instructions)
+            .scan(None, |first, instruction| {
+                if let Operation::ArrayNew { elements } = &instruction.operation {
+                    *first = elements.first().copied();
+                }
+                Some((*first, &mut instruction.operation))
+            })
+            .find_map(|(first, operation)| match operation {
+                Operation::ArraySort {
+                    compare, captures, ..
+                } => {
+                    captures.push(first?);
+                    Some(*compare)
+                }
+                _ => None,
+            });
+        let compare = sort.expect("a sort after its array");
+        let number = plan.functions[compare.0 as usize].body.parameters[0];
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![number; 3],
+            result: number,
+        });
+        let arithmetic = |op, left, right| Instruction {
+            operation: Operation::NumberArithmetic {
+                op,
+                left: ValueId(left),
+                right: ValueId(right),
+            },
+            result: Some(number),
+        };
+        let compare = &mut plan.functions[compare.0 as usize];
+        compare.signature = signature;
+        compare.result_label = LabelExpr::Dynamic;
+        compare.body.parameters = vec![number; 3];
+        // The captured `-3` turns the order around.
+        compare.body.instructions = vec![
+            arithmetic(Arithmetic::Subtract, 0, 1),
+            arithmetic(Arithmetic::Multiply, 3, 2),
+        ];
+        compare.body.exit = Exit::Return {
+            value: Some(ValueId(4)),
+        };
+    });
+    let run = app.load_as_reference("x", 100_000);
+    assert_eq!(app.written(&run, "written"), json::text("[2,1,-3]"));
+}
+
 #[test]
 fn a_position_outside_an_array_ends_the_event_when_it_is_assigned() {
     for position in ["4", "-1", "0.5"] {

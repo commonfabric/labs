@@ -174,8 +174,8 @@ pub fn read_key(bytes: &[u8]) -> Option<&[u8; KEY_BYTES]> {
 /// what each stored record of the runtime holds. It is written as a
 /// `COSE_Sign1` that carries the statement, and then the signer's key.
 ///
-/// A delegation, a revocation, a release statement, a succession statement,
-/// an endorsement and the evidence of a gesture are each one of these. They
+/// A delegation, a revocation, a release statement and the evidence
+/// of a gesture are each one of these. They
 /// differ in the statement, which opens with the purpose of its kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SignedRecord<'a> {
