@@ -1314,6 +1314,10 @@ the wish shows nothing until then, and the rest of the page stays. A page with a
 list that is filtered by the wish shows nothing at all until then. An event
 whose handler reads the wish waits.
 
+A handler can read fields of instances that the tab keeps in `PerSession`
+values. One press resolves up to 64 instances named only by the tab. Reading
+a field of another such instance beyond this limit fails.
+
 A handler can read a `PerSession` list and store what it finds there, as in
 `s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
 of the list to the server, with the fields that the handler reads. A long list
