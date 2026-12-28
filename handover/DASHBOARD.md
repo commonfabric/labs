@@ -379,49 +379,47 @@ const clearOld = handler<{}, State>((_, s) => {
 
 > **Goals:** Page load `< 300 ms` · In-pattern clicks **instant (a few frames, `local: true`)** · Minimal server rows read (`rows` is the primary hardware-independent signal).
 
-### 2.1 Current `bench-pages` Baseline on `main` (`pages.work.json` at `f5e9057905`)
+### 2.1 Fresh 27-Page `bench-pages` Baseline on `main` (W54 at `7a06ff3c95`, Dec 28)
 
-All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by worst press rows, then load rows):
+> **Milestone:** **27 / 27 page reloads are now under 300 ms** (medians **74–192 ms**; median across all 27 pages **118 ms**, dropping further to **96 ms** with `#11612`!). Combined 27-page rows dropped from **17,567** (`f5e9057905`) → **15,518** (`9e4f623be3`) → **6,153** (`#11543` / W54 baseline, **-65.0%**) → **~5,629** projected after `#11602` (merged) + `#11612` (open, green) (**-68.0% total!**). First opens `< 300 ms`: **12/27**; local presses: **25/59** (rising sharply once `#11557` + `#11597` + `#11604` land!).
 
-| Page | Load Rows | Load Bytes | Max Press Rows | Local Presses | Primary Bottleneck / Note |
+All 27 benchmark pages (release build, Apple M5 Max, Chrome, 5 iterations; load = median reload; max press includes 10-visitor cases; raw data in [bench-27-pages-w54.json](file:///Users/berni/.gemini/antigravity-cli/brain/41640c1e-79be-4220-9525-1f7277028523/scratch/out/bench-27-pages-w54.json)):
+
+| Page | Load Rows (was) | Load Bytes | Max Press Rows (was) | Local Presses | Primary Remaining Bottleneck |
 |---|---:|---:|---:|:---:|---|
-| **lunch-poll** | 460 | 146 KB | **1,731** *(10 visitors)* / 311 *(1)* | 4 / 4 | **SIDE-428:** writer re-reads 2 rows/list-row per open subscriber (+142 rows/visitor) |
-| **long-list** | 387 | 80 KB | **274** *(10 visitors)* / 44 *(1)* | **0 / 4** | Non-local presses + O(visitors) fan-out reads |
-| **battleship** | 322 | 289 KB | **223** *(Reset)* / 25 *(A1)* | **0 / 3** | Non-local presses; `I'm Player 1` sends 97 KB |
-| **many-spaces** | 391 | 94 KB | **171** | **0 / 4** | Cross-space reads + non-local presses |
-| **laundry-room** | 363 | 430 KB | **107** | 2 / 2 | Large initial payload (430 KB) |
-| **cuttings** | 356 | 461 KB | **102** | **0 / 2** | Nearly empty seed in `bench-pages`; non-local presses |
-| **mikas-shop** | 370 | 787 KB | **99** | **0 / 2** | Heavy initial payload (787 KB) + non-local presses |
-| **shadow-line** | 347 | 163 KB | **96** | **0 / 2** | Non-local presses |
-| **bar-42** | 372 | 556 KB | **95** | **0 / 4** | Heavy initial payload (556 KB) + non-local presses |
-| **nine-part-machine** | 341 | 155 KB | **92** | 2 / 2 | Moderate press row reads |
-| **shared-note** | 391 | 157 KB | **90** | 2 / 4 | Text edits + 2 non-local presses |
-| **line-4-is-bruno** | 365 | **1,093 KB** | **51** | 4 / 4 | **Slowest press (~200 ms)**; 1.09 MB load; 55–66 KB/press despite `syncs=0, tx=0` |
-| **two-sleeves** | 362 | **1,189 KB** | **51** | **0 / 2** | **2nd slowest (~125 ms)**; 1.19 MB load; 45 KB/press despite `PerSession` (`syncs=0, tx=0`) |
-| **line-4-blank-network** | 364 | 429 KB | **51** | 2 / 2 | Same 51-row floor on `PerSession` presses |
-| **snowed-at-christmas** | 359 | 380 KB | **51** | 5 / 5 | Nearly empty seed in `bench-pages` |
-| **budget-tracker** | 416 | 158 KB | **35** | **0 / 2** | Non-local presses |
-| **topics** | 333 | 131 KB | **28** | **0 / 4** | Selecting a topic or switching tab waits for server |
-| **habit-tracker** | 326 | 107 KB | **23** | **0 / 1** | Toggling a habit waits for server |
-| **project-list** | 322 | 144 KB | **23** | 2 / 2 | Baseline 322-row load floor |
-| **counter** | 322 | 67 KB | **22** | **0 / 2** | **Red flag:** 1-integer app loads 322 rows, reads 22 rows/click, waits for server |
-| **do-you-know-anyone-notebook** | 325 | 116 KB | **18** | **0 / 2** | Non-local presses |
-| *6 zero-press pages* (`oven-2-is-lying`, `nine-assumptions`, `oat-milk-court`, `one-paragraph`, `do-you-know-anyone`, `nine-part-machine-box-office`) | 339–371 | 79–281 KB | 0 | — | All sit on the same ~322–371 row load floor |
+| **long-list** | **180** *(387)* | 81 KB | **484 → 284** *(via `#11602`!)* | 0 / 4 | 10 `collection-length` scans (60k/70k VM steps); first mark promotes relation (2,036 rows); Step 2/4 local clicks |
+| **battleship** | **136** *(322)* | 290 KB | **213** *(223)* | 0 / 3 | Reset reads 202 rows; non-local presses (Step 2 `#11557` in complete run!) |
+| **lunch-poll** | **141** *(460)* | 148 KB | **68** *(was **1,731**, -96.1%!)* | 4 / 4 | 40 rows of repeated 10-visitor metadata (20 snapshot versions, 10 image + 10 plan pos) |
+| **many-spaces** | **163** *(391)* | 95 KB | **52** *(171)* | 0 / 4 | Cross-space event latency |
+| **laundry-room** | **150** *(363)* | 433 KB | **34** *(107)* | 2 / 2 | 200–206 ms to settle |
+| **cuttings** | **154** *(356)* | 474 KB | **32** *(102)* | 0 / 2 | Large reload (`#11373` cuts ~71%), non-local selection |
+| **mikas-shop** | **157** *(370)* | 791 KB | **29** *(99)* | 0 / 2 | 8 cold syncs; large reload (`#11373`) |
+| **budget-tracker** | **230** *(416)* | 160 KB | **27** *(35)* | 0 / 2 | Highest reload row count |
+| **bar-42** | **159** *(372)* | 559 KB | **27** *(95)* | 0 / 4 | 67–78 KiB per press |
+| **shadow-line** | **147** *(347)* | 165 KB | **27** *(96)* | 0 / 2 | Non-local `time` changes (**Step 3 `#11597` in complete run!**) |
+| **nine-part-machine** | **144** *(341)* | 156 KB | **26** *(92)* | 2 / 2 | Server confirmation |
+| **topics** | **152** *(333)* | 139 KB | **20** *(28)* | 0 / 4 | Non-local navigation (Step 2 `#11557`!) |
+| **shared-note** | **147** *(391)* | 160 KB | **17** *(90)* | 2 / 4 | Server-dependent resolve/reopen |
+| **line-4-is-bruno** | **163** *(365)* | 1,112 KB | **16** *(51)* | 4 / 4 | First paint now **34 ms** (was ~200 ms); 42 KB view patches + policy |
+| **two-sleeves** | **160** *(362)* | 1,196 KB | **16** *(51)* | 0 / 2 | First paint now **44 ms** (was ~125 ms); 36.5 KB policy/envelope vs 3.3 KB view diff |
+| **line-4-blank-network** | **162** *(364)* | 434 KB | **16** *(51)* | 2 / 2 | Reload payload (`#11373`) |
+| **snowed-at-christmas** | **157** *(359)* | 382 KB | **16** *(51)* | 5 / 5 | Per-session updates |
+| **habit-tracker** | **144** *(326)* | 108 KB | **13** *(23)* | 0 / 1 | Cold open, non-local toggle (Step 2 `#11557`!) |
+| **project-list** | **136** *(322)* | 146 KB | **13** *(23)* | 2 / 2 | 502 first-open rows |
+| **counter** | **136 → 126** *(322)* | 70 KB | **12** *(22)* | **2 / 2** | `text_sites` existence check burns 571/871 VM steps returning 0 rows |
+| **do-you-know-anyone-notebook** | **139** *(325)* | 117 KB | **10** *(18)* | 0 / 2 | Cold open, non-local selection |
+| *6 zero-press pages* (`oven-2-is-lying`, `nine-assumptions`, `oat-milk-court`, `one-paragraph`, `do-you-know-anyone`, `nine-part-machine-box-office`) | **141–169** *(339–371)* | 80–283 KB | 0 | — | All cut ~55–60% vs `f5e9057905` (and another -10 to -13 rows each with `#11612`!) |
+| **27-Page Total** | **4,168 → 3,844** *(9,713)* | **8.39 MB** | **1,985 → 1,785** *(7,854)* | **25 / 59** | **Combined 17,567 → 6,153 → 5,629 (-68.0%!)** |
 
-### 2.2 Structural Bottlenecks Highlighted by `work_of_a_press.json` & Profiling
+### 2.2 Top Remaining Bottlenecks Found by W54 (Next Perf Wave Candidates)
 
-| Bottleneck | Measured Cost on `main` | Fix Status |
-|---|---|---|
-| **Non-local clicks ("Not root of space" + text fields)** | 70/102 pages wait for server (`local: false` on `counter`, `topics`, `habit-tracker`, `two-sleeves`, `long-list`, `battleship`) | **Wave 2:** `#11512` + Step 1 (`show-changes-at-once.md`) |
-| **Typing loads every list in `refresh_controls`** | 86 ms of 255 ms per keystroke at 10,000 messages | **Merged (`3ec8b9affa`):** **`#11538`** (**20,004 -> 10,004 rows/keystroke**) |
-| **Selected row inside sorted window decodes whole list** | 2,001 rows decoded on page open | **Merged (`9fbc731ddf`):** **`#11534`** (**2,001 -> 1 row** cold-open hydration!) |
-| **Per-press evaluator / style / repaint overhead** | Heaviest pages spend excess instructions per press | **In Progress (W2):** `#11393` + `#11387` + `#11389` (15–26% fewer instructions) |
-| **Space open decodes old save sources & every plan** | Slow cold space wake | **Merged (`63f0e82768`, `662a5ac6ec`):** **`#11400` + `#11402`** |
-| **Re-reading every card on list-of-cards press** | **24 `rows_read` + 6 `writer_rows_read` PER CARD** | **CI + Cubic Green (W8):** **`#11294`** (at 100 cards: **2,456 -> 31 `rows_read`**, **642 -> 33 `writer_rows_read`**!) |
-| **Re-reading every card shown on page after any press (SIDE-426)** | **+24 `rows_read` + 6 `writer_rows_read` PER CARD** | **Wave 2/3:** No PR yet — high-value new perf work |
-| **Multi-visitor fan-out (`lunch-poll` 1,729 rows) & SIDE-428** | `Execution::project_with` reloaded 126 dict/image rows × 10 visitors (`1,729` rows); multi-page `add` scans per worker (`225 -> 945` for 10 -> 100 items) | **Part 1 Merged (`755e267925`): `#11541`** cuts `lunch-poll` **1,729 -> 469 rows (-72.9%)**; `#11543` cuts it further to **196 rows (-88.7%)**; Part 2 (preserve worker list projections) queued next |
-| **322-row load floor, 51-row PerSession floor & 22-row press floor** | **Exact SQL breakdown (W9):** Counter load = **87 reader schema checks**, 60 dict rows, 36 instance lookups, 36 writer blobs (0 app rows!); PerSession = 13 schema checks, 7 instances, 6 image counters, 4 `plan_cache_position`, 3 source locks, 6 blobs (0 app rows!) | **PR Ready (W13): `#11543`** cuts **58% of open rows & 64% of press rows across all 27 pages** (`counter` 327→134 / 22→13, `two-sleeves` 367→156 / 49→16, `topics` 338→145 / 28→21, `lunch-poll` 10-visitor **1,729→196**!) |
-| **1.1 MB initial loads & 50 KB/press wire payloads** | `two-sleeves` (1.19 MB), `line-4-is-bruno` (1.09 MB) | **Wave 2:** `#11373` (plan caching, -71% load bytes) + inspect wire diff size |
+| Priority | Bottleneck | Measured Cost on `main` | Fix Status |
+|---|---|---|---|
+| **1** | **Non-local clicks (34/59 presses wait for server)** | `habit-tracker`, `topics`, `two-sleeves`, `long-list`, `battleship`, `shadow-line` | **In complete run (`31605903c8`):** **`#11557` (Step 2)** + **`#11597` (Step 3 `time`)**; Step 4 (`#11604` whole-list) in W52! |
+| **2** | **Reload wire bytes (8.39 MB across 27 pages) & `two-sleeves` 36.5 KB policy resend** | `two-sleeves` 1.2 MB reload & 39.8 KB/press (only 3.3 KB view diff); `line-4-is-bruno` 1.1 MB reload & 42 KB view diff | **In complete run (`31605903c8`):** **`#11373`** (-71% reload bytes!); policy-envelope trim queued next |
+| **3** | **Repeated subscription snapshot reads across all 27 pages** | 46 snapshot-version rows on `counter` reload (90/136 rows across 5 subscriptions) | **PR Ready & Green (`#11612`):** cuts ALL 27 reloads **4,168 → 3,844 (-7.77%)**, first-open **10,138 → 9,465 (-6.64%)**, median reload **118 → 96 ms (-18.6%)**! |
+| **4** | **Cold opens (>300 ms on 15/27 pages) & `long-list` first mark (2,036 rows)** | First solo mark promotes relation (2,036 rows); 10 `collection-length` queries burn **60,110/70,203 VM steps**; `text_sites` check burns **571/871 VM steps** per press | **Next perf wave** (after `#11612` lands) |
+| **5** | **Displayed cards with numbers (SIDE-426)** | 1 projection + 2 reader + 1 writer row per card on hit/note/like (+4 reader / +3 writer on add); title-only already 0 slope | **Next perf wave** |
 
 ### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
 
