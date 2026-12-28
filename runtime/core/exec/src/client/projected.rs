@@ -7,7 +7,7 @@ use std::{cell::OnceCell, sync::Arc};
 use super::*;
 use crate::{
     cfc,
-    render::{ChildKey, Command, Parent, SlotRef, replaced},
+    render::{ChildKey, Command, Parent, SlotRef, UNAVAILABLE, replaced},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -147,11 +147,12 @@ pub(crate) fn slot_text(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     counters: &mut EvalCounters,
+    fuel: u64,
 ) -> Result<Datum, Refusal> {
     let def = &eval.plan().views[&view];
     let output = eval
         .as_view()
-        .query(def.query, &[], labels, BUDGET, counters)?;
+        .query(def.query, &[], labels, fuel, counters)?;
     let [row] = output.rows.as_slice() else {
         return Err(Refusal::Missing);
     };
@@ -385,9 +386,6 @@ fn hidden_region(
     }
     Ok(false)
 }
-
-/// Shown where a member cannot be drawn.
-const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
 struct Entry {
@@ -829,7 +827,15 @@ impl Windows {
             );
             eval.delivered = Some((&delivered, &[]));
             if let Some(field) = scalar {
-                let text = match slot_text(&eval, m.view, field, &root.display, labels, counters) {
+                let text = match slot_text(
+                    &eval,
+                    m.view,
+                    field,
+                    &root.display,
+                    labels,
+                    counters,
+                    BUDGET,
+                ) {
                     Err(Refusal::Refused | Refusal::Missing) => continue,
                     result => result?,
                 };
@@ -915,6 +921,7 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
+            // The reference that chooses what the place shows, if a row has one.
             let field = match slots.get(place.slot as usize) {
                 Some(TemplateNode::MemberView { member, .. }) => {
                     Some(definition.holes[member].field)
