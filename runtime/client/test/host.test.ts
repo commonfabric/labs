@@ -182,7 +182,7 @@ const rootTemplate = template({
     element("span", [{ kind: "Hole", hole: 0 }]),
     listNode,
   ],
-}, [{ kind: "Text" }]);
+}, [{ kind: "Text" }, { kind: "Title" }]);
 const itemTemplate = template(element("li", [{ kind: "Hole", hole: 0 }]), [
   { kind: "Text" },
 ]);
@@ -194,7 +194,7 @@ const mountScreen: Change = {
   kind: "Mount",
   instance: 1,
   templateKey: key(1, oldHash),
-  parent: { kind: "root" },
+  parent: { kind: "root", subId: 1 },
 };
 const rootList = { instance: 1, list: 0 };
 
@@ -273,6 +273,7 @@ function fixture(
       | "onTick"
       | "confirmReview"
       | "recoverEvents"
+      | "renderer"
     >
     & {
       callerOwnedCore?: boolean;
@@ -418,6 +419,8 @@ function fixture(
       writer.u32(behind);
       return writer.finish();
     },
+    encodeLocate: () => success(),
+    decodeLocate: () => [],
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
     encodeDelivery(bytes, _ordinal, mode) {
@@ -437,6 +440,8 @@ function fixture(
         for (const [subId, values] of resumed) {
           writer.u32(subId);
           writer.blob(values);
+          // Stands for what the core states about the origin of the values.
+          writer.blob(new Uint8Array(16).fill(subId));
         }
         return writer.finish();
       }
@@ -669,6 +674,38 @@ function fixture(
 }
 
 describe("host", () => {
+  it("gives the replacement page the title while a part stays open", async () => {
+    const titles: (string | undefined)[] = [];
+    const f = fixture(undefined, {
+      renderer: { onTitleChange: (title) => titles.push(title) },
+    });
+    f.open();
+    f.stage([mountScreen, setHole(1, 1, "Page")]);
+    f.transport.receive(first(f.transport.subscriptions()[0]!));
+    f.scheduler.paint();
+    f.open(2);
+    f.host.unmount(1);
+    f.open(3);
+    for (const subId of [2, 3]) {
+      f.stage([
+        {
+          kind: "Mount",
+          instance: subId,
+          templateKey: key(1, oldHash),
+          parent: { kind: "root", subId },
+        },
+        setHole(subId, 1, subId === 2 ? "Part" : "Branch"),
+      ]);
+      f.transport.receive(
+        first(f.transport.subscriptions()[subId - 1]!, BigInt(subId)),
+      );
+      f.scheduler.paint();
+    }
+    expect(titles).toEqual(["Page", undefined, "Branch"]);
+    expect(f.errors).toEqual([]);
+    await f.host.close();
+  });
+
   describe("pending displays", () => {
     it("previews on dispatch and sends only after the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
@@ -939,13 +976,14 @@ describe("host", () => {
       f.transport.setConnected(true);
       return f.transport.subscriptions().slice(before);
     };
-    expect(reconnect().map((s) => s.sessionValues)).toEqual([
-      values,
-      undefined,
-    ]);
+    const provenance = new Uint8Array(16).fill(1);
+    const resumed = reconnect();
+    expect(resumed.map((s) => s.sessionValues)).toEqual([values, undefined]);
+    expect(resumed.map((s) => s.provenance)).toEqual([provenance, undefined]);
     // This connection drops too, before the server has answered.
     const [again, other] = reconnect();
     expect(again!.sessionValues).toEqual(values);
+    expect(again!.provenance).toEqual(provenance);
     f.transport.receive(first(again!, 1n));
     f.transport.receive(first(other!, 2n));
     f.resumed.clear();
@@ -958,6 +996,7 @@ describe("host", () => {
     f.resumed.set(1, new Uint8Array());
     const [withheld, unchanged] = reconnect();
     expect(withheld!.positions).toBeUndefined();
+    expect(withheld!.provenance).toBeUndefined();
     expect(unchanged!.positions).toBeDefined();
     f.resumed.clear();
     const [unanswered] = reconnect();
@@ -1928,6 +1967,38 @@ describe("host", () => {
         ["shown", "first", "second", "after"].map(id),
       );
       expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("states which delivery the page showed when the person made an event", () => {
+      const f = fixture();
+      f.show();
+      const press = (name: string) => {
+        const statement = new Uint8Array(25);
+        f.submit({ event: { ...event(name), statement }, changes: [] });
+      };
+      const numbers = (from: number) =>
+        f.transport.events().slice(from).map(({ statement }) =>
+          new DataView(statement!.slice().buffer).getBigUint64(0, true)
+        );
+      press("first");
+      f.transport.receive(frame(2n, [], [{
+        subId: 1,
+        positions: { space: 11n },
+        delta: empty,
+      }]));
+      // The core has the second delivery, and the page does not show it yet.
+      press("unpainted");
+      f.scheduler.paint();
+      f.transport.receive(frame(3n));
+      f.scheduler.paint();
+      // The third delivery had nothing for this view.
+      press("painted");
+      expect(numbers(0)).toEqual([1n, 1n, 2n]);
+      f.transport.setConnected(false);
+      press("offline");
+      f.transport.setConnected(true);
+      expect(numbers(3)).toEqual([0n, 0n, 0n, 0n]);
       expect(f.errors).toEqual([]);
     });
 
@@ -2929,7 +3000,7 @@ describe("host", () => {
               kind: "Mount",
               instance: 1,
               templateKey: key(1, newHash),
-              parent: { kind: "root" },
+              parent: { kind: "root", subId: 1 },
             },
             setHole(1, 0, "kept"),
           ]);
@@ -3470,6 +3541,45 @@ describe("host", () => {
       await closed;
       expect(f.releases).toBe(1);
       expect(f.scheduler.timers.size).toBe(0);
+    });
+
+    it("counts editor packets only against the shared byte limit", async () => {
+      const packet = (seq: bigint) => ({
+        kind: "editors" as const,
+        seq,
+        updates: [{
+          editors: [{
+            subId: 1,
+            view: 2,
+            hole: 3,
+            at: {
+              space: "a1".repeat(32),
+              instance: "a2".repeat(32),
+              path: [],
+              planHash: "a3".repeat(32),
+              template: 4,
+              mount: 5,
+            },
+          }],
+          update: { kind: "snapshot" as const, version: 4n, text: "Milk" },
+        }],
+      });
+      const limit = 257 * encodeMessage(packet(3n)).length +
+        encodeMessage(frame(260n)).length;
+      const f = fixture(undefined, { maxQueuedDeliveryBytes: limit });
+      f.show();
+      const stalled = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => stalled.promise);
+      f.transport.receive(frame(2n));
+      for (let seq = 3n; seq < 260n; seq++) f.transport.receive(packet(seq));
+      f.transport.receive(frame(260n));
+      expect(f.errors).toEqual([]);
+      f.transport.receive(packet(261n));
+      expect(f.errors).toEqual([
+        new Error("Row client delivery backlog exceeded"),
+      ]);
+      await f.host.close();
+      stalled.resolve(success());
     });
 
     it("closes on delivery byte overflow while a core call is stalled", async () => {
@@ -4135,6 +4245,7 @@ describe("host", () => {
       expect(counts()).toEqual(["1", "1"]);
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: { bytes: Uint8Array.of(1, 2, 3) },
@@ -4188,6 +4299,7 @@ describe("host", () => {
       expect(counts()).toEqual(["2", "1"]);
       host.submit({
         instance: 999,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},

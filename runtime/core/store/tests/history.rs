@@ -213,6 +213,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -1498,7 +1499,6 @@ fn bind_effect(s: &mut Store) {
             10,
             false,
             &outbox::Binding {
-                grant: grant(2).id,
                 idempotent: true,
                 response_label: Default::default(),
                 instance: [1; 32],

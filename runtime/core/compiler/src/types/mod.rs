@@ -4,6 +4,7 @@ use crate::{
     AUTHORING_MODULE, Analysis, Diagnostic,
     frontend::{Exports, Origin, literal},
     limits::Budget,
+    lines::Lines,
     resolve::Path,
     table,
 };
@@ -522,6 +523,7 @@ pub(crate) struct Parameter<'a> {
 
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
+    lines: Lines,
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
@@ -560,6 +562,19 @@ pub(crate) struct Source<'a> {
     calls: Map<u32, usize>,
 }
 impl<'a> Source<'a> {
+    /// An error at the start of `span` in this source, which `file` names.
+    pub(crate) fn error(
+        &self,
+        file: &str,
+        span: Span,
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Diagnostic {
+        let text = self.program.source_text;
+        let position = self.lines.position(text, span.start as usize);
+        Diagnostic::positioned(file, position, rule, message)
+    }
+
     pub(crate) fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
@@ -578,6 +593,7 @@ impl<'a> Source<'a> {
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
+            lines: Lines::new(program.source_text),
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
@@ -827,6 +843,8 @@ pub(crate) struct Facts<'a> {
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
     pub listing_permissions: Set<(String, u32)>,
+    /// Patterns that a runtime update must never loosen.
+    pub never_relax: Set<(String, u32)>,
     pub issue_attributes: Map<(String, u32), Attributes>,
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
@@ -922,6 +940,7 @@ impl<'a> Facts<'a> {
             // These are about patterns, handlers and views, which no generic
             // function gives, or are the same for every type argument.
             presentations: _,
+            never_relax: _,
             declarations: _,
             guests: _,
             conditions: _,
@@ -1233,22 +1252,10 @@ impl<'a> Checker<'a, '_> {
         &self.sources[self.file.as_str()]
     }
     fn bad(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Unresolved type",
-            msg,
-        )
+        self.source().error(&self.file, s, "Unresolved type", msg)
     }
     fn error(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Type error",
-            msg,
-        )
+        self.source().error(&self.file, s, "Type error", msg)
     }
     fn step<V>(&mut self, f: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
         self.budget.charge(&self.file, 1)?;

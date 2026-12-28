@@ -54,8 +54,9 @@ So a pull request is judged by work and not by time:
 4. A change that needs more work raises the limit in the same pull request, so a
    reviewer sees it. A change that needs less work lowers it.
 
-Rows, steps, transactions and messages have exact limits. Bytes have a margin of
-2%, because identifiers and compression change them slightly. Syncs can exceed
+Transactions and messages have exact limits. Rows and steps can exceed theirs by
+10%, so that very small increases do not fail a pull request. Bytes have a margin
+of 2%, because identifiers and compression change them slightly. Syncs can exceed
 their limit by one for each transaction, because SQLite sometimes adds one when
 it restarts the write-ahead log. The browser's
 WebAssembly module also has its limit in a file
@@ -73,6 +74,10 @@ do with the items has the number 0.
 
 What exists:
 
+- `deno task work-limits` compares the main actions of the four apps with their
+  limits at two sizes, on each pull request that changes the server, the compiler
+  or one of those apps. See
+  [Limits on the work of an action](../development/BENCHMARKS.md#limits-on-the-work-of-an-action).
 - `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
   the pages in its list, at one size, on `main` every four hours.
 - The server test `work_of_a_press` compares how rows, projections, transactions
@@ -82,7 +87,6 @@ What exists:
 
 What is left:
 
-- The check of the shipped apps on every pull request, at two sizes.
 - That `work_of_a_press` runs on every pull request that changes the server.
 - The queries that a request evaluates over rows in memory. The server does not
   count them.
@@ -140,8 +144,9 @@ timings.
 ### When a check fails
 
 - **Work limit:** the author sees a failed check on the pull request.
-- **Nightly comparison:** CI finds the cause and tells the team. The comparison is
-  a workflow of its own, so a failed run also turns the dashboard's `ci` tile red.
+- **Nightly comparison:** CI finds the cause and comments on the pull request that
+  caused it. The comparison is a workflow of its own, so a failed run also turns the
+  dashboard's `ci` tile red.
 
 After a failed comparison, the workflow does these steps:
 
@@ -152,35 +157,24 @@ After a failed comparison, the workflow does these steps:
    left. A page timing runs a server, a compiler, a browser module and a loader
    for its data, all built from the version that it times. Only `cf` is published,
    and not for every commit. When it cannot narrow the range further,
-   for example because the time for the search has run out, the Topic says
-   that the cause was not found, and why, and gives the range that remains.
-3. It files a Topic on the team board. The Topic names the action, the timings
-   before and after, the commits with their authors, and the run.
+   for example because the time for the search has run out, the run's
+   summary says why and gives the range that remains.
+3. It comments on the pull request that merged as that commit. The comment names
+   the action, the timings before and after, the limit and the run, and says what
+   the author can do. When more than one commit is left, it comments nowhere,
+   because all but one of them are innocent. The run's summary holds the finding in
+   both cases.
 
-The Topic's title names the action and the accepted version. The workflow
-searches for that title first and accepts only a Topic whose whole title is equal.
-Only one run posts at a time. A slowdown that lasts for several nights therefore
-has one Topic.
-It adds a comment only when the action has become slower again by more than its
-limit.
+A slowdown that lasts for several nights has one comment, which later runs edit. A
+pull request that slows several actions of one benchmark also has one comment.
 
-### How CI writes to the team board
+The job that comments does not run the measured programs. It reads their results as
+data. It needs no stored key and no access to the private network: the token that
+GitHub issues for the run may write to pull requests and nothing else.
 
-The board is on the team's private network, which GitHub's machines cannot reach
-by default. A separate job posts the Topic and needs two things:
-
-- **Network access.** The job joins the private network with a login that GitHub
-  issues for that run, as the workflow that deploys Watershed does in
-  `commonfabric/infra`. No network key is stored. The network accepts the login
-  only from this workflow on `main`, and lets it reach only the Watershed server.
-- **A signing key.** Each write to the board is signed. CI has a key of its own,
-  stored as a secret in a GitHub environment that only `main` can use. The key
-  belongs to no person, and its posts carry the name `labs-benchmarks`. The board
-  lets everyone write, so the key needs no special permission.
-
-The job that posts does not run the measured programs. It reads their results as
-data. If it cannot post, it fails and prints the text of the Topic in the run's
-summary, so the red run still holds the finding.
+An author might not notice a comment on a pull request that has merged. The comment
+is the first step, and the red `ci` tile stays until the slowdown is repaired or
+accepted.
 
 ## What to build
 
@@ -219,8 +213,8 @@ and the lower-bound programs as they are, run on request.
 
 Each step is one item. Steps on one line can be built at the same time.
 
-1. Let CI file a Topic: the network login in `commonfabric/infra`, the signing
-   key, and the job that posts. A test post to a test board proves it.
+1. Let CI comment on the pull request that caused a slowdown. A comment on one of
+   our own pull requests proves it.
 2. Nightly server timings (3). Compile and install timings (6). The work limits
    (1) of this step are built.
 3. Nightly page timings (2), after the Topics check lands. Information-flow

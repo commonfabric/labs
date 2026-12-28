@@ -256,7 +256,7 @@ source with the plan.
   to its relation, or replace a limit on readers by a limit on writers.
 
   The second comparison applies only where the server could install that
-  result as a runtime update (LIFE-90, LIFE-91). The installed plan must be
+  result as a runtime update (LIFE-90). The installed plan must be
   known to come from the stored bundle, and the compiler's version must be
   higher than the one that the plan's source record names (PLAN-96). An
   older compiler, as after a rollback, would undo what the newer one
@@ -266,6 +266,19 @@ source with the plan.
   newer compiler made the installed plan, and where that plan is not known
   to come from the stored bundle. The server takes the bundle from its own
   record and never from the client.
+
+  Where a statement of LIFE-91 holds, the server also compiles the stored
+  bundle again if no label differs. A save is refused if its plan keeps
+  anything that this result loosens, in the pattern itself or in one that it
+  embeds. The refusal names the change and says whether the source or an owner
+  made the statement. So a source that states the stricter form itself is
+  accepted. Changes are compared by their place, and an embedded pattern is
+  also found where the source moved it. If the compiler and the source both
+  let another handler write one field, the save is refused. In the cases
+  above where the stored bundle gives no second plan, nobody can tell which
+  changes the compiler made. Then only the labels of stored rows are judged,
+  and the report of the save says why. A second compile that the server did
+  not finish is no such case. The save then fails and can be sent again.
 
   This holds for the saves that owners send. A server installs the patterns it
   ships, the releases of a follow, and the plans that it compiles again
@@ -296,17 +309,29 @@ source with the plan.
   compares again. Spaces that run one release share the result of one
   compile. The server runs these compiles one at a time, under its own
   principal's bounds (SERVER-53).
-- **LIFE-91.** A pattern's source, or an owner for an instance, may state
-  that a runtime update never loosens anything. This covers all that a
+- **LIFE-91.** A pattern's source, or an owner for a lineage in a space, may
+  state that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
   and integrity floors, and a writer that the new plan adds. Such an
   update is then not installed in that space until an owner admits it.
   What counts is the statement that applied when the update began. A new
   plan cannot remove it, and only an owner ends one that an owner made.
-  Because all instances of a lineage in a space run one plan (LIFE-15),
-  the statement on one instance holds back all of them. Where the core no
-  longer runs the plan they hold, they stop until an owner decides. The
-  statement is off by default, and no surface offers it unasked.
+  An owner's statement stays until an owner withdraws it or forgets the
+  lineage. Whoever removes an instance does not end it. A statement in the
+  source of a pattern also covers the patterns that it embeds, and one in the
+  source of an embedded pattern covers that pattern. A release that a follow
+  installs is the publisher's update, so no statement holds it back. Where the
+  core no longer runs the plan they hold, the instances stop until an owner
+  decides. The statement is off by default, and no surface offers it unasked.
+
+  All members see an owner's statement in `runtimeUpdateStatements` (LIFE-68).
+  So a session that stated a bound on
+  what it reads cannot make or withdraw it (IDENT-26). A session that acts for
+  an owner without such a bound can. An owner's statement is not a record of
+  the space's administration, because a server that does not know a kind of
+  record cannot open the space. A server that does not know the statement
+  opens the space and does not follow it. A plan whose source makes the
+  statement does not decode there, and LIFE-98 applies to it.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
   meaning, also runs the old one, and compiles the plans that use it again
   in background turns, in parked spaces too. A later build drops the old
@@ -330,8 +355,10 @@ source with the plan.
   built for the plans named in LIFE-99, including refused and outdated plans
   under a follow.
   The parts on rewriting stored rows, on statements about the old plan, and on
-  a looser label or integrity floor remain open. LIFE-91 through LIFE-93 are
-  not built. LIFE-96 and LIFE-97 are.
+  a looser label or integrity floor remain open. A source or an owner can make the
+  statement in LIFE-91. A save and an installation by the server follow it,
+  but an owner cannot admit an update that the source holds back. LIFE-92
+  and LIFE-93 are not built. LIFE-96 and LIFE-97 are.
 
   An upgrade that tightens a confidentiality label writes nothing into
   the rows. A later correction opens the rows that a mistaken compiler closed.
@@ -419,6 +446,10 @@ source with the plan.
   with every fix gives an unfixed plan again, or the space refuses the result
   for good, the server leaves the plan until the compiler lists another fix.
 
+  An installation by the server follows LIFE-91 even when the plan belongs
+  to a followed lineage. A statement by an owner can be withdrawn, so the
+  server can try again. A statement in the source holds for this build.
+
   A followed lineage stays followed, and the next release replaces the
   server's plan as it would replace the release's own (LIFE-90). A space that
   was restored from a backup first gets the releases that it lacks
@@ -434,8 +465,8 @@ source with the plan.
   for good:
 
   - A setting of the operator names plans by their hashes: `reviewed_actions`
-    or `require_plan_endorsement` (CLIENT-70), or a connector binding for the
-    space. The server then replaces no plan that such a setting could name.
+    or `require_plan_endorsement` (CLIENT-70). The server then replaces no plan
+    that such a setting could name.
   - The plan is a release of the Proposals pattern, to which the server applies
     rules of its own (EFFECT-54).
 
@@ -447,7 +478,7 @@ source with the plan.
   pattern can be used for a room again once its publisher releases the
   version that the server made.
 
-  The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
+  The first two cases end with changes 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
   the rules. One loss is left. The replacement map of a deprecated lineage
   names the release's plan (FOLLOW-57), so a space whose plan the server has
@@ -497,9 +528,10 @@ source with the plan.
   installed and the upgrade record of
   [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
   The `bundle` message does not carry yet what admitted an upgrade.
-  It is a record of what the space did. It is not a statement of trust.
-  What carries trust from a plan to its successor is LABEL-126 for a
-  recompilation and LABEL-97 for new source.
+  The record says which plan replaced which. A source edit that changes
+  the plan hash needs its own endorsement where CLIENT-70 requires one.
+  LABEL-126 specifies a separate rule for recompiling the same bundle
+  that the runtime does not yet implement.
 
 ### Plan upgrades
 
@@ -1017,10 +1049,15 @@ an outcome, a retry key, and a place in the batch log
 
   | View | Rows |
   | --- | --- |
-  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62), in which each link says whether the server compiled the new plan (LIFE-99) |
+  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, an owner’s statement about runtime updates (LIFE-91), and its succession (LIFE-62), in which each link says whether the server compiled the new plan (LIFE-99) |
   | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
+
+  The view `runtimeUpdateStatements` shows every reader the lineage identifier
+  and `neverRelax` set to true for each active owner statement (LIFE-91).
+  On a branch, both this view and `lineages` show the current statements of
+  the space. A withdrawal removes the row.
 
 - **LIFE-84.** An instance retains the acting principal as its creator
   (IDENT-13). Creation through an `acts-for` link also records the
@@ -1355,14 +1392,28 @@ an outcome, a retry key, and a place in the batch log
   after its plan is replaced, and an owner who goes back to the old plan
   keeps it. A server whose settings name plans by their hashes replaces none,
   and the next server without them does. A server also keeps a plan of the
-  Proposals pattern, every plan of a space with a connector binding, and an
-  outdated or unfixed plan of which the space offers a release. A plan from
-  before a fix for installed patterns is compiled once when a page uses it,
-  and runs until then. If the result is the same plan, or one that the space
-  refuses, the plan goes on running, and a later compiler without another fix
-  does not compile it. The plan of a followed release stays. A plan of an
-  older compiler that is of none of the three kinds is not compiled, and the
-  space records nothing for it.
+  Proposals pattern and an outdated or unfixed plan of which the space
+  offers a release. A plan from before a fix for installed patterns is
+  compiled once when a page uses it, and runs until then. If the result is
+  the same plan, or one that the space refuses, the plan goes on running,
+  and a later compiler without another fix does not compile it. The plan of
+  a followed release stays. A plan of an older compiler that is of none of
+  the three kinds is not compiled, and the space records nothing for it.
+- **T-LIFE-32. An update that may not loosen.** An owner states that no
+  runtime update loosens a pattern of the space. A save whose
+  label only a newer compiler made looser is then refused, also after a
+  restart and after a writer has removed the instance that the writer made. It
+  is admitted before the statement and after an owner withdraws it. The same
+  holds for the label of a view, for a label of an embedded pattern, also if
+  the source moves it into another pattern, for a rehearsal, and for a merge. A
+  source that states the stricter label itself is admitted throughout. A
+  statement in the source has the same effect, and the next source cannot drop
+  it together with the label. A member who is no owner can neither make nor
+  withdraw the statement. A session that acts for an owner can make it, and one
+  that also stated a bound on reads cannot withdraw it.
+  A server that compiles the stored source again keeps the installed plan
+  when the new one would add a writer against the statement. It can try
+  again after the owner withdraws the statement.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

@@ -406,10 +406,15 @@ async function exerciseInstance(
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
             const message = decodeServerMessage(new Uint8Array(payload));
-            if (message.kind === "presence" && message.admitted) {
-              admitted = true;
+            if (message.kind !== "editors") return;
+            for (const { update, editors } of message.updates) {
+              if (update.kind === "presence" && update.admitted) {
+                admitted = true;
+              }
+              if (update.kind === "editorClosed") {
+                for (const { subId } of editors) closed.push(subId);
+              }
             }
-            if (message.kind === "editorClosed") closed.push(message.subId);
           });
         });
         await page.goto(route.href);
@@ -760,7 +765,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const input = page.locator("cf-input input");
         const send = page.getByRole("button", { name });
         const waiting = page.locator('span[aria-busy=true]:text-is("Milk")');
-        const stored = page.locator("p");
+        const stored = page.locator("main p");
         await input.waitFor();
         const core = Promise.withResolvers<void>();
         await page.route("**/*.wasm", async (route) => {
@@ -1372,6 +1377,15 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Steps 2", exact: true })
           .waitFor();
         expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 2"]);
+      },
+    );
+  });
+  it("shows the default of a field that only a part declares", async () => {
+    await exerciseInstance(
+      new URL("./part-default.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByText("Oven counts 7", { exact: true }).waitFor();
+        await page.getByText("Pan counts 3", { exact: true }).waitFor();
       },
     );
   });

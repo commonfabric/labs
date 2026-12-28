@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    connectors::{Connector, Delivery, Registry, Reply, SinkBinding},
+    connectors::{Connector, Delivery, Registry, Reply, test_service},
     directory::{
         Directory, layout,
         system::{PROPOSALS, PROPOSALS_SOURCE},
@@ -16,11 +16,9 @@ use commonfabric_core_client::{
     releases::{Apply, Audience, Mode, Publish, Source},
 };
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_ir::{
     bundle::content_hash,
-    identity::SiteId,
-    plan::{Constant, EffectId, Literal},
+    plan::{Constant, Literal},
 };
 use commonfabric_core_store::history::HOST;
 use commonfabric_core_verify::{PlanRejection, REFUSED};
@@ -205,8 +203,7 @@ fn a_plan_is_offered_until_its_release_is_retracted_or_the_pattern_deprecated() 
     }
 }
 
-/// A registry with one binding for `plan`.
-fn bound(plan: PlanHash) -> Registry {
+fn named_service() -> Registry {
     struct Unused;
     impl Connector for Unused {
         fn sink_id(&self) -> Hash {
@@ -222,27 +219,15 @@ fn bound(plan: PlanHash) -> Registry {
             unreachable!()
         }
     }
-    let spec = SinkSpec {
-        sink_id: [7; 32],
-        ceiling: vec![],
-        integrity: vec![],
-        response_confidentiality: vec![],
-        repeatable: false,
-        idempotent: true,
-        max_retries: 0,
-        max_response_bytes: 4096,
-    };
-    let binding = SinkBinding {
-        plan,
-        effect: EffectId(0),
-        name: "save".into(),
-        site: SiteId([1; 32]),
-        grant: [7; 32],
-        lifetime: Duration::from_secs(60),
-        demand_installer: None,
-    };
     let mut registry = Registry::default();
-    registry.register(spec, Unused, vec![binding]).unwrap();
+    registry
+        .register(
+            "save",
+            Duration::from_secs(60),
+            test_service(7, false),
+            Unused,
+        )
+        .unwrap();
     registry
 }
 
@@ -287,11 +272,11 @@ async fn a_plan_that_something_names_by_its_hash_stays() {
             None
         );
 
-        // The binding names one plan, and could name any plan of the space.
-        live.application.effects = Arc::new(bound(PROPOSALS.hash()));
+        // A service keeps its name when the compiler changes the plan.
+        live.application.effects = Arc::new(named_service());
         assert_eq!(
             wanted(&shared, rt, live, &page, Cause::Outdated).unwrap(),
-            None
+            now
         );
         live.application.effects = Default::default();
         assert_eq!(

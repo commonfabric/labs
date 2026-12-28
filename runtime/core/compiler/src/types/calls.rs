@@ -261,7 +261,7 @@ impl<'a> Checker<'a, '_> {
         if matches!(&callee, T::Author(n) if n == "pattern") {
             match ts.len() {
                 0 => {
-                    let [cb] = args.as_slice() else {
+                    let ([cb] | [cb, _]) = args.as_slice() else {
                         return Err(self.bad(s, "expected one pattern function"));
                     };
                     let outer = std::mem::take(&mut self.attributes);
@@ -420,6 +420,36 @@ impl<'a> Checker<'a, '_> {
             _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
         }
     }
+
+    /// Reads the options of a pattern. Their values are part of the plan, so
+    /// they are written out where the pattern is declared.
+    fn pattern_options(&mut self, options: &'a Expression<'a>, pattern: Span) -> Result<()> {
+        let stated = match options.get_inner_expression() {
+            Expression::ObjectExpression(object) => match object.properties.as_slice() {
+                [ObjectPropertyKind::ObjectProperty(option)] => {
+                    !option.computed
+                        && option.key.is_specific_static_name("runtimeUpdates")
+                        && matches!(
+                            option.value.get_inner_expression(),
+                            Expression::StringLiteral(value) if value.value == "never-relax"
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !stated {
+            return Err(self.error(
+                options.span(),
+                "the only option of a pattern is `{ runtimeUpdates: \"never-relax\" }`",
+            ));
+        }
+        self.facts
+            .never_relax
+            .insert((self.file.clone(), pattern.start));
+        Ok(())
+    }
+
     fn pattern_input(&mut self, cb: &'a Expression<'a>) -> Result<Ty> {
         let missing = || {
             self.bad(
@@ -596,13 +626,7 @@ impl<'a> Checker<'a, '_> {
         Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            span.start as usize,
-            "EFFECT-21",
-            message,
-        )
+        self.source().error(&self.file, span, "EFFECT-21", message)
     }
 
     /// The type of `get` in `response?.headers.get(name)` and of `at` in
@@ -920,7 +944,10 @@ impl<'a> Checker<'a, '_> {
                     .into(),
                 )
             }
-            ("pattern", [input] | [input, _], [cb]) => {
+            ("pattern", [input] | [input, _], [cb] | [cb, _]) => {
+                if let [_, options] = args {
+                    self.pattern_options(options, s)?;
+                }
                 let ctx = self.named(Origin::Author("PatternContext".into()), &[], s)?;
                 let state = self.state(input, s)?;
                 if let Some(output) = ts.get(1) {
@@ -1018,7 +1045,11 @@ impl<'a> Checker<'a, '_> {
                 if n == "myRole" {
                     role
                 } else {
-                    let mut row = T::record([("role", role), ("subject", T::Principal.optional())]);
+                    let mut row = T::record([
+                        ("role", role),
+                        ("subject", T::Principal.optional()),
+                        ("group", T::String.optional()),
+                    ]);
                     if let T::Record(fields) = &mut row {
                         for field in Rc::make_mut(fields).values_mut() {
                             field.readonly = true;

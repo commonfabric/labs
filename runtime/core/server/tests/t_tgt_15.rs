@@ -393,6 +393,7 @@ fn reviewed_with_card(
                 session_scope_values: vec![0; 4],
                 sealed_burst: burst,
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     };
@@ -603,16 +604,26 @@ async fn scale(
     );
     assert_eq!((journal_rows, space_rows), (6, 4));
     assert!(w.journal_reads < 128);
-    let measured = (w.all_space_rows, w.materialized);
-    assert!(w.all_space_rows + journal_rows <= 1340, "{w:?}");
-    eprintln!("all space rows and materialized {measured:?}");
+    // The independent check reads and materializes each item once. Subtract
+    // that scan so the same limits and scaling checks apply in both modes.
+    let scan = if std::env::var_os("CF_CHECK_LOADS").is_some() {
+        size
+    } else {
+        0
+    };
+    let measured = (
+        w.all_space_rows.checked_sub(scan as usize).unwrap(),
+        w.materialized.checked_sub(scan as usize).unwrap(),
+    );
+    assert!(measured.0 + journal_rows <= 1340, "{w:?}");
+    eprintln!("space rows and materialized rows excluding the check scan {measured:?}");
     eprintln!(
         "reviewed in one message, {} rows materialized",
         w.materialized
     );
     assert_eq!(w.messages, [41]);
     assert_eq!(w.verifies, 1);
-    assert!(w.materialized > 0 && w.materialized < 150);
+    assert!(measured.1 > 0 && measured.1 < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
     let mut peer = server.connect(2).await;
@@ -654,7 +665,11 @@ async fn scale(
     eprintln!("{size} rows {event}, reviewed and leave each 1 space + 1 restore sync");
     assert_eq!(event["writer"]["syncs"], 1);
     let reads = (
-        event["rows_read"].as_u64().unwrap(),
+        event["rows_read"]
+            .as_u64()
+            .unwrap()
+            .checked_sub(scan)
+            .unwrap(),
         event["writer"]["rows_read"].as_u64().unwrap(),
     );
     let total = reads.0 + reads.1 + (journal_rows + space_rows) as u64;
@@ -1265,6 +1280,7 @@ async fn exercise_burst(
                             session_scope_values: vec![],
                             sealed_burst: Some(burst),
                             after_burst_id: None,
+                            statement: vec![],
                         })),
                     }),
                 };
@@ -1828,9 +1844,11 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
         w.parked_reads,
         w.parked_bytes
     );
+    // Checked loads evaluate the top of the diamond once more from scratch.
+    let checks = usize::from(std::env::var_os("CF_CHECK_LOADS").is_some());
     assert_eq!(
         (evaluated, w.wakes.len(), w.parked_reads, w.parked_bytes),
-        (1, 0, 0, 0)
+        (1 + checks, 0, 0, 0)
     );
     let (instance, view) = shelf_view.unwrap();
     for n in [0, 499, 999] {
