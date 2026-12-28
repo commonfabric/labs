@@ -25,8 +25,8 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 | ~~**#11291** (Q2)~~ | **Decided (Option A, 2026-12-27)** — Merge as written (remove `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY`); unblocks `#11300`. | Queued for sync & merge |
 | ~~**#10952** (Q3)~~ | **Decided (Option 2, 2026-12-27)** — Auto-dismiss refusal banner when a new press begins and count the press. | Queued for fix & merge |
 | ~~**#11383** (Q4)~~ | **Decided (Option A, 2026-12-27)** — Merge now; no old-lock backwards compatibility required pre-launch (except `topics`, where migration is fine). | Queued for sync & merge |
-| **#11362** (Q6) | Agreed in review. A row that a page passes to a card on another server and gets back is no longer treated as the page's own row; gain is safety only. Under Dec 27 no-back-compat policy (`topics` unaffected), recommend merge. | **Option A (Recommended):** merge as pure safety win |
-| **#11140** (Q5) | `#11348` (`1dc1d7c208`, compose-once) is ALREADY merged on `main`, resolving worst-case recomposition! Only remaining question: one narrow unused UI corner case (tab-only toggle on a root showing/slotting another instance) waits for the server (no repo pattern hits it). | **Option A (Recommended):** accept & merge `#11140` |
+| ~~**#11362** (Q6)~~ | **Decided (Option A, 2026-12-27)** — Merge as pure safety win (`topics` unaffected). | Queued for sync & merge |
+| ~~**#11140** (Q5)~~ | **Decided (Option A, 2026-12-27)** — Merge `#11140` (`#11348` compose-once already landed; 1 unused UI corner case accepted for follow-up). | Queued for sync & merge |
 
 ---
 
@@ -34,10 +34,10 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
-| 4 | Merge `specs#169` (a direct command can stay with a stored text)? | Yes | `#11150` lands with a `SPEC-PENDING` marker until then |
+| ~~4~~ | ~~Merge `specs#169` (a direct command can stay with a stored text)?~~ | **Approved (Dec 27) — ready for Berni to merge in `commonfabric/specs`** | Drops `SPEC-PENDING` on `#11150` |
 | 6 | What does "me or the team" mean in a list's readers? ("me" alone is decided: the current user) | — | Second release of group labels |
-| 16 | `#11373`: private plan text stays in browser storage; a false server learns hashes of kept plans. *(Older-build cache retention note retired under Dec 27 no-back-compat policy.)* Acceptable? | Read `#11373` browser part first | `#11373` |
-| 18 | Daily limits of 5,000 paid requests/space for people and 1,000 for chains nobody started — right? | — | `#11513` |
+| ~~16~~ | ~~`#11373`: browser plan caching (71% smaller reloads)~~ | **Decided (Option A, Dec 27)** — review browser part, sync & merge | Queued |
+| ~~18~~ | ~~Daily limits of 5,000 paid requests/space for people and 1,000 for unattended~~ | **Decided (Option A, Dec 27)** — 5,000 / 1,000 confirmed | Queued (`#11513`) |
 | 21 (`#11539`) | Deleting a row with a `TrustedActionWrite` field: require the declared press (assumed in `13.2`), or treat deletion as an ordinary write? | Require press (`13.2` assumed) | Plan 13 (`13.2`) |
 | 22 (`#11539`) | `runtime/agent-browsing/` custom label/consent rules (2026-12-21): keep until `8.7` and `8.8` land (assumed), or drop with `8.7`? | Keep until `8.7`+`8.8` (assumed) | Plan 8 (`8.7`, `8.8`) |
 

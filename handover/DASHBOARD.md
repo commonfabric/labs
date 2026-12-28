@@ -29,11 +29,11 @@ Items below involve real trade-offs, spec gaps, or policy calls. Pure wins are m
 | ~~**Q2**~~ | ~~`#11291` — Drop `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY`~~ | **Decided (Option A — Dec 27)** · Queued for sync & merge | — | `#11291`, `#11300` |
 | ~~**Q3**~~ | ~~`#10952` — Refusal banner auto-dismisses on new press~~ | **Decided (Option 2 — Dec 27)** · Queued for fix & merge | — | `#10952` |
 | ~~**Q4**~~ | ~~`#11383` — Wished list of records plan shape (no old-lock compat needed)~~ | **Decided (Option A — Dec 27)** · Queued for sync & merge | — | `#11383`, wished-list fixes |
-| **Q5** | `#11140` — Root showing linked instance (`#11348` already merged! Only 1 unused UI corner case waits for server) | Ready to sync & complete-run | **Option A** (merge `#11140`) | `#11140` |
-| **Q6** | `#11362` — Row passed to another server and returned is no longer own row | Reviewed, 1 conflict | **Option A** (no back-compat needed; Topics unaffected) | `#11362` |
-| **Q7** | `#11373` — Browser-cached plan text & server hash probing *(old-build cache note retired under Dec 27 policy)* | Green, 11 threads | Read browser part, decide on device storage & hash probing | `#11373` (71% smaller reloads) |
-| **Q8** | `#11513` — Daily paid-request limits (5,000 human / 1,000 unattended per space) | Draft, CI red | Confirm numbers | `#11513` |
-| **Q9** | `specs#169` — Direct command stays with stored text | Specs PR ready | **Merge `specs#169`** | Drops `SPEC-PENDING` on `#11150` |
+| ~~**Q5**~~ | ~~`#11140` — Root showing linked instance~~ | **Decided (Option A — Dec 27)** · Queued for sync & merge | — | `#11140` |
+| ~~**Q6**~~ | ~~`#11362` — Row passed to another server and returned is no longer own row~~ | **Decided (Option A — Dec 27)** · Queued for sync & merge | — | `#11362` |
+| ~~**Q7**~~ | ~~`#11373` — Browser-cached plan text & server hash probing~~ | **Decided (Option A — Dec 27)** · Queued for browser-part review, sync & merge | — | `#11373` (71% smaller reloads) |
+| ~~**Q8**~~ | ~~`#11513` — Daily paid-request limits (5,000 human / 1,000 unattended per space)~~ | **Decided (Option A — Dec 27)** · Queued to finish & merge | — | `#11513` |
+| **Q9** | `specs#169` — Direct command stays with stored text | **Approved (Dec 27) — ready for Berni to merge in `commonfabric/specs`** | Only Berni merges `specs` | Drops `SPEC-PENDING` on `#11150` |
 | **Q10** | Group readers: what does `"me or the team"` mean in a list's readers? | Design open | Define semantics | Group labels v2 |
 | **Q11** | `specs#173` / `#168` — Agent untrusted text in declared-reader field + drop 1C | Specs PR open | **Yes to both** | `specs#173`, close `specs#168` |
 | **Q12** | `#11164` — Hide space position from clients (slower reconnects on slow links) | Conflicts, needs tests | **Yes** once slow-line check passes | `#11164` (closes 2 timing/count leaks) |
@@ -139,7 +139,9 @@ type State = {
 </details>
 
 <details>
-<summary><strong>Q5 — #11140: Root page showing values of another instance — update latency & non-local presses</strong></summary>
+<summary><strong>Q5 (DECIDED — Option A, Dec 27) — #11140: Root page showing values of another instance</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved (**Option A** — merge `#11140`; `#11348` compose-once is already merged on `main`, and the 1 narrow unused UI corner case is accepted for follow-up). Queued for sync & complete run.
 
 **Pattern snippet:**
 ```tsx
@@ -163,7 +165,9 @@ export default pattern<State>((s) => (
 </details>
 
 <details>
-<summary><strong>Q6 — #11362: A row passed to another server and returned is no longer treated as the page's own row</strong></summary>
+<summary><strong>Q6 (DECIDED — Option A, Dec 27) — #11362: A row passed to another server and returned is no longer treated as the page's own row</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved (**Option A** — merge `#11362` as a pure safety win; `topics` unaffected). Queued for sync & complete run.
 
 **Pattern snippet:**
 ```tsx
@@ -182,7 +186,9 @@ const echoed = remoteCard.echoRow({ item: s.items[0] });
 </details>
 
 <details>
-<summary><strong>Q7 — #11373: Browser caches compiled plans by hash across page openings (71% less load payload)</strong></summary>
+<summary><strong>Q7 (DECIDED — Option A, Dec 27) — #11373: Browser caches compiled plans by hash across page openings (71% less load payload)</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved (**Option A** — read browser part carefully during independent `cf-review`, then sync & merge `#11373` for ~71% smaller repeat page loads). Queued for review, sync & complete run.
 
 **Context:** On measured pages, 251 KB of 354 KB (71% of initial load bytes) is resending immutable compiled plans on every opening (134 ms at 15 Mbit/s). `#11373` caches plans in browser storage and sends up to 64 cached hashes on `open` (tag 17) so the server skips resending them.
 
@@ -195,7 +201,9 @@ const echoed = remoteCard.echoRow({ item: s.items[0] });
 </details>
 
 <details>
-<summary><strong>Q8 — #11513: Daily paid-request limits per space (5,000 user-initiated / 1,000 unattended)</strong></summary>
+<summary><strong>Q8 (DECIDED — Option A: 5,000 / 1,000, Dec 27) — #11513: Daily paid-request limits per space</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved (**Option A** — 5,000/day user-initiated and 1,000/day unattended / chains > 32 hops per space). Queued to finish `#11513`, pass CI/review, and merge.
 
 **Pattern snippet:**
 ```tsx
@@ -213,7 +221,9 @@ const summarize = rule(s.messages, () => llm.generate({ prompt: ... }));
 </details>
 
 <details>
-<summary><strong>Q9 — specs#169: Direct user command to an agent stays valid alongside stored text</strong></summary>
+<summary><strong>Q9 (APPROVED — Ready for Berni to merge in <code>commonfabric/specs</code>) — specs#169: Direct user command stays valid alongside stored text</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved (**Merge `specs#169`**). Because only Berni merges in `commonfabric/specs`, please click Merge on `commonfabric/specs#169` whenever convenient — we will then drop the `SPEC-PENDING` marker on `#11150`.
 
 **Pattern snippet:**
 ```tsx
