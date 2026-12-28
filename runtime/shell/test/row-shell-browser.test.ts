@@ -406,10 +406,15 @@ async function exerciseInstance(
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
             const message = decodeServerMessage(new Uint8Array(payload));
-            if (message.kind === "presence" && message.admitted) {
-              admitted = true;
+            if (message.kind !== "editors") return;
+            for (const { update, editors } of message.updates) {
+              if (update.kind === "presence" && update.admitted) {
+                admitted = true;
+              }
+              if (update.kind === "editorClosed") {
+                for (const { subId } of editors) closed.push(subId);
+              }
             }
-            if (message.kind === "editorClosed") closed.push(message.subId);
           });
         });
         await page.goto(route.href);
@@ -760,7 +765,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const input = page.locator("cf-input input");
         const send = page.getByRole("button", { name });
         const waiting = page.locator('span[aria-busy=true]:text-is("Milk")');
-        const stored = page.locator("p");
+        const stored = page.locator("main p");
         await input.waitFor();
         const core = Promise.withResolvers<void>();
         await page.route("**/*.wasm", async (route) => {
@@ -1061,6 +1066,26 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps the typed text when a new version of the pattern arrives", async () => {
+    const source = new URL("./optional-draft.fixture.tsx", import.meta.url);
+    await exerciseInstance(source, async (page, _key, update) => {
+      const draft = page.locator("cf-input input");
+      await draft.waitFor();
+      await draft.pressSequentially("Milk");
+      const shown = page.locator('span:text-is("Milk")');
+      await shown.waitFor();
+      await update((text) =>
+        text.replace("<section>", '<section title="Next">')
+      );
+      await page.locator('section[title="Next"]').waitFor();
+      await shown.waitFor();
+      expect(await draft.inputValue()).toBe("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+      expect(await draft.inputValue()).toBe("");
+    });
+  });
+
   it("keeps a change while its space cannot be opened, and asks before it is lost", async () => {
     const owner = ownerWithSeed();
     await chrome((page) =>
@@ -1375,6 +1400,15 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("shows the default of a field that only a part declares", async () => {
+    await exerciseInstance(
+      new URL("./part-default.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByText("Oven counts 7", { exact: true }).waitFor();
+        await page.getByText("Pan counts 3", { exact: true }).waitFor();
+      },
+    );
+  });
   it("renders the local draft and commits it with Add item", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),
@@ -1399,21 +1433,20 @@ describe("directory instances", { ignore: unavailable }, () => {
         const messages = page.locator(".row-messages");
         const message = messages.getByRole("alert").locator("p");
         await message.waitFor();
-        const inSight = async () => {
-          for (const own of [message, page.locator("nav a").first()]) {
-            expect(
-              await own.evaluate((element) => {
-                const { x, y, width, height } = element.getBoundingClientRect();
-                const top = document.elementFromPoint(
-                  x + width / 2,
-                  y + height / 2,
-                );
-                return element.contains(top);
-              }),
-            ).toBe(true);
-          }
+        const isOnTop = (own: ReturnType<Page["locator"]>) =>
+          own.evaluate((element) => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            const top = document.elementFromPoint(
+              x + width / 2,
+              y + height / 2,
+            );
+            return element.contains(top);
+          });
+        const nav = page.locator("nav a").first();
+        const inSight = async (shown: ReturnType<Page["locator"]>) => {
+          for (const own of [shown, nav]) expect(await isOnTop(own)).toBe(true);
         };
-        await inSight();
+        await inSight(message);
         expect(await page.evaluate(() => scrollY)).toBe(0);
         const scrolled = await page.evaluate(() => {
           document.querySelector<HTMLElement>(".row-shell > main")!.style
@@ -1422,7 +1455,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           return scrollY;
         });
         expect(scrolled).toBe(1000);
-        await inSight();
+        await inSight(message);
         // While a notice hides the page, a message stands beside it.
         const hidden = await page.evaluate(() => {
           const notice = document.createElement("section");
@@ -1436,6 +1469,11 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(hidden).toBe(true);
         await messages.getByRole("button", { name: "Dismiss" }).click();
         await message.waitFor({ state: "detached" });
+        await page.getByRole("button", { name: "cover" }).press("Enter");
+        const refusal = page.getByRole("alert");
+        await refusal.waitFor();
+        expect(await refusal.innerText()).toBe("The pattern says: Not today");
+        await inSight(refusal);
       },
     );
   });

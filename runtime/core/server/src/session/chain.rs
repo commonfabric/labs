@@ -169,7 +169,10 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Whether the browser can show that a sub-pattern is not drawn.
+    pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
+    pub(crate) parts: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -289,7 +292,9 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        failed_parts: false,
         list_reason: false,
+        parts: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -484,7 +489,9 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        failed_parts: false,
         list_reason: false,
+        parts: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -546,6 +553,11 @@ pub(crate) fn redact_for_viewer(
 }
 
 impl Verified {
+    /// Who may know what made a page show the instance of a subscription.
+    pub(crate) fn choice(&self, subscription: u32) -> crate::protocol::Choice {
+        self.renders.lock().expect("renders").choice(subscription)
+    }
+
     pub(crate) fn signer(&self) -> &MlDsa65Did {
         &self.signer
     }

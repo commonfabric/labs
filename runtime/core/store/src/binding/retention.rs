@@ -45,8 +45,9 @@ impl Store {
             ));
         }
         self.ensure_writable_connection()?;
+        self.readers.require_no_long_read()?;
         self.merge_pending_text_indexes(false)?;
-        let _pause = self.readers.pause()?;
+        let _pause = self.readers.pause_briefly()?;
         let (history_floor, retry_pending, mut cleanup_pending) = self.maintenance(|db| {
             let cutoff = i128::from(policy.now_ms) - i128::from(policy.retry_window_ms);
             let (floor, retry_pending) =
@@ -116,7 +117,7 @@ impl Store {
     // guard as a batch, with a synchronous checkpoint at the final barrier.
     fn maintenance<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
         self.check_copies()?;
-        if self.wal_at_high_water()? {
+        if self.wal_needs_drain()? {
             self.truncate_wal()?;
         }
         bounded_transaction(&self.db, self.page_size, COMMIT_PAGES, f)

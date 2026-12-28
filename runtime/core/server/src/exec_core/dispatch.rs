@@ -75,10 +75,10 @@ pub(super) fn edit_text(
         .text
         .get(address)
         .ok_or("Missing text state")?;
-    if version != state.version() + 1 || base < state.floor {
+    if version != state.version() + 1 {
         return Err("Text version mismatch".into());
     }
-    let prior = &state.edits[(base - state.floor) as usize..];
+    let prior = state.since(base).map_err(|_| "Text version mismatch")?;
     let Value::Text(previous) = &*evaluator.world.rows[&address.0].fields[&address.1].value else {
         return Err("Expected text field".into());
     };
@@ -276,6 +276,7 @@ impl Edits {
             let before = overlay.get(k, &id)?;
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
+                // The directory takes the events that write to such a list.
                 if directory.borrowed.contains_key(&r) {
                     return Err("Borrowed collection is read-only".into());
                 }
@@ -678,7 +679,7 @@ impl Transaction<'_, '_> {
                 ))?
             };
             let (mut session, display) =
-                checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+                checked(policy.session(&host.browser(actor), 0, dictionary))?;
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -865,6 +866,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             })
             .collect();
         let mut target = None;
@@ -911,9 +913,8 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     target = Some(collaborative::field(plan, address));
                     assert_eq!(world.text[address].version(), event.ingress - 1);
                     let dictionary = &mut projection.dictionary;
-                    let (session, viewer) = policy
-                        .session(&browser(&host.connections, actor), 0, dictionary)
-                        .unwrap();
+                    let (session, viewer) =
+                        policy.session(&host.browser(actor), 0, dictionary).unwrap();
                     let bindings = Default::default();
                     let authority = Default::default();
                     let evaluator = Evaluator::new(
@@ -1027,7 +1028,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         store
             .reader()
             .unwrap()
-            .read(|s| projection.restore_text(plan, &labels, s))
+            .read(|s| projection.restore_text(plan, &labels, s, true))
             .unwrap();
         let text = &projection.world.text[&projection.world.inputs[&input]];
         assert_eq!(text.version(), 3);
@@ -1039,6 +1040,18 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             [4, 5]
         );
 
+        // A page gets the same version and positions without the edits.
+        let whole = text.clone();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| projection.restore_text(plan, &labels, s, false))
+            .unwrap();
+        let text = &projection.world.text[&projection.world.inputs[&input]];
+        assert_eq!((whole.edits.len(), text.edits.len()), (3, 0));
+        assert_eq!(text.version(), whole.version());
+        assert_eq!(text.anchors, whole.anchors);
+
         drop(projection);
         let query = projection::Read {
             host,
@@ -1047,7 +1060,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             assets: &host.assets,
             root: reopened.sequenced(),
             actor,
-            session: &browser(&host.connections, actor),
+            session: &host.browser(actor),
             labels: &labels,
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),

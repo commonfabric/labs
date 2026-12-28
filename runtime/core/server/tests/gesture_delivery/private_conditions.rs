@@ -20,6 +20,7 @@ const shown = (text: string): string => { for (const one of [text]) if (one !== 
 const last = (names: readonly string[]): string => { let out = ""; for (const name of names) if (name !== "") out = name; return out; };
 interface Contract { inputs: { roster: string }; verbs: { add: { name: string } } }
 const Board = guest<Contract>({ document: "./index.html", script: "./guest.js" });
+const Team = guest<{ inputs: { roster: string[] }; verbs: {} }>({ document: "./index.html", script: "./guest.js" });
 const write = handler<void, State>((_, s) => { s.note = "secret"; s.notes.push({ text: "private" }); });
 const add = handler<void, State>((_, s) => { s.names = [...s.names, "Ada"]; s.items.push({ name: "Ada", hint: "secret" }); });
 const named = handler<{ name: string }, State>(({ name }, s) => { s.names = [...s.names, name]; });
@@ -122,7 +123,7 @@ async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
             r#"{{s.items.map((item) => <div>{{item.hint !== "" && <i>{{item.hint}}</i>}}{button}</div>)}}"#
         );
         let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
-        let mut app = Harness::install(plan, &[1]).await;
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
         app.fire(0, click("Add")).await;
         assert_eq!(app.view(0).one("i").text, "secret");
         assert!(app.receives(1, "Ada").await, "{body}");
@@ -163,7 +164,7 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
     let element = r#"<cf-copy-button text={s.names.join(", ")} />"#;
     for body in [[condition, element], [element, condition]] {
         let plan = compile_modules(modules("PerSpace", &owner(), &body.concat()));
-        let mut app = Harness::install(plan, &[1]).await;
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
         let mut answers = Vec::new();
         for button in ["Add", "Write"] {
             let result = app.fire(0, click(button)).await;
@@ -173,6 +174,59 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
         assert_eq!(app.view(0).one("b").text, "secret");
         assert_eq!(answers[0], answers[1], "{body:?}");
         app.shutdown().await;
+    }
+}
+
+/// An element for public data does not learn from a statement that did not fail
+/// whether there is a note: the page of its writer is refused with and without
+/// one.
+#[tokio::test]
+async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_do() {
+    let names = r#"const names = ["Ada"];"#;
+    let team = "<Team roster={names} />";
+    // The set is there only without a note.
+    let absent = r#"const seen = s.note === "" ? new Set<string>() : undefined;"#;
+    let add = r#"if (seen !== undefined) seen.add("x");"#;
+    let check = r#"if (s.note !== "") throw new Error("note");"#;
+    for (body, opens) in [
+        (format!("{names} {check}@@{team}"), false),
+        (format!("{names} {absent} {add}@@{team}"), true),
+        (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
+        // The check needs a set that public data has changed before it.
+        (
+            format!(
+                r#"{names} const word = shown(s.note); const seen = new Set<string>(); seen.add(s.title); if (seen.size > 3) throw new Error("many");@@<i>{{word}}</i>{team}"#
+            ),
+            true,
+        ),
+        // Filling the map counts as a change of the list, which the check reads.
+        (
+            format!(
+                r#"{names} const word = shown(s.note); const l = ["x"]; const map = new Map<string, string[]>([["k", l]]); if (l.length > 3) throw new Error("many"); map.set("j", l);@@<i>{{word}}</i>{team}"#
+            ),
+            true,
+        ),
+        // The check does not need the note, and something shows its set after a
+        // later change.
+        (
+            format!(
+                r#"{names} const word = shown(s.note); const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word);@@<i>{{word}}{{seen.size}}</i>{team}"#
+            ),
+            true,
+        ),
+    ] {
+        for note in ["", "secret"] {
+            let mut modules = modules("PerSpace", &owner(), &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            *source = source.replace(
+                r#"note: PerSpace<Private<Default<string, "">>>"#,
+                &format!("note: PerSpace<Private<Default<string, {note:?}>>>"),
+            );
+            let app = Harness::unopened(compile_modules(modules), 1).await;
+            let refused = app.refusal(1).await;
+            assert_eq!(refused.is_none(), opens, "{note} {body} {refused:?}");
+            app.shutdown().await;
+        }
     }
 }
 

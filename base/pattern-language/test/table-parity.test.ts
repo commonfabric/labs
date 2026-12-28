@@ -135,7 +135,6 @@ function declarations(ts: typeof TS) {
     "cf-custody-answer",
     "cf-empty-state",
     "cf-image-input",
-    "cf-link-preview",
     "cf-message-input",
   ]);
   const sinkTags = new Set<string>();
@@ -351,7 +350,6 @@ describe("T-LANG-20", () => {
           "allowLiteralText": "?boolean",
           "author": "?CfcBinding",
           "authorName": "?string",
-          "avatar": "?string",
           "badgePlacement": '?"start" | "end"',
           "requiredTextIntegrity": "?AuthorshipClaim",
           "verifyTextIntegrity": "?boolean",
