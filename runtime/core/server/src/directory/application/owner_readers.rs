@@ -1,14 +1,17 @@
 //! Finds the readers that the owner of a list declares, for a plan that reads the
 //! list and that is not the owner's own version (LIFE-100).
 
-use super::inputs::{References, policy_parameters, resolve_roles};
+use super::inputs;
 use crate::{
     exec_core,
     plans::verified::{Declared, SpacePlans},
 };
 use commonfabric_core_exec::{
     World,
-    space_instance::{SpaceInstance, following::executable_bytes},
+    space_instance::{
+        SpaceInstance,
+        following::{executable_bytes, plan_lock_in},
+    },
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, PlanHash, PolicyDef, RelationId};
 use commonfabric_core_kernel::{Label, LabelDictionary};
@@ -27,7 +30,7 @@ type Part = Option<FieldId>;
 
 /// The rules for each part of a relation. A part without a list has rules that
 /// this server cannot read.
-pub(crate) type Rules = BTreeMap<Part, Option<Vec<PolicyDef>>>;
+pub(crate) type Rules = BTreeMap<Part, Option<Vec<(PlanHash, PolicyDef)>>>;
 
 /// The owner's plan, the number of versions before it, the plan that reads, and
 /// the relation. A version never changes, so the rules for a key stay the same.
@@ -67,7 +70,7 @@ impl Search {
     /// version that has the relation. A field that this version no longer has is
     /// also under those of the last version that had it, because a branch can restore
     /// a value of it from the log.
-    fn visit(&mut self, version: Option<&ExecutablePlan>) {
+    fn visit(&mut self, source: PlanHash, version: Option<&ExecutablePlan>) {
         let Some(plan) = version else {
             // This version can have rules that nobody can see here.
             let unknown = std::mem::take(&mut self.missing);
@@ -86,8 +89,8 @@ impl Search {
                 let found = declared(plan, relation, part);
                 *known = known.take().zip(found).map(|(mut known, found)| {
                     for rule in found {
-                        if !known.contains(&rule) {
-                            known.push(rule);
+                        if !known.iter().any(|(_, def)| *def == rule) {
+                            known.push((source, rule));
                         }
                     }
                     known
@@ -101,7 +104,10 @@ impl Search {
     fn finish(mut self, reads: &ExecutablePlan) -> Rules {
         self.rules.retain(|&part, rules| {
             let own = declared(reads, self.relation, part);
-            rules.is_none() || *rules != own
+            match (rules, own) {
+                (Some(rules), Some(own)) => rules.iter().map(|(_, rule)| rule).ne(&own),
+                _ => true,
+            }
         });
         self.rules
     }
@@ -135,11 +141,11 @@ impl OwnerReaders {
     pub fn resolve(
         (snapshot, core): (&Snapshot<'_>, Option<&SpaceInstance>),
         plans: &SpacePlans,
-        owner: &Instance,
-        relation: RelationId,
+        (owner, relation): (&Instance, RelationId),
         (hash, reads): (PlanHash, &ExecutablePlan),
         reader: &str,
-        labels: &LabelStore,
+        labels: &mut LabelStore,
+        mut depends: impl FnMut([u8; 32]),
     ) -> Result<Self> {
         if owner.plan == hash {
             return Ok(Self::default());
@@ -151,7 +157,8 @@ impl OwnerReaders {
             let bytes = executable_bytes(snapshot, hash)?;
             Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
         };
-        search.visit(version(owner.plan)?.as_deref());
+        let current = version(owner.plan)?;
+        search.visit(owner.plan, current.as_deref());
         let rules = if search.missing.is_empty() {
             Arc::new(search.finish(reads))
         } else if let Some((position, earlier)) =
@@ -164,26 +171,92 @@ impl OwnerReaders {
                     if earlier == hash || search.missing.is_empty() {
                         break;
                     }
-                    search.visit(version(earlier)?.as_deref());
+                    search.visit(earlier, version(earlier)?.as_deref());
                 }
                 Ok(search.finish(reads))
             })?
         } else {
             // A replay can lack the history of the owner. Withhold only the
             // parts whose rules would have to come from that history.
-            search.visit(None);
+            search.visit(owner.plan, None);
             Arc::new(search.finish(reads))
         };
         if rules.is_empty() {
             return Ok(Self::default());
         }
-        let bindings = snapshot.bindings(owner.id)?;
-        let resolve = |rules: &[PolicyDef]| {
-            let parameters = policy_parameters(rules.iter());
-            let roles = resolve_roles(parameters, &bindings, &References::new(), Some(labels))?;
+        // A retained field can still use a role that the owner no longer
+        // declares. Locate that list with the declaring version's lock, and
+        // read the retained bindings and rows in this snapshot. Only the
+        // declarations are cached.
+        let mut sources = BTreeSet::new();
+        for (source, rule) in rules.values().flatten().flatten() {
+            if inputs::names_role(rule) {
+                sources.insert(*source);
+            }
+        }
+        let mut roles = BTreeMap::new();
+        if !sources.is_empty() {
+            let bindings = snapshot.bindings(owner.id)?;
+            let mut read = |source, plan: &ExecutablePlan| -> Result<_> {
+                let lenders = inputs::lenders(plan, &bindings);
+                for lender in &lenders {
+                    depends(*lender.as_bytes());
+                }
+                let lock = plan_lock_in(snapshot, source)?;
+                let lock = inputs::role_lock(plan, lock.as_deref());
+                let present = inputs::Present::stored(
+                    snapshot,
+                    plan,
+                    lock.as_ref(),
+                    owner.id,
+                    &bindings,
+                    &lenders,
+                )?;
+                let policies = plan.policies.values().collect::<Vec<_>>();
+                inputs::policy_roles(
+                    snapshot,
+                    labels,
+                    &policies,
+                    &bindings,
+                    &present,
+                    version,
+                    &mut depends,
+                )
+            };
+            let live = if let Some(current) = current.as_deref().filter(|p| inputs::uses_roles(p)) {
+                read(owner.plan, current)?
+            } else {
+                BTreeMap::new()
+            };
+            let lock = if sources.iter().any(|source| *source != owner.plan) {
+                inputs::stored_lock(plan_lock_in(snapshot, owner.plan)?.as_deref())
+            } else {
+                None
+            };
+            for source in sources {
+                let mut found = BTreeMap::new();
+                if source != owner.plan
+                    && let Some(plan) = version(source)?
+                {
+                    found = read(source, &plan)?;
+                    if let Some(current) = current.as_deref() {
+                        inputs::keep_visible_roles(current, lock.as_ref(), &bindings, &mut found);
+                    } else {
+                        found.clear();
+                    }
+                }
+                // A role still in use follows the live owner even if it has
+                // become private or unavailable.
+                found.extend(live.clone());
+                roles.insert(source, inputs::people(found));
+            }
+        }
+        let empty = BTreeMap::new();
+        let resolve = |rules: &[(PlanHash, PolicyDef)]| {
             let mut label = Label::default();
-            for rule in rules {
-                let readers = exec_core::audience(rule, reader, &roles).ok()?;
+            for (source, rule) in rules {
+                let readers =
+                    exec_core::audience(rule, reader, roles.get(source).unwrap_or(&empty)).ok()?;
                 label.confidentiality.extend(readers.confidentiality);
             }
             Some(label)

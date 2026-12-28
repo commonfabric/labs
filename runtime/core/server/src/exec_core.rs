@@ -122,8 +122,8 @@ use crate::{
         ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
     },
     queue::{
-        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
-        SpaceCore, SpaceResources, ViewReply,
+        AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
+        FrameDelivery, SpaceCore, SpaceResources, ViewReply,
     },
     session::{ActingSession, SessionId},
 };
@@ -249,6 +249,9 @@ impl Peer {
     }
 }
 
+/// Fields that say who has a role, each with its instance.
+type RoleFields = BTreeSet<([u8; 32], FieldUse)>;
+
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
     effects: Arc<crate::connectors::Registry>,
@@ -261,6 +264,9 @@ pub struct BrowserBindings {
     removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// The field of each instance that says who has a role, here or in an instance
+    /// that takes it from there.
+    role_fields: Arc<std::sync::RwLock<RoleFields>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
     publication: engine::Publication,
@@ -511,6 +517,7 @@ impl BrowserBindings {
             removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
+            role_fields: Default::default(),
             links: None,
             directory_links: BTreeMap::new(),
             publication: Default::default(),
@@ -2453,7 +2460,12 @@ impl BrowserBindings {
                 } else if !unavailable {
                     self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
                 }
+                let bindings_changed = peer
+                    .recipient
+                    .policy(sub)
+                    .is_some_and(|prior| prior.bindings != policy.bindings);
                 let policy_changed = role_changed
+                    || bindings_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
                         prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
                     })
@@ -3245,8 +3257,19 @@ impl Bindings for BrowserBindings {
         image: &mut MemoryImage,
         report: &BatchReport,
     ) -> HostResult<()> {
+        let instances = self.refresh_references(
+            resources.sequencer.store(),
+            resources.labels,
+            resources.worlds,
+            report,
+        )?;
+        self.register_roles(
+            resources.sequencer,
+            resources.labels,
+            &instances,
+            report.durable.batch,
+        )?;
         let store = resources.sequencer.store();
-        self.refresh_references(store, resources.labels, resources.worlds, report)?;
         self.advance_root(image.sequenced(), report.durable.batch, &report.changed);
         self.publication.changed(image.sequenced(), &report.changed);
         self.publication.reconcile_instances(store)?;
@@ -3272,6 +3295,36 @@ impl Bindings for BrowserBindings {
     fn text_sites(&self) -> text::Sites {
         self.sites.clone()
     }
+    /// The engine reads who has a role after each commit, so an event that can change
+    /// it is the last of its batch.
+    fn batch_end(&self) -> BatchEnd {
+        let admission = self.admission.clone();
+        let role_fields = self.role_fields.clone();
+        let targets = self.installations.iter();
+        let targets: BTreeMap<_, _> = targets.map(|(&id, state)| (id, state.lineage)).collect();
+        Box::new(move |message| {
+            let (Ok(fields), Ok(assets)) = (role_fields.read(), admission.read()) else {
+                return true;
+            };
+            if fields.is_empty() {
+                return false;
+            }
+            let Some((instance, &lineage)) = targets.get_key_value(message.instance.as_slice())
+            else {
+                return true;
+            };
+            let mut plans = assets.installed_plans().map(|(_, asset)| &asset.installed);
+            let Some(plan) = plans.find(|plan| plan.verified().header.lineage == lineage) else {
+                return true;
+            };
+            crate::directory::application::inputs::may_change_a_role(
+                plan.verified().executable(),
+                HandlerId(message.handler),
+                |place| fields.contains(&(*instance, place)),
+            )
+        })
+    }
+
     fn event_preparer(&self) -> EventPreparer {
         let admission = self.admission.clone();
         let targets = self
@@ -3829,6 +3882,9 @@ pub trait Bindings {
     }
 
     fn open(&mut self, store: &mut Store) -> HostResult<()>;
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|_| false)
+    }
     fn event_preparer(&self) -> EventPreparer;
     fn subscribe(
         &mut self,
@@ -4503,6 +4559,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             self.bindings.publish(image.sequenced());
         }
         Ok(())
+    }
+    fn batch_end(&self) -> BatchEnd {
+        self.bindings.batch_end()
     }
     fn event_preparer(&self) -> EventPreparer {
         let prepare = self.bindings.event_preparer();
