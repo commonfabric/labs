@@ -5,7 +5,7 @@ use super::*;
 /// Verifies a plan, and returns the units that its checks used.
 fn units(name: &str, plan: &ExecutablePlan) -> usize {
     let budget = schema::Budget::default();
-    let checked = check_sections(plan, vec![], &budget, false);
+    let checked = check_sections(plan, vec![], &budget);
     assert_eq!(checked.map(|_| ()), Ok(()), "{name}");
     budget.used()
 }

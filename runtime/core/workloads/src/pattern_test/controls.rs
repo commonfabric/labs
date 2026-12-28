@@ -809,10 +809,11 @@ impl Runner<'_> {
         // collapsible. A reviewed click follows on its own path.
         let mut presses = presses.clone();
         let mut then_review = false;
+        let mut place = Map::new();
         if let Activation::Press(Some([x, y])) = action
             && !tag.contains('-')
         {
-            let place = Map::from([
+            place = Map::from([
                 ("fractionX".to_string(), json!(x)),
                 ("fractionY".to_string(), json!(y)),
             ]);
@@ -1022,6 +1023,12 @@ impl Runner<'_> {
                     EventArgument::Payload { name } => {
                         let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),
+                            (_, [])
+                                if !component
+                                    && matches!(name.index_key(), b"fractionX" | b"fractionY") =>
+                            {
+                                place.get(&text(name))
+                            }
                             (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
                             (_, fields)
                                 if fields.iter().any(|f| name.index_key() == f.as_bytes()) =>

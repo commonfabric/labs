@@ -1,6 +1,7 @@
 //! Instances that find each other, or themselves, through a lookup (XSPACE-59).
 
 use super::{
+    cross_space_verbs::{refused, reply, sent},
     instance_bindings::{self, instance, pattern},
     part_lookups::{Tab, call, times},
     *,
@@ -333,6 +334,38 @@ async fn a_handler_of_a_card_that_finds_another_runs() {
     let app = cards.cards[0].0;
     call(&mut cards.owner, app, "copy", 81, vec![]).await;
     let expected = ["Ada", "Ada", "Grace", "unavailable", "note: "];
+    assert_eq!(cards.open(0).await, expected);
+}
+
+/// While the server cannot open the space of the card that a lookup finds, an event
+/// whose handler reads that card waits, and one that does not read it runs (SERVER-36).
+#[tokio::test]
+async fn only_a_handler_that_reads_the_card_waits_for_its_closed_space() {
+    let mut cards = Cards::new(&[(11, "Ada", "c1"), (12, "Grace", "c0")]).await;
+    let (app, other) = (cards.cards[0].0, cards.spaces[2]);
+    let data = cards.dir.path().join("spaces/data");
+    let file = sharded_path(&data, other.0).join("space.sqlite");
+    let aside = file.with_extension("aside");
+    cards.server.stop().await;
+    fs::rename(&file, &aside).unwrap();
+    fs::create_dir(&file).unwrap();
+    cards.server = Server::start(cards.dir.path(), 99).await;
+    cards.owner = cards.server.connect(1).await;
+
+    let mark = unit_event(&mut cards.owner, app, "mark", 80).await;
+    // The server answers `busy` while it tries to open the other space.
+    let marked = reply(&mut cards.owner, mark).await;
+    assert_eq!(refused(&marked), None, "{marked:?}");
+    let copy = unit_event(&mut cards.owner, app, "copy", 81).await;
+    let answer = sent(&mut cards.owner, &copy).await;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&aside, &file).unwrap();
+    let copied = reply(&mut cards.owner, copy).await;
+    assert_eq!(refused(&copied), None, "{copied:?}");
+    // The note holds what the other card found while the handler ran.
+    let expected = ["Ada", "Grace", "unavailable", "unavailable", "note: "];
     assert_eq!(cards.open(0).await, expected);
 }
 

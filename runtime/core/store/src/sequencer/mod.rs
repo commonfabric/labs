@@ -22,8 +22,8 @@ use crate::{
     binding::{Error, Result, Snapshot, Store, Writer},
     image::{self, MemoryImage},
     log::{
-        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason,
-        RemoteBasisEntry, read_batch,
+        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, LoggedProvenance, PlaneRecord,
+        RefusalReason, RemoteBasisEntry, read_batch,
     },
     schema::RelationKey,
 };
@@ -34,9 +34,9 @@ use self::{
 };
 
 pub use change_index::{
-    ChangeWindow, IndexedChange, change_floor, read_change_range, read_changes,
+    ChangeWindow, IndexedChange, change_floor, index_change_floor, read_change_range, read_changes,
 };
-pub(crate) use change_index::{advance_floors, trim_changes};
+pub(crate) use change_index::{advance_floors, forget_redefined_indexes, trim_changes};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.
@@ -72,6 +72,9 @@ pub struct QueuedEvent {
     pub evidence: Option<Vec<u8>>,
     pub admitted_at_ms: i64,
     pub random_seed: [u8; 32],
+    /// What the session stated about the origin of the inputs, if the event is
+    /// from the log.
+    pub provenance: Option<Box<LoggedProvenance>>,
 }
 
 impl QueuedEvent {
@@ -87,6 +90,7 @@ impl QueuedEvent {
             evidence: event.evidence.clone(),
             admitted_at_ms: event.admitted_at_ms,
             random_seed: event.random_seed,
+            provenance: event.provenance.clone(),
         }
     }
 
@@ -104,6 +108,7 @@ impl QueuedEvent {
             self.evidence.as_deref(),
             &self.arguments,
         )
+        .saturating_add(self.provenance.as_ref().map_or(0, |p| p.byte_len()))
     }
 
     pub(crate) fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
@@ -119,6 +124,7 @@ impl QueuedEvent {
             outcome,
             signer_id: None,
             signature: None,
+            provenance: self.provenance,
         }
     }
 }
@@ -467,6 +473,12 @@ impl SequencerState {
         &self.durable
     }
 
+    /// The generation of the store and the number of its last batch, as this
+    /// state knows them.
+    pub fn last_batch(&self) -> (u64, u64) {
+        (self.durable.generation, self.durable.batch)
+    }
+
     /// Moves the newer claim between two turns of the same space writer.
     /// Keep each turn's input limits. The next commit still checks the
     /// epoch and durable head against the store (STORE-27).
@@ -485,8 +497,14 @@ impl SequencerState {
     /// or a failed write of this one, makes it `false`. Each transaction
     /// still verifies the epoch before it writes (STORE-27).
     pub fn holds(&self, store: &Store) -> Result<bool> {
-        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
+        Ok(!self.needs_reopen && commit::holds_head(&store.db(), self.epoch, &self.durable)?)
     }
+}
+
+/// The generation of the store and the number of its last batch. Every commit
+/// of events raises the number, whoever writes it.
+pub fn last_batch(store: &Store) -> Result<(u64, u64)> {
+    commit::last_batch(&store.db())
 }
 
 impl<'a> Sequencer<'a> {

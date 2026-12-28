@@ -110,11 +110,6 @@ export function hasPlace(event: Event): event is MouseEvent {
     x >= left && x <= right && y >= top && y <= bottom;
 }
 
-/** The place of the event that was read last, for each of its fields. */
-let read:
-  | { element: unknown; event: Event; place: EventPlace | undefined }
-  | undefined;
-
 /** Where in `element` the person pointed. A DOM adapter has no layout. */
 export function eventPlace(
   element: unknown,
@@ -124,9 +119,5 @@ export function eventPlace(
     !PLACED.has(event.type) || typeof HTMLElement === "undefined" ||
     !(element instanceof HTMLElement) || !hasPlace(event)
   ) return undefined;
-  if (read?.event !== event || read.element !== element) {
-    const place = placeAt(element, event.clientX, event.clientY);
-    read = { element, event, place };
-  }
-  return read.place;
+  return placeAt(element, event.clientX, event.clientY);
 }

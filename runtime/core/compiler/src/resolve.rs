@@ -168,6 +168,32 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The value of each `return` in the body, without those of the functions
+    /// inside it.
+    pub fn return_values(self) -> Vec<&'a Expression<'a>> {
+        let mut values = vec![];
+        let mut pending: Vec<_> = self.body.statements.iter().collect();
+        while let Some(statement) = pending.pop() {
+            match statement {
+                Statement::ReturnStatement(st) => values.extend(&st.argument),
+                Statement::BlockStatement(st) => pending.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    pending.push(&st.consequent);
+                    pending.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    pending.extend(st.cases.iter().flat_map(|case| &case.consequent));
+                }
+                Statement::ForStatement(st) => pending.push(&st.body),
+                Statement::ForOfStatement(st) => pending.push(&st.body),
+                Statement::WhileStatement(st) => pending.push(&st.body),
+                Statement::DoWhileStatement(st) => pending.push(&st.body),
+                _ => {}
+            }
+        }
+        values
+    }
+
     /// The value of the `return` that ends the body, also inside a block.
     pub fn last_returned(self) -> Option<&'a Expression<'a>> {
         let mut statements = &self.body.statements;
@@ -206,13 +232,7 @@ impl<'a> Graph<'a, '_> {
         rule: &str,
         message: impl Into<String>,
     ) -> Diagnostic {
-        Diagnostic::at(
-            file,
-            self.sources[file].program.source_text,
-            span.start as usize,
-            rule,
-            message,
-        )
+        self.sources[file].error(file, span, rule, message)
     }
 
     pub fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
@@ -452,15 +472,30 @@ impl<'a> Graph<'a, '_> {
         Ok(free)
     }
 
+    /// The function that a call receives as its only argument. The options of a
+    /// pattern can follow its function.
+    fn callback_argument(
+        &self,
+        file: &str,
+        call: &'a CallExpression<'a>,
+    ) -> Option<&'a Expression<'a>> {
+        let arg = match call.arguments.as_slice() {
+            [arg] => arg,
+            [arg, _] if matches!(self.operation(file, call), Ok(Ty::Author(n)) if n == "pattern") => {
+                arg
+            }
+            _ => return None,
+        };
+        arg.as_expression().map(Expression::get_inner_expression)
+    }
+
     /// Resolves a callback in its defining module, including a named re-export.
     pub fn resolved_callback(
         &self,
         file: &str,
         call: &'a CallExpression<'a>,
     ) -> Result<(String, Body<'a>)> {
-        if let [arg] = call.arguments.as_slice()
-            && let Some(Expression::Identifier(id)) =
-                arg.as_expression().map(Expression::get_inner_expression)
+        if let Some(Expression::Identifier(id)) = self.callback_argument(file, call)
             && let Some(key) = self.target(file, id)
             && let Some(body) = self.helper(&key)
         {
@@ -470,18 +505,14 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn callback(&self, file: &str, call: &'a CallExpression<'a>) -> Result<Body<'a>> {
-        if let [arg] = call.arguments.as_slice()
-            && let Some(e) = arg.as_expression()
-        {
-            match e.get_inner_expression() {
-                Expression::ArrowFunctionExpression(f) => return Ok(Body::arrow(f)),
-                Expression::FunctionExpression(f) => {
-                    if let Some(body) = Body::function(f) {
-                        return Ok(body);
-                    }
+        match self.callback_argument(file, call) {
+            Some(Expression::ArrowFunctionExpression(f)) => return Ok(Body::arrow(f)),
+            Some(Expression::FunctionExpression(f)) => {
+                if let Some(body) = Body::function(f) {
+                    return Ok(body);
                 }
-                _ => {}
             }
+            _ => {}
         }
         Err(self.error(file, call.span, "PLAN-4", "use a single function callback"))
     }
