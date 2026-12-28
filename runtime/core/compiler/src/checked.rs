@@ -268,7 +268,7 @@ impl<'a> Builder<'_, 'a, '_> {
             let e = body
                 .returned()
                 .ok_or_else(|| unsupported(file, span, "helper return"))?;
-            self.expr(&key.0, e, &mut block)?;
+            self.returned(&key.0, e, &mut block)?;
             block.push(Step {
                 span: e.span(),
                 op: Op::Return,

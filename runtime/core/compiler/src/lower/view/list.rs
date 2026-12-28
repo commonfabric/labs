@@ -24,12 +24,16 @@ struct Pipeline {
     ready: Set<InputId>,
     wishes: Set<String>,
     guards: Vec<GuardedInput>,
+    /// The inputs whose availability a stage tests. Rows reach the other stages
+    /// although such an input has no value, so these get the reason as well.
+    tested: Set<InputId>,
 }
 
 pub(super) struct PipelineOutput {
     pub nodes: Vec<QueryNode>,
     pub inputs: Set<ViewInput>,
     pub parameters: Vec<Parameter>,
+    pub guards: Vec<GuardedInput>,
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
@@ -66,6 +70,50 @@ impl Pipeline {
         }
         QueryArgument::Parameter { id: p.id }
     }
+
+    /// Adds inputs whose availability a new stage tests, and gives the reason of
+    /// a missing one to the stages before it.
+    fn test_inputs(&mut self, inputs: Vec<InputId>) {
+        let known = self.tested.len();
+        self.tested.extend(inputs);
+        if self.tested.len() == known {
+            return;
+        }
+        let missing = |id| {
+            self.parameters.iter().any(|p| {
+                p.id == id
+                    && matches!(p.source, ParameterSource::Input { input }
+                        if self.tested.contains(&input))
+            })
+        };
+        for node in &mut self.nodes {
+            if let Operator::Project {
+                function,
+                arguments,
+                ..
+            } = &mut node.operator
+            {
+                let shared = QueryArgument::shared_function(arguments);
+                for argument in arguments {
+                    if let QueryArgument::Parameter { id } = *argument
+                        && missing(id)
+                    {
+                        let consumers = shared.into_iter().chain([*function]);
+                        self.guards.extend(consumers.map(|consumer| GuardedInput {
+                            parameter: id,
+                            path: vec![],
+                            consumer,
+                        }));
+                        *argument = QueryArgument::GuardedParameter {
+                            id,
+                            path: vec![],
+                            available: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Frame {
@@ -95,6 +143,20 @@ impl Frame {
             allocations: Default::default(),
         })
     }
+}
+
+/// The object and the field that `e` reads, as in `s.mine.items` or
+/// `s.mine?.items`.
+fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
+    let member = match e.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => member,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => member,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((&member.object, &member.property.name))
 }
 
 impl<'a> Lower<'a, '_> {
@@ -652,11 +714,34 @@ impl<'a> Lower<'a, '_> {
         let prefix = sources.len() as u32;
         prune(&mut sources, live);
         let mut arguments = vec![];
-        for param in params {
-            if !live.contains_key(&ValueId(prefix + param.id.0)) {
-                continue;
+        let types = &self.projection.as_ref().unwrap().base.types;
+        let is_wrapper = |param: &Parameter| {
+            let ty = types[param.id.0 as usize];
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Available { .. })
+        };
+        let is_live = |param: &&Parameter| live.contains_key(&ValueId(prefix + param.id.0));
+        // The inputs whose availability the callback itself tests. It then handles
+        // that the value is missing.
+        let mut tested = vec![];
+        for param in params.iter().filter(is_live) {
+            if let ParameterSource::Input { input } = param.source
+                && is_wrapper(param)
+                && !guards.contains(&ValueId(param.id.0))
+            {
+                tested.push(input);
             }
-            if guards.contains(&ValueId(param.id.0)) {
+        }
+        pipe.test_inputs(tested);
+        for param in params.iter().filter(is_live) {
+            let wrapper = is_wrapper(param);
+            let mut guarded = guards.contains(&ValueId(param.id.0));
+            if let ParameterSource::Input { input } = param.source
+                && pipe.tested.contains(&input)
+            {
+                pipe.inputs.insert(ViewInput::Binding { input });
+                guarded = true;
+            }
+            if guarded {
                 pipe.parameter(param);
                 pipe.guards.push(GuardedInput {
                     parameter: param.id,
@@ -666,14 +751,16 @@ impl<'a> Lower<'a, '_> {
                 arguments.push(QueryArgument::GuardedParameter {
                     id: param.id,
                     path: vec![],
-                    available: true,
+                    available: wrapper,
                 });
                 continue;
             }
             match param.source {
                 ParameterSource::Input { input } => {
+                    // The rows of a wished list are not stored in this instance.
                     if let Some(slot) = self.state.values().find(|s| s.input == input)
                         && slot.field.is_none()
+                        && self.plan.inputs[&input].wish.is_none()
                     {
                         let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
                         else {
@@ -710,7 +797,11 @@ impl<'a> Lower<'a, '_> {
         Some((key, init))
     }
 
-    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    pub(super) fn list_initializer(
+        &self,
+        file: &str,
+        mut e: &'a Expression<'a>,
+    ) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Some((_, init)) = self.list_alias(file, e) else {
                 break;
@@ -1078,6 +1169,9 @@ impl<'a> Lower<'a, '_> {
         for (id, read) in reads {
             let relation = read.relation;
             let def = &self.plan.relations[&relation];
+            let Some(declared) = read.declares_read(&self.plan, id) else {
+                continue;
+            };
             let existing = def.indexes.iter().find_map(|(&id, index)| {
                 matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
             });
@@ -1093,9 +1187,9 @@ impl<'a> Lower<'a, '_> {
                             0
                         }
                 });
-                if let Some(eq) = &read.equality {
+                for test in &read.filter.tests {
                     number = number.rotate_left(13)
-                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ test.field.0.wrapping_mul(0x9e3779b1)
                         ^ keys.len() as u32;
                 }
                 while indexes.contains_key(&SearchIndexId(number)) {
@@ -1105,6 +1199,9 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
+            if !declared {
+                continue;
+            }
             self.plan
                 .interface
                 .index_reads
@@ -1502,6 +1599,7 @@ impl<'a> Lower<'a, '_> {
             nodes: pipe.nodes,
             inputs: pipe.inputs,
             parameters: pipe.parameters,
+            guards: pipe.guards,
             edge,
             value,
             mapped,
@@ -1880,6 +1978,80 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// What to write instead of listing `e` in this place, if `e` is a list of an
+    /// instance, or gives an empty list where that is absent. `None` for an
+    /// instance that a call gives, such as a part, because a page cannot pass
+    /// that to a pattern.
+    fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
+        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+        let mut test = None;
+        let list = match e.get_inner_expression() {
+            Expression::LogicalExpression(either)
+                if either.operator.as_str() != "&&" && empty(&either.right) =>
+            {
+                either.left.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+                test = Some(&c.test);
+                c.consequent.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+                test = Some(&c.test);
+                c.alternate.get_inner_expression()
+            }
+            e => e,
+        };
+        let (object, list) = member_of(list)?;
+        let instance = object.get_inner_expression().span();
+        let checked = self.graph.checked(file, instance).ok()?.present();
+        let Ty::Instance(_) = &checked else {
+            return None;
+        };
+        let named = std::iter::successors(Some(object), |e| Some(member_of(e)?.0)).last()?;
+        if !matches!(named.get_inner_expression(), Expression::Identifier(_))
+            || matches!(
+                self.list_initializer(file, object),
+                Expression::CallExpression(_)
+            )
+        {
+            return None;
+        }
+        let text = |span: Span| {
+            let source = self.graph.sources[file].program.source_text;
+            source.get(span.start as usize..span.end as usize)
+        };
+        let instance = text(instance)?;
+        // The advice repeats a test for an absent instance and no other one.
+        if let Some(test) = test {
+            let named = |e: &Expression| text(e.get_inner_expression().span()) == Some(instance);
+            let absent = |e: &Expression| match e.get_inner_expression() {
+                Expression::NullLiteral(_) => true,
+                Expression::Identifier(id) => id.name == "undefined",
+                _ => false,
+            };
+            let presence = match test.get_inner_expression() {
+                Expression::BinaryExpression(b) => {
+                    named(&b.left) && absent(&b.right) || absent(&b.left) && named(&b.right)
+                }
+                _ => named(test),
+            };
+            if !presence {
+                return None;
+            }
+        }
+        let guard = match checked.fields()?.get(list)?.ty {
+            Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
+            _ => String::new(),
+        };
+        Some(format!(
+            "A page cannot list `{list}` of the instance `{instance}` in this place. Put the list \
+             into a pattern that takes the instance as its argument, as in \
+             `<Items topic={{{instance}}} />` with `const Items = pattern(({{ topic }}: \
+             PatternState<{{ topic: Topic }}>) => ({{ [UI]: <ul>{{{guard}topic.{list}.map(…)}}</ul> \
+             }}))`. If the instance can be absent, write `{instance} && ` before `<Items`"
+        ))
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -2048,6 +2220,9 @@ impl<'a> Lower<'a, '_> {
             return self.union(pipe, &file, sources, e.span());
         }
         let Expression::CallExpression(c) = e.get_inner_expression() else {
+            if let Some(message) = self.list_of_instance(&file, e) {
+                return Err(self.plan_error(&file, e.span(), message));
+            }
             return Err(self.plan_error(&file, site, "expected a list pipeline"));
         };
         let args = c
@@ -2382,6 +2557,7 @@ impl<'a> Lower<'a, '_> {
         }
         let callback = f.block.instructions.len();
         let start = f.callback_start();
+        let mut public = Set::new();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2403,6 +2579,7 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            public = self.public_columns(&mut projection);
             self.record_public(&f.file, &mut projection)?;
             self.item = outer;
             let fields = projection
@@ -2442,7 +2619,7 @@ impl<'a> Lower<'a, '_> {
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
             && let Some(function) =
-                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments, &public)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2455,6 +2632,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        self.compute_first(&mut f, &public)?;
         let file = f.file.clone();
         let function = self
             .finish(f, value.ty, false)
@@ -2520,15 +2698,21 @@ impl<'a> Lower<'a, '_> {
         if let Expression::ConditionalExpression(branch) = source.get_inner_expression() {
             let ids = [0, 1]
                 .map(|i| TemplateId(self.lock.templates.active[&format!("{path}/{i}/region")]));
-            return self.branch_template(f, p, &branch.test, ids, |this, inner, arm, i| {
-                this.list_arm(
-                    inner,
-                    arm,
-                    c,
-                    [&branch.alternate, &branch.consequent][i],
-                    &format!("{path}/{i}"),
-                )
-            });
+            return self.branch_template(
+                f,
+                p,
+                (&branch.test, false),
+                ids,
+                |this, inner, arm, i, _| {
+                    this.list_arm(
+                        inner,
+                        arm,
+                        c,
+                        [&branch.alternate, &branch.consequent][i],
+                        &format!("{path}/{i}"),
+                    )
+                },
+            );
         }
         let view = ViewId(self.lock.views.active[path]);
         let template = TemplateId(self.lock.templates.active[path]);
