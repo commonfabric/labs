@@ -6179,11 +6179,15 @@ impl Live {
         };
         // Only a plan of another compiler is worth decoding here.
         let current = commonfabric_core_compiler::VERSION.to_string();
-        let plan = if source.compiler_version == current {
-            None
+        let (plan, never_relax) = if source.compiler_version == current {
+            (None, false)
         } else {
-            match self.core.plan(plan) {
-                Ok(plan) => Some(plan),
+            let read = self.core.plan(plan).and_then(|plan| {
+                let never_relax = self.core.never_relaxes(&plan)?;
+                Ok((Some(plan), never_relax))
+            });
+            match read {
+                Ok(read) => read,
                 // The save itself answers that the plan is unavailable (LIFE-98).
                 Err(commonfabric_core_store::binding::Error::Plan(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
@@ -6193,6 +6197,7 @@ impl Live {
             lineage,
             plan,
             source,
+            never_relax,
         }))
     }
 
@@ -15750,6 +15755,14 @@ export default pattern((s: PatternState<State>) => {{
         let base = live.core.store().read(|s| s.image_positions())?.batch;
         let now = crate::lifecycle::now() as i64;
         let branch = Some(live.core.fork(peer.session, base, image, now).unwrap());
+        let lock = space.1.to_json().unwrap();
+        let mut installed = live.replaced(Some(lock.as_bytes()), base)?.unwrap();
+        installed.source.compiler_version = "0.0.0".into();
+        installed.plan = Some(
+            live.core
+                .plan(commonfabric_core_ir::plan::PlanHash(space.2))?,
+        );
+        let original = installed.lineage;
         drop(turn);
 
         // The lock can stay as it is while each number stands for the same
@@ -15905,8 +15918,13 @@ export default pattern((s: PatternState<State>) => {{
             lock: Some(space.1.to_json().unwrap().into_bytes()),
             debug_hash: None,
         };
-        let merge = super::super::source::Work::Merge(1, vec![(bundle, None)]);
-        let mut replays = merge.finish(&pool, &peer).await.replays;
+        // A merge can skip the compile of an unchanged source, unless an
+        // owner states a restriction while the compiler has the branch.
+        let merge = super::super::source::Work::Merge(1, vec![(bundle, Some(installed))]);
+        let finished = merge.finish(&pool, &peer).await;
+        assert!(!finished.needs_retry(&Default::default()));
+        assert!(finished.needs_retry(&[original].into()));
+        let mut replays = finished.replays;
         let (_, replay) = replays.pop_first().unwrap();
         let Ok((_, compiler::CompileResponse::Analyzed { executable, .. })) = replay else {
             panic!("the source of a branch compiles")

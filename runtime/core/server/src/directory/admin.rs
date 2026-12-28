@@ -473,6 +473,14 @@ impl Live {
                 .core
                 .remove(session, Id::from_bytes(fixed(first)?), time)?,
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
+            (34, 2) => {
+                let Value::Bool(never_relax) = arg(2)? else {
+                    return Err(invalid());
+                };
+                let lineage = LineageId(fixed(first)?);
+                self.core
+                    .set_runtime_updates(session, lineage, *never_relax, time)?;
+            }
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;
                 let id = self.core.fork(
@@ -486,7 +494,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
-                if compiled.branch_len != Some(view.event_count) {
+                if compiled.branch_len != Some(view.event_count)
+                    || compiled.needs_retry(self.core.runtime_update_statements(actor)?)
+                {
                     return Err(ReasonClass::Guard.into());
                 }
                 super::branch::Image::load(self, view)?;
