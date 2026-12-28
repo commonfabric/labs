@@ -198,7 +198,11 @@ pub(super) async fn open_with_reader(
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
-    open_with_features(url, signer, kind, reads_for, vec!["base".into()]).await
+    let mut understands = vec!["base".into()];
+    if matches!(kind, ClientKind::Engine(_)) {
+        understands.push("list-reason".into());
+    }
+    open_with_features(url, signer, kind, reads_for, understands).await
 }
 
 pub(super) async fn open_with_features(
@@ -208,16 +212,46 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
-    let (socket, token, _) = open_session(url, signer, kind, reads_for, understands).await;
+    let (socket, token, _) =
+        open_session(url, signer, kind, &[], reads_for, understands, None).await;
     (socket, token)
+}
+
+/// Opens a session whose signer acts through the encoded delegations.
+#[allow(dead_code)]
+pub(super) async fn open_with_chain(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    chain: &[Vec<u8>],
+) -> (Socket, [u8; 32]) {
+    let understands = vec!["base".into()];
+    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands, None).await;
+    (socket, token)
+}
+
+/// Opens a session of a program with a scope of its own (IDENT-17), which can also
+/// read for another person.
+#[allow(dead_code)]
+pub(super) async fn open_with_scope(
+    url: String,
+    signer: u8,
+    reads_for: Option<&[u8]>,
+    scope: Option<Vec<u8>>,
+) -> Socket {
+    let base = vec!["base".into()];
+    let open = open_session(url, signer, ClientKind::Row, &[], reads_for, base, scope);
+    open.await.0
 }
 
 async fn open_session(
     url: String,
     signer: u8,
     kind: ClientKind,
+    chain: &[Vec<u8>],
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
+    scope: Option<Vec<u8>>,
 ) -> (
     Socket,
     [u8; 32],
@@ -238,10 +272,10 @@ async fn open_session(
         panic!()
     };
     let Detached {
+        chain,
         grant: reads_for,
         keys,
-        ..
-    } = detach(&[], reads_for);
+    } = detach(chain, reads_for);
     let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind,
@@ -251,8 +285,8 @@ async fn open_session(
         keys,
         signing_key: key(signer).public_key().to_vec(),
         signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
-        chain: vec![],
-        scope: None,
+        chain,
+        scope,
         client: None,
     });
     let mut bytes = open.encode().unwrap();
@@ -287,14 +321,24 @@ pub(super) async fn signed_view(
     signer: u8,
     view: u32,
 ) -> (Socket, commonfabric_core_protocol::interaction::Session) {
-    let (socket, token, session) = open_session(
-        format!("ws://{addr}/ws"),
-        signer,
-        browser(),
-        None,
-        vec!["base".into(), "d52".into(), "d52-compact".into()],
-    )
-    .await;
+    let (socket, session, _) = signed_page(addr, n, hash, signer, view).await;
+    (socket, session)
+}
+
+/// Opens a page in a session that signs its events, with the page's first rows.
+#[allow(dead_code)]
+pub(super) async fn signed_page(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    view: u32,
+) -> (
+    Socket,
+    commonfabric_core_protocol::interaction::Session,
+    FirstMessage,
+) {
+    let (socket, token, session) = signed_session(addr, signer, &[]).await;
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),
@@ -302,7 +346,7 @@ pub(super) async fn signed_view(
         token,
     )
     .await;
-    let (socket, _) = subscription(
+    let (socket, first) = subscription(
         socket,
         key(n).did().digest().to_vec(),
         instance.to_vec(),
@@ -310,7 +354,25 @@ pub(super) async fn signed_view(
         view,
     )
     .await;
-    (socket, session.unwrap())
+    (socket, session, first)
+}
+
+/// Opens a session that signs its events. Its key acts for the person who
+/// issued the first of the `delegations`, or for itself without any.
+#[allow(dead_code)]
+pub(super) async fn signed_session(
+    addr: SocketAddr,
+    signer: u8,
+    delegations: &[Vec<u8>],
+) -> (
+    Socket,
+    [u8; 32],
+    commonfabric_core_protocol::interaction::Session,
+) {
+    let understands = vec!["base".into(), "d52".into(), "d52-compact".into()];
+    let url = format!("ws://{addr}/ws");
+    let opened = open_session(url, signer, browser(), delegations, None, understands, None).await;
+    (opened.0, opened.1, opened.2.unwrap())
 }
 
 pub(super) async fn connect(
@@ -444,6 +506,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
             .unwrap()
             .as_millis() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: [(
             0,
             Datum::new(Value::Int(7), LabelDictionary::new().public()),

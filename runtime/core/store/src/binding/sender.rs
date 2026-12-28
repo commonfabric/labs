@@ -41,7 +41,7 @@ pub(super) fn field_bytes(encoded: &[u8]) -> u64 {
 fn encoded_bytes(schema: &Schema, row: &Row) -> Result<u64> {
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     // ID, partition, owner, five row labels and version.
     const HEADER: u64 = 32 + 4 + 32 + 5 * 4 + 8;

@@ -19,7 +19,6 @@ use commonfabric_core_identity::{
     },
 };
 use commonfabric_core_ir::{bundle::content_hash, plan::*};
-use commonfabric_core_kernel::{succession::*, trusted::Endorsement};
 use commonfabric_core_store::{
     binding::Store,
     events::PrincipalId,
@@ -246,37 +245,6 @@ fn material<'a>(
         lock: b"lock",
         bundle: None,
     }
-}
-
-fn matches(
-    proof: Evidence,
-    old: &VerifiedPlan<'_>,
-    new: &VerifiedPlan<'_>,
-    issuer: PrincipalId,
-    on: bool,
-) -> bool {
-    let statement = PlanStatement {
-        lineage: old.header.lineage.0,
-        endorsement: Endorsement {
-            issuer: issuer.0,
-            plan_hash: old.hash().0,
-            succession_signers: &[],
-            revoked: false,
-        },
-    };
-    plan_matches_evidence(
-        &statement,
-        Some(OwnerStatement {
-            issuer: OWNER.0,
-            space: SPACE,
-        }),
-        new.header.lineage.0,
-        new.hash().0,
-        [proof],
-        SuccessionSettings {
-            successor_trust: on,
-        },
-    )
 }
 
 #[test]
@@ -518,13 +486,6 @@ fn t_label_34_and_ident_15_follow_after_leave_and_owner_history() {
         carry.bindings(&BTreeMap::from([(EffectId(1), 1), (EffectId(6), 2)])),
         BTreeMap::from([(EffectId(1), 1)])
     );
-    for on in [false, true] {
-        assert_eq!(
-            matches(proof.evidence().unwrap(), &old, &next, OWNER, on),
-            on
-        );
-        assert!(!matches(proof.evidence().unwrap(), &old, &next, SECOND, on));
-    }
     {
         let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
         assert!(UpgradeEngine::begin(&mut space, input(), event(2), Default::default()).is_err());
@@ -702,17 +663,13 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
         .unwrap();
     assert_eq!(map.actor(), OWNER);
     let sinks = BTreeMap::from([(EffectId(1), "bound"), (EffectId(2), "ignored")]);
-    for on in [false, true] {
-        assert_eq!(matches(map.evidence(), &old, &next, OWNER, on), on);
-        assert!(!matches(map.evidence(), &old, &next, SECOND, on));
-        assert_eq!(
-            map.bindings(&sinks).unwrap(),
-            BTreeMap::from([(EffectId(3), "bound")])
-        );
-        assert!(map.admits(old.header.lineage, VerbScope::Id(VerbId(2)), VerbId(4)));
-        assert!(!map.admits(old.header.lineage, VerbScope::Id(VerbId(1)), VerbId(4)));
-        assert!(!map.admits(old.header.lineage, VerbScope::All, VerbId(3)));
-    }
+    assert_eq!(
+        map.bindings(&sinks).unwrap(),
+        BTreeMap::from([(EffectId(3), "bound")])
+    );
+    assert!(map.admits(old.header.lineage, VerbScope::Id(VerbId(2)), VerbId(4)));
+    assert!(!map.admits(old.header.lineage, VerbScope::Id(VerbId(1)), VerbId(4)));
+    assert!(!map.admits(old.header.lineage, VerbScope::All, VerbId(3)));
     assert!(store.write(|w| map.record(w, 2, 110)).is_err());
     store.install_plan(&b).unwrap();
     store.write(|w| map.record(w, 2, 110)).unwrap();

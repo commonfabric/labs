@@ -23,3 +23,14 @@ export function removeMember(
   );
   if (participant !== undefined) s.members.remove(participant);
 }
+
+/** Finds a prior invitation before granting access to a group. */
+export function groupInvitation(
+  s: PatternState<Pick<Conversation, "invitations" | "direct">>,
+  subject: Principal,
+) {
+  if (s.direct === "direct") {
+    throw new Error("Direct chats have two participants.");
+  }
+  return s.invitations.find((r) => r.subject === subject);
+}

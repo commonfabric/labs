@@ -3,7 +3,7 @@
 use super::*;
 use crate::runtime::{
     PositionBinding, Reference, TextBinding,
-    collaborative::{Address, TextWrite},
+    collaborative::{Address, TextWrite, map_position},
     numeric,
 };
 use commonfabric_core_ir::collaborative::{Change, Edit};
@@ -173,6 +173,7 @@ impl Machine<'_, '_, '_> {
             let base = rest.get(count).map(integer).transpose()?.unwrap_or(version);
             let mut fields = PlanTable::new();
             let mut prior = 0;
+            let mut read = None;
             for (i, arg) in rest[..count].iter().enumerate() {
                 let mut n = offset(arg)?;
                 if base > version {
@@ -180,10 +181,25 @@ impl Machine<'_, '_, '_> {
                 }
                 if base < committed {
                     let state = state.ok_or_else(Failure::invalid_value)?;
-                    self.charge(state.edits.len() as u64)?;
-                    n = state
-                        .position(base, n)
-                        .map_err(|_| Failure::invalid_value())?;
+                    // Charge the same history in a full and a selective load.
+                    self.charge(committed - state.floor)?;
+                    let edits = if state.omits(base) {
+                        let from = self
+                            .environment
+                            .text_edits
+                            .ok_or_else(Failure::invalid_value)?;
+                        if read.is_none() {
+                            let edits = from(&address, base).ok_or_else(Failure::invalid_value)?;
+                            if edits.len() as u64 != committed - base {
+                                return Err(Failure::invalid_value());
+                            }
+                            read = Some(edits);
+                        }
+                        read.as_deref().ok_or_else(Failure::invalid_value)?
+                    } else {
+                        state.since(base).map_err(|_| Failure::invalid_value())?
+                    };
+                    n = map_position(edits, n).map_err(|_| Failure::invalid_value())?;
                 }
                 for edit in &pending[base.saturating_sub(committed) as usize..] {
                     self.charge(1 + edit.changes().len() as u64)?;

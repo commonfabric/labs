@@ -56,6 +56,15 @@ impl CheckedFirst<'_> {
             self.changes.as_ref(),
         )
     }
+
+    /// Encodes the baseline. The changes for the first screen only save time,
+    /// so a baseline that `encode` refuses with them is encoded without them.
+    pub fn encode_with<T>(&mut self, encode: impl Fn(&Self) -> Option<T>) -> Option<T> {
+        encode(self).or_else(|| {
+            self.changes.take()?;
+            encode(self)
+        })
+    }
 }
 
 /// Delivery history for one authenticated recipient. Only checked deliveries
@@ -610,17 +619,20 @@ impl Release<'_> {
             message,
             support,
             labels,
-            include_changes,
+            include_changes.then_some(&[]),
             Default::default(),
         )
     }
 
+    /// Checks a baseline. With `paint`, it also computes the changes that draw
+    /// the first screen, from the plans in `paint` and the others in `message`.
+    /// A browser draws the screen itself if they cannot be computed.
     pub fn first_views<'a>(
         &self,
         message: &'a First,
         support: &'a [ConfirmedRow],
         labels: &'a [(u32, Label)],
-        include_changes: bool,
+        paint: Option<&[(PlanHash, SharedPlan)]>,
         views: views::Image,
     ) -> Result<CheckedFirst<'a>, Refusal> {
         if message.subscription.plan != self.plan.hash()
@@ -640,15 +652,12 @@ impl Release<'_> {
             &mut used,
         )?;
         check_table(labels, &used)?;
-        let changes = if include_changes {
-            Some(message.initial_render_with_views(
-                labels,
-                support,
-                views::diff(&Default::default(), &views),
-            )?)
-        } else {
-            None
-        };
+        let changes = paint.and_then(|installed| {
+            let changes = views::diff(&Default::default(), &views);
+            message
+                .initial_render_installed(labels, support, changes, installed)
+                .ok()
+        });
         Ok(CheckedFirst {
             message,
             support,
@@ -773,13 +782,14 @@ impl Release<'_> {
         let delivered = views::restore(plan, views, &mut dictionary)?;
         for output in delivered.values() {
             for clearance in [sub.session.clearance(), &sub.display] {
+                let existence = output.as_ref().map_or_else(|f| &f.label, |o| &o.existence);
                 if !dictionary
-                    .can_access_id(clearance, &output.existence)
+                    .can_access_id(clearance, existence)
                     .map_err(|_| Refusal::Refused)?
                 {
                     return Err(cfc::Cause::Clearance.refused());
                 }
-                for row in &output.rows {
+                for row in output.iter().flat_map(|o| &o.rows) {
                     if !cfc::readable(&row.record, clearance, &mut dictionary)
                         .map_err(|_| Refusal::Refused)?
                     {
@@ -831,9 +841,43 @@ impl First {
         support: &[ConfirmedRow],
         changes: views::Changes,
     ) -> Result<BrowserBatch, Refusal> {
-        let mut baseline = self.clone();
-        baseline.sequence = 1;
+        self.initial_render_installed(labels, support, changes, &[])
+    }
+
+    /// Renders with plans that this process has already verified, so that only
+    /// the others are decoded and verified again.
+    fn initial_render_installed(
+        &self,
+        labels: &[(u32, Label)],
+        support: &[ConfirmedRow],
+        changes: views::Changes,
+        installed: &[(PlanHash, SharedPlan)],
+    ) -> Result<BrowserBatch, Refusal> {
         let mut core = BrowserCore::default();
+        // A browser does not endorse an operation, so it can show less.
+        let same = |plan: &InstalledPlan| !plan.endorses_operations();
+        core.plans.extend(
+            installed
+                .iter()
+                .filter(|(_, plan)| same(plan))
+                .map(|(hash, plan)| (*hash, plan.clone())),
+        );
+        let baseline = First {
+            sequence: 1,
+            request_id: self.request_id,
+            policy: self.policy.clone(),
+            session: self.session.clone(),
+            subscription: self.subscription.clone(),
+            space_position: self.space_position,
+            user_position: self.user_position,
+            rows: self.rows.clone(),
+            plans: self
+                .plans
+                .iter()
+                .filter(|plan| !core.plans.contains_key(&plan.hash))
+                .cloned()
+                .collect(),
+        };
         core.first_with_views(baseline, support.to_vec(), labels.to_vec(), changes)?;
         core.tick_composed(self.policy.time as f64 * 1000.)
     }

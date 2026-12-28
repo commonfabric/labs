@@ -329,7 +329,7 @@ impl<'a> Checker<'a, '_> {
                 ty
             } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
                 let ty = self.expr(e, None)?.wide();
-                if matches!(ty, T::Undefined | T::Null) {
+                if matches!(ty, T::Undefined | T::Null | T::Void) {
                     return Err(self.bad(
                         param.span,
                         "write the type of the parameter, because its default names none, as in \
@@ -343,6 +343,14 @@ impl<'a> Checker<'a, '_> {
                     .cloned()
                     .ok_or_else(|| self.bad(param.span, "write a parameter type"))?
             };
+            if (param.optional || param.initializer.is_some())
+                && matches!(t, T::Undefined | T::Void)
+            {
+                return Err(self.bad(
+                    param.span,
+                    "give the parameter a type with a value, as in `value?: string`",
+                ));
+            }
             if param.optional {
                 t = t.optional()
             }
@@ -383,6 +391,7 @@ impl<'a> Checker<'a, '_> {
         if f.r#async || f.generator || f.declare {
             return Err(self.bad(f.span, "write a synchronous function"));
         }
+        let unused = std::mem::take(&mut self.result_unused);
         let key = f.id.as_ref().map(|id| self.key(id)).transpose()?;
         if f.type_parameters.is_some() && (key.is_none() || f.is_expression()) {
             return Err(self.bad(f.span, "write a named generic function declaration"));
@@ -405,7 +414,7 @@ impl<'a> Checker<'a, '_> {
             self.active.insert(k.clone());
         }
         let reads = self.session_reads;
-        let prior = self.enter();
+        let prior = self.enter(key.is_none() && !unused);
         let args = self.parameters(&f.params, context)?;
         let result = f
             .return_type
@@ -460,7 +469,8 @@ impl<'a> Checker<'a, '_> {
         if f.params.items.len() > ctx.len() && !ctx.is_empty() {
             return Err(self.error(f.span, "too many callback parameters"));
         }
-        let prior = self.enter();
+        let inline = !std::mem::take(&mut self.result_unused) && !ctx.is_empty();
+        let prior = self.enter(inline);
         let args = self.parameters(&f.params, ctx)?;
         let expected = if let Some(a) = &f.return_type {
             Some(self.annotation(&a.type_annotation)?)
@@ -476,7 +486,8 @@ impl<'a> Checker<'a, '_> {
     /// Starts the checks of a function, which has its own flow, and returns that
     /// of the code around it. A default of a parameter runs in each call that
     /// needs it, so what it writes and calls belongs to the function.
-    fn enter(&mut self) -> Flow {
+    fn enter(&mut self, inline: bool) -> (Flow, bool) {
+        let outer = std::mem::replace(&mut self.gives_no_change, !inline);
         let prior = std::mem::take(&mut self.flow);
         for (path, ty) in prior.facts.iter() {
             let (root, fields) = path;
@@ -486,14 +497,14 @@ impl<'a> Checker<'a, '_> {
                 self.flow.facts.insert(path.clone(), ty.clone());
             }
         }
-        prior
+        (prior, outer)
     }
 
     /// Checks the statements of a function that `enter` started. The function
     /// covers `whole`, with its parameters.
     fn body(
         &mut self,
-        prior: Flow,
+        (prior, outer): (Flow, bool),
         whole: Span,
         body: &'a FunctionBody<'a>,
         args: Vec<Ty>,
@@ -506,12 +517,14 @@ impl<'a> Checker<'a, '_> {
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
             let ty = self.expr(&st.expression, expected.as_ref())?;
-            results.push((ty, in_place(&st.expression)));
+            let ty = self.given(&st.expression, ty, expected.as_ref());
+            results.push((ty, st.expression.span(), in_place(&st.expression)));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
+        self.gives_no_change = outer;
         let write = std::mem::replace(&mut self.flow, prior).effect;
         // A callback can assign the variables of the code around it.
         self.forget_assigned(whole);
@@ -525,19 +538,45 @@ impl<'a> Checker<'a, '_> {
                      cannot be `undefined`. Return a value on every path.",
                 ));
             }
-            results.push((T::Undefined, vec![]))
+            results.push((T::Undefined, body.span, vec![]))
+        }
+        if results.len() > 1 {
+            self.facts
+                .several_ends
+                .insert((self.file.clone(), body.span.start));
         }
         let result = if let Some(t) = expected {
-            for (x, _) in results {
+            for (x, ..) in results {
                 self.require(&x, &t, body.span)?
             }
             t
         } else {
+            let opens = results.iter().any(|(_, at, _)| {
+                let key = (self.file.clone(), at.start, at.end);
+                self.facts.handler_returns.get(&key) == Some(&true)
+            });
+            // A `return` of a call without a result gives nothing, as an end
+            // without a `return` does.
+            if results
+                .iter()
+                .any(|(ty, ..)| !matches!(ty, T::Undefined | T::Void))
+            {
+                for (ty, ..) in &mut results {
+                    if *ty == T::Void {
+                        *ty = T::Undefined;
+                    }
+                }
+            }
             let mut it = results.into_iter();
-            let (first, mut all) = it.next().unwrap_or((T::Void, vec![]));
+            let (first, _, mut all) = it.next().unwrap_or((T::Void, body.span, vec![]));
             let mut t = first.wide();
-            for (x, written) in it {
-                t = self.join_values((t, &all), (x.wide(), &written), body.span)?;
+            for (x, at, written) in it {
+                t = match self.join_values((t, &all), (x.wide(), &written), at) {
+                    Err(e) if opens && e.rule == "Unresolved type" => {
+                        return Err(self.error(at, calls::OPENS_ONE_TYPE));
+                    }
+                    joined => joined?,
+                };
                 all = both(all, written);
             }
             t
@@ -560,6 +599,17 @@ impl<'a> Checker<'a, '_> {
             write,
         ))
     }
+    /// The type that a function gives with `e`. A function that ends with a
+    /// change gives no value (LANG-35), where JavaScript gives one. An inline
+    /// callback and a function with a declared result keep the type of `e`.
+    fn given(&self, e: &Expression, ty: Ty, expected: Option<&Ty>) -> Ty {
+        if self.gives_no_change && expected.is_none() && self.facts.only_changes(&self.file, e) {
+            T::Undefined
+        } else {
+            ty
+        }
+    }
+
     fn block(
         &mut self,
         stmts: &'a [Statement<'a>],
@@ -786,15 +836,17 @@ impl<'a> Checker<'a, '_> {
                 ExpressionStatement(e) => c.effects(&e.expression)?,
                 BlockStatement(b) => return c.block(&b.body, expected, results),
                 ReturnStatement(r) => {
-                    let t = if let Some(e) = &r.argument {
-                        c.expr(e, expected)?
+                    let (t, at) = if let Some(e) = &r.argument {
+                        let ty = c.expr(e, expected)?;
+                        let ty = c.given(e, ty, expected);
+                        (ty, e.get_inner_expression().span())
                     } else {
-                        T::Undefined
+                        (T::Undefined, r.span)
                     };
                     if let Some(w) = expected {
                         c.require(&t, w, r.span)?
                     }
-                    results.push((t, r.argument.as_ref().map(in_place).unwrap_or_default()));
+                    results.push((t, at, r.argument.as_ref().map(in_place).unwrap_or_default()));
                     return Ok(true);
                 }
                 ThrowStatement(t) => {
@@ -942,7 +994,7 @@ fn single(ty: &Ty) -> bool {
 
 /// What the `return` statements of a function give, each with the expressions
 /// that write it there.
-type Results<'a> = Vec<(Ty, Written<'a, 'a>)>;
+type Results<'a> = Vec<(Ty, Span, Written<'a, 'a>)>;
 
 /// The type of a default. A text that is written in it does not limit the
 /// parameter, or a field of it, to that text.

@@ -23,6 +23,37 @@ fn problem(declarations: &str, body: &str) -> Diagnostic {
 }
 
 #[test]
+fn a_literal_spread_and_a_local_named_undefined_give_different_record_types() {
+    let declarations = "type Row = { size: number; note?: string };";
+    let literal = r#"
+        const row: Row = { size: 1, note: t };
+        const list = [...[...[{ size: 2 }]], row];
+        s.text = list.map(x => x.note ?? "").join();
+    "#;
+    accepted(&source(declarations, literal));
+    let local = r#"
+        const row: Row = { size: 1, note: t };
+        const undefined = { size: i };
+        const list = [{ size: 2 }, undefined, row];
+        s.text = list.map(x => x.note ?? "").join();
+    "#;
+    let found = problem(declarations, local);
+    assert!(found.message.contains("note"), "{found:?}");
+}
+
+#[test]
+fn a_query_uses_its_default_for_an_absent_value() {
+    let source = r#"
+        import {pattern, type PatternState} from "@commonfabric/pattern-language";
+        export const Board = pattern((s:PatternState<{revision:number}>)=>({
+            detail:(n = 7) => n + s.revision
+        }));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    verify_plan(&plan).unwrap();
+}
+
+#[test]
 fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
     let mut refused = vec![];
     for (declarations, body) in [
@@ -343,6 +374,21 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
         (
             "const kind = (value = undefined) => value === undefined ? \"none\" : \"one\";",
             "s.text = kind();",
+            "`value?: string`",
+        ),
+        (
+            "function noReturn(): void {} const kind = (value = noReturn()) => 1;",
+            "s.size = kind();",
+            "`value?: string`",
+        ),
+        (
+            "const kind = (value?: undefined) => 1;",
+            "s.size = kind();",
+            "`value?: string`",
+        ),
+        (
+            "const kind = (value: undefined = undefined) => 1;",
+            "s.size = kind();",
             "`value?: string`",
         ),
         // The rule goes by the fields of a type, and `plain` has those of the

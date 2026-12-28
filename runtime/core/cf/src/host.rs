@@ -150,6 +150,7 @@ pub async fn serve(args: &Serve) -> Result<Value> {
             .transpose()?,
         dev_origins: args.dev_origin.clone(),
         dev_reload: args.dev_reload,
+        network: None,
     };
     launch::serve(file, options, None).await?;
     Ok(Value::Null)
@@ -220,6 +221,7 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
         "rust-toolchain.toml",
         "wasm/build-browser.sh",
         "wasm/layout.py",
+        "wasm/panics.py",
         "abi/browser-codec.ts",
         "browser-support.json",
     ] {

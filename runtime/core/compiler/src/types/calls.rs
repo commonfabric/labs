@@ -1,6 +1,7 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
 use crate::bytes::{is_utf8, options as byte_options};
+use crate::resolve::Body;
 use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
@@ -260,7 +261,7 @@ impl<'a> Checker<'a, '_> {
         if matches!(&callee, T::Author(n) if n == "pattern") {
             match ts.len() {
                 0 => {
-                    let [cb] = args.as_slice() else {
+                    let ([cb] | [cb, _]) = args.as_slice() else {
                         return Err(self.bad(s, "expected one pattern function"));
                     };
                     let outer = std::mem::take(&mut self.attributes);
@@ -369,7 +370,9 @@ impl<'a> Checker<'a, '_> {
                     .get(args.len()..)
                     .is_some_and(|rest| rest.iter().all(|p| matches!(p, T::Optional(_)))) =>
             {
-                self.leaves_out_optional(call, args.len(), s)?;
+                if args.len() < ps.len() {
+                    self.leaves_out_optional(call, args.len(), s)?;
+                }
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
@@ -405,7 +408,10 @@ impl<'a> Checker<'a, '_> {
             }
             (T::Pattern(input, output), [x]) => {
                 let arguments = self.instance_arguments(x, &input, s)?;
-                self.checked(x, &arguments)?;
+                let given = self.checked(x, &arguments)?;
+                let given = given.fields().into_iter().flat_map(|f| f.keys().cloned());
+                let given = given.collect();
+                self.facts.given.insert((self.file.clone(), s.start), given);
                 match call.callee.get_inner_expression() {
                     Expression::Identifier(id) => self.application(s.start, id, None),
                     Expression::StaticMemberExpression(m) => {
@@ -436,6 +442,36 @@ impl<'a> Checker<'a, '_> {
             _ => Err(self.error(s, "the target of the call is not callable")),
         }
     }
+
+    /// Reads the options of a pattern. Their values are part of the plan, so
+    /// they are written out where the pattern is declared.
+    fn pattern_options(&mut self, options: &'a Expression<'a>, pattern: Span) -> Result<()> {
+        let stated = match options.get_inner_expression() {
+            Expression::ObjectExpression(object) => match object.properties.as_slice() {
+                [ObjectPropertyKind::ObjectProperty(option)] => {
+                    !option.computed
+                        && option.key.is_specific_static_name("runtimeUpdates")
+                        && matches!(
+                            option.value.get_inner_expression(),
+                            Expression::StringLiteral(value) if value.value == "never-relax"
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !stated {
+            return Err(self.error(
+                options.span(),
+                "the only option of a pattern is `{ runtimeUpdates: \"never-relax\" }`",
+            ));
+        }
+        self.facts
+            .never_relax
+            .insert((self.file.clone(), pattern.start));
+        Ok(())
+    }
+
     /// Refuses a call that leaves out a parameter without `?` and without a
     /// default, also if its type admits `undefined`, as TypeScript does.
     fn leaves_out_optional(
@@ -444,15 +480,21 @@ impl<'a> Checker<'a, '_> {
         given: usize,
         s: Span,
     ) -> Result<()> {
+        let unknown = || {
+            self.bad(
+                s,
+                "pass all arguments when the parameter declaration is unknown",
+            )
+        };
         let Expression::Identifier(id) = call.callee.get_inner_expression() else {
-            return Ok(());
+            return Err(unknown());
         };
         let mut origin = self.origin(id);
         let mut names = 0;
         let parameters = loop {
             names += 1;
             let Some(Origin::Local(file, symbol)) = origin else {
-                return Ok(());
+                return Err(unknown());
             };
             let source = &self.sources[file.as_str()];
             match source.decls.get(&symbol) {
@@ -468,10 +510,10 @@ impl<'a> Checker<'a, '_> {
                         Some(Expression::Identifier(id)) if names < 32 => {
                             origin = self.origin_in(&file, id);
                         }
-                        _ => return Ok(()),
+                        _ => return Err(unknown()),
                     }
                 }
-                _ => return Ok(()),
+                _ => return Err(unknown()),
             }
         };
         let mut left_out = parameters.items.iter().skip(given);
@@ -659,13 +701,7 @@ impl<'a> Checker<'a, '_> {
         Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            span.start as usize,
-            "EFFECT-21",
-            message,
-        )
+        self.source().error(&self.file, span, "EFFECT-21", message)
     }
 
     /// The type of `get` in `response?.headers.get(name)` and of `at` in
@@ -885,13 +921,11 @@ impl<'a> Checker<'a, '_> {
                 T::Guest(declaration, contract.clone().into())
             }
             ("open", [] | [_], [target]) => {
-                if !self
-                    .facts
-                    .handler_returns
-                    .remove(&(self.file.clone(), s.start, s.end))
-                {
+                let key = (self.file.clone(), s.start, s.end);
+                let Some(opened) = self.facts.handler_returns.get_mut(&key) else {
                     return Err(self.error(s, "return open directly from a handler"));
-                }
+                };
+                *opened = true;
                 let t = self.expr(target, None)?;
                 if !matches!(t, T::Instance(_) | T::Row(..) | T::Ref(_) | T::Record(_)) {
                     return Err(self.error(s, "open expects a row or instance"));
@@ -899,36 +933,79 @@ impl<'a> Checker<'a, '_> {
                 t
             }
             ("handler", [event, state], [cb]) => {
-                let direct_return = if let Expression::ArrowFunctionExpression(arrow) = cb
-                    && !arrow.expression
-                    && let Some(value) = crate::resolve::Body::arrow(arrow).last_returned()
-                {
-                    let span = value.get_inner_expression().span();
-                    let key = (self.file.clone(), span.start, span.end);
-                    self.facts.handler_returns.insert(key.clone());
-                    Some(key)
-                } else {
-                    None
+                let body = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some(Body::arrow(f)),
+                    Expression::FunctionExpression(f) => Body::function(f),
+                    _ => None,
                 };
+                let returned: Vec<_> = body
+                    .map_or_else(Vec::new, Body::return_values)
+                    .into_iter()
+                    .map(|value| {
+                        let span = value.get_inner_expression().span();
+                        (self.file.clone(), span.start, span.end)
+                    })
+                    .collect();
+                let nested =
+                    !returned.is_empty() && body.is_some_and(|body| body.last_returned().is_none());
+                for key in &returned {
+                    self.facts.handler_returns.insert(key.clone(), false);
+                }
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
-                let params = match cb.without_parentheses() {
-                    Expression::ArrowFunctionExpression(f) => Some(&f.params),
-                    Expression::FunctionExpression(f) => Some(&f.params),
-                    _ => None,
-                };
-                if let Some(first) = params.and_then(|params| params.items.first()) {
+                if let Some(first) = body.and_then(|body| body.params.items.first()) {
                     for id in first.pattern.get_binding_identifiers() {
                         let key = self.key(id)?;
                         self.events.insert(key);
                     }
                 }
-                let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
-                let opened =
-                    direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
-                if !opened && !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
+                self.result_unused = true;
+                let result = self.callback(cb, &[event.clone(), fields, context], None);
+                self.result_unused = false;
+                let (result, _) = result?;
+                let mut opened = false;
+                let mut plain = None;
+                for key in returned {
+                    if self.facts.handler_returns.remove(&key) == Some(true) {
+                        opened = true;
+                    } else if !matches!(
+                        self.facts.expressions.get(&key),
+                        Some(T::Undefined | T::Void)
+                    ) {
+                        plain = Some(Span::new(key.1, key.2));
+                    }
+                }
+                if opened {
+                    let target = match &result {
+                        T::Optional(target) => &**target,
+                        target => target,
+                    };
+                    if matches!(target, T::Union(_)) {
+                        plain = plain.or(Some(s));
+                    }
+                    if let Some(span) = plain {
+                        return Err(self.error(span, OPENS_ONE_TYPE));
+                    }
+                }
+                if opened {
+                    self.facts
+                        .opened_handlers
+                        .insert((self.file.clone(), s.start));
+                } else if !matches!(result, T::Void | T::Undefined) && !handler_result(&result) {
                     return Err(self.error(s, "handler results must be plain data"));
+                }
+                if let Some(body) = body
+                    && (nested
+                        || self
+                            .facts
+                            .several_ends
+                            .contains(&(self.file.clone(), body.body.span.start)))
+                    && !matches!(result, T::Void | T::Undefined)
+                {
+                    self.facts
+                        .handler_results
+                        .insert((self.file.clone(), s.start), result);
                 }
                 T::Handler(
                     event.clone().into(),
@@ -942,7 +1019,10 @@ impl<'a> Checker<'a, '_> {
                     .into(),
                 )
             }
-            ("pattern", [input] | [input, _], [cb]) => {
+            ("pattern", [input] | [input, _], [cb] | [cb, _]) => {
+                if let [_, options] = args {
+                    self.pattern_options(options, s)?;
+                }
                 let ctx = self.named(Origin::Author("PatternContext".into()), &[], s)?;
                 let state = self.state(input, s)?;
                 if let Some(output) = ts.get(1) {
@@ -1757,7 +1837,9 @@ impl<'a> Checker<'a, '_> {
                         {
                             self.inline_reducer = Some(&a.body);
                         }
+                        self.result_unused = n == "forEach";
                         let callback = self.callback(x, &ps, target);
+                        self.result_unused = false;
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;
                         let (t, write) = callback?;
@@ -2019,6 +2101,9 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// Refuses a handler that opens a row and returns something else elsewhere.
+pub(crate) const OPENS_ONE_TYPE: &str = "This handler returns `open(...)`. Every value that it \
+     returns has to be a call of `open`, with rows of one list or instances of one type.";
 /// The end of a message about a type that JSON text cannot hold.
 const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
 
@@ -2085,6 +2170,19 @@ fn json_input(t: &Ty) -> bool {
             json_input(t)
         }
         _ => decodable(t) && !matches!(t, T::Array(..)),
+    }
+}
+
+/// Accepts plain data. Unlike a model's answer, it can be one of several
+/// records with a literal tag.
+fn handler_result(t: &Ty) -> bool {
+    match t {
+        T::Union(items) => items.iter().all(handler_result),
+        T::Record(fields) | T::Row(_, fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && handler_result(&f.ty)),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, _) => handler_result(t),
+        _ => decodable(t),
     }
 }
 
