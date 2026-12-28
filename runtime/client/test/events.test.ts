@@ -539,6 +539,17 @@ describe("events", () => {
           expect(f.inner.value).toBe("default");
         });
 
+        it("keeps a field the person cleared empty until they leave it", () => {
+          const f = lost("mine");
+          f.type("", "clear");
+          f.answer("mine", "stored");
+          f.answer("clear", "stored");
+          expect(f.inner.value).toBe("");
+          f.document.activeElement = null;
+          f.host.dispatch(new Event("focusout"));
+          expect(f.inner.value).toBe("stored");
+        });
+
         it("shows later values if a handler cleared the field", () => {
           const f = lost("mine");
           expect(f.renderer.apply([setHole(1, 0, "")], f.events[0]))

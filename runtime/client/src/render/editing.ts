@@ -368,7 +368,9 @@ export class PendingEdits {
       for (const gesture of control.open) {
         if (gesture.control !== control) continue;
         const { id: event, order, text } = gesture;
-        if (event !== id || order < control.edited || !text) continue;
+        if (event !== id || order < control.edited || text === undefined) {
+          continue;
+        }
         control.lost = hasFocus(element) && this.#text(element) === text;
       }
     }
@@ -437,8 +439,13 @@ export class PendingEdits {
     control.given = this.#text(node as DomElement);
     const gesture = event && this.#gestures.get(event);
     // What the core makes of the person's own edit is still their change.
-    if (gesture?.control === control) gesture.text = control.given;
-    else if (control.typed !== control.given) control.typed = undefined;
+    if (gesture?.control === control) {
+      // A handler can clear a field after a submit. Only an empty string
+      // that the person entered is an edit to keep through a lost write.
+      gesture.text = control.given === "" && gesture.text !== ""
+        ? undefined
+        : control.given;
+    } else if (control.typed !== control.given) control.typed = undefined;
     // The answer to this gesture can bring a text older than the next edit.
     if (gesture?.id !== undefined) control.open.add(gesture);
   }
