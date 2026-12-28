@@ -511,6 +511,7 @@ const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
 const Card = pattern((s:PatternState<Lines>)=>({add:add(s), texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>}));
 type State = {team:Principal[];some:Principal[];others:Principal[];lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+const alone = handler<void,State>((_,s,{issuer})=>{s.team=[issuer];});
 const make = handler<void,State>((_,s)=>{
     const card:InstanceRef<Shown> = Card({team:s.team,lines:s.lines});
     s.cards.push({card});
@@ -523,7 +524,7 @@ const mix = handler<void,State>((_,s)=>{
     const card:InstanceRef<Shown> = Card({team:s.others,lines:s.lines});
     s.cards.push({card});
 });
-export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),part:part(s),mix:mix(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+export const Page = pattern((s:PatternState<State>)=>({alone:alone(s),own:own(s),make:make(s),part:part(s),mix:mix(s),texts:s.lines.map(l=>({text:l.text})),[UI]:<main>{s.cards.map(c=><div>{c.card}</div>)}</main>}));
 "#;
 
 /// LABEL-46. The page says who may read its list. A card can show it to fewer people. It
@@ -566,6 +567,14 @@ async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
         assert_eq!(desk.shown(person, other, "Milk").await, 0, "for {person}");
     }
     assert_eq!(desk.shown(2, page, "Milk").await, 1);
+
+    // The first card still names both people. Only the smaller team
+    // remains within the readers the page now permits.
+    let n = desk.next();
+    call(&mut desk.owner, page, "alone", n, vec![]).await;
+    assert_eq!(desk.shown(2, page, "Milk").await, 0);
+    assert_eq!(desk.shown(2, card, "Milk").await, 0);
+    assert_eq!(desk.shown(1, some, "Milk").await, 1);
 }
 
 /// LABEL-46. A card keeps its version when the page gets another one. A field that the card

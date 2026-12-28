@@ -134,14 +134,26 @@ impl Execution<'_> {
             reader
                 .read(|s| {
                     let bindings = s.authenticated_bindings(row)?;
+                    let lenders = inputs::lenders(plan, &bindings);
+                    let lock = inputs::role_lock(plan, installed.lock.as_deref());
+                    let present =
+                        inputs::Present::stored(s, plan, lock.as_ref(), id, &bindings, &lenders)?;
                     let plan = |hash| {
                         let bytes = following::executable_bytes(s, hash)?;
                         Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
                     };
-                    inputs::policy_roles(s, &mut classes, &policies, &bindings, plan)
+                    inputs::policy_roles(
+                        s,
+                        &mut classes,
+                        &policies,
+                        &bindings,
+                        &present,
+                        plan,
+                        |_| {},
+                    )
                 })
+                .map(inputs::people)
                 .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::Policy)?
         };
         let person = did(&actor.0);
         for definition in plan.policies.values() {
