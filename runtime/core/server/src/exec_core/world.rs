@@ -376,8 +376,10 @@ impl ClassUses {
     }
 
     fn bytes(&self) -> usize {
-        // Include an allowance for the tree nodes and the list of each row.
+        // Include an allowance for the tree nodes. The counts add up to the
+        // number of class ids that the rows hold.
         (self.rows.len() + self.counts.len()) * 128
+            + self.counts.values().sum::<usize>() * size_of::<u32>()
     }
 }
 
@@ -2486,6 +2488,21 @@ export const Links = pattern((s: PatternState<State>) => ({
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_size_of_the_class_uses_follows_the_classes_of_each_row() {
+        let mut uses = ClassUses::default();
+        let mut row = fixture::confirmed(1, 1).row;
+        row.field_labels = (1..=1000).map(|id| (id, id)).collect();
+        uses.record(&row);
+        let classes = uses.rows[&row.id].len();
+        assert!(classes >= 1000);
+        assert_eq!(uses.bytes(), (1 + classes) * 128 + classes * 4);
+        uses.record(&row);
+        assert_eq!(uses.bytes(), (1 + classes) * 128 + classes * 4);
+        uses.release(&row.id);
+        assert_eq!(uses.bytes(), 0);
     }
 
     #[test]
