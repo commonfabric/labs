@@ -526,6 +526,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,
@@ -694,7 +695,16 @@ mod tests {
             read.finish()?;
             Ok::<_, Error>(result)
         };
-        assert!(decode(1, Some(&prior)).unwrap() == expected);
+        let decoded = decode(1, Some(&prior)).unwrap();
+        assert!(decoded == expected);
+        let mounts = decoded.mounts.unwrap();
+        for (retained, previous) in mounts[1..].iter().zip(&prior) {
+            assert!(std::sync::Arc::ptr_eq(&retained.changes, &previous.changes));
+        }
+        assert!(!std::sync::Arc::ptr_eq(
+            &mounts[0].changes,
+            &prior[0].changes
+        ));
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());

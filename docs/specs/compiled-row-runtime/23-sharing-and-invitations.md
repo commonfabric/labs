@@ -160,7 +160,10 @@ once, and every page that reads it reads it the same way.
   is an hour, or the invitation's expiry once a preview has shown it,
   whichever ends first. The shell reads that copy only on a `/join` page
   that has no query and no fragment, and any other start of the shell in
-  the tab removes it.
+  the tab removes it. A preview or a join that fails, for example because
+  the network is lost, is none of these ends: the page says that it failed
+  and that the invitation may have ended, keeps the link, and lets the person
+  try again.
 - **SHARE-28.** A _carrier_ is a page or server on another origin, such as
   a link domain, that brings a person from a join link to where it is
   redeemed. It is a receiver (SHARE-27), so a messaging app that adds its
@@ -442,6 +445,13 @@ from, and what the engine does not hold for it.
   needs a secret the client does not hold, such as the redemption of an open
   invitation that the person opened on another device, is left as begun, and
   the client says so.
+  The client does not ask again for a leave that the person has confirmed, and
+  a result verb that is gone or refuses does not hold the leave up. A person
+  can dismiss a leave that has not finished, and any interrupted action of a
+  control ([CLIENT-93](09-client-and-rendering.md#trusted-actions)). That ends
+  every run of the action and takes back none of its steps. The dismissal of
+  a control's leave is recorded before those runs end, so that a client which
+  is still resuming the leave stops, and another one can finish the dismissal.
 - **SHARE-21.** The row in a home space that records a space records the
   membership as well: the identifier of the principal's own entry, read from
   `me` ([SPACE-16](21-spaces-and-membership.md#the-space-instance)). The

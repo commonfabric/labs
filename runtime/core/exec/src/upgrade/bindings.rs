@@ -235,6 +235,14 @@ fn check_bindings<'a>(
     let mut created = Vec::new();
     let mut stays = None;
     let fits = store.read(|home| {
+        // Authenticate a binding against the plan on its stored instance.
+        // Compare the endpoints with the versions visible at the fork.
+        let linked_plan = |instance: Instance| -> binding::Result<PlanHash> {
+            if let View::Branch { base, .. } = &view {
+                return Ok(home.plan_before_move(instance.id, *base)?.unwrap_or(instance.plan));
+            }
+            Ok(instance.plan)
+        };
         let accepts = |edge: RetainedBinding| {
             consumer = edge.child.lineage;
             stays = (edge.child_linked && edge.consumer_moves.is_none())
@@ -302,13 +310,13 @@ fn check_bindings<'a>(
                     return Ok(false);
                 };
                 Some(if linked {
-                    (provider.plan, None)
+                    (linked_plan(provider)?, None)
                 } else {
                     version(provider)
                 })
             } else if handle {
                 Some(if edge.child_linked {
-                    (edge.child.plan, None)
+                    (linked_plan(edge.child)?, None)
                 } else {
                     version(edge.child)
                 })
@@ -392,7 +400,7 @@ fn check_bindings<'a>(
                             delegate = v.new.interface.delegate;
                             continue;
                         }
-                        let (hash, private) = if linked { (installed.plan, None) } else { version(installed) };
+                        let (hash, private) = if linked { (linked_plan(installed)?, None) } else { version(installed) };
                         if !load_plan(store, home, &view, hash, private, &mut delegates)? {
                             return Ok(false);
                         }
@@ -714,11 +722,26 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
             let lists = passed_list(old, a.ty).zip(passed_list(new, b.ty));
             match lists.filter(|_| edge.child_linked) {
                 Some((before, after)) => before == after,
-                None => old.accepts_export(a.ty, new, b.ty),
+                None => handle_kind(old, a.ty) == handle_kind(new, b.ty),
             }
         }
         Source::Value(_) => true,
     }
+}
+
+/// The kind of handle that an input takes, and whether it can be absent.
+fn handle_kind(
+    plan: &PlanSchema<'_>,
+    ty: TypeId,
+) -> Option<(std::mem::Discriminant<RefKind>, bool)> {
+    let (ty, optional) = match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => (value, true),
+        _ => (ty, false),
+    };
+    let TypeDef::Reference { kind } = &plan.types[ty.0 as usize] else {
+        return None;
+    };
+    Some((std::mem::discriminant(kind), optional))
 }
 
 /// The relation of an input that takes a list of another instance.
@@ -843,9 +866,8 @@ fn handle_fits(
                         || scope == own_scope(bound, *id, field))
                 });
         }
-        (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
-            interface
-        }
+        // The number of the contract belongs to the plan that made the binding.
+        (Source::Instance(_), RefKind::Instance { interface }) => interface,
         _ => return false,
     };
     let id = *id;

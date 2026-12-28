@@ -459,6 +459,7 @@ impl ReleaseMigration {
                 }
             }
             if let Some(old) = catalog.schemas.insert(key, schema.clone()) {
+                crate::sequencer::forget_redefined_indexes(db, key, &old, schema)?;
                 crate::labels::retire_bindings(db, key, &old, schema)?;
                 spare(db, key, &old)?;
             }

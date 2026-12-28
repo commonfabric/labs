@@ -189,6 +189,7 @@ impl Sequencer<'_> {
                 bytes.extend_from_slice(&review.evidence.digest);
                 bytes
             }),
+            provenance: None,
         };
         attach_provenance(&mut options, admission.ingress(), event.provenance.cloned());
         self.submit_one(
@@ -229,6 +230,7 @@ impl Sequencer<'_> {
                 };
                 logged.outcome = EventOutcome::Invocation {
                     receipt: Box::new(RecordedOutcome {
+                        not_kept: vec![],
                         observation: None,
                         event: Some(key.clone()),
                         request: None,

@@ -80,18 +80,67 @@ pub enum Error {
     WriteDenied(Location),
     /// The row does not fit the fields that a later version gave its table.
     LayoutChanged(Location),
+    /// No version that the space installed declares the column.
+    Undeclared(Location),
     Floors(Vec<FloorFailure>),
     RecoveryRefused(RecoveryRefusalReport),
     StaleBranch,
+    /// A persisted branch journal is malformed.
     InvalidBranch,
+    /// The event requires operations the branch cannot record.
+    UnsupportedOverlay,
 }
 
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "relation {}", self.relation.relation.0)?;
+        match self.field {
+            Some(field) => write!(f, ", field {field}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Names relations and fields by number. A server logs these texts, so they hold
+/// no row, no value and no person.
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(e) => e.fmt(f),
             Self::Labels(e) => e.fmt(f),
-            reason => write!(f, "History operation refused ({reason:?})"),
+            Self::Unauthorized(_) => f.write_str("The person may not do this"),
+            Self::OutsideHistory {
+                target,
+                floor,
+                head,
+            } => write!(f, "Batch {target} is not between {floor} and {head}"),
+            Self::NoEventAtGenesis => f.write_str("The first batch has no event"),
+            Self::PolicyUnavailable((_, policy)) => {
+                write!(f, "Policy {} cannot be checked here", policy.0)
+            }
+            Self::PolicyLoosening((_, policy)) => write!(f, "Policy {} would loosen", policy.0),
+            Self::AmbiguousPlan(relation) => {
+                write!(
+                    f,
+                    "No single plan declares relation {}",
+                    relation.relation.0
+                )
+            }
+            Self::Undecoded(_) => f.write_str("A plan that declares the rows does not decode"),
+            Self::WriteDenied(at) => write!(f, "Write denied at {at}"),
+            Self::LayoutChanged(at) => write!(f, "The row no longer fits the fields at {at}"),
+            Self::Undeclared(at) => write!(f, "No installed version declares {at}"),
+            Self::Floors(failures)
+            | Self::RecoveryRefused(RecoveryRefusalReport { failures, .. }) => {
+                f.write_str("Required integrity is missing")?;
+                match failures.first() {
+                    Some(failure) => write!(f, " at {}", failure.location),
+                    None => Ok(()),
+                }
+            }
+            Self::StaleBranch => f.write_str("The branch does not exist"),
+            Self::InvalidBranch => f.write_str("The branch log is invalid"),
+            Self::UnsupportedOverlay => f.write_str("The branch cannot record these changes"),
         }
     }
 }
@@ -202,6 +251,7 @@ fn commit(
         evidence: None,
         admitted_at_ms: input.now_ms,
         random_seed: [0; 32],
+        provenance: None,
     };
     if let Some(policy) = &policy {
         overlay.plane_records = policy.records()?;

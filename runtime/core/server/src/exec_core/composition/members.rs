@@ -3,7 +3,7 @@
 use super::*;
 use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
-use commonfabric_core_exec::eval::member::FailedRead;
+use commonfabric_core_exec::eval::member::{FailedRead, Member};
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::{Label, TimedLabel};
 use commonfabric_core_verify::MemberResult;
@@ -29,6 +29,9 @@ pub enum Unreadable {
     Refused(TimedLabel),
     /// The label of the reason. The value can still arrive.
     Syncing(TimedLabel),
+    /// The provider lacks the value, or has it with another type than its reader
+    /// asks for. No label decides this, and waiting does not change it (VIEW-80).
+    Missing(TimedLabel),
     /// The space whose values an evaluation that can decide a commit may not
     /// read. This says nothing about the member itself.
     Withheld(WithheldSource),
@@ -61,6 +64,7 @@ pub(crate) fn transfer_export(
         }),
         Err(Unreadable::Refused(reason)) => Err(Unreadable::Refused(transfer(reason)?)),
         Err(Unreadable::Syncing(reason)) => Err(Unreadable::Syncing(transfer(reason)?)),
+        Err(Unreadable::Missing(reason)) => Err(Unreadable::Missing(transfer(reason)?)),
         Err(Unreadable::Withheld(source)) => Err(Unreadable::Withheld(source)),
     })
 }
@@ -72,6 +76,33 @@ pub struct MemberSelection {
     pub queries: BTreeSet<ExportQueryId>,
 }
 
+/// Admits a session to read one space. There is one only for a session that may read
+/// there, with its own role or for a person who lets it read as the person (IDENT-24).
+#[derive(Clone, Copy)]
+pub struct SpaceAccess {
+    role: Option<Role>,
+}
+
+impl SpaceAccess {
+    /// `role` is the session's own. `for_person` tells that it reads the space for
+    /// somebody who may.
+    pub fn new(role: Option<Role>, for_person: bool) -> Option<Self> {
+        (for_person || role.is_some_and(Role::can_read)).then_some(Self { role })
+    }
+
+    /// Limits the displayed role after establishing access to the space.
+    pub(crate) fn with_role(self, role: Option<Role>) -> Self {
+        Self {
+            role: self.role.min(role),
+        }
+    }
+
+    /// The role that a pattern shows its reader. Reading for a person gives none.
+    pub fn role(self) -> Option<Role> {
+        self.role
+    }
+}
+
 /// What a reader projects of one instance. Several values can name the same
 /// instance, so nothing here depends on the label of one of them. Each read
 /// adds the label of the handle that it used.
@@ -80,7 +111,7 @@ pub struct ReferenceSite {
     /// Fields from one declaring plan, or the whole local interface.
     pub selected: Option<MemberSelection>,
     pub interface: InterfaceId,
-    pub role: commonfabric_core_exec::roles::Role,
+    pub access: SpaceAccess,
     /// The readers of the instance's space, or the label of its existence in the
     /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
@@ -127,32 +158,6 @@ impl ReferenceSite {
             })
     }
 }
-
-/// The provider lacks something that its reader requires, or has it with
-/// another type. It is then unavailable to that reader (VIEW-80), with the
-/// reason `error`: no label decides it, and waiting does not change it.
-#[derive(Debug)]
-pub(crate) struct Unfit {
-    pub reader: PlanHash,
-    pub provider: PlanHash,
-}
-
-impl Unfit {
-    pub fn new(reader: &VerifiedPlan, provider: &VerifiedPlan) -> Self {
-        Self {
-            reader: reader.hash(),
-            provider: provider.hash(),
-        }
-    }
-}
-
-impl std::fmt::Display for Unfit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Provider does not fit its reader")
-    }
-}
-
-impl std::error::Error for Unfit {}
 
 impl Declaration<'_> {
     /// Match a stored occurrence against the provider's current or former
@@ -335,23 +340,20 @@ impl Frame {
         if site.selected.is_none() {
             world.member_queries.remove(&key);
         }
-        // A person without access does not learn whether the provider fits.
-        if !site.role.can_read() {
-            return Err("Unavailable instance".into());
-        }
-        use commonfabric_core_exec::eval::member::Member;
         let mut queries = Vec::new();
+        let mut missing = Vec::new();
         for (id, contract) in site.methods(reader) {
-            if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err(Unfit::new(reader, &provider.plan).into());
+            if reader.member_query(contract, &provider.plan).is_some() {
+                queries.push(Member::Method(id));
+            } else {
+                diagnostics::ungiven(reader.hash(), self.hash, Member::Method(id));
+                missing.push(id);
             }
-            queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
-            if reader.array_result(field, &provider.plan).is_none() {
-                return Err(Unfit::new(reader, &provider.plan).into());
+            if reader.array_result(field, &provider.plan).is_some() {
+                queries.push(Member::Window(id));
             }
-            queries.push(Member::Window(id));
         }
         let direct = site.path == Label::default();
         let audience = passed_on(labels, &site.audience, site.path.clone())?;
@@ -380,6 +382,14 @@ impl Frame {
                 }
             },
         )?;
+        if !missing.is_empty() {
+            let sources = world.member_queries.entry(key).or_default();
+            for id in missing {
+                let reason = Value::Reason(UnavailableReason::Error);
+                let reason = Datum::new(reason, audience.clone());
+                sources.insert(Member::Method(id), Err(reason));
+            }
+        }
         if !queries.is_empty() {
             let plan = source_plan();
             if plan.plan().hash() != self.hash {
@@ -395,7 +405,7 @@ impl Frame {
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
-                sources.insert(id, source.clone());
+                sources.insert(id, Ok(source.clone()));
             }
         }
         Ok(())
@@ -405,6 +415,10 @@ impl Frame {
     /// and cached exports. Each lookup returns a value in the reader's
     /// dictionary, or why the reader gets none. `sourced` says that window
     /// reads ask the provider, so an array read only that way is not copied.
+    ///
+    /// Either plan can have changed since the reader stored the reference. A
+    /// field that the provider does not give is unavailable, and the others keep
+    /// their values (VIEW-79).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_exports(
         reader: &VerifiedPlan,
@@ -426,18 +440,18 @@ impl Frame {
             selected,
             handle,
             interface,
-            role,
+            access,
             audience: known,
             path,
         } = site;
         let direct = path == Label::default();
         let audience = passed_on(labels, &known, path)?;
-        if !role.can_read() {
-            return Err("Unavailable instance".into());
-        }
-        if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err(Unfit::new(reader, provider).into());
-        }
+        // An instance that passes on the values of others does not declare them. The
+        // reader may not be allowed to see where they come from.
+        let missing = |audience: &TimedLabel| match provider.interface.delegate {
+            Some(_) => Unreadable::Refused(audience.clone()),
+            None => Unreadable::Missing(audience.clone()),
+        };
         let mut projected = Vec::new();
         let mut windows = Vec::new();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
@@ -448,7 +462,11 @@ impl Frame {
                 continue;
             }
             let slot = (handle, interface, Some(field));
-            if sourced && reader.window_only(interface, field) {
+            let fits = reader.gives_field(required, provider);
+            if sourced
+                && reader.window_only(interface, field)
+                && reader.array_result(required, provider).is_some()
+            {
                 windows.push(slot);
                 continue;
             }
@@ -490,7 +508,10 @@ impl Frame {
                 .outputs
                 .iter()
                 .find(|(_, out)| out.name.accepts(&required.name));
-            let value = if let Some((view, output)) = output {
+            let value = if !fits {
+                diagnostics::ungiven(reader.hash(), provider.hash(), Member::Window(field));
+                Err(missing(&audience))
+            } else if let Some((view, output)) = output {
                 let column = output
                     .fields
                     .values()
@@ -527,15 +548,15 @@ impl Frame {
                             d
                         }
                     })
-                } else if is_optional {
-                    Ok(Datum::new(Value::Undefined, audience.clone()))
                 } else {
-                    return Err(Unfit::new(reader, provider).into());
+                    // The instance has a value of another type, so an optional field
+                    // is not absent.
+                    Err(missing(&audience))
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, audience.clone()))
             } else {
-                return Err(Unfit::new(reader, provider).into());
+                return Err("Missing required export".into());
             };
             let value = match value {
                 Ok(datum)
@@ -553,15 +574,18 @@ impl Frame {
                 Err(Unreadable::Syncing(reason)) => {
                     Err(Unreadable::Syncing(labels.join_ids(&audience, &reason)?))
                 }
+                Err(Unreadable::Missing(reason)) => {
+                    Err(Unreadable::Missing(labels.join_ids(&audience, &reason)?))
+                }
                 value => value,
             };
             projected.push((slot, plain, value));
         }
-        // A later field can still fail its contract. Install nothing until all
-        // fields have been checked.
+        // A later field can still fail to compute. Install nothing until all fields
+        // have been read.
         world
             .instance_roles
-            .insert(handle, (principal.into(), role, known));
+            .insert(handle, (principal.into(), access.role(), known));
         if selected.is_none() {
             Self::project_view(
                 world,
@@ -596,6 +620,11 @@ impl Frame {
                 }
                 Err(Unreadable::Syncing(reason)) => {
                     let missing = Datum::new(Value::Reason(UnavailableReason::Syncing), reason);
+                    world.member_unavailable.insert(slot, missing);
+                    world.member_values.remove(&slot);
+                }
+                Err(Unreadable::Missing(reason)) => {
+                    let missing = Datum::new(Value::Reason(UnavailableReason::Error), reason);
                     world.member_unavailable.insert(slot, missing);
                     world.member_values.remove(&slot);
                 }
@@ -986,6 +1015,7 @@ impl Frame {
             let Value::Reference(Reference::Handle(id)) = *source.value else {
                 return Err("Expected member".into());
             };
+            // The row stays. Its field is already marked as unavailable.
             let Some((provider, projected)) = resolve(id)? else {
                 continue;
             };
@@ -1047,7 +1077,7 @@ impl Frame {
 /// Whether a reader finds an export unavailable. `value` is absent if the
 /// reader may not read it. The computation of a value that the reader may read
 /// could have failed or not, so either answer has the label of the value.
-fn unavailable(
+pub(crate) fn unavailable(
     value: Option<&Datum>,
     label: &TimedLabel,
     labels: &mut LabelDictionary,

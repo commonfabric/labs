@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use commonfabric_core_ir::plan::RelationId;
+use commonfabric_core_ir::plan::{InputId, RelationId};
 use commonfabric_core_store::binding::CreatedUpgrade;
 use commonfabric_core_verify::{
     VerifiedPlan,
@@ -63,6 +63,7 @@ pub(super) struct Created {
     pub changes: Vec<SchemaChange>,
     /// The label changes among `changes` that the compiler made.
     pub by_runtime: Vec<SchemaChange>,
+    pub open_to_reader: Vec<Target>,
 }
 
 /// Instances that leave the plan `from` for the version at `next`.
@@ -136,12 +137,25 @@ fn successor<'a>(
     found.find(|&name| name == path).or(first)
 }
 
-/// A list of the pattern that the new version keeps in another table, with the
-/// number of that one.
-fn replaced_list(old: &ExecutablePlan, new: &ExecutablePlan) -> Option<(RelationId, RelationId)> {
-    old.inputs.iter().find_map(|(id, input)| {
-        let before = passed_list(old, input.ty)?;
-        let next = passed_list(new, new.inputs.get(id)?.ty)?;
+/// A list that the instance keeps itself has a default and an array of
+/// row references. A list passed by another instance has a handle.
+fn stored_list(plan: &ExecutablePlan, input: InputId) -> Option<RelationId> {
+    let Some(row) = plan.list_input(input) else {
+        return passed_list(plan, plan.inputs.get(&input)?.ty);
+    };
+    plan.relations
+        .iter()
+        .find_map(|(&id, relation)| (relation.row_type == row).then_some(id))
+}
+
+/// Each list that the new version keeps in another table, with its new number.
+fn replaced_lists<'a>(
+    old: &'a ExecutablePlan,
+    new: &'a ExecutablePlan,
+) -> impl Iterator<Item = (RelationId, RelationId)> + 'a {
+    old.inputs.keys().filter_map(move |&id| {
+        let before = stored_list(old, id)?;
+        let next = stored_list(new, id)?;
         (before != next).then_some((before, next))
     })
 }
@@ -270,6 +284,7 @@ impl SpaceInstance {
         let mut upgrades = BTreeMap::<usize, Vec<PlanHash>>::new();
         for step in steps {
             upgrades.entry(step.next).or_default().push(step.from);
+            created.open_to_reader.extend(step.report.open_to_reader);
             for (all, more) in [
                 (&mut created.changes, step.report.changes),
                 (&mut created.by_runtime, step.report.by_runtime),
@@ -338,7 +353,7 @@ impl SpaceInstance {
 
     /// The created patterns whose instances an accepted save left on an earlier
     /// version. A pattern that the source no longer has is not among them.
-    pub fn held_back(&self, compiled: &CompiledSave<'_>) -> binding::Result<Vec<HeldBack>> {
+    pub fn created_held_back(&self, compiled: &CompiledSave<'_>) -> binding::Result<Vec<HeldBack>> {
         let (root, imports) = compiled.plans.split_last().ok_or(INVALID)?;
         let hashes = import_hashes(imports)?;
         let running = self
@@ -449,7 +464,7 @@ impl SpaceInstance {
             let target = Some(change.target);
             return Ok(Err(CreatedRefusal::MigrationRequired(target)));
         }
-        if let Some((before, next)) = replaced_list(versions.old, versions.new) {
+        for (before, next) in replaced_lists(versions.old, versions.new) {
             let key = RelationKey {
                 lineage: versions.old.header.lineage,
                 relation: before,

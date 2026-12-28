@@ -986,36 +986,51 @@ async fn an_earlier_instance_creates_instances_after_a_save() {
 
 /// The rows of a list belong to an `interface`. With another one, the comment
 /// has a new list, and the lines that it holds would no longer appear.
+/// The first list changes tables too, but only the second has rows.
 #[tokio::test]
 async fn a_list_of_a_created_pattern_keeps_its_row_interface() {
-    let source = THREAD.replace(
-        "Comment({lines:s.lines})",
-        r#"Comment({lines:[{text:"first line", rank:7}]})"#,
-    );
+    let source = THREAD
+        .replace(
+            "Comment({lines:s.lines})",
+            r#"Comment({empty:[],lines:[{text:"first line", rank:7}]})"#,
+        )
+        .replace(
+            "type CommentInput = {lines:Line[]};",
+            "interface Empty {text:string}\ntype CommentInput = {empty:Empty[];lines:Line[]};",
+        )
+        .replace(
+            "type NoteInput = {lines:",
+            "type NoteInput = {empty:Empty[];lines:",
+        )
+        .replace("Note({lines:", "Note({empty:[],lines:");
     let other = edit(
         &source,
         &[(
-            "type CommentInput = {lines:Line[]};",
-            "interface Row {text:string; rank:number}\ntype CommentInput = {lines:Row[]};",
+            "type CommentInput = {empty:Empty[];lines:Line[]};",
+            "interface Blank {text:string}\ninterface Row {text:string; rank:number}\ntype CommentInput = {empty:Blank[];lines:Row[]};",
         )],
     );
     let mut board = Board::new(&source).await;
     let note = board.make(60).await;
     let comment = board.create(note, "reply", 61).await;
-    let result = board.save(&other).await;
-    let SaveResult::Rejected { diagnostics } = &result else {
-        panic!("{result:?}")
-    };
-    let told = &diagnostics[0].message;
-    for part in [
-        "`Comment`",
-        "the change of `lines` needs a migration",
-        "Undo that change, or give the pattern another name",
-    ] {
-        assert!(told.contains(part), "{told}");
-    }
+    // A default gives the comment its own table of lines.
+    let defaulted = other.replace("lines:Row[]", "lines:Default<Row[],[]>");
     let texts = board.view("Comment.texts");
-    Board::holds(board.shown(1, comment, texts).await, "first line");
+    for changed in [&other, &defaulted] {
+        let result = board.save(changed).await;
+        let SaveResult::Rejected { diagnostics } = &result else {
+            panic!("{result:?}")
+        };
+        let told = &diagnostics[0].message;
+        for part in [
+            "`Comment`",
+            "the change of `lines` needs a migration",
+            "Undo that change, or give the pattern another name",
+        ] {
+            assert!(told.contains(part), "{told}");
+        }
+        Board::holds(board.shown(1, comment, texts).await, "first line");
+    }
 
     let renamed = other
         .replace("Comment = pattern", "Remark = pattern")
@@ -1197,6 +1212,26 @@ async fn the_merge_of_a_branch_moves_created_instances() {
     }
 }
 
+#[tokio::test]
+async fn a_branch_compares_a_shared_list_with_the_card_at_its_base() {
+    let source = page_with_comments();
+    let mut board = Board::new(&source).await;
+    board.make(60).await;
+    let branch = fork_now(&mut board.owner, board.target, 61).await;
+    let lock = board.lock.clone();
+    let revision = board.revision;
+    let toned = source.replace(
+        "rank:number}",
+        r#"rank:number; tone:Default<string,"calm">}"#,
+    );
+    assert_ne!(toned, source);
+    accepted(board.save(&toned).await);
+    board.lock = lock;
+    board.revision = revision;
+    accepted(board.save_on(&source, Some(branch)).await);
+    board.server.stop().await;
+}
+
 /// A branch has the space as it was when it was made. Its notes run the version
 /// from then, also after two saves on the main line.
 #[tokio::test]
@@ -1307,7 +1342,7 @@ async fn a_newer_compiler_can_loosen_the_label_of_a_created_field() {
     );
     let lineage = [91; 32];
     let name = hex::encode(lineage);
-    other_compiler::select_created(&name, "0.0.0", |plan| {
+    other_compiler::select_linked(&name, "0.0.0", |plan| {
         let reader = did(&id(2));
         for policy in plan.policies.values_mut() {
             let clauses = std::mem::take(&mut policy.confidentiality.clauses);
@@ -1555,7 +1590,12 @@ async fn an_earlier_instance_does_not_stop_later_versions() {
     for (n, changed) in [(70, &colored), (72, &edit(&colored, SORTED))] {
         let (_, notices) = noticed(board.save(changed).await);
         let told = of_instances(&notices);
-        for part in ["`Note`", "the new policy of `secret`", "another name"] {
+        for part in [
+            "`Note`",
+            "the new policy of `secret`",
+            "keep the label rules of that version, even if this save sets stricter ones",
+            "another name",
+        ] {
             assert!(told.contains(part), "{told}");
         }
         assert!(!told.contains("No other instance"), "{told}");

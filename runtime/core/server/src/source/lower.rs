@@ -49,47 +49,62 @@ pub mod other_compiler {
         ExecutablePlan, SubPlanTarget, decode_plan, encode_executable, encode_plan, executable_hash,
     };
 
-    /// Changes the plan of one pattern.
-    type Edit = Arc<dyn Fn(&mut ExecutablePlan) + Send + Sync>;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Target {
+        Entry,
+        Linked,
+        Both,
+    }
 
     #[derive(Clone)]
     struct Build {
         version: String,
-        /// For the entry pattern.
-        entry: Option<Edit>,
-        /// For each pattern that the entry creates.
-        created: Option<Edit>,
+        edit: Arc<dyn Fn(&mut ExecutablePlan) + Send + Sync>,
+        target: Target,
     }
 
     static BUILDS: Mutex<BTreeMap<String, Build>> = Mutex::new(BTreeMap::new());
 
-    /// Selects the build that compiles `lineage` from now on. It changes the plan
-    /// of the entry pattern.
+    fn insert(
+        lineage: &str,
+        version: &str,
+        target: Target,
+        edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) {
+        let build = Build {
+            version: version.into(),
+            edit: Arc::new(edit),
+            target,
+        };
+        BUILDS.lock().unwrap().insert(lineage.into(), build);
+    }
+
+    /// Selects the build that compiles `lineage` from now on. It changes the
+    /// plan of the entry pattern, and linked plans stay as they are.
     pub fn select(
         lineage: &str,
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) {
-        let build = Build {
-            version: version.into(),
-            entry: Some(Arc::new(edit)),
-            created: None,
-        };
-        BUILDS.lock().unwrap().insert(lineage.into(), build);
+        insert(lineage, version, Target::Entry, edit);
     }
 
-    /// Does the same for the plans of the patterns that the entry creates.
-    pub fn select_created(
+    /// Selects a build that changes the linked plans too.
+    pub fn select_with_links(
         lineage: &str,
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) {
-        let build = Build {
-            version: version.into(),
-            entry: None,
-            created: Some(Arc::new(edit)),
-        };
-        BUILDS.lock().unwrap().insert(lineage.into(), build);
+        insert(lineage, version, Target::Both, edit);
+    }
+
+    /// Selects a build that changes only the plans that the entry links.
+    pub fn select_linked(
+        lineage: &str,
+        version: &str,
+        edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) {
+        insert(lineage, version, Target::Linked, edit);
     }
 
     /// Returns `lineage` to the compiler of this build.
@@ -101,38 +116,38 @@ pub mod other_compiler {
         let Some(build) = BUILDS.lock().unwrap().get(lineage).cloned() else {
             return compiled;
         };
-        // One compile names one compiler, in the debug frame of each plan.
-        // A plan names the hashes of the plans before it.
         let mut hashes = BTreeMap::new();
-        let mut rebuild = |bytes: &mut Vec<u8>, frame: &mut Vec<u8>, edit: Option<&Edit>| {
+        // One compile names one compiler, in the debug frame of each plan.
+        let mut rebuild = |hash: [u8; 32], bytes: &mut Vec<u8>, frame: &mut Vec<u8>, edits| {
             let mut plan = decode_plan(&[bytes.as_slice(), frame].concat()).unwrap();
-            let before = executable_hash(&plan.executable).unwrap();
             plan.debug.as_mut().unwrap().compiler_version = build.version.clone();
-            for sub in plan.executable.sub_plans.values_mut() {
-                if let SubPlanTarget::Plan { hash } = &mut sub.target {
-                    *hash = hashes[hash];
+            for sub_plan in plan.executable.sub_plans.values_mut() {
+                if let SubPlanTarget::Plan { hash } = &mut sub_plan.target {
+                    hash.0 = hashes[&hash.0];
                 }
             }
-            if let Some(edit) = edit {
-                edit(&mut plan.executable);
+            if edits {
+                (build.edit)(&mut plan.executable);
             }
             *bytes = encode_executable(&plan.executable).unwrap();
             *frame = encode_plan(&plan).unwrap().split_off(bytes.len());
-            let after = executable_hash(&plan.executable).unwrap();
-            hashes.insert(before, after);
-            after.0
+            let new = executable_hash(&plan.executable).unwrap().0;
+            hashes.insert(hash, new);
+            new
         };
         for link in &mut compiled.links {
             link.plan_hash = rebuild(
+                link.plan_hash,
                 &mut link.plan_bytes,
                 &mut link.debug_frame,
-                build.created.as_ref(),
+                build.target != Target::Entry,
             );
         }
         compiled.plan_hash = rebuild(
+            compiled.plan_hash,
             &mut compiled.plan_bytes,
             &mut compiled.debug_frame,
-            build.entry.as_ref(),
+            build.target != Target::Linked,
         );
         compiled
     }

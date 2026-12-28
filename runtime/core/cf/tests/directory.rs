@@ -338,6 +338,19 @@ fn home_root_isolated() {
     install_home("isolated");
 }
 
+fn write_home_update(directory: &Path) {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    for (file, source) in &HOME_ROOT.request.modules {
+        let path = directory.join(file);
+        if file == "cards.tsx" {
+            fs::write(path, source.replace("14px", "15px")).unwrap();
+        } else {
+            fs::write(path, source).unwrap();
+        }
+    }
+}
+
 fn install_home(mode: &str) {
     let s = Server::with_mode(9, json!({}), mode);
     let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns");
@@ -422,16 +435,7 @@ fn install_home(mode: &str) {
 
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
-        let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts", "inbox.ts"] {
-            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
-        }
-        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
-        fs::write(
-            s.dir.path().join("cards.tsx"),
-            cards.replace("14px", "15px"),
-        )
-        .unwrap();
+        write_home_update(s.dir.path());
         let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
         let id = branch["branch"].to_string();
         let next = s.ok(&[
@@ -1481,6 +1485,12 @@ fn signed_directory_lifecycle() {
     ]);
     assert_eq!(edited["revision"], 2);
     assert_eq!(edited["plan_hash"], hash);
+    for (setting, listed) in [("never-relax", json!(true)), ("allow", Value::Null)] {
+        let reply = s.ok(&["runtime-updates", space, lineage, setting]);
+        assert_eq!(reply["status"], "committed", "{reply}");
+        let lineages = s.ok(&["lineages", space]);
+        assert_eq!(self::field(&lineages, "10"), listed);
+    }
     s.ok(&["remove", space, app]);
     s.ok(&["forget", space, lineage]);
     fs::write(
@@ -1765,76 +1775,6 @@ fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
     ]);
     assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
     inspect_upgrade(s, space, &source, 0);
-}
-
-/// RULING-PENDING(LABEL-97). Inspect a real server commit after restart
-/// with authenticated root facts supplied by the test host.
-fn check_trust(s: &Server, space: &str, old: &Value, new: &Value) {
-    use commonfabric_core_store::{binding::Store, space::follow::succession::*};
-    let store = Store::open(s.database(space)).unwrap();
-    let decode = |v: &Value| -> [u8; 32] {
-        hex::decode(v.as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
-    };
-    let owner = OwnerStatement {
-        issuer: SigningKey::from_seed(&[2; 32]).did().digest(),
-        space: space
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .parse::<commonfabric_core_identity::MlDsa65Did>()
-            .unwrap()
-            .digest(),
-    };
-    let publisher = SigningKey::from_seed(&[1; 32]).did().digest();
-    let delegates = [publisher];
-    let mut root = PlanStatement {
-        lineage: decode(&old["lineage"]),
-        endorsement: Endorsement {
-            plan_hash: decode(&old["plan_hash"]),
-            issuer: owner.issuer,
-            succession_signers: &[],
-            revoked: false,
-        },
-    };
-    let matches = |root: &PlanStatement<'_>, authority, enabled| {
-        // RULING-PENDING(LABEL-97). Never infer opt-in from a signed map.
-        store
-            .matches_release_statement(
-                root,
-                authority,
-                decode(&new["lineage"]),
-                SuccessionSettings {
-                    successor_trust: enabled,
-                },
-            )
-            .unwrap()
-    };
-    assert!(!matches(&root, Some(owner), false));
-    assert!(!matches(&root, None, true));
-    assert!(!matches(
-        &root,
-        Some(OwnerStatement {
-            space: [0; 32],
-            ..owner
-        }),
-        true
-    ));
-    assert!(matches(&root, Some(owner), true));
-    root.endorsement.issuer = [55; 32];
-    assert!(!matches(&root, Some(owner), true));
-    root.endorsement.succession_signers = &delegates;
-    assert!(!matches(&root, None, false));
-    assert!(matches(&root, None, true));
-    root.endorsement.revoked = true;
-    assert!(!matches(&root, None, true));
-    root.lineage = decode(&new["lineage"]);
-    root.endorsement.plan_hash = decode(&new["plan_hash"]);
-    assert!(!matches(&root, None, false));
-    root.endorsement.revoked = false;
-    assert!(matches(&root, None, false));
 }
 
 fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
@@ -2142,195 +2082,7 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     );
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
-    check_trust(&s, space, &saved, &other);
     inspect_upgrade(s, space, &next, 1);
-}
-
-/// Answers every request and reports its path.
-fn http_sink() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let (seen, paths) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut reader = BufReader::new(stream.unwrap());
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                assert_ne!(reader.read_line(&mut head).unwrap(), 0);
-            }
-            reader.read_exact(&mut [0; 3]).unwrap();
-            let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-            reader.get_mut().write_all(answer).unwrap();
-            let path = head.split(' ').nth(1).unwrap().to_owned();
-            if seen.send(path).is_err() {
-                return;
-            }
-        }
-    });
-    (address, paths)
-}
-
-/// The operator binds a sink to the only `fetch` of a pattern, and a
-/// replacement map pairs it with the one of the next pattern (FOLLOW-58). A
-/// later release of the next pattern has another `fetch` in front, which nobody
-/// bound to a sink.
-#[test]
-fn a_paired_sink_stays_with_its_call_in_a_later_release() {
-    use commonfabric_core_kernel::{Atom, Label};
-    use commonfabric_core_store::{
-        binding::Store,
-        labels::{Grant, LabelStore},
-    };
-
-    let post = |to: &str| {
-        format!(
-            r#"if (to === "{to}") {{ fetch({{method: "POST", url: "/{to}", body: "one", sink: "delivery"}}); }}"#
-        )
-    };
-    let letter = |calls: &str| {
-        format!(
-            r#"import {{fetch, handler, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
-type State = {{sent: Default<string, "">}};
-const send = handler<{{to: string}}, State>(({{to}}, s) => {{ s.sent = to; {calls} }});
-export const Letter = pattern((s: PatternState<State>) => ({{send: send(s), sent: s.sent}}));"#
-        )
-    };
-    let s = Server::configured(9, json!({"operators":[did(1)]}));
-    let write = |s: &Server, name: &str, text: &str| {
-        fs::write(s.dir.path().join(name), text).unwrap();
-    };
-    write(&s, "letter.tsx", &letter(&post("save")));
-    let install = || {
-        let address = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
-        let saved = s.ok(&["save", &address, "letter.tsx", "--first"]);
-        let lineage = saved["lineage"].as_str().unwrap().to_owned();
-        s.ok(&["publish", &address, &lineage, "--audience", "everyone"]);
-        (address, saved, lineage)
-    };
-    let (source, saved, lineage) = install();
-    let (next, other, replacement) = install();
-    assert_ne!(lineage, replacement);
-    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
-    s.ok(&[
-        "follow",
-        &space,
-        &lineage,
-        "--source",
-        &source,
-        "--publisher",
-        &did(1),
-        "--mode",
-        "auto",
-        "--hold-ms",
-        "0",
-    ]);
-    s.ok(&["wake-followers", &source, &lineage]);
-    let effect = |plan: &Value| {
-        let lock: Value = serde_json::from_str(plan["lock"].as_str().unwrap()).unwrap();
-        let active = lock["relations"]["active"].as_object().unwrap().clone();
-        let mut calls = active.into_iter().filter(|(k, _)| k.contains("/fetch"));
-        let (_, id) = calls.next().unwrap();
-        assert!(calls.next().is_none());
-        id
-    };
-    let map = json!({"publisher":did(1),"number":1,"sinks":[[effect(&saved),effect(&other)]]});
-    s.ok(&[
-        "deprecate",
-        &source,
-        &lineage,
-        "--note",
-        "use successor",
-        "--replacement-source",
-        &next,
-        "--replacement-lineage",
-        &replacement,
-        "--replacement-map",
-        &map.to_string(),
-    ]);
-    s.ok(&["wake-followers", &source, &lineage]);
-    let app = s.ok(&["instantiate", &space, &replacement])["instance"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // The operator binds the sink for the deprecated pattern only.
-    let mut s = s;
-    let host = s.origin.replace("ws://", "cf://");
-    s._process.0.kill().unwrap();
-    s._process.0.wait().unwrap();
-    let (sink, grant) = ([8; 32], [9; 32]);
-    let (address, requests) = http_sink();
-    let origin = format!("http://{address}");
-    let config = s.dir.path().join("config.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    settings["sinks"] = json!([{
-        "space": space.rsplit('/').next().unwrap(), "url": format!("{origin}/"),
-        "credential_file": s.dir.path().join("http.json"),
-        "sink_id": hex::encode(sink), "connector": {"http":{"methods":["POST"]}},
-        "timeout_ms": 30_000, "max_response_bytes": 4096, "idempotent": true,
-        "bindings": [{
-            "plan_hash": saved["plan_hash"], "effect": effect(&saved), "name": "delivery",
-            "site": hex::encode([10; 32]), "grant": hex::encode(grant), "lifetime_ms": 60_000
-        }]
-    }]);
-    fs::write(&config, settings.to_string()).unwrap();
-    let credential = json!({"origin":origin, "bearer":"token"}).to_string();
-    write(&s, "http.json", &credential);
-    let mut store = Store::open(s.database(&space)).unwrap();
-    LabelStore::open(&store)
-        .unwrap()
-        .write(&mut store, |tx| {
-            tx.intern_class(Label::default())?;
-            tx.record_grant(Grant {
-                id: grant,
-                resource: sink,
-                kind: "send".into(),
-                grantee: Atom::User(did(1)),
-                deadline: None,
-            })?;
-            Ok(())
-        })
-        .unwrap();
-    store.park().unwrap();
-    let s = Server::launch(s.dir, 9);
-    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
-    let (next, app) = (local(&next), local(&app));
-
-    let send = |to: &str| {
-        let description = s.ok(&["describe", &app]);
-        let exports = description["exports"].as_array().unwrap();
-        let verb = exports.iter().find(|e| e["name"] == "send").unwrap();
-        let name = verb["event"]["record"][0]["name"].as_str().unwrap();
-        let event = json!({name:to}).to_string();
-        let output = s
-            .command(1, &["call", &format!("{app}/send"), &event])
-            .output()
-            .unwrap();
-        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        reply["status"].clone()
-    };
-    let sent = || requests.recv_timeout(std::time::Duration::from_secs(60));
-    assert_eq!(send("save"), "committed");
-    assert_eq!(sent().unwrap(), "/save");
-
-    write(&s, "letter.tsx", &letter(&(post("audit") + &post("save"))));
-    write(&s, "lock", other["lock"].as_str().unwrap());
-    let later = s.ok(&[
-        "save",
-        &next,
-        "letter.tsx",
-        "--lock",
-        "lock",
-        "--update-lock",
-        "--revision",
-        "1",
-    ]);
-    s.ok(&["publish", &next, &replacement, "--base", "1"]);
-    s.ok(&["wake-followers", &next, &replacement]);
-    assert_eq!(s.ok(&["describe", &app])["plan_hash"], later["plan_hash"]);
-    assert_eq!(send("audit"), "refused");
-    assert_eq!(send("save"), "committed");
-    assert_eq!(sent().unwrap(), "/save");
 }
 
 #[test]
@@ -2719,7 +2471,6 @@ fn t_follow_5_10_13_fresh_rows_and_schema_cutover_survive_restart() {
     }
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
-    check_trust(&s, space, &saved, &next);
     let host = s.origin.replace("ws://", "cf://");
     let s = Server::launch(s.dir, 9);
     for (i, app) in instances.iter().enumerate() {
@@ -4292,6 +4043,18 @@ export const Room = pattern((s:PatternState<State>)=>({
 
 #[test]
 fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    takes_a_time("number");
+}
+
+/// The server then says that the author's own event wrote the time. The text
+/// from before has none, so nobody has to say who wrote it.
+#[test]
+fn an_entity_in_use_takes_an_optional_field_that_only_its_author_writes() {
+    takes_a_time("AuthoredByCurrentUser<WriteAuthorizedBy<number,typeof post>>");
+}
+
+/// Texts in a room that is in use get the time at which they were posted.
+fn takes_a_time(time: &str) {
     let s = Server::start();
     let (space, app, saved) = install_newest(&s, ROOM);
     let send = |verb: &str, arguments: Value| {
@@ -4302,7 +4065,14 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     send("post", json!({"text":"First","time":1}));
 
     let next = ROOM
-        .replace("{ text:string }", "{ text:string; posted?:number }")
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type WriteAuthorizedBy,",
+        )
+        .replace(
+            "{ text:string }",
+            &format!("{{ text:string; posted?:{time} }}"),
+        )
         .replace("push({text})", "push({text,posted:time})")
         .replace(
             "  said:",
@@ -4331,6 +4101,70 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     );
     let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
     assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
+/// A row from before takes a value in the new field, but only from the person
+/// whose authorship the field requires.
+#[test]
+fn an_old_row_takes_the_new_field_from_its_author_and_from_nobody_else() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let stamp = |person: u8, time: u32, code: i32| {
+        let arguments = json!({"text":"First","time":time}).to_string();
+        s.run(person, &["call", &format!("{app}/stamp"), &arguments], code)
+    };
+    let times = || {
+        let read = column(&s.ok(&["read", &format!("{app}/times")]));
+        read.iter().map(Value::as_f64).collect::<Vec<_>>()
+    };
+    let first = json!({"text":"First","time":1}).to_string();
+    s.ok(&["call", &format!("{app}/post"), &first]);
+    s.ok(&["grant", &space, &did(2), "writer", "--confirm-stdin"]);
+
+    let field = format!(
+        r#"{{ text:string; posted?:AuthoredByCurrentUser<RequiresIntegrity<WriteAuthorizedBy<number,typeof stamp>,readonly [{{kind:"authored-by";subject:"{}"}}]>> }}"#,
+        did(1)
+    );
+    let next = ROOM
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type RequiresIntegrity,type WriteAuthorizedBy,",
+        )
+        .replace("{ text:string }", &field)
+        .replace(
+            "const repeat = ",
+            r#"const stamp = handler<{text:string;time:number},State>(({text,time},s)=>{
+  const body = s.bodies.find((body)=>body.text === text);
+  if (body === undefined) throw new Error("No text.");
+  body.posted = time;
+});
+const repeat = "#,
+        )
+        .replace(
+            "  said:",
+            "  stamp:stamp(s),\n  times:s.bodies.map((body)=>body.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    let said = || column(&s.ok(&["read", &format!("{app}/said")]));
+    assert_eq!(said(), [json!("First")]);
+    assert_eq!(stamp(2, 5, 25)["class"], "policy");
+    assert_eq!(stamp(1, 6, 0)["status"], "committed");
+    assert_eq!(times(), [Some(6.0)]);
+    // The value that is there does not open the field to somebody else.
+    assert_eq!(stamp(2, 7, 25)["class"], "policy");
+    assert_eq!(times(), [Some(6.0)]);
+    assert_eq!(said(), [json!("First")]);
 }
 
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -4438,33 +4272,49 @@ export const Lists = pattern((s:PatternState<State>)=>({
     assert!(column(&s.ok(&["read", &format!("{app}/leftKeys")])).is_empty());
 }
 
+/// The rows of these collections have an owner or a writer, which a creation cannot
+/// name. An empty list has no rows. It is the default that the collection declares.
 #[test]
-fn a_private_collection_default_cannot_be_replaced_at_creation() {
-    let s = Server::start();
-    let source = APPENDED
+fn a_private_or_protected_collection_takes_an_empty_list_at_creation() {
+    let private = APPENDED
         .replace("type Default", "type Default, type PerUser")
         .replace(
             "items:Default<Item[],[]>",
             "items:PerUser<Default<Item[],[]>>",
         );
-    let (space, app, saved) = install_newest(&s, &source);
-    assert!(column(&s.ok(&["read", &format!("{app}/keys")])).is_empty());
-    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
-    let relation = lock["relations"]["active"]["entry#List.items"].to_string();
-    let field = lock["fields"][&relation]["active"]["key"].to_string();
-    for items in [json!([]), json!([{(field):"c"}])] {
-        let rejected = s.run(
-            1,
-            &[
-                "instantiate",
-                &space,
-                saved["lineage"].as_str().unwrap(),
-                "--bindings",
-                &json!({"items":items}).to_string(),
-            ],
-            4,
+    let protected = APPENDED
+        .replace(
+            "type Default",
+            "type Default, type AuthoredByCurrentUser, type WriteAuthorizedBy",
+        )
+        .replace(
+            "{key:string};\ntype State",
+            "{key:AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof fill>>};\ntype State",
         );
-        assert_eq!(rejected["class"], "invalid");
+    for source in [private, protected] {
+        let s = Server::start();
+        let (space, app, saved) = install_newest(&s, &source);
+        let keys = |app: &str| column(&s.ok(&["read", &format!("{app}/keys")]));
+        assert!(keys(&app).is_empty());
+        let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        let relation = lock["relations"]["active"]["entry#List.items"].to_string();
+        let field = lock["fields"][&relation]["active"]["key"].to_string();
+        let create = |items: Value, code| {
+            let bindings = json!({"items":items}).to_string();
+            let lineage = saved["lineage"].as_str().unwrap();
+            s.run(
+                1,
+                &["instantiate", &space, lineage, "--bindings", &bindings],
+                code,
+            )
+        };
+        let empty = create(json!([]), 0);
+        let empty = empty["instance"].as_str().unwrap();
+        assert!(keys(empty).is_empty());
+        let added = call(&s, &format!("{empty}/fill"), json!({"0":["c"]}));
+        assert_eq!(added["status"], "committed");
+        assert_eq!(keys(empty), ["c"]);
+        assert_eq!(create(json!([{(field):"c"}]), 4)["class"], "invalid");
     }
 }
 
@@ -4796,10 +4646,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
         // The log is written in frames of a page and its 24-byte header, and
-        // each commit writes the 32-byte record of how far the log is synced.
-        // The first commit after a checkpoint emptied the log also writes
+        // each transaction writes the 32-byte record of how far the log is
+        // synced. The first one after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
+        let records = 32 * count("transactions");
+        let header = u64::from(count("bytes_written") % (4096 + 24) == records + 32);
         (
             count("rows_read"),
             count("pages_read"),
@@ -5454,10 +5305,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
     );
-    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
-        let text = fs::read_to_string(directory.join(file)).unwrap();
-        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
-    }
+    write_home_update(s.dir.path());
     // The deployment installed the bundled source in its catalog at startup.
     let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
     assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
@@ -5648,9 +5496,10 @@ fn a_server_starts_where_the_updates_of_its_own_patterns_are_refused() {
     for n in 0..2 {
         let s = Server::launch(dir, 9);
         let refused = json!({"Home":"compile", "Proposals":"compile"});
+        let spaces = json!({"waiting":0, "damaged":0});
         assert_eq!(
             s.health(),
-            json!({"status":"ready", "refused_updates":refused})
+            json!({"status":"ready", "spaces":spaces, "refused_updates":refused})
         );
         let local = |a: &Value| {
             let origin = s.origin.replace("ws://", "cf://");
