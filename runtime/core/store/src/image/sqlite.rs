@@ -33,12 +33,16 @@ impl Snapshot<'_> {
     /// Reads the full durable position visible to this read transaction.
     pub fn image_positions(&self) -> binding::Result<Positions> {
         let db = self.db();
-        let read_counter = |key| {
-            let values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
-                row.get::<_, [u8; 8]>(0)
-            })?;
-            Ok::<_, binding::Error>(values.first().copied().map_or(0, u64::from_le_bytes))
-        };
+        let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                          (SELECT v FROM meta WHERE k='batch'),
+                          (SELECT v FROM meta WHERE k='space_position')";
+        let (generation, batch, space_position) = db.query(sql, [], |row| {
+            Ok((
+                binding::counter(row, 0)?,
+                binding::counter(row, 1)?,
+                binding::counter(row, 2)?,
+            ))
+        })?[0];
         let partitions = db.query("SELECT part, position FROM partitions", [], |row| {
             Ok((row.get::<_, u32>(0)?, row.get::<_, u64>(1)?))
         })?;
@@ -48,9 +52,9 @@ impl Snapshot<'_> {
             ));
         }
         Ok(Positions {
-            generation: read_counter("generation")?,
-            batch: read_counter("batch")?,
-            space_position: read_counter("space_position")?,
+            generation,
+            batch,
+            space_position,
             partitions: partitions.into_iter().collect(),
         })
     }

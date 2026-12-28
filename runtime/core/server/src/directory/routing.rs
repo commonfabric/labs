@@ -4215,6 +4215,9 @@ impl Shared {
                 }
                 let (wave, pause) = {
                     let mut waves = directory.waves.lock().unwrap();
+                    // A background run waits behind queued waves even during
+                    // their pause. An ordinary writer enters through turn_holding
+                    // and waits only for an active reservation (VIEW-112).
                     let wave = held
                         .iter()
                         .find_map(|id| waves.tails.get(id).or_else(|| waves.reserved.get(id)))
@@ -25637,7 +25640,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             journal_gap_gen: 0,
             core,
             application: Box::new(application),
-            reader: reader.into(),
+            reader: Box::new(reader.into()),
             instance: [6; 32],
             generation: 1,
             position: 1,
