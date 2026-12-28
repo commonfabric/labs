@@ -5,6 +5,7 @@ use commonfabric_core_exec::World;
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::cell::RefCell;
 
+/// The label of a class other than 0, which is public everywhere.
 type Classes<'a> = Box<dyn Fn(u32) -> HostResult<Label> + 'a>;
 type Restrict<'a> = &'a dyn Fn(&mut World, &mut LabelDictionary) -> Option<()>;
 
@@ -87,7 +88,10 @@ impl<'a> Knows<'a> {
             labels,
             clearance,
         } = state.as_mut().expect("resolved policies");
-        let label = labels.intern((self.classes)(existence)?)?;
+        let label = match existence {
+            0 => labels.public(),
+            id => labels.intern((self.classes)(id)?)?,
+        };
         let answer = checked(cfc::knows_row(world, relation, &label, clearance, labels))?;
         self.answers.borrow_mut().insert(key, answer);
         Ok(answer)

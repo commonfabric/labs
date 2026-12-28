@@ -3556,6 +3556,58 @@ export const Page = pattern((s:PatternState<State>):{title:Confidential<string,O
     assert!(stored_open(&store, row), "{row:?}");
 }
 
+/// DATA-15. A wish reads a field of the root that names a row of a list with a declared
+/// policy. The person who may know of the row reads it through the field, and it is
+/// absent for them after its removal.
+#[tokio::test]
+async fn a_wish_reads_a_field_that_names_a_row_of_a_restricted_list() {
+    let owner = format!(
+        r#"readonly [{{type:"https://commonfabric.org/cfc/atom/User"; subject:"{}"}}]"#,
+        did(&id(1))
+    );
+    let private = format!("Confidential<Note[],{owner}>");
+    let shown = format!("Confidential<string,{owner}>");
+    let chosen = format!("Confidential<Note,{owner}>");
+    for (list, field, title) in [
+        ("Note[]", "Note", "string"),
+        ("MaxConfidentiality<Note[],readonly []>", "Note", "string"),
+        ("WriteAuthorizedBy<Note[],typeof write>", "Note", "string"),
+        (&private, &chosen, &shown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let target = space_for_root(&mut owner).await;
+        let source = r#"
+import {handler,pattern,type Confidential,type JSX,type MaxConfidentiality,type PatternState,type Verb,type WriteAuthorizedBy,UI} from "@commonfabric/pattern-language";
+interface Note {text:string}
+type State = {notes:LIST; chosen?:FIELD};
+const write: (s:State)=>Verb<{}> = handler<{},State>((_,s)=>{
+    const first = s.notes.at(0);
+    if (first !== undefined) { s.notes.remove(first); return; }
+    s.notes.push({text:"written"}); s.chosen = s.notes.at(0);
+});
+export const Page = pattern((s:PatternState<State>):{title:TITLE; write:Verb<{}>; [UI]:JSX.Element}=>({
+    title:s.chosen === undefined ? "no note" : s.chosen.text, write:write(s), [UI]: <p>root</p>
+}));
+"#
+        .replace("LIST", list)
+        .replace("FIELD", field)
+        .replace("TITLE", title);
+        let card = save_as(&mut owner, target, &source, 1, true).await;
+        let root = instance(&mut owner, target, &card, 2, &[]).await;
+        designate(&mut owner, root).await;
+        let page = pattern(&mut owner, target, SPACE_WISH, 4).await;
+        let app = instance(&mut owner, target, &page, 5, &[]).await;
+        shows(open(&server, 1, app, &page).await, "no note");
+        invoke_unit(&mut owner, root, "write", 6).await;
+        shows(open(&server, 1, app, &page).await, "written");
+        invoke_unit(&mut owner, root, "write", 7).await;
+        shows(open(&server, 1, app, &page).await, "no note");
+        server.stop().await;
+    }
+}
+
 /// The handler gets the whole state, so its call carries the wish.
 #[tokio::test]
 async fn a_handler_reads_a_wish_that_the_root_lacks_as_absent() {
