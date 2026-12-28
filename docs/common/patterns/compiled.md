@@ -1628,11 +1628,12 @@ other pages show the instance.
 **Limitation for stored fields in a part.**
 A pattern that a page applies as an element, such as
 `<Rating recipe={recipe} />`, can keep `PerSession` fields of its own. It cannot
-store other data yet. This covers a `PerUser` or shared field that the part declares and
-the page does not pass. It also covers a handler of the part that writes such a
-field after the page passed it, as `<Rating stars={state.stars} />`. The place
-of the part then shows "This item is not available." and the rest of the page
-works. The place of a part that fails for another reason shows the same text.
+store other data yet. If the page omits a `PerUser` or shared field, the part
+reads its declared default without storing it. Without a default, the place of
+the part shows "This item is not available." and the rest of the page works.
+The same applies when a handler of the part writes a field that the page
+passed, as in `<Rating stars={state.stars} />`. A part that fails for another
+reason shows the same text.
 One case still refuses the whole page: where the browser draws the parts, they
 share the limits of the page, and reaching one of these limits ends it. On a
 page that can show instances, a part whose handler writes a passed field is
@@ -1647,13 +1648,13 @@ A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
 itself. The server resolves it and composes the page. A wish does not make the
 server compose a page that has, at any depth, a part with a field of its own.
-Such a field is `PerSession` or `PerUser` or has a default, and the page does
-not bind it. Unless something else on the page needs the server to compose it,
-the browser does. The browser cannot resolve a wish, so each wish that a part of
+This applies to an unbound `PerSession` field or an unbound `PerUser` field
+without a default. Unless something else on the page needs the server to
+compose it, the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
-A part whose own unbound field is `PerUser` or shared is not drawn at all, as
-the limitation above says.
+A part with an unbound `PerUser` or shared field that has no default shows
+"This item is not available."
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.

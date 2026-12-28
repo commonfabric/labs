@@ -6762,6 +6762,8 @@ mod older_indexes;
 mod page_limits;
 #[path = "support/pages_of_others.rs"]
 mod pages_of_others;
+#[path = "support/part_defaults.rs"]
+mod part_defaults;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
