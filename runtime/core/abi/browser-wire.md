@@ -479,10 +479,21 @@ first tick. It tells the host to remove everything that it painted from the
 changes of the first message, with the templates, before it applies the other
 commands.
 
-A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
-command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
-2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values,
-9 a list of u32 field and value pairs, and 10 u32 relation and row identity.
+A parent starts with a one-byte tag. The slot number in tag 3 also identifies
+the slot of the application step. The step extends the path inherited from the
+parent instance.
+
+| Parent                        | Tag | Payload                                                        |
+| ----------------------------- | --- | -------------------------------------------------------------- |
+| Root                          | 0   | u32 subscription                                               |
+| List item                     | 1   | List reference                                                 |
+| Slot                          | 2   | Instance reference, u32 slot                                   |
+| Slot with an application step | 3   | Instance reference, u32 slot, u32 owner template, row identity |
+
+A Refused command carries the uniform reason. Value tags are 0 undefined, 1
+Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a
+list of values, 9 a list of u32 field and value pairs, and 10 u32 relation and
+row identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |
