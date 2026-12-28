@@ -1644,7 +1644,7 @@ impl BrowserBindings {
 
     /// Reads the space's root, unless this build refuses its plan. Such a root
     /// publishes nothing.
-    fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
+    pub(super) fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
         let root = store.read(|s| s.root_instance())?;
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
     }

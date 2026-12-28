@@ -1119,6 +1119,12 @@ impl Worlds {
         }
     }
 
+    /// A role can close an editor on a row that the event did not write.
+    /// Recheck all streams even when every label class already existed.
+    pub(super) fn roles_changed(&mut self) {
+        self.unread = None;
+    }
+
     /// Takes the rows written since the last call, if they are all known.
     pub(crate) fn take_unread(&mut self) -> Option<BTreeSet<StoredKey>> {
         self.unread
@@ -1717,6 +1723,16 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_change_rechecks_editors_outside_the_written_rows() {
+        let mut worlds = Worlds::default();
+        assert_eq!(worlds.take_unread(), None);
+        assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+        worlds.roles_changed();
+        assert_eq!(worlds.take_unread(), None);
+        assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+    }
 
     #[test]
     fn page_rows_follow_the_reader_and_reload_an_edited_row() -> HostResult<()> {

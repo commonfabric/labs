@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
     Datum, Reference, Refusal, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected::{self, Owner},
-    eval::OutputRow,
+    eval::{OutputRow, left_out},
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::instances::ExternalInstance;
@@ -665,7 +665,9 @@ fn mount(
             };
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, (&part.found, own), &child, row.id, captured, labels)?;
+            let passed = |id: &InputId| captures.contains_key(id);
+            let found = (&part.found, &*own);
+            let world = application(eval, found, &child, row.id, captured, passed, labels)?;
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
                 return Some(());
@@ -980,6 +982,8 @@ fn application(
     child: &VerifiedPlan,
     row: Id,
     (mut values, mut relations): Captured,
+    // Whether the page passes an input, also as a list that has no value here.
+    passed: impl Fn(&InputId) -> bool,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -1018,6 +1022,9 @@ fn application(
         }
         values.entry(id).or_insert(value);
     }
+    let left_out = left_out(child, |id| passed(id) || values.contains_key(id))
+        .map(|id| (id, row))
+        .collect();
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         let mut pending = vec![&value];
@@ -1055,8 +1062,10 @@ fn application(
             world
         }
     };
+    own.label_own_lists(child, &relations, &mut world, labels);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
+    world.left_out = left_out;
     for (input, source) in withheld {
         world.withheld.input(input, source);
         for (&q, query) in &child.queries {
@@ -1103,6 +1112,7 @@ pub(crate) fn captured_world(
         text: parent.text.clone(),
         wishes: parent.wishes.clone(),
         inputs: Default::default(),
+        left_out: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
         policies: Default::default(),

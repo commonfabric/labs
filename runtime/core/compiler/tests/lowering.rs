@@ -1054,6 +1054,43 @@ fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
 }
 
 #[test]
+fn a_pattern_states_that_no_runtime_update_loosens_it() {
+    let page = |options: &str| {
+        let render = "(s: PatternState<{ title: string }>) => ({ [UI]: <p>{s.title}</p> })";
+        format!(
+            "import {{ pattern, type PatternOptions, type PatternState, UI }} from '@commonfabric/pattern-language';\n\
+             const render = {render};\n\
+             const stated: PatternOptions = {{ runtimeUpdates: 'never-relax' }} as const;\n\
+             export const Page = pattern({options});"
+        )
+    };
+    let (plain, mut expected) = accepted(&request(&page("render")));
+    assert!(!expected.interface.never_relax);
+    expected.interface.never_relax = true;
+    let mut stated = request(&page(
+        "render, { runtimeUpdates: 'never-relax' } satisfies PatternOptions",
+    ));
+    stated.lock = Some(plain.updated_lock.clone());
+    stated.lock_mode = LockMode::Check;
+    let (compiled, plan) = accepted(&stated);
+    assert_eq!(plan, expected);
+    assert_ne!(compiled.plan_hash, plain.plan_hash);
+
+    for options in [
+        "{}",
+        "{ runtimeUpdates: 'allow' }",
+        "{ updates: 'never-relax' }",
+        "stated",
+    ] {
+        let source = page(&format!("render, {options}"));
+        let CompileResponse::Rejected(errors) = parity(&request(&source)) else {
+            panic!("accepted {options}")
+        };
+        assert!(!errors.is_empty(), "{options}");
+    }
+}
+
+#[test]
 fn local_names_and_verb_roles_outputs_leave_writer_admission_unchanged() {
     let local = COUNTER.replacen("handler<void", "handler<AdmitsSender<void>", 1);
     let (_, plan) = accepted(&request(&format!("type AdmitsSender<T> = T;\n{local}")));
@@ -1247,6 +1284,37 @@ fn unknown_space_roles_cannot_become_public_labels() {
             "PLAN-50",
         );
     }
+}
+
+/// The people of a role are a list of its instance. A part that gets only a copy
+/// of the list, or a pattern that reads it from another instance, cannot write it.
+#[test]
+fn a_list_can_be_written_only_where_its_field_is_lent() {
+    let part = r#"
+import {handler, pattern, UI, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type PartState = {people: Principal[]};
+const take = handler<void, PartState>((_, s, {issuer}) => { s.people = [issuer]; });
+export const Part = pattern((s: PatternState<PartState>) => ({
+    [UI]: <button onClick={take(s)}>Take</button>
+}));
+export default pattern((s: PatternState<{bakers: Principal[]}>) => ({
+    [UI]: <div><Part people={LIST}/></div>
+}));
+"#;
+    for copy in ["[...s.bakers]", "s.bakers.filter(() => true)"] {
+        let source = part.replace("LIST", copy);
+        let message = "pass a stored field of this page";
+        refused_with(&request(&source), message, copy);
+    }
+    let other = r#"
+import {handler, pattern, UI, type InstanceRef, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type State = {card: InstanceRef<{bakers: Principal[]}>};
+const take = handler<void, State>((_, s, {issuer}) => { s.card.bakers = [issuer]; });
+export default pattern((s: PatternState<State>) => ({
+    take: take(s), [UI]: <p>{s.card.bakers.length}</p>
+}));
+"#;
+    refused_with(&request(other), "expected a stored row", "another instance");
 }
 
 #[test]

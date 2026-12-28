@@ -1068,9 +1068,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             labels,
             &trail,
         );
-        if result.is_none() {
-            self.record_departure(&peer);
-        }
+        // A nested read can lose the recipient and leave an unavailable
+        // field in an otherwise successful projection. Both loads of the
+        // refresh must then run again for the departed recipient.
+        self.record_departure(&peer);
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
