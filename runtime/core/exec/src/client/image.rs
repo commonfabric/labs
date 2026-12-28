@@ -712,9 +712,26 @@ pub fn materialize_with(
     classes: &PlanTable<u32, TimedLabel>,
     missing: MissingTarget,
 ) -> Result<World, Refusal> {
+    materialize_restricted(policy, plan, rows, dictionary, classes, missing, |_, _| {
+        Some(())
+    })
+}
+
+/// Applies the owner's rules before deciding whether a reference can reveal
+/// the absence of a row. The plan that reads a collection can predate its rules.
+pub fn materialize_restricted(
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: impl IntoIterator<Item = ConfirmedRow>,
+    dictionary: &mut LabelDictionary,
+    classes: &PlanTable<u32, TimedLabel>,
+    missing: MissingTarget,
+    restrict: impl FnOnce(&mut World, &mut LabelDictionary) -> Option<()>,
+) -> Result<World, Refusal> {
     let mut world = World::default();
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
+    restrict(&mut world, dictionary).ok_or(Refusal::Refused)?;
     let rows: Vec<_> = rows.into_iter().collect();
     let held = &reference_map(&rows)?;
     let targets = Targets { held, missing };
@@ -754,9 +771,19 @@ pub fn update_image(
     targets: Targets,
 ) -> Result<(), Refusal> {
     let public = &dictionary.public();
-    let unsettled = decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    let referring = decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    let unsettled = referring.unheld.into_iter().chain(referring.held);
     world.partial |= matches!(targets.missing, MissingTarget::Unknown);
     settle_rows(world, policy, plan, unsettled, dictionary, targets)
+}
+
+/// The decoded rows that refer to other rows.
+#[derive(Default)]
+pub struct Unsettled {
+    /// Rows with a reference whose target the image did not hold.
+    pub unheld: Vec<RowKey>,
+    /// The others. Their targets exist, but a reader may not know of them.
+    pub held: Vec<RowKey>,
 }
 
 /// Decodes the changed rows of an image whose other rows can still follow.
@@ -769,7 +796,7 @@ pub fn decode_rows(
     classes: &PlanTable<u32, TimedLabel>,
     public: &TimedLabel,
     targets: Targets,
-) -> Result<Vec<RowKey>, Refusal> {
+) -> Result<Unsettled, Refusal> {
     let label = |class: u32| {
         if class == 0 {
             Ok(public.clone())
@@ -777,7 +804,7 @@ pub fn decode_rows(
             classes.get(&class).cloned().ok_or(Refusal::Refused)
         }
     };
-    let mut unsettled = vec![];
+    let mut unsettled = Unsettled::default();
     for confirmed in rows {
         if confirmed.expired(policy.time) {
             continue;
@@ -806,7 +833,8 @@ pub fn decode_rows(
         let mut decoder = Decoder {
             plan,
             targets,
-            unsettled: false,
+            refers: false,
+            unheld: false,
         };
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
@@ -823,8 +851,10 @@ pub fn decode_rows(
             )?;
             fields.push((id, decoder.value(field.ty.ty, value, &field_label, 0)?));
         }
-        if decoder.unsettled {
-            unsettled.push(key.clone());
+        if decoder.unheld {
+            unsettled.unheld.push(key.clone());
+        } else if decoder.refers {
+            unsettled.held.push(key.clone());
         }
         // The populated prefix is in field order. Append absent slots and
         // merge once, even when all of their IDs precede the populated ones.
@@ -858,14 +888,16 @@ pub fn settle_rows(
     world: &mut World,
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
-    unsettled: Vec<RowKey>,
+    unsettled: impl IntoIterator<Item = RowKey>,
     labels: &mut LabelDictionary,
     targets: Targets,
 ) -> Result<(), Refusal> {
     let MissingTarget::Gone { loaded, reader } = targets.missing else {
         return Ok(());
     };
-    let held = |key: &RowKey| targets.held.contains_key(key.id.as_bytes());
+    // The header reserves the identifier even after expiry. In a complete
+    // relation only a decoded row can still be present.
+    let held = |key: &RowKey| !loaded(key.relation) && targets.held.contains_key(key.id.as_bytes());
     let loaded = |relation| loaded(relation).then_some(true).ok_or(Refusal::Refused);
     for key in unsettled {
         settle_row(world, policy, plan, key, (&held, &loaded), reader, labels)?;
@@ -1339,7 +1371,8 @@ pub(super) fn decode(
             held: references,
             missing: MissingTarget::Refused,
         },
-        unsettled: false,
+        refers: false,
+        unheld: false,
     };
     decoder.value(ty, value, label, depth)
 }
@@ -1347,9 +1380,10 @@ pub(super) fn decode(
 struct Decoder<'a> {
     plan: &'a ExecutablePlan,
     targets: Targets<'a>,
-    /// Whether a reference names a row that the image lacks, or that it has and
-    /// this reader may not know of.
-    unsettled: bool,
+    /// Whether a value refers to a row.
+    refers: bool,
+    /// Whether it refers to one that `targets` does not hold.
+    unheld: bool,
 }
 
 /// The stored relations of a type whose rows another row can refer to.
@@ -1382,7 +1416,12 @@ fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> Vec<TypeId> 
                     | RefKind::Writable { row_type, .. },
             } if optional => found.push(*row_type),
             TypeDef::Optional { value } => pending.push((*value, true)),
-            TypeDef::Array { element } => pending.push((*element, false)),
+            TypeDef::Array { element } | TypeDef::Available { value: element } => {
+                pending.push((*element, false));
+            }
+            TypeDef::Row { fields } => {
+                pending.extend(fields.values().map(|field| (field.ty, field.optional)));
+            }
             TypeDef::Record { fields } => {
                 pending.extend(fields.values().map(|field| (field.ty, field.optional)));
             }
@@ -1473,8 +1512,7 @@ impl References<'_> {
 
     fn settle(&mut self, ty: &FieldType, value: &mut Datum) -> Result<(), Refusal> {
         // An optional column can have a presence wrapper of its own.
-        if ty.optional
-            && !matches!(self.plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+        if crate::eval::types::content(self.plan, ty, value).is_some()
             && let Value::Some(inner) = Rc::make_mut(&mut value.value)
         {
             self.visit(ty.ty, true, inner)?;
@@ -1512,6 +1550,14 @@ impl References<'_> {
             (TypeDef::Optional { value: ty }, Value::Some(inner)) => {
                 self.visit(*ty, true, inner)?;
                 self.unwrap(value)?;
+            }
+            (TypeDef::Available { value: ty }, Value::Some(inner)) => {
+                self.visit(*ty, false, inner)?;
+            }
+            (TypeDef::Row { fields }, Value::Record(values)) => {
+                for (id, value) in values.iter_mut() {
+                    self.settle(&fields[&FieldId(*id)], value)?;
+                }
             }
             (TypeDef::Array { element }, Value::Array(items)) => {
                 for item in items {
@@ -1590,7 +1636,10 @@ impl References<'_> {
 
 impl Decoder<'_> {
     fn row(&mut self, row_type: TypeId, id: &[u8; 32]) -> Result<RowKey, Refusal> {
-        let relation = match (self.targets.held.get(id), self.targets.missing) {
+        let held = self.targets.held.get(id);
+        self.refers = true;
+        self.unheld |= held.is_none();
+        let relation = match (held, self.targets.missing) {
             (Some(&relation), _) => {
                 let def = self.plan.relations.get(&relation);
                 def.filter(|def| def.row_type == row_type).map(|_| relation)
@@ -1598,7 +1647,6 @@ impl Decoder<'_> {
             (None, MissingTarget::Refused) => None,
             (None, _) => homes(self.plan, row_type).map(|(id, _)| id).next(),
         };
-        self.unsettled = true;
         Ok(RowKey {
             relation: relation.ok_or(Refusal::Refused)?,
             id: parse_id(id),

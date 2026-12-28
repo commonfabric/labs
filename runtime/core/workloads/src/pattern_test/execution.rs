@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
-use commonfabric_core_server::exec_core::composition::Frame;
+use commonfabric_core_server::exec_core::composition::{Frame, ReferenceSite, SpaceAccess};
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -370,52 +370,6 @@ fn principal_bindings(
     Ok(bindings)
 }
 
-fn integrity_floor(
-    expr: &IntegrityExpr,
-    viewer: &str,
-) -> Option<Vec<commonfabric_core_kernel::IntegrityPattern>> {
-    use commonfabric_core_kernel::IntegrityPattern;
-    match expr {
-        IntegrityExpr::All { terms } => {
-            let mut result = vec![];
-            for term in terms {
-                result.extend(integrity_floor(term, viewer)?);
-            }
-            Some(result)
-        }
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [arg] = atom.parameters.as_slice() else {
-                return None;
-            };
-            let subject = || match arg {
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok(),
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => Some(viewer.to_owned()),
-                _ => None,
-            };
-            Some(vec![match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject()?),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
-                    principal: subject()?,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
-                    subject: subject()?,
-                },
-                atom_kind::POLICY_CERTIFIED => IntegrityPattern::PolicyCertified {
-                    policy_id: Some(arg.nonempty_text()?),
-                    enforcer: None,
-                },
-                _ => return None,
-            }])
-        }
-        _ => None,
-    }
-}
-
 fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
     Field {
         relation: RelationKey {
@@ -485,6 +439,7 @@ fn restore_text(
                         let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
                         dictionary.intern(shape.clone()).map_err(|_| invalid())
                     },
+                    true,
                 )?;
             }
             Ok(())
@@ -611,12 +566,12 @@ impl Runner<'_> {
             0,
         );
         let declaration = source.declaration(source.source.plans.len() - 1)?;
-        let role = self.role(actor).ok_or("missing role")?;
-        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+        let access = SpaceAccess::new(self.role(actor), false).ok_or("missing role")?;
+        let site = ReferenceSite {
             selected: None,
             handle: id,
             interface,
-            role,
+            access,
             audience: self.labels.public(),
             path: Default::default(),
         };
@@ -715,8 +670,8 @@ impl Runner<'_> {
             if declaration.integrity != IntegrityExpr::None {
                 policy.floors.insert(
                     id,
-                    integrity_floor(&declaration.integrity, &browser.principal)
-                        .ok_or("unsupported integrity floor")?,
+                    cfc::integrity_floor(&declaration.integrity, &browser.principal)
+                        .map_err(|_| "unsupported integrity floor")?,
                 );
             }
         }
@@ -813,13 +768,19 @@ impl Runner<'_> {
             .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         let at: (&ExecutablePlan, _) = (&plan, &policy);
-        for (key, SessionRow { row, order, .. }) in
-            instance.sessions.get(&actor).into_iter().flatten()
-        {
+        // A tab can select a row in its own list. Load the whole list before
+        // deciding whether the selected row is gone.
+        let saved = instance.sessions.get(&actor).into_iter().flatten();
+        for (key, SessionRow { row, order, .. }) in saved.clone() {
             world.rows.insert(key.clone(), row.clone());
             world
                 .partitions
                 .insert(key.clone(), partition_id.to_le_bytes().to_vec());
+            if let Some(order) = order {
+                world.row_order.insert(key.clone(), order.clone());
+            }
+        }
+        for (key, SessionRow { row, .. }) in saved {
             for (&field, value) in &row.fields {
                 let relation = key.relation;
                 let ty = &plan.relations[&relation].fields[&field].ty;
@@ -828,9 +789,6 @@ impl Runner<'_> {
                 client::SessionValue::new(&world, &plan, ty, value, reader, &|_| true, labels)
                     .and_then(|value| value.store(&mut world, at, key, field))
                     .map_err(debug)?;
-            }
-            if let Some(order) = order {
-                world.row_order.insert(key.clone(), order.clone());
             }
         }
         let mut snapshot = Snapshot {
@@ -1673,7 +1631,6 @@ impl Runner<'_> {
                 target: None,
                 causes: Default::default(),
                 session_values: Default::default(),
-                unread_values: Default::default(),
                 created_at: self.time as f64,
                 owning_row: None,
                 arguments: fields.clone(),
@@ -2043,7 +2000,6 @@ impl Runner<'_> {
                 payload_bytes: bytes,
                 request_label: class(&label)?,
                 branch_label: class(&branch)?,
-                grant: effects::grant(sink_id, principal),
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
@@ -2248,7 +2204,6 @@ impl Runner<'_> {
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
-            subject: effects::did,
         }
         .submit(
             &mut sequencer,
@@ -2420,7 +2375,10 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             (reference::Destination::Membership(items), write.clone()),
             (reference::Destination::Field(items, titles), write),
@@ -2618,7 +2576,10 @@ export const add = test("create a card", t => {
         inputs: snap.world.inputs.clone(),
         ..Default::default()
     };
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
+        context: [(ContextValue::Time, time)].into(),
         destinations: [
             reference::Destination::Membership(cards),
             reference::Destination::Field(cards, card),

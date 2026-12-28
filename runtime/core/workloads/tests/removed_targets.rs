@@ -386,3 +386,31 @@ fn a_choice_of_a_row_that_only_one_person_has_becomes_empty() {
   ada.sees(page.drafts, [{ title: "new" }]),"#,
     );
 }
+
+/// The identifier of the singleton holding the selection sorts before that of `ownLines`.
+#[test]
+fn a_tab_keeps_its_selection_until_it_removes_the_row() {
+    passes(
+        r#"import {type Default, handler, pattern, type PatternState, type PerSession} from "@commonfabric/pattern-language";
+interface Line { text: string }
+interface State {
+  chosen?: PerSession<Line>;
+  ownLines: PerSession<Default<Line[], []>>;
+}
+const add = handler<void, State>((_, s) => { s.ownLines.push({ text: "one" }); });
+const choose = handler<void, State>((_, s) => { s.chosen = s.ownLines.at(0); });
+const drop = handler<void, State>((_, s) => {
+  const first = s.ownLines.at(0);
+  if (first !== undefined) s.ownLines.remove(first);
+});
+export const Links = pattern((s: PatternState<State>) => ({
+  add: add(s), choose: choose(s), drop: drop(s), chosen: s.chosen?.text ?? "none",
+}));"#,
+        r#"
+  ada.sends(page.add, undefined),
+  ada.sends(page.choose, undefined),
+  ada.sees(page.chosen, "one"),
+  ada.sends(page.drop, undefined),
+  ada.sees(page.chosen, "none"),"#,
+    );
+}

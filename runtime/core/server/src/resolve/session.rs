@@ -1222,7 +1222,6 @@ mod visibility_tests {
                 .into(),
                 ..Default::default()
             },
-            unread_values: Default::default(),
             created_at: 0.,
             owning_row: None,
             arguments: Default::default(),

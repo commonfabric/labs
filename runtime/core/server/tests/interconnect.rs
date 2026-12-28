@@ -2126,7 +2126,6 @@ async fn add_row(route: &mut impl Session, (space, instance): Target, n: u8) {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
-        unread_values: Default::default(),
         created_at: now() as f64,
         owning_row: None,
         arguments: [(
@@ -2723,7 +2722,6 @@ fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
         .unwrap();
     drop(store);
     let binding = Binding {
-        grant: [3; 32],
         idempotent: true,
         response_label: Default::default(),
         instance,

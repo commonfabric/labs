@@ -332,6 +332,10 @@ impl Fixture {
             ),
         };
         let world = World {
+            context: BTreeMap::from([(
+                ContextValue::Time,
+                Datum::new(Value::Time(0), public.clone()),
+            )]),
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
             destinations: [
@@ -2402,6 +2406,28 @@ fn a_probe_tells_a_removed_row_from_an_unknown_one() {
 }
 
 #[test]
+fn a_probe_observes_a_removal_in_the_same_handler() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    body.add(Operation::RowRemove { row: v(0) }, None);
+    let probe = body.add(
+        Operation::RowProbe {
+            relation: RELATION,
+            row: v(0),
+            field: FIELD,
+            reason: Some(UnavailableReason::Error),
+        },
+        Some(BOOL),
+    );
+    let main = handler(&mut plan, body.finish(ret(probe.0)), &[]);
+    let run = fixture.run(&plan, main, vec![fixture.link()], 256);
+    assert_eq!(run.result, Ok(fixture.public(Value::Bool(true))));
+    assert_eq!(run.changes.len(), 1);
+    assert_eq!(run.changes[0].change, Change::Remove(fixture.row));
+}
+
+#[test]
 fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {
         let mut fixture = Fixture::new();
@@ -2457,6 +2483,12 @@ fn collection_append_and_insert_keep_nested_null() {
             assert_eq!((fields.len(), items.len()), (1, 1));
             assert_eq!(*items[0].value, leaf);
         }
+        // The identifier of the new entry begins with the event's time (DATA-17).
+        fixture.world.context.clear();
+        let entry = fixture.public(Value::Int(9));
+        let args = vec![collection.clone(), entry, collection];
+        let run = fixture.run(&plan, handler, args, 256);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
     }
 }
 

@@ -156,19 +156,22 @@ canonical envelopes.
   against the mounted row or one of its reference fields. Missing or ill-typed
   arguments refuse only that gesture. The reply is a render batch followed by an
   optional u32 subscription number and a blob containing the complete CRAB
-  `event` message. The instance identifier names the durable event target.
-  Tagged field 1 carries the 32-byte hash of the plan that supplied the binding.
-  The field may occur only once. Outcome tag 4 (`plan-changed`) has no payload
-  and cancels prediction for the stale event. The event's `arguments` blob is a
-  list of u32 field numbers and values. A reference target prefixes that list
-  with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
-  list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
-  field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. If the event carries lists of the tab, a list of them follows:
-  each is a u32 relation and a list of its rows in order, which can be empty,
-  and each row is its 32-byte identifier and a list of u32 field numbers and
-  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
-  command and no outbound event.
+  `event` message. After the blob follows a list with the identifiers of the
+  pending events that this one can run before
+  ([CLIENT-139](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+  The instance identifier names the durable event target. Tagged field 1 carries
+  the 32-byte hash of the plan that supplied the binding. The field may occur
+  only once. Outcome tag 4 (`plan-changed`) has no payload and cancels
+  prediction for the stale event. The event's `arguments` blob is a list of u32
+  field numbers and values. A reference target prefixes that list with u32
+  0xffffffff and one target — tag 0 with u32 handler and captured value list,
+  tag 1 with a 32-byte verb handle, or tag 2 with row target and u32 field. The
+  session input blob is empty or a list of row target, u32 field, and value
+  triples. If the event carries lists of the tab, a list of them follows: each
+  is a u32 relation and a list of its rows in order, which can be empty, and
+  each row is its 32-byte identifier and a list of u32 field numbers and values.
+  An expected refusal succeeds with a Refused, a Threw, or an Outdated command
+  and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the

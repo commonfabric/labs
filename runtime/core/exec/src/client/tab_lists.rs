@@ -30,6 +30,10 @@ pub struct TabValues {
     /// The fields that the tab has once.
     pub fields: SessionFields,
     pub lists: TabLists,
+
+    /// Additional fields the server may read. Only the sender has this set.
+    /// Fields that fit in the message arrive together with `fields`.
+    pub unread: SessionFields,
 }
 
 impl TabValues {

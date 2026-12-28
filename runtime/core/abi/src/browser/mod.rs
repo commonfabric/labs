@@ -101,6 +101,10 @@ impl Core {
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
+                            output.len(result.independent_of.len())?;
+                            for id in &result.independent_of {
+                                blob_out(&mut output, id)?;
+                            }
                         }
                         Ok(output)
                     })
@@ -750,7 +754,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)
@@ -1040,7 +1044,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     blob_out(&mut output, &args.finish())?;
     blob_out(
         &mut output,
-        &values_that_fit(&event.session_values, &event.unread_values, &event.causes)?,
+        &tab_values(&event.session_values, &event.causes)?,
     )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
@@ -1058,38 +1062,69 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets.
-fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
-    values_that_fit(&Default::default(), &values, &Default::default())
+/// Adds a session field to those that a message carries. Unless it has to be
+/// there `always`, one that is larger than what is left of `room` stays out.
+fn fit(
+    kept: &mut SessionFields,
+    room: &mut usize,
+    slot: (commonfabric_core_exec::RowKey, FieldId),
+    value: Datum,
+    causes: &Causes,
+    always: bool,
+) -> Result<()> {
+    let one = SessionFields::from([(slot.clone(), value.clone())]);
+    // Counts the length of the list once for each value.
+    let bytes = session_values(&one, causes)?.len();
+    if always || bytes <= *room {
+        *room = room.saturating_sub(bytes);
+        kept.insert(slot, value);
+    }
+    Ok(())
 }
 
-/// Encodes the `needed` values and those of the `others` that the message can
-/// hold beside them. The rest stays in this tab alone.
-fn values_that_fit(needed: &TabValues, others: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
-    let bytes = tab_values(needed, causes)?;
-    if others.is_empty() {
-        return Ok(bytes);
+/// Encodes the values that a new session gets. One that the message cannot hold
+/// stays in this tab alone.
+fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+    let causes = Causes::new();
+    let mut room = MAX_SESSION_VALUES;
+    let mut kept = SessionFields::new();
+    for (slot, value) in values {
+        // One that has no form in a message stays out too.
+        fit(&mut kept, &mut room, slot, value, &causes, false).ok();
     }
-    let mut room = MAX_SESSION_VALUES.saturating_sub(bytes.len());
-    let mut kept = needed.clone();
-    for (slot, value) in others {
-        let one = SessionFields::from([(slot.clone(), value.clone())]);
-        if let Ok(bytes) = session_values(&one, causes)
-            && bytes.len() <= room
-        {
-            // Counts the length of the list once for each value.
-            room -= bytes.len();
-            kept.fields.insert(slot.clone(), value.clone());
-        }
-    }
-    tab_values(&kept, causes)
+    session_values(&kept, &causes)
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
 /// fields.
 fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
-    let fields = session_values(&values.fields, causes)?;
-    if values.lists.is_empty() {
+    let required = encode_tab_values(&values.fields, &values.lists, causes)?;
+    if values.unread.is_empty() {
+        return Ok(required);
+    }
+    let mut room = MAX_SESSION_VALUES.saturating_sub(required.len());
+    let mut kept = values.fields.clone();
+    for (slot, value) in &values.unread {
+        if !kept.contains_key(slot) {
+            // An optional value can also lack a representation on the wire.
+            fit(
+                &mut kept,
+                &mut room,
+                slot.clone(),
+                value.clone(),
+                causes,
+                false,
+            )
+            .ok();
+        }
+    }
+    encode_tab_values(&kept, &values.lists, causes)
+}
+
+/// Encodes the fields and lists chosen for one message.
+fn encode_tab_values(fields: &SessionFields, lists: &TabLists, causes: &Causes) -> Result<Vec<u8>> {
+    let fields = session_values(fields, causes)?;
+    if lists.is_empty() {
         return Ok(fields);
     }
     let mut output = Writer::payload();
@@ -1097,8 +1132,8 @@ fn tab_values(values: &TabValues, causes: &Causes) -> Result<Vec<u8>> {
         output.u32(0)?;
     }
     output.bytes(&fields)?;
-    count(&mut output, values.lists.len())?;
-    for (relation, rows) in &values.lists {
+    count(&mut output, lists.len())?;
+    for (relation, rows) in lists {
         output.u32(relation.0)?;
         count(&mut output, rows.len())?;
         for row in rows {
@@ -1502,7 +1537,11 @@ impl Inputs<'_> {
                 Ok((relation, rows))
             })?;
         }
-        Ok(TabValues { fields, lists })
+        Ok(TabValues {
+            fields,
+            lists,
+            ..Default::default()
+        })
     }
 }
 
@@ -1842,7 +1881,6 @@ mod tests {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
-            unread_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1965,7 +2003,6 @@ mod tests {
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),
-            unread_values: Default::default(),
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),
@@ -2018,6 +2055,7 @@ mod tests {
             let without = TabValues {
                 fields: fields.clone(),
                 lists: TabLists::new(),
+                ..Default::default()
             };
             let bytes = tab_values(&without, &Causes::new()).unwrap();
             assert_eq!(bytes, session_values(&fields, &Causes::new()).unwrap());
@@ -2026,6 +2064,7 @@ mod tests {
             let values = TabValues {
                 fields,
                 lists: lists.clone(),
+                ..Default::default()
             };
             let bytes = tab_values(&values, &Causes::new()).unwrap();
             assert_eq!(decode(&bytes), Some(values));

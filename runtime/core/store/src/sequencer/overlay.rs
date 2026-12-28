@@ -28,7 +28,7 @@ impl RowChange {
     /// Whether the row was made or removed, or got other readers or another
     /// expiry. A change of its fields alone does none of that.
     pub(super) fn reshapes(&self) -> bool {
-        let header = |row: &Row| (row.labels.existence, row.expiry);
+        let header = |row: &Row| (row.owner, row.partition, row.labels.existence, row.expiry);
         self.before.as_ref().map(header) != self.after.as_ref().map(header)
     }
 }
@@ -361,4 +361,45 @@ fn change_entry<'a>(
             )
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_follows_a_change_of_owner_or_partition() {
+        let row = Row {
+            id: [1; 32],
+            partition: 0,
+            owner: [2; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: Default::default(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        };
+        let changed = |after| {
+            RowChange {
+                before: Some(row.clone()),
+                after: Some(after),
+            }
+            .reshapes()
+        };
+        let mut edited = row.clone();
+        edited.fields.insert(1, crate::schema::Value::Int(7));
+        assert!(!changed(edited));
+        assert!(changed(Row {
+            owner: [3; 32],
+            ..row.clone()
+        }));
+        assert!(changed(Row {
+            partition: 1,
+            ..row.clone()
+        }));
+    }
 }

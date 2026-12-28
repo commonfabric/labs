@@ -162,7 +162,7 @@ async function repeated(
 }
 
 /**
- * The Playwright WebKit the shell's host tests drive, at the version of
+ * The Playwright WebKit that the native WebKit tests drive, at the version of
  * Playwright the client pins, with the system libraries it needs.
  */
 const webkit: LabsCapability = {
