@@ -167,6 +167,9 @@ struct Lower<'a, 'b> {
     partial_reads: Set<flow::ReadPlace>,
     /// The inputs that a pattern around this one binds.
     bound: Set<InputId>,
+    /// Parents are lowered first. A press on a verb input can be local
+    /// only when every mount passes a predictable handler directly.
+    local_verbs: Map<InputId, bool>,
     /// Reads that are dynamic only because some paths do not make them.
     path_reads: Set<flow::ReadPlace>,
     /// Reads of a row's field that can lead to another row. The label of that
@@ -521,6 +524,7 @@ pub(crate) fn build(
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut passed = Map::<InputId, Trace>::new();
+    let mut local_verbs = Map::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     let mut style_work = view::STYLE_WORK;
@@ -580,6 +584,7 @@ pub(crate) fn build(
             public_properties: vec![],
             partial_reads: Set::new(),
             bound: inputs.keys().copied().collect(),
+            local_verbs,
             path_reads: Set::new(),
             reference_reads: Set::new(),
             passed: Map::new(),
@@ -811,6 +816,7 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        local_verbs = l.local_verbs;
         style_work = l.style_work;
         share_work = l.share_work;
         l.notices.sort();

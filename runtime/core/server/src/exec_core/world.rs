@@ -58,8 +58,8 @@ pub struct Worlds {
 
 // Keep only decoded storage rows. Every read still seeks the live prefix,
 // checks visibility and references, and builds a disposable execution world.
-// These relations are in inspected, so edits rebuild the owning projection. A
-// projection that has since loaded such a relation no longer reads these rows.
+// An edit rebuilds the projection or updates the activated list and its
+// stored rows together. A loaded relation takes its rows from the root.
 #[derive(Default)]
 pub(super) struct PageRows {
     rows: BTreeMap<StoredKey, image::Row>,
@@ -132,17 +132,28 @@ impl PageRows {
         }
     }
 
+    // Include map slots, labels, occurrence keys and external payloads.
+    // Cloning the occurrence key keeps only its used bytes.
+    fn cost(row: &image::Row) -> usize {
+        2 * size_of::<(StoredKey, image::Row)>()
+            + row.occurrence.as_ref().map_or(0, Vec::len)
+            + 128
+                * (row.fields.len()
+                    + row.field_labels.len()
+                    + row.reference_labels.len()
+                    + row.visibility.len())
+            + row.fields.values().map(Self::value_bytes).sum::<usize>()
+    }
+
+    fn forget(&mut self, key: StoredKey) {
+        if let Some(row) = self.rows.remove(&key) {
+            self.bytes -= Self::cost(&row);
+        }
+    }
+
     fn remember(&mut self, key: StoredKey, row: &image::Row) {
-        if self.rows.len() < Self::LIMIT {
-            // Include map slots, labels, occurrence keys and external payloads.
-            let cost = 2 * size_of::<(StoredKey, image::Row)>()
-                + row.occurrence.as_ref().map_or(0, Vec::capacity)
-                + 128
-                    * (row.fields.len()
-                        + row.field_labels.len()
-                        + row.reference_labels.len()
-                        + row.visibility.len())
-                + row.fields.values().map(Self::value_bytes).sum::<usize>();
+        if self.rows.len() < Self::LIMIT && !self.rows.contains_key(&key) {
+            let cost = Self::cost(row);
             if self.bytes + cost <= Self::BYTES {
                 self.bytes += cost;
                 self.rows.insert(key, row.clone());
@@ -818,7 +829,9 @@ impl Projected<'_> {
         let result = query.store.read_accounted(|s| {
             for &r in &relations {
                 let owner = directory.collection_instance(r);
-                for id in s.collection_ids(key(plan, r), &owner)? {
+                let ids = s.collection_ids(key(plan, r), &owner)?;
+                projection.inspected.insert(r, ids.len());
+                for id in ids {
                     if projection.references.insert(id, r).is_some() {
                         return Err(binding::Error::Format("Duplicate row identity"));
                     }
@@ -832,6 +845,12 @@ impl Projected<'_> {
                         let row = image::Row::from(row);
                         if !reader.visible(plan, r, &row) {
                             return Err(binding::Error::Format("Unexpected collection owner"));
+                        }
+                        // Keep the stored form of a short collection in
+                        // the same bounded cache as an indexed page. The
+                        // browser's admission check needs every field label.
+                        if projection.inspected[&r] <= holds::MAX_ROWS {
+                            projection.pages.remember((key(plan, r), row.id), &row);
                         }
                         rows.push(confirmed_row(r, row));
                     }
@@ -875,7 +894,79 @@ impl Drop for Projected<'_> {
     }
 }
 
+pub(super) enum Collection {
+    Complete(Vec<ConfirmedRow>),
+    TooLong,
+}
+
 impl Worlds {
+    /// Reuses only a complete collection from this reader's projection.
+    /// A partial index page never establishes the size of its collection.
+    pub(super) fn collection(
+        &self,
+        read: &projection::Read,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        relation: RelationId,
+        limit: usize,
+    ) -> Option<Collection> {
+        let plan = verified.executable();
+        let viewer = (
+            plan.header.lineage,
+            read.policy.instance,
+            read.actor.principal.0,
+        );
+        let session = columns::session_local(plan).then_some(read.actor.id);
+        let entry = self.entries.get(&(viewer, session))?;
+        let pos = read.root.positions();
+        if entry.head != (pos.generation, pos.batch)
+            || entry.plan != Some(verified.hash())
+            || !entry.dirty.is_empty()
+        {
+            return None;
+        }
+        let reader = read.host.reader(read.actor.principal, read.policy.instance);
+        if reader.selection.directory.is_none() {
+            // A configured page has no single owner to seek. Its complete
+            // projection has already selected the reader's identifiers.
+            // Reuse that bounded set even if many sibling rows are loaded.
+            if !entry.loaded.contains(&relation) {
+                return None;
+            }
+            let source = read.root.relation(key(plan, relation))?;
+            let mut rows = Vec::new();
+            for (id, &r) in &entry.references {
+                if r != relation {
+                    continue;
+                }
+                if rows.len() == limit {
+                    return Some(Collection::TooLong);
+                }
+                let row = source.unindexed_row(source.slot(id)?)?;
+                if !reader.visible(plan, r, &row) {
+                    return None;
+                }
+                rows.push(confirmed_row(r, row));
+            }
+            return Some(Collection::Complete(rows));
+        }
+        if entry.loaded.contains(&relation) {
+            return None;
+        }
+        let count = *entry.inspected.get(&relation)?;
+        if count > limit {
+            return Some(Collection::TooLong);
+        }
+        let k = key(plan, relation);
+        let rows = entry
+            .pages
+            .rows
+            .iter()
+            .filter(|((source, _), _)| *source == k)
+            .map(|(_, row)| confirmed_row(relation, row.clone()))
+            .collect::<Vec<_>>();
+        (rows.len() == count).then_some(Collection::Complete(rows))
+    }
+
     /// Drops every projection after a source install or a failed batch, and
     /// registers the subscriptions that remain.
     pub(crate) fn reset<B: Bindings>(&mut self, host: &ExecSpaceCore<B>) {
@@ -1078,6 +1169,18 @@ impl Worlds {
     pub(super) fn copies(&self) -> Vec<Vec<String>> {
         let rows = |entry: &Projection| {
             let mut rows = vec![format!("{:?} {:?}", entry.references, entry.expired)];
+            for relation in &entry.activated {
+                let stored = entry
+                    .pages
+                    .rows
+                    .iter()
+                    .filter(|((key, _), _)| key.relation == *relation);
+                rows.push(format!(
+                    "{relation:?} {} {:?}",
+                    entry.inspected[relation],
+                    stored.collect::<Vec<_>>()
+                ));
+            }
             for (key, row) in &entry.world.rows {
                 let position = entry.world.row_order.get(key).map(|order| order.0);
                 let owner = entry.world.partitions.get(key);
@@ -1237,6 +1340,23 @@ impl Worlds {
                     || entry.expired.contains(&k.relation))
             {
                 rebuild = true;
+            }
+            // The stored copy supplies the labels for browser admission.
+            // A disappearance rebuilds the list above. A replacement must
+            // drop the old copy even if the new one exceeds the byte limit.
+            if !shared
+                && !rebuild
+                && let Some(row) = &current
+            {
+                let count = entry
+                    .inspected
+                    .get_mut(&k.relation)
+                    .expect("activated list");
+                *count += usize::from(!was_visible);
+                entry.pages.forget((k, id));
+                if *count <= holds::MAX_ROWS {
+                    entry.pages.remember((k, id), row);
+                }
             }
             if let Some(row) = current {
                 if reader.selection.directory.is_some()
@@ -1743,6 +1863,12 @@ mod tests {
         pages.remember((relation, row.id), &row);
         assert_eq!(pages.rows.len(), 1);
         assert!(pages.bytes >= 1024);
+        // A window and the full list can use the same stored row.
+        let retained = pages.bytes;
+        pages.remember((relation, row.id), &row);
+        assert_eq!(pages.bytes, retained);
+        pages.forget((relation, row.id));
+        assert_eq!(pages.bytes, 0);
         let mut pages = PageRows::default();
         row.fields.clear();
         for id in 0..=PageRows::LIMIT {
