@@ -1591,6 +1591,8 @@ struct Waiting {
     /// Rises with each event that joins a queue.
     order: u64,
     fetches: Fetches,
+    /// Whether this event has waited for the reads that keep the log full.
+    waited_for_reads: bool,
     /// How often this event has waited for a copy of the space's log.
     log_waits: usize,
 }
@@ -1599,6 +1601,9 @@ struct Waiting {
 enum Aside {
     /// Images of instances on other servers.
     Images(super::remote::Missing),
+    /// The end of the reads that keep the log from being emptied. They drop the
+    /// sender.
+    Reads(tokio::sync::oneshot::Receiver<()>),
     /// The end of a copy of the log, and whether it left almost nothing. A copy
     /// that panics drops the sender.
     Log(tokio::sync::oneshot::Receiver<bool>),
@@ -1678,6 +1683,10 @@ impl Pending {
     /// next one leaves out what others save meanwhile. A third leaves so
     /// little that the event copies the rest in its turn.
     const MAX_LOG_WAITS: usize = 3;
+    /// A read keeps what is written after its start in the log. A large event
+    /// leaves it this long before it fills the room of the small ones.
+    const READS_WAIT: std::time::Duration =
+        std::time::Duration::from_secs(if cfg!(test) { 3600 } else { 30 });
     const MAX_ASIDE_PER_SESSION: usize = 8;
     const MAX_ASIDE: usize = 64;
 
@@ -1945,6 +1954,7 @@ impl Shared {
                 bytes,
                 order,
                 fetches: Fetches::default(),
+                waited_for_reads: false,
                 log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
@@ -1993,7 +2003,7 @@ impl Shared {
                 Some(deadline)
             }
             // The images that it has can lapse meanwhile, so it may fetch again.
-            Aside::Log(_) => {
+            Aside::Reads(_) | Aside::Log(_) => {
                 item.fetches = Fetches::default();
                 None
             }
@@ -2021,6 +2031,10 @@ impl Shared {
                         match lacks {
                             Aside::Images(missing) => {
                                 shared.images(missing).await;
+                                Resume::Again
+                            }
+                            Aside::Reads(ended) => {
+                                let _ = tokio::time::timeout(Pending::READS_WAIT, ended).await;
                                 Resume::Again
                             }
                             Aside::Log(copied) => match copied.await {
@@ -2205,9 +2219,8 @@ impl Shared {
                     next = Next::EmptyLog;
                     break;
                 }
-                let mut item = lane.queue.pop_front().unwrap();
+                let item = lane.queue.pop_front().unwrap();
                 lane.bytes -= item.bytes;
-                item.log_waits += 1;
                 next = Next::Aside(Box::new(item));
                 break;
             }
@@ -2237,6 +2250,20 @@ impl Shared {
                 Next::Batch(batch) => break batch,
                 Next::Aside(mut item) => {
                     turn.permit = item.permit.take();
+                    if !std::mem::replace(&mut item.waited_for_reads, true)
+                        && let Some(live) = &turn.slot.live
+                    {
+                        let (reading, ended) = tokio::sync::oneshot::channel::<()>();
+                        if live
+                            .core
+                            .store()
+                            .after_long_reads(move || !reading.is_closed())
+                        {
+                            self.set_aside(id, *item, Aside::Reads(ended), lookups);
+                            return None;
+                        }
+                    }
+                    item.log_waits += 1;
                     let (done, copied) = tokio::sync::oneshot::channel();
                     self.set_aside(id, *item, Aside::Log(copied), lookups);
                     // A full waiting queue returns `busy` and drops the receiver.
@@ -2378,6 +2405,7 @@ impl Shared {
                 bytes,
                 order,
                 fetches,
+                waited_for_reads,
                 log_waits,
                 ..
             } = batch.pop().unwrap();
@@ -2416,6 +2444,7 @@ impl Shared {
                         bytes,
                         order,
                         fetches,
+                        waited_for_reads,
                         log_waits,
                     };
                     return Some((item, missing));
@@ -22340,25 +22369,11 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// A test that evaluates a deeply nested query itself needs the stack of a
-    /// directory worker.
-    fn on_directory_stack(test: impl AsyncFnOnce() -> HostResult<()> + Send) {
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test()).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
-        });
-    }
-
     /// The model is asked about a card whose page has a later version by now. All
     /// lines are in one table, which has the fields of that version.
     #[test]
     fn a_rule_asks_a_model_about_a_card_from_before_a_save() {
-        on_directory_stack(check_card_from_before_a_save);
+        crate::directory::on_directory_stack(check_card_from_before_a_save);
     }
 
     async fn check_card_from_before_a_save() -> HostResult<()> {
@@ -23537,7 +23552,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        on_directory_stack(async || {
+        crate::directory::on_directory_stack(async || {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.

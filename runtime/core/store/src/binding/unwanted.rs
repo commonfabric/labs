@@ -1,10 +1,16 @@
 //! Ends a read whose answer nobody waits for any more.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use rusqlite::{Connection, ffi};
 
-use super::Result;
+use super::{Error, Result};
 
 /// How many steps of a statement's program run between two questions. They
 /// take well under a millisecond, and the question costs far less than they do.
@@ -55,6 +61,19 @@ fn ask<T>(question: Option<Question>, run: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(UNWANTED.replace(question));
     run()
+}
+
+/// Runs `read`, and ends it in the same way once a commit has set `ended`. The
+/// result is then [`Error::ReadEnded`], whatever `read` made of the errors.
+pub(super) fn read_until<T>(ended: &Arc<AtomicBool>, read: impl FnOnce() -> T) -> Result<T> {
+    let outer = UNWANTED.with_borrow(Clone::clone);
+    let flag = ended.clone();
+    let ends = move || flag.load(Ordering::Relaxed) || outer.as_ref().is_some_and(|ask| ask());
+    let value = read_unless(ends, read);
+    if ended.load(Ordering::Relaxed) {
+        return Err(Error::ReadEnded);
+    }
+    Ok(value)
 }
 
 /// Whether the read of this thread has to end. What it has found can then have
