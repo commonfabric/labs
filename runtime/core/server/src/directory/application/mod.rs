@@ -670,6 +670,12 @@ impl Worker {
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        // A read can keep the log full for long, and small commits then need the
+        // room that a merge would take.
+        let store = core.store();
+        if store.is_read() && store.log_is_full()? {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
         core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
@@ -929,6 +935,8 @@ thread_local! {
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    // The projection of the pressed application, for this invocation only.
+    applied: Option<Box<std::cell::Cell<Option<windows::Application>>>>,
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
     /// What the handler of a rule's event used, for the label of its refusal.
@@ -1180,6 +1188,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            applied: None,
             render_slice: Default::default(),
             used: Default::default(),
             render_positions: None,

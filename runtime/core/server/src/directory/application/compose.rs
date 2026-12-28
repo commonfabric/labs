@@ -4914,8 +4914,13 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
-#[tokio::test]
-async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
+#[test]
+fn configured_demand_refreshes_at_the_next_freshness_bucket() {
+    crate::directory::on_directory_stack(check_freshness_bucket);
+}
+
+#[cfg(test)]
+async fn check_freshness_bucket() -> HostResult<()> {
     // The interval starts at time zero and ends a few seconds from now. A slow
     // host can reach the end before the page is open, or while the page reads
     // the answer again. The next attempt has more time for both.
@@ -5239,18 +5244,7 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 // with the outcome, so they do not wait with the title.
 #[test]
 fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
-    // The test runs the presses itself, which needs the stack of a server thread.
-    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-    let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-    let test = || {
-        let test = foreign_windows(RENAMED, Check::Press { rule: false });
-        runtime.unwrap().block_on(test).unwrap();
-    };
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(STACK);
-        thread.spawn_scoped(scope, test).unwrap().join().unwrap();
-    });
+    crate::directory::on_directory_stack(|| foreign_windows(RENAMED, Check::Press { rule: false }));
 }
 
 // The event of the rule reaches the page before the outcome of the press.
@@ -5279,8 +5273,13 @@ async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostRe
 /// The prompt is the title of an instance in another space. A new title asks
 /// again, also if that space is in use when the request is to be sent. A person
 /// who may not read the title gets no page and causes no request.
-#[tokio::test]
-async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+#[test]
+fn a_request_can_read_an_instance_of_another_space() {
+    crate::directory::on_directory_stack(check_request_across_spaces);
+}
+
+#[cfg(test)]
+async fn check_request_across_spaces() -> HostResult<()> {
     let leaf = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Note">};

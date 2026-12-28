@@ -342,7 +342,7 @@ impl Live {
         {
             return Err(ReasonClass::Invalid);
         }
-        let message = self.resolve_arguments(peer, m, &installed, handler)?;
+        let message = self.resolve_arguments(peer, m, &installed, handler, installed.hash)?;
         let time = now();
         if m.created_at_ms > (time + settings.clock_lead_ms.unwrap_or(60_000)) as f64
             || m.created_at_ms
@@ -587,7 +587,8 @@ impl Live {
             {
                 break;
             }
-            let Ok(message) = self.resolve_arguments(peer, m, &installed, handler) else {
+            let Ok(message) = self.resolve_arguments(peer, m, &installed, handler, installed.hash)
+            else {
                 break;
             };
             let target = EventTarget {
@@ -769,7 +770,9 @@ impl Live {
                 return Ok((self, Some(rejected(class)), None));
             }
         };
-        self.invoke_application(peer, message, settings, registry, branch, target, false)
+        self.invoke_application(
+            peer, message, settings, registry, branch, target, false, None,
+        )
     }
 
     /// Whether a system pattern takes a verb from a session. Any other pattern
@@ -820,6 +823,7 @@ impl Live {
         branch: Option<u64>,
         (instance, mut installed, handler, required): (SpaceId, InstancePlan, HandlerId, Role),
         native: bool,
+        application: Option<Box<super::windows::Application>>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let actor = peer.session.principal;
         if peer.access(&self).is_none_or(|r| r < required)
@@ -1061,13 +1065,14 @@ impl Live {
                     }
                     Err(_) => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
                 };
-            let resolved = match self.resolve_arguments(peer, message, &installed, handler) {
-                Ok(m) => m,
-                Err(class) => {
-                    let outcome = self.before_admission(peer, class);
-                    return Ok((self, Some(outcome), None));
-                }
-            };
+            let resolved =
+                match self.resolve_arguments(peer, message, &installed, handler, installed.hash) {
+                    Ok(m) => m,
+                    Err(class) => {
+                        let outcome = self.before_admission(peer, class);
+                        return Ok((self, Some(outcome), None));
+                    }
+                };
             let mut arguments = vec![LoggedArgument {
                 value: resolved.arguments.clone(),
                 label: argument_class,
@@ -1193,7 +1198,15 @@ impl Live {
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
                 } else if let Some(current) = current {
-                    self.resolve_arguments(peer, &current, &installed, handler)
+                    self.resolve_arguments(
+                        peer,
+                        &current,
+                        &installed,
+                        handler,
+                        application
+                            .as_ref()
+                            .map_or(installed.hash, |child| child.page),
+                    )
                 } else {
                     Ok(message.clone())
                 };
@@ -1217,6 +1230,7 @@ impl Live {
                     return Ok((self, Some(rejected(refused)), None));
                 }
                 let mut execution = self.execution();
+                execution.applied = application.map(|a| Box::new(std::cell::Cell::new(Some(*a))));
                 if queue.is_some() {
                     match registry.open_request(
                         self.core.store(),
@@ -1365,8 +1379,14 @@ impl Live {
                             return None;
                         }
                         let (action, view) = crate::directory::gesture::challenge(peer, message)?;
-                        let original = self
-                            .original_action(peer, instance, handler, &action, view, &installed)?;
+                        let original = if execution.applied.is_some() {
+                            self.applied_action(peer, message, Some(action.positions))?
+                                .action?
+                        } else {
+                            self.original_action(
+                                peer, instance, handler, &action, view, &installed,
+                            )?
+                        };
                         crate::directory::gesture::original_slice(peer, message, &original)
                     });
                     if let Some(outcome) = admit_review(
@@ -1845,6 +1865,7 @@ impl Live {
         m: &EventMessage,
         p: &InstancePlan,
         handler: HandlerId,
+        page: PlanHash,
     ) -> Result<EventMessage, ReasonClass> {
         let mut message = m.clone();
         message.plan = Some(p.hash.0);
@@ -1879,7 +1900,7 @@ impl Live {
             &ids,
             &message,
             installed,
-            Some((p.hash, &p.plan)),
+            Some((page, p.hash, &p.plan)),
         )?;
         drop(ids);
         let Value::Record(fields) = &*input.value else {
@@ -2359,6 +2380,7 @@ impl ExecSpaceCore {
             return live.settled(peer, message, rejected(ReasonClass::Unavailable));
         };
         let mut refusal = rejected(ReasonClass::NotFound);
+        let mut application = None;
         let target = match invocation {
             Invocation::Action => {
                 // A stale click on an active mount needs a new view before
@@ -2366,8 +2388,30 @@ impl ExecSpaceCore {
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
                     && live.has_presentation(peer, 0, instance, &installed)
                 {
-                    refusal = Outcome::PlanChanged;
-                    None
+                    if !peer.engine || !peer.verified.unrestricted() || peer.session.acts_for {
+                        None
+                    } else if let Some(applied) = live.applied_action(peer, message, None) {
+                        let handler = HandlerId(message.handler);
+                        let required = live.page_role(peer, message, &applied.plan);
+                        let mut child = installed;
+                        child.hash = applied.plan.verified().hash();
+                        child.plan = applied.plan.clone();
+                        child.lock = None;
+                        child.ui = Some(Ui {
+                            inputs: None,
+                            edits: Default::default(),
+                            returned: Default::default(),
+                        });
+                        application = Some(Box::new(applied));
+                        Some((instance, child, handler, required))
+                    } else {
+                        refusal = if super::super::engine::applied_control(message).is_some() {
+                            rejected(review_failure(peer, message))
+                        } else {
+                            Outcome::PlanChanged
+                        };
+                        None
+                    }
                 } else {
                     live.authorize_mount(peer, message, None, instance, installed)
                 }
@@ -2383,7 +2427,16 @@ impl ExecSpaceCore {
         let Some(target) = target else {
             return live.settled(peer, message, refusal);
         };
-        live.invoke_application(peer, message, policy, registry, None, target, true)
+        live.invoke_application(
+            peer,
+            message,
+            policy,
+            registry,
+            None,
+            target,
+            true,
+            application,
+        )
     }
 }
 
@@ -2577,6 +2630,8 @@ impl Execution<'_> {
             // Only the selected read supplies the gesture evidence and the
             // label of a rule's refusal, even when we cannot compare the two.
             let reference = Self {
+                // Rebuild the same application for the independent full read.
+                applied: self.applied.as_ref().map(|_| Box::default()),
                 render_slice: Default::default(),
                 used: Default::default(),
                 request: self.request.clone(),
@@ -2635,7 +2690,10 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let assets;
         let checked;
-        let verified = if !plan.sub_plans.is_empty() {
+        let applied = self.applied.as_ref();
+        let verified = if applied.is_some() {
+            installed.plan.verified()
+        } else if !plan.sub_plans.is_empty() {
             assets = self
                 .application
                 .assets(self.store, installed.hash)
@@ -2755,22 +2813,35 @@ impl Execution<'_> {
                 super::cursor::handler(plan, handler, rows, unresolved)
             })
         };
-        let mut projection = match direct {
-            Some((live, peer)) => {
-                let windows = named
-                    .iter()
-                    .flat_map(super::cursor::Named::window_relations)
-                    .collect();
-                live.projection_of(
-                    peer, instance, installed, share, named, &windows, None, false,
-                )
+        let mut applied_action = None;
+        let mut projection = if let Some(applied) = applied {
+            let Input::Verb(peer, message, ..) = input else {
+                return Err(ReasonClass::Evidence);
+            };
+            let part = applied
+                .take()
+                .or_else(|| self.live?.applied_action(peer, message, None))
+                .ok_or(ReasonClass::Evidence)?;
+            applied_action = part.action;
+            part.projection
+        } else {
+            match direct {
+                Some((live, peer)) => {
+                    let windows = named
+                        .iter()
+                        .flat_map(super::cursor::Named::window_relations)
+                        .collect();
+                    live.projection_of(
+                        peer, instance, installed, share, named, &windows, None, false,
+                    )
+                }
+                None => {
+                    let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
+                    self.project_with(actor, peer, instance, installed, false, labels, named)
+                }
             }
-            None => {
-                let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
-                self.project_with(actor, peer, instance, installed, false, labels, named)
-            }
-        }
-        .ok_or(ReasonClass::NotFound)?;
+            .ok_or(ReasonClass::NotFound)?
+        };
         if let Some(rows) = prefix {
             // An index does not have the rows that the edit writes.
             if !full && !projection.seeks.is_empty() {
@@ -2832,8 +2903,12 @@ impl Execution<'_> {
             };
             template = Some((
                 action,
-                live.review_action(peer, instance, handler, &action, view, source)
-                    .ok_or_else(|| self.application.unshown(ReasonClass::Evidence))?,
+                (if applied.is_some() {
+                    applied_action
+                } else {
+                    live.review_action(peer, instance, handler, &action, view, source)
+                })
+                .ok_or_else(|| self.application.unshown(ReasonClass::Evidence))?,
             ));
         }
         let Projection {
@@ -6464,6 +6539,7 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            applied: None,
             render_slice: Default::default(),
             used: Default::default(),
             render_positions: None,

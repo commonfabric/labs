@@ -400,3 +400,18 @@ pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
 mod admin;
 mod branch;
 mod source;
+
+/// A test that evaluates a deeply nested query itself needs the stack of a
+/// directory worker.
+#[cfg(test)]
+fn on_directory_stack(test: impl AsyncFnOnce() -> HostResult<()> + Send) {
+    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        let run = || runtime.unwrap().block_on(test()).unwrap();
+        let run = thread.spawn_scoped(scope, run).unwrap();
+        run.join().unwrap();
+    });
+}
