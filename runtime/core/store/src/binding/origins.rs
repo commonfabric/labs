@@ -394,6 +394,67 @@ mod tests {
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
     }
 
+    #[test]
+    fn a_scan_keeps_its_limits_until_its_outcome_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("space");
+        let mut store = Store::open(&file).unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                for ingress in [1u8, 2] {
+                    let row = params![ingress, [1u8; 32], [ingress; 68]];
+                    db.execute("INSERT INTO events VALUES(?,?,?,NULL,10,NULL)", row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let name = [7; 32];
+        let limits = vec![1, 2, 3];
+        store
+            .write(|writer| {
+                writer.record_scan_limits(1, &name, &limits)?;
+                writer.record_scan_limits(2, &name, &limits)
+            })
+            .unwrap();
+        store.park().unwrap();
+        let mut store = Store::open(file).unwrap();
+        assert_eq!(store.scan_limits(1).unwrap(), Some((name, limits.clone())));
+        store
+            .transact(|db, _| db.execute("UPDATE events SET outcome=x'00' WHERE ingress=1", []))
+            .unwrap();
+        assert_eq!(store.scan_limits(1).unwrap(), None);
+        assert_eq!(store.scan_limits(2).unwrap(), Some((name, limits)));
+    }
+
+    #[test]
+    fn a_request_with_two_waiters_counts_once_and_keeps_their_limits_distinct() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        let request = [8u8; 32];
+        assert!(store.awaited_requests().unwrap().is_empty());
+        store
+            .transact(|db, _| {
+                for id in [1u8, 2] {
+                    let name = [id; 32];
+                    db.execute("INSERT INTO cause_limits VALUES(?,?)", params![name, [id]])?;
+                    db.execute(
+                        "INSERT INTO request_causes VALUES(?,?)",
+                        params![request, name],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.awaited_requests().unwrap(), [request].into());
+        let names = store.request_causes(&request).unwrap();
+        assert_eq!(names.len(), 2);
+        for (name, id) in names.iter().zip([1, 2]) {
+            assert_eq!(store.cause_limits(&name.0).unwrap(), Some(vec![id]));
+        }
+        assert_eq!(store.cause_limits(&[3; 32]).unwrap(), None);
+    }
+
     /// Batch 10 has a press and another event. Its rules commit batch 11, whose
     /// rules follow the same press. Batch 12 comes from a later event.
     #[test]
