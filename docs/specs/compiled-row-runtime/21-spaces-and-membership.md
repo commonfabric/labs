@@ -225,7 +225,7 @@ struct MembershipChange {
   [Sharing and invitations](23-sharing-and-invitations.md) adds
   `invitations` and `redemptions`, and
   [Lifecycle and migration](13-lifecycle-and-migration.md#administration)
-  adds `lineages` and `instances`, and
+  adds `lineages`, `instances`, and `runtimeUpdateStatements`, and
   [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
   adds `publications`, `releases`, and `follows`, with the verbs that
   change them. [Effects and agents](10-effects-and-agents.md) adds `requests`,

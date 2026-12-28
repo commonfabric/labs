@@ -897,6 +897,9 @@ pub struct InterfaceDef {
     /// The text fields in which a press on a control leaves its evidence
     /// (LABEL-129).
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
+    /// The source states that a runtime update never loosens this pattern
+    /// (LIFE-91).
+    pub never_relax: bool,
 }
 
 impl MinimumInterface {
@@ -1199,6 +1202,9 @@ impl Wire for InterfaceDef {
             self.verb_arguments.write(writer)?;
             self.member_arguments.write(writer)?;
         }
+        if self.never_relax {
+            writer.tag(0xee)?;
+        }
         Ok(())
     }
 
@@ -1361,6 +1367,10 @@ impl Wire for InterfaceDef {
             if interface.verb_arguments.is_empty() && interface.member_arguments.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xee) {
+            reader.tag()?;
+            interface.never_relax = true;
         }
         Ok(interface)
     }

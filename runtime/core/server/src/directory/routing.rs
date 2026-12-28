@@ -6179,11 +6179,15 @@ impl Live {
         };
         // Only a plan of another compiler is worth decoding here.
         let current = commonfabric_core_compiler::VERSION.to_string();
-        let plan = if source.compiler_version == current {
-            None
+        let (plan, never_relax) = if source.compiler_version == current {
+            (None, false)
         } else {
-            match self.core.plan(plan) {
-                Ok(plan) => Some(plan),
+            let read = self.core.plan(plan).and_then(|plan| {
+                let never_relax = self.core.never_relaxes(&plan)?;
+                Ok((Some(plan), never_relax))
+            });
+            match read {
+                Ok(read) => read,
                 // The save itself answers that the plan is unavailable (LIFE-98).
                 Err(commonfabric_core_store::binding::Error::Plan(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
@@ -6193,6 +6197,7 @@ impl Live {
             lineage,
             plan,
             source,
+            never_relax,
         }))
     }
 
@@ -6373,6 +6378,19 @@ impl Live {
                 }
             }
         }
+        match &publication {
+            Publication::Application(instance, others, ..) if changed => {
+                let instances: Vec<_> = std::iter::once(*instance)
+                    .chain(others.iter().copied())
+                    .collect();
+                self.prepare_subscribers(Some(&instances), branch)?;
+            }
+            Publication::Rebind(instance) if changed => {
+                self.prepare_subscribers(Some(&[*instance]), None)?;
+            }
+            Publication::Merge if changed => self.prepare_subscribers(None, None)?,
+            _ => {}
+        }
         if changed {
             let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);
@@ -6422,19 +6440,22 @@ impl Live {
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
-                            if branch != demand.branch {
+                            // A branch keeps its rows but follows changes to the
+                            // live roles of the instance and its providers.
+                            let touched = affected(instance) || others.iter().any(affected);
+                            if branch != demand.branch && !touched {
                                 return true;
                             }
                             // A session can read the Home of the person it represents.
                             // An incomplete page may recover on any change.
-                            let complete = branch.is_none()
+                            let complete = demand.branch.is_none()
                                 && !read.deferred
                                 && read.limit.is_none()
                                 && read.overlay.is_none()
                                 && read.missing_requests.is_empty()
                                 && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64);
                             spared = complete && person.is_some_and(|p| !peer.uses_home(p.0));
-                            if !spared && !affected(instance) && !others.iter().any(affected) {
+                            if !spared && !touched {
                                 if branch.is_some() {
                                     return true;
                                 }
@@ -6471,9 +6492,7 @@ impl Live {
                             }
                         }
                         (Some(read), Publication::Rebind(instance)) => {
-                            if demand.branch.is_some()
-                                || read.instance() != *instance
-                                    && !read.dependencies.contains(instance)
+                            if read.instance() != *instance && !read.dependencies.contains(instance)
                             {
                                 return true;
                             }
@@ -15736,6 +15755,14 @@ export default pattern((s: PatternState<State>) => {{
         let base = live.core.store().read(|s| s.image_positions())?.batch;
         let now = crate::lifecycle::now() as i64;
         let branch = Some(live.core.fork(peer.session, base, image, now).unwrap());
+        let lock = space.1.to_json().unwrap();
+        let mut installed = live.replaced(Some(lock.as_bytes()), base)?.unwrap();
+        installed.source.compiler_version = "0.0.0".into();
+        installed.plan = Some(
+            live.core
+                .plan(commonfabric_core_ir::plan::PlanHash(space.2))?,
+        );
+        let original = installed.lineage;
         drop(turn);
 
         // The lock can stay as it is while each number stands for the same
@@ -15891,8 +15918,13 @@ export default pattern((s: PatternState<State>) => {{
             lock: Some(space.1.to_json().unwrap().into_bytes()),
             debug_hash: None,
         };
-        let merge = super::super::source::Work::Merge(1, vec![(bundle, None)]);
-        let mut replays = merge.finish(&pool, &peer).await.replays;
+        // A merge can skip the compile of an unchanged source, unless an
+        // owner states a restriction while the compiler has the branch.
+        let merge = super::super::source::Work::Merge(1, vec![(bundle, Some(installed))]);
+        let finished = merge.finish(&pool, &peer).await;
+        assert!(!finished.needs_retry(&Default::default()));
+        assert!(finished.needs_retry(&[original].into()));
+        let mut replays = finished.replays;
         let (_, replay) = replays.pop_first().unwrap();
         let Ok((_, compiler::CompileResponse::Analyzed { executable, .. })) = replay else {
             panic!("the source of a branch compiles")
@@ -25130,7 +25162,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             journal_gap_gen: 0,
             core,
             application: Box::new(application),
-            reader: reader.into(),
+            reader: Box::new(reader.into()),
             instance: [6; 32],
             generation: 1,
             position: 1,

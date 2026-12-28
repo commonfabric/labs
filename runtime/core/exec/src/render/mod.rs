@@ -562,7 +562,25 @@ impl Builder<'_, '_, '_> {
                         return Ok(false);
                     }
                 }
+                Ok(true)
             }
+            _ => self.part(template, node, depth, previous),
+        }
+    }
+
+    /// Draws a part of a template that is not an element around others. Elements
+    /// nest deeply, and each of them would keep room on the stack for the values
+    /// that are only used here if this was in [`Self::visit`]. Returns what
+    /// [`Self::visit`] returns.
+    #[inline(never)]
+    fn part(
+        &mut self,
+        template: &TemplateNode,
+        node: &mut Node,
+        depth: usize,
+        previous: Option<&Mounted>,
+    ) -> Result<bool, Refusal> {
+        match template {
             TemplateNode::Region {
                 selector,
                 arms,
@@ -1004,5 +1022,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A plan holds at most 64 values inside each other, and a page at most 32
+    /// templates. A page with elements nearly that deep in each of its templates
+    /// fits on the stack of a browser, which is 1 MiB.
+    #[test]
+    fn the_deepest_page_fits_on_the_stack() {
+        const TEMPLATES: u32 = 32;
+        const ELEMENTS: usize = 56;
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let page = plan.templates[&TemplateId(0)].clone();
+        let selector = *page.holes.keys().next().unwrap();
+        for id in 0..TEMPLATES {
+            let next = (id + 1 < TEMPLATES).then_some((1, TemplateId(id + 1)));
+            let mut template = page.clone();
+            template.root = TemplateNode::Region {
+                selector,
+                arms: next.into_iter().collect(),
+                default: None,
+            };
+            for _ in 0..ELEMENTS {
+                template.root = TemplateNode::Element {
+                    tag: "div".into(),
+                    attributes: Default::default(),
+                    children: vec![template.root],
+                    events: Default::default(),
+                };
+            }
+            plan.templates.insert(TemplateId(id), template);
+        }
+        let public = LabelDictionary::default().public();
+        let key = Datum::new(Value::Int(1), public.clone());
+        let row = OutputRow {
+            existence: None,
+            id: Id::from_bytes([1; 32]),
+            record: Datum::new(Value::Record([(fixture::KEY.0, key)].into()), public),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        };
+        let scene = scene(
+            &plan,
+            executable_hash(&plan).unwrap(),
+            fixture::VIEW,
+            &[row],
+            None,
+            &mut |_, _| Err(Refusal::Missing),
+            Show {
+                hole: &mut |_, _, _, value| Ok(Some(value.clone())),
+                place: &mut |_| true,
+                fits: &mut |_, _, _, _| Ok(true),
+            },
+        );
+        let scene = scene.unwrap();
+        let mut at = scene.root.as_ref();
+        let mut templates = 0;
+        while let Some(node) = at {
+            at = node.regions[0].1.as_ref();
+            templates += 1;
+        }
+        assert_eq!(templates, TEMPLATES);
     }
 }

@@ -309,10 +309,11 @@ pub(super) struct Engine {
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     link_reads: Arc<std::sync::Mutex<LinkReads>>,
-    core: std::cell::RefCell<ExecSpaceCore>,
+    // These two are in boxes, because each step of an evaluation moves the engine.
+    core: Box<std::cell::RefCell<ExecSpaceCore>>,
     worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
-    paused: Option<Paused>,
+    paused: Option<Box<Paused>>,
     publication: Option<super::routing::EnginePublication>,
     /// The directory has changed something that the editor streams lack.
     editors_behind: bool,
@@ -1068,9 +1069,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             labels,
             &trail,
         );
-        if result.is_none() {
-            self.record_departure(&peer);
-        }
+        // A nested read can lose the recipient and leave an unavailable
+        // field in an otherwise successful projection. Both loads of the
+        // refresh must then run again for the departed recipient.
+        self.record_departure(&peer);
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
         worker.cuts.replace(cuts);
@@ -2222,9 +2224,9 @@ impl Engine {
                 landing: root,
                 queue,
                 worlds: core.worker(&directory.worlds, id)?,
-                core: core.into(),
+                core: Box::new(core.into()),
                 members,
-                paused: Some(paused),
+                paused: Some(Box::new(paused)),
                 publication: None,
                 editors_behind: false,
                 clients: BTreeMap::new(),
@@ -2594,7 +2596,7 @@ impl Engine {
             }
         }
         let (store, paused) = running.pause();
-        self.paused = Some(paused);
+        self.paused = Some(Box::new(paused));
         Ok(store)
     }
 }
@@ -2793,7 +2795,7 @@ impl Live {
             peer.rooms.lock().unwrap().remove(&editor);
         }
         let (store, paused) = running.pause();
-        engine.paused = Some(paused);
+        engine.paused = Some(Box::new(paused));
         let store = Self::pump_with_permit(
             &mut self.engine,
             store,
@@ -3148,10 +3150,10 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         clients: Default::default(),
         link_reads: Default::default(),
         upstream: Default::default(),
-        core: core.into(),
+        core: Box::new(core.into()),
         worlds: pool.attach([1; 32])?,
         members: None,
-        paused: Some(paused),
+        paused: Some(Box::new(paused)),
         publication: None,
         editors_behind: false,
     };
@@ -3267,10 +3269,10 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
         clients,
         link_reads: Default::default(),
         upstream: Default::default(),
-        core: core.into(),
+        core: Box::new(core.into()),
         worlds: pool.attach(space_id)?,
         members: None,
-        paused: Some(paused),
+        paused: Some(Box::new(paused)),
         publication: None,
         editors_behind: false,
     };
