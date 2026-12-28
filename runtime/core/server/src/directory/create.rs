@@ -109,11 +109,6 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub require_plan_endorsement: bool,
 
-    /// Record an `AuthoredFor` claim on what a
-    /// delegate writes into a field that declares authorship.
-    #[serde(default)]
-    pub record_delegate_authors: bool,
-
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
     pub endorsed_plans: BTreeSet<String>,
@@ -122,9 +117,6 @@ pub struct CreationPolicy {
     pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
     pub max_unspent_reviews: Option<usize>,
-    /// CALL-15 ceilings keyed by the hex-encoded invocation target.
-    #[serde(default)]
-    pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1295,13 +1287,6 @@ impl Directory {
             {
                 return Err("Invalid reviewed action".into());
             }
-        }
-        if policy
-            .outcome_policies
-            .keys()
-            .any(|k| decode_hex::<32>(k).is_none())
-        {
-            return Err("Invalid outcome target".into());
         }
         if policy
             .creators

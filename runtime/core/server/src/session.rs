@@ -390,16 +390,13 @@ impl Session {
     ) -> crate::protocol::Outcome {
         if let crate::protocol::Outcome::Receipt(receipt) = &mut kind {
             if let Some((authority, handle)) = self.delivery.get() {
-                let hash = commonfabric_core_ir::bundle::content_hash(&target.encode());
                 let released =
                     handle
                         .lock()
                         .expect("receipt reader")
                         .as_mut()
                         .is_some_and(|reader| {
-                            reader
-                                .deliver(authority, target.instance, hash, receipt)
-                                .is_ok()
+                            reader.deliver(authority, target.instance, receipt).is_ok()
                         });
                 if !released {
                     receipt.observation = None;

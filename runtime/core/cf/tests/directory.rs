@@ -1771,76 +1771,6 @@ fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
     inspect_upgrade(s, space, &source, 0);
 }
 
-/// RULING-PENDING(LABEL-97). Inspect a real server commit after restart
-/// with authenticated root facts supplied by the test host.
-fn check_trust(s: &Server, space: &str, old: &Value, new: &Value) {
-    use commonfabric_core_store::{binding::Store, space::follow::succession::*};
-    let store = Store::open(s.database(space)).unwrap();
-    let decode = |v: &Value| -> [u8; 32] {
-        hex::decode(v.as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
-    };
-    let owner = OwnerStatement {
-        issuer: SigningKey::from_seed(&[2; 32]).did().digest(),
-        space: space
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .parse::<commonfabric_core_identity::MlDsa65Did>()
-            .unwrap()
-            .digest(),
-    };
-    let publisher = SigningKey::from_seed(&[1; 32]).did().digest();
-    let delegates = [publisher];
-    let mut root = PlanStatement {
-        lineage: decode(&old["lineage"]),
-        endorsement: Endorsement {
-            plan_hash: decode(&old["plan_hash"]),
-            issuer: owner.issuer,
-            succession_signers: &[],
-            revoked: false,
-        },
-    };
-    let matches = |root: &PlanStatement<'_>, authority, enabled| {
-        // RULING-PENDING(LABEL-97). Never infer opt-in from a signed map.
-        store
-            .matches_release_statement(
-                root,
-                authority,
-                decode(&new["lineage"]),
-                SuccessionSettings {
-                    successor_trust: enabled,
-                },
-            )
-            .unwrap()
-    };
-    assert!(!matches(&root, Some(owner), false));
-    assert!(!matches(&root, None, true));
-    assert!(!matches(
-        &root,
-        Some(OwnerStatement {
-            space: [0; 32],
-            ..owner
-        }),
-        true
-    ));
-    assert!(matches(&root, Some(owner), true));
-    root.endorsement.issuer = [55; 32];
-    assert!(!matches(&root, Some(owner), true));
-    root.endorsement.succession_signers = &delegates;
-    assert!(!matches(&root, None, false));
-    assert!(matches(&root, None, true));
-    root.endorsement.revoked = true;
-    assert!(!matches(&root, None, true));
-    root.lineage = decode(&new["lineage"]);
-    root.endorsement.plan_hash = decode(&new["plan_hash"]);
-    assert!(!matches(&root, None, false));
-    root.endorsement.revoked = false;
-    assert!(matches(&root, None, false));
-}
-
 fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
     if let Some(decoder) = std::env::var_os("CF_INSPECTOR") {
         if s._process.0.try_wait().unwrap().is_none() {
@@ -2146,7 +2076,6 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     );
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
-    check_trust(&s, space, &saved, &other);
     inspect_upgrade(s, space, &next, 1);
 }
 
@@ -2536,7 +2465,6 @@ fn t_follow_5_10_13_fresh_rows_and_schema_cutover_survive_restart() {
     }
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
-    check_trust(&s, space, &saved, &next);
     let host = s.origin.replace("ws://", "cf://");
     let s = Server::launch(s.dir, 9);
     for (i, app) in instances.iter().enumerate() {
