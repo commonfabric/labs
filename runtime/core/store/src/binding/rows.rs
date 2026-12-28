@@ -1746,7 +1746,38 @@ fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> R
 /// whole value again if its count takes another number of bytes, as 1 and 2 do.
 /// From this number on a count keeps its width, so a change writes one page. An
 /// older server counts from zero, and keeps a value that it finds with this number.
-const UNHELD: i64 = 1 << 40;
+const UNHELD: i64 = 1 << 60;
+
+/// Establish the count format before a writer can interpret any count as
+/// biased. An older server can still add a plain count after this point.
+/// Even one byte per reference would exceed SQLite's database size at 2^60.
+pub(super) fn prepare_blob_counts(db: &Database) -> Result<()> {
+    let marker = db.query(
+        "SELECT v = X'01' FROM meta WHERE k='wide_blob_counts'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    match marker.as_slice() {
+        [true] => return Ok(()),
+        [] => (),
+        _ => return Err(Error::Format("Unknown blob count format")),
+    }
+    if !db
+        .query(
+            "SELECT 1 FROM blobs WHERE refs >= ? LIMIT 1",
+            [UNHELD],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Err(Error::Format("Ambiguous blob reference count"));
+    }
+    db.execute(
+        "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'01')",
+        [],
+    )?;
+    Ok(())
+}
 
 impl super::Store {
     /// Widen old counts before a large copy. This changes no ownership, so
@@ -1860,12 +1891,13 @@ pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
 
 pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
     if db.execute(
-        "DELETE FROM blobs WHERE hash = ?1 AND refs % ?3 = ?2",
+        "DELETE FROM blobs WHERE hash = ?1 AND ?2 < ?3 AND refs IN (?2, ?3 + ?2)",
         params![hash, refs, UNHELD],
     )? == 0
         && db.execute(
             "UPDATE blobs SET refs = refs - ?2 + iif(refs < ?3, ?3, 0)
-             WHERE hash = ?1 AND refs % ?3 > ?2",
+             WHERE hash = ?1 AND ?2 < ?3 AND
+             (refs BETWEEN ?2 + 1 AND ?3 - 1 OR refs BETWEEN ?3 + ?2 + 1 AND 2 * ?3 - 1)",
             params![hash, refs, UNHELD],
         )? == 0
     {

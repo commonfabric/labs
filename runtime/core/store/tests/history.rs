@@ -1926,7 +1926,7 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
         let refs = || {
             db.query_row(
-                "SELECT coalesce(sum(refs % (1 << 40)),0) FROM blobs",
+                "SELECT coalesce(sum(refs % (1 << 60)),0) FROM blobs",
                 [],
                 |r| r.get::<_, u64>(0),
             )

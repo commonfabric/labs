@@ -507,7 +507,7 @@ fn t_store_15_partition_cursors_survive_interrupted_cleanup_and_shared_keys() {
     for (query, expected) in [
         ("SELECT count(*) FROM change_index", 24),
         ("SELECT refs FROM change_index_blobs", 12),
-        ("SELECT refs % (1 << 40) FROM blobs", 25),
+        ("SELECT refs % (1 << 60) FROM blobs", 25),
         ("SELECT count(*) FROM events", 3),
         ("SELECT count(*) FROM events WHERE ingress = 2", 1),
     ] {

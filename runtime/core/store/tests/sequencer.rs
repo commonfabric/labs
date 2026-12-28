@@ -1134,7 +1134,7 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
     assert_eq!(count(&db, "blobs"), 2);
     let refs: u64 = db
         .query_row(
-            "SELECT refs % (1 << 40) FROM blobs WHERE hash = ?",
+            "SELECT refs % (1 << 60) FROM blobs WHERE hash = ?",
             [hash],
             |r| r.get(0),
         )
@@ -1240,7 +1240,7 @@ fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
     assert_eq!(count(&db, "blobs"), 1);
     let bytes: Vec<u8> = db
         .query_row(
-            "SELECT bytes FROM blobs WHERE refs % (1 << 40) = 1",
+            "SELECT bytes FROM blobs WHERE refs % (1 << 60) = 1",
             [],
             |r| r.get(0),
         )
@@ -1277,7 +1277,7 @@ fn logged_text_uses_the_row_byte_threshold() {
     assert_eq!(count(&db, "blobs"), 1);
     let refs: usize = db
         .query_row(
-            "SELECT refs % (1 << 40) FROM blobs WHERE length(bytes) = 513",
+            "SELECT refs % (1 << 60) FROM blobs WHERE length(bytes) = 513",
             [],
             |r| r.get(0),
         )
@@ -1328,7 +1328,7 @@ fn t_store_29_argument_bytes_written_once() {
         assert_eq!(count(&db, "blobs"), 1);
         let stored = db
             .query_row(
-                "SELECT hash, length(bytes), refs % (1 << 40) FROM blobs",
+                "SELECT hash, length(bytes), refs % (1 << 60) FROM blobs",
                 [],
                 |r| {
                     Ok((
@@ -1509,7 +1509,7 @@ fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
                     );
                 }
                 let retained: (u64, Vec<u8>) = db.query_row(
-                    "SELECT refs % (1 << 40), bytes FROM blobs WHERE hash = ?",
+                    "SELECT refs % (1 << 60), bytes FROM blobs WHERE hash = ?",
                     [hash],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;

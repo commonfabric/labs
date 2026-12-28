@@ -926,6 +926,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         transaction(db, page_size, |db| {
             db.batch(METADATA)?;
+            rows::prepare_blob_counts(db)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v)
                      VALUES ('store_instance_id', randomblob(32))",
@@ -2110,6 +2111,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
     }
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
+         AND EXISTS (SELECT 1 FROM meta WHERE k='wide_blob_counts' AND v=X'01')
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
          AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
@@ -3277,6 +3279,83 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn an_ambiguous_legacy_blob_count_stops_the_upgrade_before_reclamation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space.sqlite");
+        Store::open(&path).unwrap().park().unwrap();
+        for refs in [1_i64 << 60, (1_i64 << 60) + 5] {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute("DELETE FROM meta WHERE k='wide_blob_counts'", [])
+                .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO blobs(hash, refs, bytes) VALUES (zeroblob(32), ?, zeroblob(601))",
+                [refs],
+            ).unwrap();
+            drop(db);
+            assert!(matches!(
+                Store::open(&path),
+                Err(Error::Format("Ambiguous blob reference count"))
+            ));
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let kept: i64 = db
+                .query_row("SELECT refs FROM blobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, refs);
+            db.execute(
+                "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'02')",
+                [],
+            )
+            .unwrap();
+            drop(db);
+            assert!(matches!(
+                Store::open(&path),
+                Err(Error::Format("Unknown blob count format"))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_deferred_posting_still_checks_the_document() {
+        use crate::search::{Document, Index, RowKey};
+        use commonfabric_core_oplib::text::Text;
+        let index = Index { id: 42, fields: 1 };
+        let mut store = Store::open_in_memory().unwrap();
+        store.write(|w| w.create_text_index(index)).unwrap();
+        let key = RowKey {
+            relation: 1,
+            id: vec![1],
+        };
+        let other = RowKey {
+            relation: 1,
+            id: vec![2],
+        };
+        let row = Document {
+            key: &key,
+            position: 1,
+            existence: 2,
+            contribution: 2,
+            equality: &[],
+            fields: &[Text::from("test")],
+            tested: &[],
+        };
+        for invalid in [
+            Document { key: &other, ..row },
+            Document { fields: &[], ..row },
+        ] {
+            let result = store.write(|w| {
+                w.posting_budget.set(Some(0));
+                w.change_text_index(index, Some(&row), Some(&invalid))
+            });
+            assert!(matches!(
+                result,
+                Err(Error::Format(
+                    "Text search row has a mismatched identity or field count"
+                ))
+            ));
+        }
+    }
 
     #[test]
     fn the_headers_of_the_plans_come_from_their_index() {

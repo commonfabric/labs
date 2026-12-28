@@ -122,7 +122,7 @@ fn t_store_27_one_sync_recovers_every_row_key_and_posting() {
     assert_eq!(count(&db, "blobs"), ROWS);
     let held: usize = db
         .query_row(
-            "SELECT count(*) FROM blobs WHERE refs % (1 << 40) = 2",
+            "SELECT count(*) FROM blobs WHERE refs % (1 << 60) = 2",
             [],
             |r| r.get(0),
         )
@@ -479,7 +479,7 @@ fn copy_texts(older: bool) {
         assert_eq!(stored[&RELATION][&copy.id].fields[&4], copy.fields[&4]);
     }
     let db = Connection::open(&path).unwrap();
-    let twice = "blobs WHERE refs % (1 << 40) = 2";
+    let twice = "blobs WHERE refs % (1 << 60) = 2";
     assert_eq!(count(&db, twice) as u64, TEXTS);
 }
 
@@ -643,7 +643,7 @@ fn an_older_server_keeps_the_values_that_are_in_use() {
     assert_eq!(stored[&RELATION][&id(1)].fields[&2], Value::Bytes(kept));
     assert_eq!(stored[&RELATION][&id(3)].fields[&2], Value::Bytes(added));
     let db = Connection::open(&path).unwrap();
-    assert_eq!(count(&db, "blobs WHERE refs % (1 << 40) = 1"), 2);
+    assert_eq!(count(&db, "blobs WHERE refs % (1 << 60) = 1"), 2);
     assert_eq!(count(&db, "blobs"), 2);
     for n in [1, 3] {
         assert!(store.write(|w| w.delete(RELATION, &id(n))).unwrap());
@@ -780,7 +780,7 @@ fn logged_utf16_shares_row_hash_until_trim() {
     assert_eq!(record(&store, 0, 1).events[0].arguments, input.arguments);
     assert_eq!(count(&db, "blobs"), 1);
     let refs = || {
-        db.query_row("SELECT refs % (1 << 40) FROM blobs", [], |r| {
+        db.query_row("SELECT refs % (1 << 60) FROM blobs", [], |r| {
             r.get::<_, u64>(0)
         })
         .unwrap()

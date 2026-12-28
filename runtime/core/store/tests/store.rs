@@ -1134,7 +1134,7 @@ fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
         assert_eq!(
             inspect
                 .query_row(
-                    "SELECT refs % (1 << 40), length(bytes) FROM blobs",
+                    "SELECT refs % (1 << 60), length(bytes) FROM blobs",
                     [],
                     |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?))
                 )
@@ -1461,7 +1461,7 @@ fn handled_row_failures_roll_back_the_batch_and_blob_references() {
     let inspect = Connection::open(&path).unwrap();
     let (count, references): (u64, u64) = inspect
         .query_row(
-            "SELECT count(*), sum(refs % (1 << 40)) FROM blobs",
+            "SELECT count(*), sum(refs % (1 << 60)) FROM blobs",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1970,7 +1970,7 @@ fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
     assert_eq!(blob_count(&inspect), 7);
     assert_eq!(
         inspect
-            .query_row("SELECT sum(refs % (1 << 40)) FROM blobs", [], |row| row
+            .query_row("SELECT sum(refs % (1 << 60)) FROM blobs", [], |row| row
                 .get::<_, u64>(0))
             .unwrap(),
         13
