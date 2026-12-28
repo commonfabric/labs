@@ -2731,7 +2731,7 @@ impl Execution<'_> {
                 actor,
                 peer.map(|p| &p.verified),
                 plan,
-                &installed.plan.parts.lookups,
+                &installed.plan.parts.every(),
                 &mut world,
             );
             // A bound input does not read its wish.

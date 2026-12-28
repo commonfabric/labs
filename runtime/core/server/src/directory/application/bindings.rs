@@ -5,7 +5,10 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, embedded, install},
+    exec_core::{
+        demand::{passes_collection, shows_members},
+        embedded, install,
+    },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -277,7 +280,7 @@ fn slots(
     let mut named = names(&installed.plan);
     if let Some(assets) = assets {
         let mut needs_window = false;
-        for hash in assets.delivery_hashes([installed.hash]).ok()? {
+        for hash in assets.part_hashes([installed.hash]).ok()? {
             let part = assets.entries.get(&hash)?.installed.verified();
             named |= names(&part);
             needs_window |=
@@ -313,24 +316,22 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     let Some(assets) = assets else {
         return Some(false);
     };
-    if !assets
-        .entries
-        .get(&installed.hash)?
-        .parts
-        .composed()
-        .is_empty()
-    {
+    let parts = &assets.entries.get(&installed.hash)?.parts;
+    if !parts.composed().is_empty() {
         return Some(true);
     }
     let mut plans = vec![];
-    for hash in assets.delivery_hashes([installed.hash]).ok()? {
+    for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
         if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
         plans.push(child.executable());
     }
-    Some(passes_collection(assets, plans))
+    // The browser does not get an instance that a row names. Only it has the
+    // fields that a part keeps.
+    let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
+    Some(shows || passes_collection(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
