@@ -56,7 +56,7 @@ export async function bumpSecond(
       values,
       (event, signal) => {
         sends++;
-        return submit(event, signal);
+        return submit({ ...event, subId: 1 }, signal);
       },
       lifetime.signal,
     );

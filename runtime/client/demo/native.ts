@@ -56,11 +56,12 @@ const host = new RowClientHost({
   onError: console.error,
   onRenderIssues: (issues) => console.error(JSON.stringify(issues)),
   onSubscriptionRefused: () => console.error("View refused"),
-  renderer: {
-    components: componentBindings,
-    files: sub.instance && sub.branch === undefined
+  files: (sub) =>
+    sub.instance && sub.branch === undefined
       ? fileSession(new URL(origin), () => token, sub.space, sub.instance)
       : undefined,
+  renderer: {
+    components: componentBindings,
     onRefused: () => console.warn("Action refused"),
   },
 });

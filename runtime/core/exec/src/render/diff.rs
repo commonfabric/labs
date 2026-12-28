@@ -203,11 +203,12 @@ impl Renderer {
 
     pub fn diff(
         &mut self,
+        subscription: u32,
         current: &mut Option<Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
     ) -> Result<(), Refusal> {
-        *current = self.render(current.as_ref(), scene, batch)?;
+        *current = self.render(subscription, current.as_ref(), scene, batch)?;
         Ok(())
     }
 
@@ -215,6 +216,7 @@ impl Renderer {
     /// published tree for event routing and rollback.
     pub(crate) fn render(
         &mut self,
+        subscription: u32,
         mut previous: Option<&Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
@@ -242,7 +244,7 @@ impl Renderer {
         let Some(node) = root else { return Ok(None) };
         let instance = match previous {
             Some(mount) => mount.instance.clone(),
-            None => self.mount(plan, node.template, Parent::Root, batch)?,
+            None => self.mount(plan, node.template, Parent::Root(subscription), batch)?,
         };
         self.update(plan, instance, previous, node, batch).map(Some)
     }

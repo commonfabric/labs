@@ -297,7 +297,7 @@ fn writable_input(ty: &Ty) -> Option<&Ty> {
     }
 }
 
-fn scope(f: &Field) -> std::result::Result<Scope, String> {
+pub(super) fn scope(f: &Field) -> std::result::Result<Scope, String> {
     let mut scope = None;
     for (n, _) in &f.attributes {
         let s = match n.as_str() {

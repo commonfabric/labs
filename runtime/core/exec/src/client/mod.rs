@@ -208,7 +208,7 @@ pub struct Gesture {
 }
 
 /// The place of a nested pattern: a slot of a template that shows a row.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Step {
     pub template: TemplateId,
     pub row: Id,
@@ -1469,6 +1469,10 @@ impl BrowserCore {
         let targets = &self.snapshots[&place.subscription].policy.targets;
         match targets.get(&place.plan) {
             Some(target) if !matches!(place.owner, slots::Owner::Page) => (target.as_bytes(), &[]),
+            _ if matches!(place.owner, slots::Owner::Child(_)) && !place.path.is_empty() => (
+                &self.snapshots[&place.subscription].request.instance,
+                place.path,
+            ),
             _ => (place.instance, place.path),
         }
     }
@@ -1477,8 +1481,12 @@ impl BrowserCore {
     /// would use it.
     pub fn locate(&self, painted: &InstanceRef) -> Option<Location<'_>> {
         let place = self.occurrence(painted, self.baselines)?;
+        self.location(&place)
+    }
+
+    fn location<'a>(&'a self, place: &slots::Occurrence<'a>) -> Option<Location<'a>> {
         let (plan, template) = (place.plan, place.template);
-        let (instance, path) = self.receiver(&place);
+        let (instance, path) = self.receiver(place);
         Some(Location {
             subscription: place.subscription,
             space: &self.snapshots[&place.subscription].request.space,
@@ -1553,6 +1561,21 @@ impl BrowserCore {
             return publish(outdated());
         };
         let (id, plan) = (place.subscription, place.plan);
+        let (receiver, path) = self.receiver(&place);
+        let receiver = receiver.to_vec();
+        let applied_owner = path.last().and_then(|step| {
+            let root = match place.owner {
+                slots::Owner::Window(entry) => entry.view,
+                slots::Owner::Child(context) => context.view,
+                slots::Owner::Page => return None,
+            };
+            let view = self.plans[&plan].verified().templates[&place.template].view;
+            if view == root {
+                Some(*step.row.as_bytes())
+            } else {
+                place.row.map(|row| *row.id.as_bytes())
+            }
+        });
         let (template, row, child) = if let slots::Owner::Page = place.owner {
             let (template, row) = (place.template, place.row.cloned());
             if !self.stands(id, &gesture.instance, (plan, template, &row), made, time)? {
@@ -2116,7 +2139,7 @@ impl BrowserCore {
                 subscription: id,
                 id: event_id,
                 space: request.space,
-                instance: target_instance.map_or(request.instance, |id| id.as_bytes().to_vec()),
+                instance: receiver,
                 plan: route.unwrap_or(plan),
                 handler: destination,
                 target: routed,
@@ -2127,8 +2150,10 @@ impl BrowserCore {
                 // The server checks the write destination separately.
                 // The server does not have a row of a tab's list. The handler
                 // finds it in the lists that the event states.
-                owning_row: row
-                    .filter(|r| {
+                owning_row: if reviewed && !root_event {
+                    applied_owner
+                } else {
+                    row.filter(|r| {
                         let key = world.rows.keys().find(|key| key.id == r.id);
                         key.is_none_or(|key| !tab_lists::is_list(&verified, &policy, key.relation))
                     })
@@ -2142,7 +2167,8 @@ impl BrowserCore {
                             || fields.values().any(|value| names_row(value, r.id))
                             || world.rows.keys().any(|key| key.id == r.id)
                     })
-                    .map(|r| *r.id.as_bytes()),
+                    .map(|r| *r.id.as_bytes())
+                },
                 arguments: fields,
                 dependencies,
                 causes,

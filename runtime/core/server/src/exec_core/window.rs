@@ -244,6 +244,11 @@ impl Window {
                 } else {
                     None
                 };
+                // An interrupted scan can have gaps. The caller discards
+                // both evaluations when the reader leaves.
+                if commonfabric_core_store::binding::is_unwanted() {
+                    return result;
+                }
                 if !compare() {
                     return if disclose { full } else { result };
                 }
