@@ -1002,6 +1002,8 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) rounds: Mutex<Option<Arc<super::routing::TestRounds>>>,
     /// How many refreshes of each space for a source have started. The gate
     /// can still refuse one of them.
     #[cfg(test)]
@@ -1034,7 +1036,12 @@ pub(crate) struct Shared {
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
-    pub(super) authority: std::sync::RwLock<()>,
+    /// Orders a withdrawal ahead of a returning reader while the withdrawal
+    /// waits for earlier uses of a delegation.
+    pub(super) withdrawal: Mutex<()>,
+    /// Changes with each withdrawal so that a check made without this lock
+    /// can tell whether it still holds.
+    pub(super) authority: std::sync::RwLock<u64>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
@@ -1262,6 +1269,8 @@ impl Directory {
             #[cfg(test)]
             issue_busy: Default::default(),
             #[cfg(test)]
+            rounds: Default::default(),
+            #[cfg(test)]
             refreshes: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
@@ -1274,6 +1283,7 @@ impl Directory {
             commits: Default::default(),
             columns: Default::default(),
             plans: Default::default(),
+            withdrawal: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1886,7 +1896,19 @@ impl SpaceSlot {
         })
     }
 
+    /// Opens the space if it is closed, which also runs the rules that wait
+    /// there. A view of another space can need it, and that view's reader can
+    /// leave.
     pub(super) fn wake_for(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()> {
+        commonfabric_core_store::binding::work_to_end(|| self.wake_fully(directory, id, inputs))
+    }
+
+    fn wake_fully(
         &mut self,
         directory: &Shared,
         id: SpaceId,
@@ -3549,5 +3571,5 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
 #[test]
 fn a_space_that_each_step_moves_is_small() {
     let size = size_of::<Live>();
-    assert!(size <= 4096, "{size}");
+    assert!(size <= 2560, "{size}");
 }

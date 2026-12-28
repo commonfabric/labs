@@ -2243,7 +2243,8 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
+    // The click creates a row whose declared floor the server enforces.
+    scan_template(&mut plan, REL, ROW).prediction = Prediction::ConfirmedOnly;
     let module = [6; 32];
     let policy = ModulePolicy {
         module,

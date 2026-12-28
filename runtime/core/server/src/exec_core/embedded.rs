@@ -39,6 +39,7 @@ pub(crate) fn watchers(plan: &ExecutablePlan, members: &Members) -> Option<Label
     let mut readers = vec![];
     for entry in entries.iter().filter(|entry| entry.member.role.can_read()) {
         match entry.member.subject {
+            Subject::Group(_) => {}
             Subject::Everyone => return Some(Label::default()),
             Subject::Principal(id) => readers.push(Atom::User(subject(id))),
         }

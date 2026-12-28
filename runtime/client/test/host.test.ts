@@ -182,7 +182,7 @@ const rootTemplate = template({
     element("span", [{ kind: "Hole", hole: 0 }]),
     listNode,
   ],
-}, [{ kind: "Text" }]);
+}, [{ kind: "Text" }, { kind: "Title" }]);
 const itemTemplate = template(element("li", [{ kind: "Hole", hole: 0 }]), [
   { kind: "Text" },
 ]);
@@ -194,7 +194,7 @@ const mountScreen: Change = {
   kind: "Mount",
   instance: 1,
   templateKey: key(1, oldHash),
-  parent: { kind: "root" },
+  parent: { kind: "root", subId: 1 },
 };
 const rootList = { instance: 1, list: 0 };
 
@@ -273,6 +273,7 @@ function fixture(
       | "onTick"
       | "confirmReview"
       | "recoverEvents"
+      | "renderer"
     >
     & {
       callerOwnedCore?: boolean;
@@ -431,12 +432,17 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
-      if (readEnvelope(bytes).kind === 0x47) {
+      const { kind, body } = readEnvelope(bytes);
+      if (kind === 0x47) {
+        const named = body.length
+          ? new FrameReader(body, "payload").u32()
+          : undefined;
+        const tabs = [...resumed].filter(([id]) => (named ?? id) === id);
         const writer = new FrameWriter();
         writer.u8(0);
-        if (!resumed.size) return writer.finish();
-        writer.u32(resumed.size);
-        for (const [subId, values] of resumed) {
+        if (!tabs.length) return writer.finish();
+        writer.u32(tabs.length);
+        for (const [subId, values] of tabs) {
           writer.u32(subId);
           writer.blob(values);
           // Stands for what the core states about the origin of the values.
@@ -673,6 +679,38 @@ function fixture(
 }
 
 describe("host", () => {
+  it("gives the replacement page the title while a part stays open", async () => {
+    const titles: (string | undefined)[] = [];
+    const f = fixture(undefined, {
+      renderer: { onTitleChange: (title) => titles.push(title) },
+    });
+    f.open();
+    f.stage([mountScreen, setHole(1, 1, "Page")]);
+    f.transport.receive(first(f.transport.subscriptions()[0]!));
+    f.scheduler.paint();
+    f.open(2);
+    f.host.unmount(1);
+    f.open(3);
+    for (const subId of [2, 3]) {
+      f.stage([
+        {
+          kind: "Mount",
+          instance: subId,
+          templateKey: key(1, oldHash),
+          parent: { kind: "root", subId },
+        },
+        setHole(subId, 1, subId === 2 ? "Part" : "Branch"),
+      ]);
+      f.transport.receive(
+        first(f.transport.subscriptions()[subId - 1]!, BigInt(subId)),
+      );
+      f.scheduler.paint();
+    }
+    expect(titles).toEqual(["Page", undefined, "Branch"]);
+    expect(f.errors).toEqual([]);
+    await f.host.close();
+  });
+
   describe("pending displays", () => {
     it("previews on dispatch and sends only after the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
@@ -2099,6 +2137,87 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("brings the values of the tab when an ended view subscribes again", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const busy = (seq: bigint, subId: number, requestId: number) =>
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "busy",
+          retryAfterMs: 10,
+        });
+      const [one, two] = f.transport.subscriptions();
+      busy(3n, 1, one!.requestId);
+      busy(4n, 2, two!.requestId);
+      // The person goes on typing until the page asks again.
+      f.resumed.set(1, Uint8Array.of(1));
+      f.scheduler.advance(10);
+      let again = f.transport.subscriptions().slice(2);
+      expect(again.map((s) => [s.subId, s.sessionValues, s.positions]))
+        .toEqual([
+          [1, Uint8Array.of(1), undefined],
+          [2, undefined, { space: 10n, user: 1n }],
+        ]);
+
+      busy(5n, 1, again[0]!.requestId);
+      f.resumed.set(1, Uint8Array.of(2));
+      f.scheduler.advance(10);
+      again = f.transport.subscriptions().slice(4);
+      expect(again.map((s) => s.sessionValues)).toEqual([Uint8Array.of(2)]);
+      expect(again[0]!.provenance).toEqual(new Uint8Array(16).fill(1));
+
+      // A press has sent the text, so the old one must not come back.
+      busy(6n, 1, again[0]!.requestId);
+      f.resumed.clear();
+      f.scheduler.advance(10);
+      again = f.transport.subscriptions().slice(5);
+      expect(again[0]!.provenance).toBeUndefined();
+      expect(again.map((s) => [s.sessionValues, s.positions]))
+        .toEqual([[undefined, undefined]]);
+
+      // The new view has the values now.
+      f.transport.receive(first(again[0]!, 7n));
+      f.resumed.clear();
+      busy(8n, 1, again[0]!.requestId);
+      f.scheduler.advance(10);
+      expect(f.transport.subscriptions().at(-1)!.sessionValues).toBeUndefined();
+      expect(f.errors).toEqual([]);
+    });
+
+    it("asks once more for a view that a frame ends, and gives it up if it is refused", () => {
+      const refusals: number[] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (subId) => refusals.push(subId),
+      });
+      f.show();
+      f.resumed.set(1, Uint8Array.of(1));
+      const [open] = f.transport.subscriptions();
+      f.transport.receive({
+        ...frame(2n),
+        refusals: [{ subId: 1, requestId: open!.requestId, code: "not-found" }],
+      });
+      const again = f.transport.subscriptions().at(-1)!;
+      expect(again).not.toBe(open);
+      expect([again.sessionValues, again.positions])
+        .toEqual([Uint8Array.of(1), undefined]);
+      expect(refusals).toEqual([]);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: again.requestId,
+        reason: "refused",
+      });
+      f.scheduler.paint();
+      expect(refusals).toEqual([1]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("subscribes again in place of a window change that the ended view left open", () => {
       const f = fixture();
       f.show();
@@ -2967,7 +3086,7 @@ describe("host", () => {
               kind: "Mount",
               instance: 1,
               templateKey: key(1, newHash),
-              parent: { kind: "root" },
+              parent: { kind: "root", subId: 1 },
             },
             setHole(1, 0, "kept"),
           ]);
@@ -4212,6 +4331,7 @@ describe("host", () => {
       expect(counts()).toEqual(["1", "1"]);
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: { bytes: Uint8Array.of(1, 2, 3) },
@@ -4265,6 +4385,7 @@ describe("host", () => {
       expect(counts()).toEqual(["2", "1"]);
       host.submit({
         instance: 999,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},

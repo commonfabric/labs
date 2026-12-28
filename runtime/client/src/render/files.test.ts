@@ -47,6 +47,60 @@ describe("file sources", () => {
     renderer.dispose();
   });
 
+  it("reads a file in an applied pattern from the enclosing list row", async () => {
+    const read = Promise.withResolvers<
+      { subId: number; location: FileLocation }
+    >();
+    const { renderer } = fixture({
+      files: (subId) => ({
+        upload: () => {
+          throw new Error("Unexpected upload");
+        },
+        add: () => {
+          throw new Error("Unexpected address");
+        },
+        read(location) {
+          read.resolve({ subId, location });
+          return Promise.resolve(
+            new Blob([new Uint8Array(10)], {
+              type: file.mediaType,
+            }),
+          );
+        },
+      }),
+    });
+    renderer.registerTemplate(key(1), template(listNode));
+    renderer.registerTemplate(
+      key(2),
+      template({ kind: "Application", sub_plan: 1, bindings: new Map() }),
+    );
+    renderer.registerTemplate(
+      key(3),
+      template(element("img", [], [["src", { kind: "Hole", hole: 0 }]]), [{
+        kind: "BlobSource",
+      }]),
+    );
+    const row = "33".repeat(32);
+    const [stage, place] = insert({ instance: 1, list: 0 }, 2, row);
+    expect(renderer.apply([
+      mount(1, 1, { kind: "root", subId: 7 }),
+      stage,
+      mount(3, 3, {
+        kind: "slot",
+        instance: 2,
+        slot: 0,
+        step: { template: 2, row, slot: 0 },
+      }),
+      setHole(3, 0, file),
+      place,
+    ])).toEqual([]);
+    expect(await read.promise).toEqual({
+      subId: 7,
+      location: { view: 1, row, column: 0 },
+    });
+    renderer.dispose();
+  });
+
   it("reads by view, list row and column, and cancels a retired source", async () => {
     const started = Promise.withResolvers<
       { location: FileLocation; signal: AbortSignal }
