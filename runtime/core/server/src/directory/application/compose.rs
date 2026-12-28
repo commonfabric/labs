@@ -231,7 +231,8 @@ impl Worker {
     /// Tells the operator, once, that an instance fails for those that refer to
     /// it. They show it as unavailable, which does not say why.
     fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
-        if self.unreadable.borrow_mut().insert((id, plan)) {
+        // Nothing is wrong with an instance whose reader has left.
+        if !binding::is_unwanted() && self.unreadable.borrow_mut().insert((id, plan)) {
             let [id, plan] = [id.as_bytes(), &plan.0].map(|bytes| crate::auth::hex(bytes));
             let instance = format!("Instance {id} with plan {plan}");
             let error = format!("The instances that refer to it cannot read it: {reason}");
@@ -1916,6 +1917,7 @@ impl Live {
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
         if (cacheable || prepared)
+            && !binding::is_unwanted()
             && let Some(address) = external
             && let Some(head) = self
                 .application
@@ -4912,8 +4914,13 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
-#[tokio::test]
-async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
+#[test]
+fn configured_demand_refreshes_at_the_next_freshness_bucket() {
+    crate::directory::on_directory_stack(check_freshness_bucket);
+}
+
+#[cfg(test)]
+async fn check_freshness_bucket() -> HostResult<()> {
     // The interval starts at time zero and ends a few seconds from now. A slow
     // host can reach the end before the page is open, or while the page reads
     // the answer again. The next attempt has more time for both.
@@ -5238,9 +5245,9 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 
 // The browser uses the values that a press left in the tab only in the frame
 // with the outcome, so they do not wait with the title.
-#[tokio::test]
-async fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() -> HostResult<()> {
-    foreign_windows(RENAMED, Check::Press { rule: false }).await
+#[test]
+fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
+    crate::directory::on_directory_stack(|| foreign_windows(RENAMED, Check::Press { rule: false }));
 }
 
 // The event of the rule reaches the page before the outcome of the press.
@@ -5269,8 +5276,13 @@ async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostRe
 /// The prompt is the title of an instance in another space. A new title asks
 /// again, also if that space is in use when the request is to be sent. A person
 /// who may not read the title gets no page and causes no request.
-#[tokio::test]
-async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+#[test]
+fn a_request_can_read_an_instance_of_another_space() {
+    crate::directory::on_directory_stack(check_request_across_spaces);
+}
+
+#[cfg(test)]
+async fn check_request_across_spaces() -> HostResult<()> {
     let leaf = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Note">};
@@ -5392,26 +5404,8 @@ impl crate::interconnect::InterconnectGate for Served {
     }
 }
 
-/// Runs a check on a thread with the stack of a server thread. The check composes
-/// pages and presses on its own thread, and a thread of a test is too small for it.
 #[cfg(test)]
 async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
-    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-    // The thread also drops the runtime, which a test's own runtime may not do.
-    let run = || {
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build()?;
-        runtime.block_on(check_foreign_windows(provider, check))
-    };
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(STACK);
-        let result = thread.spawn_scoped(scope, run)?.join();
-        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
-}
-
-#[cfg(test)]
-async fn check_foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use crate::{
         auth::Auth,
         compile::{CompileConfig, CompileMode},

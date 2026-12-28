@@ -247,6 +247,7 @@ pub(super) fn finished(
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
     child.reads_membership()
+        || !child.interface.reviewed_writers.is_empty()
         || checked_destinations(child)
         || child.inputs.values().any(|input| {
             matches!(
