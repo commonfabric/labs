@@ -6,7 +6,7 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     identity::{Cause, SiteId, mint},
 };
-use commonfabric_core_kernel::trusted::{SessionCrypto, VerifiedSigner};
+use commonfabric_core_kernel::trusted::SessionCrypto;
 use commonfabric_core_store::{
     binding::Error,
     schema::outcome::{Detail, Reason, ReasonClass},
@@ -86,14 +86,14 @@ impl SpaceInstance {
         let evidence = evidence.ok_or_else(invalid)?;
         let review = evidence.review;
         let mut bytes = space_review_signing_bytes(&review);
-        VerifiedSigner::verify(
-            crypto,
-            session.session_signing_key,
+        if !crypto.verify_principal(
+            &session.session_signing_key,
             &evidence.key,
             &commonfabric_core_identity::cose::to_be_signed(&bytes),
             &evidence.signature,
-        )
-        .ok_or_else(invalid)?;
+        ) {
+            return Err(invalid());
+        }
         if review.space_id != self.space_id() {
             return Err(field(1));
         }

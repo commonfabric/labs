@@ -8,6 +8,7 @@ import {
   spaceArguments,
 } from "../../src/protocol/mod.ts";
 import { readValue } from "../../src/protocol/outcome.ts";
+import { skipPredictionRow } from "../../src/protocol/rows.ts";
 import type { RenderEvent } from "../../src/render/mod.ts";
 import type { RowDriver } from "../../src/driver/mod.ts";
 
@@ -61,10 +62,10 @@ export async function coldPaint(first: FirstMessage, wasm: WebAssembly.Module) {
   }
 }
 
-/** Reads the view edits following the empty confirmed singleton set. */
+/** Reads the visible edits after any rows supplied for prediction. */
 export function visible(bytes: Uint8Array<ArrayBuffer>) {
   const r = new FrameReader(bytes, "payload");
-  if (r.u32() !== 0) throw new Error("Unexpected raw singleton rows");
+  r.list(() => skipPredictionRow(r));
   const text: string[] = [], rows: string[] = [], refs: string[] = [];
   let count = 0;
   function label() {

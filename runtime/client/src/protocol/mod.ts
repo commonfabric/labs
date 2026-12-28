@@ -16,9 +16,12 @@ export {
   encodeMessage,
   encodeOutcomeQuery,
   encodeSettled,
+  eventProvenance,
   outcomeQuery,
   outcomeTarget,
   SETTLED,
+  withDelivery,
+  withoutDelivery,
 } from "./codec.ts";
 export { COMPRESSED, decompress } from "./compressed.ts";
 export type {
@@ -155,9 +158,17 @@ export {
 export {
   decodeTextEdit,
   type EditorAddress,
+  type EditorDeliveries,
   type EditorDelivery,
+  type EditorEnd,
+  type EditorOccurrence,
+  editorOccurrence,
   type EditorRequest,
+  type EditorUpdate,
   encodeTextEdit,
+  maxEditors,
+  maxPath,
+  type PatternStep,
   type Peer,
   type Presence,
   type Replacement,

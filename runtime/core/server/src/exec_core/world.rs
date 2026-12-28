@@ -51,6 +51,9 @@ pub struct Worlds {
     entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
     clock: u64,
     touched: BTreeSet<StoredKey>,
+    /// The rows written since the editor streams were read, or `None` if this
+    /// state has not followed every batch since then.
+    unread: Option<BTreeSet<StoredKey>>,
 }
 
 // Keep only decoded storage rows. Every read still seeks the live prefix,
@@ -67,12 +70,25 @@ impl PageRows {
     pub(super) const LIMIT: usize = 256;
     const BYTES: usize = 1024 * 1024;
 
+    /// Reads candidates from the same sequenced image as the rest of the
+    /// projection. A relation that the writer has loaded is complete, so
+    /// each viewer can use it without keeping a separate copy of the row.
     pub(super) fn get(
         &mut self,
+        root: &image::Root,
         snapshot: &binding::Snapshot,
         relation: RelationKey,
         id: &[u8; 32],
     ) -> binding::Result<Option<image::Row>> {
+        if let Some(source) = root.relation(relation) {
+            let Some(slot) = source.slot(id) else {
+                return Ok(None);
+            };
+            return source
+                .unindexed_row(slot)
+                .map(Some)
+                .ok_or(binding::Error::Format("Unreadable window row"));
+        }
         let key = (relation, *id);
         if let Some(row) = self.rows.get(&key) {
             return Ok(Some(row.clone()));
@@ -354,6 +370,7 @@ pub(super) fn promote_with(
                     let mut reader = store.relation_reader()?;
                     let tx = tx.clone();
                     let arena = &arena;
+                    let asked = binding::asked();
                     let visibility = plan.relations[&r].scope;
                     #[cfg(test)]
                     READER_THREADS.set(READER_THREADS.get() + 1);
@@ -363,21 +380,24 @@ pub(super) fn promote_with(
                         let refs = std::sync::Mutex::new(Vec::new());
                         #[cfg(test)]
                         let loader = std::thread::current().id();
-                        let loaded = reader.load_relation(
-                            arena,
-                            relation,
-                            &columns,
-                            |row| reuse(r, row),
-                            |batch| {
-                                #[cfg(test)]
-                                observe_decoder(&decoders, loader, &batch);
-                                collect_targets(&refs, &batch);
-                                if let Some(p) = principal {
-                                    let message = Batch::visible(r, visibility, p, batch);
-                                    let _ = tx.send(message);
-                                }
-                            },
-                        )?;
+                        let load = || {
+                            reader.load_relation(
+                                arena,
+                                relation,
+                                &columns,
+                                |row| reuse(r, row),
+                                |batch| {
+                                    #[cfg(test)]
+                                    observe_decoder(&decoders, loader, &batch);
+                                    collect_targets(&refs, &batch);
+                                    if let Some(p) = principal {
+                                        let message = Batch::visible(r, visibility, p, batch);
+                                        let _ = tx.send(message);
+                                    }
+                                },
+                            )
+                        };
+                        let loaded = asked.during(load)?;
                         Ok::<_, binding::Error>((
                             relation,
                             loaded,
@@ -993,6 +1013,9 @@ impl Worlds {
     pub(super) fn mark_changed(&mut self, rows: impl Iterator<Item = StoredKey>) {
         for k in rows {
             self.touched.insert(k);
+            if let Some(unread) = &mut self.unread {
+                unread.insert(k);
+            }
             self.entries.retain(|((lineage, _, _), _), entry| {
                 if *lineage == k.0.lineage {
                     entry.dirty.insert(k);
@@ -1002,12 +1025,26 @@ impl Worlds {
         }
     }
 
+    /// A role can close an editor on a row that the event did not write.
+    /// Recheck all streams even when every label class already existed.
+    pub(super) fn roles_changed(&mut self) {
+        self.unread = None;
+    }
+
+    /// Takes the rows written since the last call, if they are all known.
+    pub(crate) fn take_unread(&mut self) -> Option<BTreeSet<StoredKey>> {
+        self.unread
+            .replace(Default::default())
+            .filter(|rows| rows.len() <= MAX_DIRTY_ROWS)
+    }
+
     pub(super) fn committed(&mut self, report: &BatchReport) {
         // A later handler can consume a predecessor's dirty keys even if
         // it declines. WAL retries reuse overlays without rerunning those
         // handlers, so the durable changes cannot identify stale entries.
         if report.wal_retried {
             self.entries.clear();
+            self.unread = None;
         }
         self.advance(report.durable.generation, report.durable.batch);
     }
@@ -1573,6 +1610,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_role_change_rechecks_editors_outside_the_written_rows() {
+        let mut worlds = Worlds::default();
+        assert_eq!(worlds.take_unread(), None);
+        assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+        worlds.roles_changed();
+        assert_eq!(worlds.take_unread(), None);
+        assert_eq!(worlds.take_unread(), Some(BTreeSet::new()));
+    }
+
+    #[test]
     fn page_rows_follow_the_reader_and_reload_an_edited_row() -> HostResult<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("db"))?;
@@ -1602,7 +1649,8 @@ mod tests {
                 None,
             )?;
             projection.inspected.insert(fixture::REL, 1);
-            let (found, work) = store.read_counted(|s| projection.pages.get(s, relation, &id))?;
+            let (found, work) = store
+                .read_counted(|s| projection.pages.get(image.sequenced(), s, relation, &id))?;
             Ok((found.map(|r| r.version), work.rows_decoded))
         };
         assert_eq!(read(&mut worlds, &store, 1)?, (Some(1), 1));
@@ -1619,16 +1667,57 @@ mod tests {
     }
 
     #[test]
+    fn a_window_reads_promoted_rows_without_another_store_lookup() -> HostResult<()> {
+        let mut store = Store::open_in_memory()?;
+        let plan = fixture::fixture();
+        store.install_plan(&plan)?;
+        let relation = key(&plan, fixture::REL);
+        let row = fixture::confirmed(1, 2).row;
+        let head = store.read(|s| s.image_positions())?;
+        let mut image = MemoryImage::new(head.clone());
+        let columns = client::storage_columns(&plan, fixture::REL).unwrap();
+        let data = image
+            .accounting()
+            .build_relation(relation, &columns, [row.clone()])?;
+        image.install_relation(data, &head, &[])?;
+        let mut pages = PageRows::default();
+        let (_, empty) = store.read_counted(|_| Ok(()))?;
+        let ((found, missing), work) = store.read_counted(|s| {
+            let root = image.sequenced();
+            Ok((
+                pages.get(root, s, relation, &row.id)?,
+                pages.get(root, s, relation, &[99; 32])?,
+            ))
+        })?;
+        assert_eq!(found.as_ref(), Some(&row));
+        assert!(missing.is_none());
+        assert_eq!(work.rows_read, empty.rows_read);
+        assert_eq!(work.read_steps, empty.read_steps);
+        assert!(pages.rows.is_empty());
+
+        pages.remember((relation, row.id), &fixture::confirmed(1, 1).row);
+        let current = store.read(|s| pages.get(image.sequenced(), s, relation, &row.id))?;
+        assert_eq!(current, Some(row));
+        Ok(())
+    }
+
+    #[test]
     fn page_rows_distinguish_absent_ids_from_storage_errors() -> HostResult<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("db"))?;
         let source = fixture::fixture();
         store.install_plan(&source)?;
         let mut pages = PageRows::default();
-        let absent = store.read(|s| pages.get(s, key(&source, fixture::REL), &[1; 32]))?;
+        let image = MemoryImage::new(Default::default());
+        let absent = store
+            .read(|s| pages.get(image.sequenced(), s, key(&source, fixture::REL), &[1; 32]))?;
         assert!(absent.is_none());
         let unknown = key(&source, RelationId(u32::MAX));
-        assert!(store.read(|s| pages.get(s, unknown, &[1; 32])).is_err());
+        assert!(
+            store
+                .read(|s| pages.get(image.sequenced(), s, unknown, &[1; 32]))
+                .is_err()
+        );
         assert!(pages.rows.is_empty());
         Ok(())
     }
@@ -2367,6 +2456,7 @@ mod tests {
             evidence: None,
             admitted_at_ms: 1,
             random_seed: [1; 32],
+            provenance: None,
         };
         let report = Sequencer::open(&mut store, Default::default())?.submit_with_image(
             vec![event(1), event(2)],

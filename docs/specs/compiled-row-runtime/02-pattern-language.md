@@ -274,7 +274,7 @@ State is declared by TypeScript types, and by nothing else.
   An invented example, in which the element names are invented too:
 
   ```text
-  interface Pointer { x: number; y: number; dragging?: Item }
+  interface Pointer { fractionX?: number; fractionY?: number; dragging?: Item }
 
   interface BoardState {
     items: Item[];
@@ -285,19 +285,22 @@ State is declared by TypeScript types, and by nothing else.
     ({ item, x, y }, state) => {
       item.x = x;
       item.y = y;
-      state.pointer = { x, y };
+      state.pointer = { fractionX: x, fractionY: y };
     },
   );
 
   <cf-board onPointerMove={state.pointer}>
     {present(state.pointer).map((entry) => (
-      <cf-pointer x={entry.value.x} y={entry.value.y} />
+      <cf-pointer x={entry.value.fractionX} y={entry.value.fractionY} />
     ))}
   </cf-board>
   ```
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+  A child input that its page leaves out reads as the child's default. So
+  does one for which the page's view passes an absent value, subject to the
+  child's integrity requirement on the value that the page passes (LABEL-92).
 
   On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row
@@ -568,6 +571,38 @@ ends.
   end is `return;`, `return undefined`, the end of the body, or the call of a
   function that gives no value, as in `if (s.open) return close(s);`. A handler
   that gives a value elsewhere cannot return an assignment or a change itself.
+  A parameter
+  of a helper can be optional, as in `note?: string`, or have a default value,
+  as in `width = 3`. A call can leave out the last arguments whose
+  parameters have a `?` or a default value. A default value stands for `undefined` and
+  not for `null`. It is computed at each call that leaves the argument out or
+  passes `undefined`. It can use the parameters before it, and what it reads,
+  writes and calls belongs to the function. A record can leave out the
+  optional fields of the type that is read, as an argument, as an item of a
+  list, as a result, and as one of the two values of `?:`, `??` or `||`. A
+  value can also have fields that its type lacks. An argument keeps them, and
+  so do a constant, the result of a function, and the values of `?:`, `??`,
+  `||` and a list literal whose type is not declared. A spread and a rest
+  pattern copy them. Where a declared type has no place for a field
+  that the type of the value names, the compiler refuses the record. In a
+  spread, or where neither type names the field, the copy leaves it out. The
+  compiler then refuses to read the copy, or any copy of the copy, through a
+  type that names the field, since the value would seem to lack it. It tells
+  types apart by their fields, so it refuses this for every record that has
+  the fields of the copy. A stored row is different. It keeps only the fields
+  that the type of the pushed or assigned value names, and lacks the others
+  without a refusal, as the result of `JSON.parse` does (LANG-141).
+  `Object.keys`, `Object.values`, `Object.entries` and `JSON.stringify` give
+  only the fields that the type names. A field that a
+  handler takes from its event, or that a callback takes from a row, can have
+  a default value too, as in `({ title, size = 1 }) => ...`. A default for the
+  whole event is refused, because a handler always gets one. A default for a
+  whole row is refused in a view's `filter` or `toSorted` over stored rows,
+  for the same reason, and a default for a whole value in every comparator,
+  because a sort puts `undefined` last without comparing it. A record as the
+  default of a parameter does not stand for a stored row that is absent. The
+  call chooses, as in `row ? show(row) : show()`. A default for a state field
+  stands in the state type (LANG-19), so it is refused in the parameter.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -936,6 +971,10 @@ ends.
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
   JSX element. Its result is its outputs, its verbs, and its views.
+  `pattern` takes one option after the function,
+  `{ runtimeUpdates: "never-relax" }`, written out at the declaration. With
+  it, the source states that a runtime update never loosens the pattern
+  ([LIFE-91](13-lifecycle-and-migration.md#saving-a-pattern)).
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -1048,9 +1087,11 @@ ends.
 - **LANG-114.** A wished input is read as an input from another space is.
   An expression that uses no guard waits or propagates, and a guard tells
   apart a value that is pending, refused, or in error (LANG-92). An offer
-  that is empty reads as `undefined` where `T` includes it. That is not
-  the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. While the server
+  that is empty reads as `undefined` where `T` includes it. In a view or
+  query an offer below the wish's integrity requirement also reads as
+  `undefined` then (DATA-93). A view can use `undefined` to offer to make a
+  missing profile if its wish has no integrity requirement. An offer the
+  person may not read is unavailable in the view. While the server
   cannot open the home, the input reads as syncing, and an event whose
   handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
   the view does not need the wish and is shown. An event whose handler uses
@@ -1267,8 +1308,11 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
-  reads and never writes: each row has `subject`, a `Principal`, or
-  `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
+  reads and never writes. Each row has a `role`, typed as `myRole` is.
+  A person's entry has a `subject` of type `Principal`. A group's entry has
+  a `group` string that identifies the group. Only the `everyone` entry has
+  both fields `undefined`. A plan whose member record has only `role` and
+  `subject` sees no group entries, including in counts and insertion rules.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
   keyed by it keeps a row's state while the entry's role changes. The

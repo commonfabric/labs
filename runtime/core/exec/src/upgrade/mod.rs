@@ -44,10 +44,14 @@ pub use labels::{FieldDefault, missing_defaults};
 /// with the installed plan and the migration of the rows. A follow tries a
 /// refused release again where an earlier version refused it (FOLLOW-24). Raise
 /// it in a change that can accept a release which was refused before.
-pub const COMPARISON: u32 = 3;
+pub const COMPARISON: u32 = 4;
 
-fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
-    if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
+fn require_bindings(
+    store: &Store,
+    removed: &dyn Fn(Id) -> bool,
+    input: &UpgradeCheckInput<'_>,
+) -> Result<()> {
+    if let Some(reason) = broken_binding(store, removed, input.current, input.candidate)? {
         return Err(Error::Rejected(reason));
     }
     Ok(())
@@ -59,7 +63,6 @@ pub enum Error {
     Unauthorized,
     MissingSource,
     InvalidSource,
-    InvalidSignature,
     Downgrade,
     StalePlan,
     Rejected(UpgradeRejection),

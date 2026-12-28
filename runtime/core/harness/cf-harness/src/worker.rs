@@ -12,9 +12,11 @@ use commonfabric_core_client::{
     self as client, Address, Id, Read, Result, TypedEdit, TypedField, TypedValue as Value,
 };
 use commonfabric_core_ir::plan::Text;
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, can_write, links::is_direct_event};
+use commonfabric_core_kernel::{
+    Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use harness_fabric::{Delegated, Settings, floor};
+use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
@@ -704,7 +706,16 @@ impl Worker {
 
     /// A durable event is replayed with its original signed bytes. A new
     /// claim after expiry has a different history length and event ID.
-    async fn verb(&self, name: &str, args: serde_json::Value, id: Id) -> Result<bool> {
+    ///
+    /// `limits` are the clauses of the label of the conversation that the
+    /// arguments come from, if a model wrote them.
+    async fn verb(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        id: Id,
+        limits: &[Clause],
+    ) -> Result<bool> {
         let mut client = self.engine.client.clone();
         let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
             if verb != name || stored != args {
@@ -713,7 +724,7 @@ impl Worker {
             client.replay(id).await?
         } else {
             client
-                .call_pinned(&self.address(name)?, args, id, self.plan)
+                .call_pinned(&self.address(name)?, args, id, self.plan, limits)
                 .await?
                 .json
         };
@@ -748,7 +759,7 @@ impl Worker {
                 *attempt += 1;
                 continue;
             }
-            return self.verb("claim", self.lease_args(row), id).await;
+            return self.verb("claim", self.lease_args(row), id, &[]).await;
         }
     }
 
@@ -889,7 +900,7 @@ impl Worker {
                 let ended = tokio::select! {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
-                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
+                        || async { self.verb("renew", self.lease_args(&row), client::random()?, &[]).await }) => result,
                     result = self.run(&row, lease.clone()) => result,
                 };
                 // The next pass records the cancellation, which leaves the
@@ -1200,16 +1211,15 @@ impl Worker {
         args: serde_json::Value,
         id: Id,
     ) -> Result<bool> {
+        let conversation = conversation.as_ref().unwrap_or(&self.ceiling);
+        let limits = &stated(conversation);
         if !self.unbounded(row) {
-            return self.verb(name, args, id).await;
+            return self.verb(name, args, id, limits).await;
         }
-        let bound = output_bound(
-            &row.response,
-            conversation.as_ref().unwrap_or(&self.ceiling),
-        );
+        let bound = output_bound(&row.response, conversation);
         let bound = floor(&bound, &self.engine.target)?;
         if bound.0.confidentiality == row.response.0.confidentiality {
-            return self.verb(name, args, id).await;
+            return self.verb(name, args, id, limits).await;
         }
         let journal = format!(
             "output:{}:{}:{bound:?}",
@@ -1228,7 +1238,7 @@ impl Worker {
             service: self.service.clone(),
             grant: self.grant.clone(),
         }
-        .verb(name, args, id)
+        .verb(name, args, id, limits)
         .await
     }
 

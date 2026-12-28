@@ -8,7 +8,7 @@ import {
 } from "./binary.ts";
 
 /** The kind of the envelope that holds a compressed message. */
-export const COMPRESSED = 45;
+export const COMPRESSED = 46;
 
 /**
  * Returns the message inside an envelope. Rejects an envelope that states more

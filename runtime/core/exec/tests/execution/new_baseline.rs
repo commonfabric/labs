@@ -7,7 +7,7 @@ use commonfabric_core_store::schema::Value as Stored;
 
 /// Shows a button with the number of each card, or only of the first card. A
 /// press sends the number.
-fn cards(list: bool) -> ExecutablePlan {
+pub(super) fn cards(list: bool) -> ExecutablePlan {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     buttons(plan, list)
@@ -97,7 +97,7 @@ fn reviewed(plan: &mut ExecutablePlan) {
 
 /// The message that a server sends for a subscription. Each card has an ID and
 /// a number.
-fn view(plan: &ExecutablePlan, sequence: u64, cards: &[(u8, i64)]) -> First {
+pub(super) fn view(plan: &ExecutablePlan, sequence: u64, cards: &[(u8, i64)]) -> First {
     let mut first = baseline(plan);
     first.sequence = sequence;
     first.policy.bindings = plan.policies.keys().map(|&policy| (policy, 0)).collect();
@@ -263,11 +263,10 @@ fn new_baselines_of_other_views_do_not_refuse_a_press() {
     }
 }
 
-/// A card shows its button only while it is open.
-#[test]
-fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
+/// A card with one truth value. It shows its button only while that is true, and
+/// a press sends the value.
+pub(super) fn open_card() -> ExecutablePlan {
     let mut plan = cards(false);
-    // The column of a card is a truth value here.
     plan.queries.remove(&QUERY);
     plan.functions.truncate(2);
     plan.types[INT.0 as usize] = TypeDef::Bool;
@@ -288,7 +287,25 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
     empty.root = TemplateNode::Fragment { children: vec![] };
     plan.templates.extend([(button, open), (closed, empty)]);
     verify_plan(&plan).unwrap();
+    plan
+}
 
+/// The part of a card that a paint opened.
+pub(super) fn opened(paint: &commonfabric_core_exec::render::RenderBatch) -> InstanceRef {
+    let mut regions = paint.changes.iter().filter_map(|change| match change {
+        Change::SetRegion {
+            instance,
+            region,
+            arm: Some(_),
+        } => Some(InstanceRef::Region(Box::new(instance.clone()), *region)),
+        _ => None,
+    });
+    regions.next().unwrap()
+}
+
+#[test]
+fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
+    let plan = open_card();
     let card = |sequence, id, open| {
         let mut first = view(&plan, sequence, &[(id, 0)]);
         first.rows[0].row.fields = [(KEY.0, Stored::Bool(open))].into();
@@ -298,15 +315,7 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
         for painted in [false, true] {
             let mut core = BrowserCore::default();
             core.first(card(1, 1, true)).unwrap();
-            let paint = core.tick(0.).unwrap();
-            let button = paint.changes.iter().find_map(|change| match change {
-                Change::SetRegion {
-                    instance,
-                    region,
-                    arm: Some(_),
-                } => Some(InstanceRef::Region(Box::new(instance.clone()), *region)),
-                _ => None,
-            });
+            let button = opened(&core.tick(0.).unwrap());
             core.first(card(2, id, open)).unwrap();
             if painted {
                 core.tick(0.).unwrap();
@@ -314,7 +323,7 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
             let mode = GestureMode::Commit {
                 behind: painted.into(),
             };
-            let press = click_on(button.unwrap());
+            let press = click_on(button);
             let submission = core.gesture_with(press, 0., mode, Ok).unwrap();
             let case = format!("{id} {open} {painted}");
             assert_eq!(submission.event.is_some(), accepted, "{case}");

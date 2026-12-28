@@ -541,7 +541,6 @@ dependencies = [
 name = "commonfabric-core-ir"
 version = "0.0.0"
 dependencies = [
- "commonfabric-core-cose",
  "commonfabric-core-oplib",
  "hmac",
  "serde_json",

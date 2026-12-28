@@ -14,7 +14,7 @@ use crate::{
 
 /// The kind of the envelope. It holds the size of the message inside and a
 /// DEFLATE stream of its bytes (CONN-27).
-pub const COMPRESSED: u8 = 45;
+pub const COMPRESSED: u8 = 46;
 
 /// A client that lists this feature can receive the envelope.
 pub const FEATURE: &str = "compressed";

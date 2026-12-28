@@ -54,9 +54,14 @@ fn member_copy(frame: &Frame<'_>) -> bool {
 }
 
 impl Machine<'_, '_, '_> {
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
-        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+        self.constant_of(self.plan, id)
+    }
+
+    /// Reads a constant of `plan`, which can be the plan of another instance.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn constant_of(&mut self, plan: &ExecutablePlan, id: ConstantId) -> Step<Datum> {
+        let Some(Constant::Value { value, .. }) = plan.constants.get(id.0 as usize) else {
             return Err(Failure::invalid_plan());
         };
         let mut root = Some((value, 0));
@@ -604,14 +609,23 @@ impl Machine<'_, '_, '_> {
                                 self.use_read_label(&list.label)?;
                             }
                         }
-                        if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+                        let ty = instruction.result.ok_or_else(Failure::invalid_plan)?;
+                        let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+                            return Err(Failure::invalid_plan());
+                        };
+                        let members = list.for_plan(self.plan, element);
+                        if members.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
                         }
-                        self.charge(list.rows.len() as u64)?;
-                        self.allocate(std::mem::size_of_val(&*list.rows))?;
-                        Value::Array(list.rows.iter().map(|(_, row)| row.clone()).collect())
+                        self.charge(members.len() as u64)?;
+                        self.allocate(
+                            members.len()
+                                * size_of::<(commonfabric_core_ir::identity::Id, Datum)>(),
+                        )?;
+                        Value::Array(members.map(|(_, row)| row).collect())
                     }
                     Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
+                    Err(_) if self.environment.partial => return Err(Failure::unavailable()),
                     Err(reason) => Value::Reason(reason),
                 }
             }
@@ -624,6 +638,9 @@ impl Machine<'_, '_, '_> {
                     && let [value] = arguments.as_slice()
                     && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
                 {
+                    if self.environment.partial {
+                        return Err(Failure::unavailable());
+                    }
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
@@ -634,6 +651,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
+                            && !self.environment.partial
                             && matches!(*kind, FailureKind::Unavailable) =>
                     {
                         self.branch_on()?;
@@ -913,7 +931,11 @@ impl Machine<'_, '_, '_> {
                 // A row can lack the field, and a view then goes on without it.
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
-                        Ok(_) => None,
+                        // A delivered row holds the reason in place of the value.
+                        Ok(value) => match *value.value {
+                            Value::Reason(reason) => Some(reason),
+                            _ => None,
+                        },
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
                     },
@@ -935,6 +957,7 @@ impl Machine<'_, '_, '_> {
                 self.operand(&label)?;
                 match role {
                     Some(role) => crate::runtime::membership::role_value(role),
+                    None if self.environment.partial => return Err(Failure::unavailable()),
                     None => Value::Reason(UnavailableReason::Refused),
                 }
             }
@@ -1463,6 +1486,9 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Slot> {
         let argument = self.datum(root.slot(ValueId(input.0))?)?;
+        if self.environment.partial {
+            self.available(argument.clone())?;
+        }
         let reason = if matches!(*argument.value, Value::Reason(_)) {
             Some(argument)
         } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler
@@ -1509,7 +1535,10 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Value> {
         use crate::{
-            outbox::native::{self, Request},
+            outbox::{
+                derived::request_fuel,
+                native::{self, Request},
+            },
             requests::{Asked, Reply},
         };
         use commonfabric_core_ir::identity::Id;
@@ -1568,6 +1597,7 @@ impl Machine<'_, '_, '_> {
                 Ok(key) => {
                     let asked = Asked {
                         rule,
+                        fuel: request_fuel(&request.bytes),
                         response: Id::from_bytes(key.row_id(self.environment.identity)),
                         key,
                         rows: selected,
@@ -1581,7 +1611,21 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
-                    if let Some(row) = self.environment.world.rows.get(&stored) {
+                    let rows = &self.environment.world.rows;
+                    let current = rows.get(&stored);
+                    let answer = current.or_else(|| {
+                        let sink = host.previous_sink(rule)?;
+                        let previous = key.with_sink(sink, &request.bytes);
+                        let stored = crate::RowKey {
+                            relation: RelationId(rule.0),
+                            id: Id::from_bytes(previous.row_id(self.environment.identity)),
+                        };
+                        if self.trace_reads {
+                            self.overlay.reads.rows.insert(stored.clone());
+                        }
+                        rows.get(&stored)
+                    });
+                    let reply = if let Some(row) = answer {
                         self.operand(&row.existence)?;
                         for field in row.fields.values() {
                             self.operand(&field.label)?;
@@ -1596,6 +1640,14 @@ impl Machine<'_, '_, '_> {
                         let reply = request
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
+                        Some(reply)
+                    } else {
+                        None
+                    };
+                    // Only settled answers survive a change of destination.
+                    if let Some(reply) = reply
+                        && (current.is_some() || !matches!(reply, Reply::Pending))
+                    {
                         if !matches!(reply, Reply::Settled(Ok(_))) {
                             host.unsettled(asked, matches!(reply, Reply::Pending));
                         }
