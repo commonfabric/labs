@@ -225,6 +225,8 @@ with it.
   an event adds (DATA-17), so a list can have a `push` in both branches of an
   `if`. Another `push` changes neither the entry in the lock nor a row that
   exists.
+  All places in a handler that create one pattern, bind its inputs or read its
+  result are one site in the same way, named by the handler and the pattern.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
@@ -281,7 +283,7 @@ struct Plan {
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
-| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
+| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query. A value library that a handler uses in several places has bindings here only if all of them pass the same ones. An instance that a handler creates or binds has none here, because the operation in the handler holds them | Instance creation, the executor |
 | Policies | The portable policy representation of every declaration | The kernel |
 | Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
 | Interface | What the plan exports and what it costs | Binding, installation, the gates |
@@ -518,11 +520,21 @@ an `Apply`.
   Otherwise it declares both: the class of the longer key holds the
   labels of fields the shorter one does not compare, and a reader of the
   shorter key would be refused, or would miss, a row it may find
-  (LABEL-37). The plan's interface lists each index
-  with the expression that asked for it, and the results script reports
-  the bytes it adds for each row (STORE-33). A filter that compares no
+  (LABEL-37). The plan's interface lists the reads that deployed verifiers
+  accept in `index_reads`. For compound filters, optional fields, boolean
+  tests and projections of a filter without a window, the server finds an
+  ordered index in the relation by its key. These reads do not appear in
+  the CLI listing. The results script reports the bytes an index adds for
+  each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
   here. They are the cases of VIEW-17 and VIEW-19.
+
+  A filter compares a field for equality when it tests a boolean field or its
+  negation, and when it compares an optional field with `undefined`, because
+  the rows without a value have a range of their own (CORE-91). Tests joined
+  with `&&`, and filters that follow each other, give one key with up to four
+  distinct fields. A condition that reads no row leaves the key unchanged.
+  The core runs the whole filter on the rows of the range.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can
@@ -645,7 +657,20 @@ The instructions, by group:
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
   only rule for the reference interpreter, the executor, and the static
-  flow check (LABEL-31).
+  flow check (LABEL-31). In a view, the compiler therefore computes a
+  property that takes public data only before the other expressions of its
+  page or list row, where each value it reads, also in the conditions
+  around it, is public by its declaration. All expressions that use a
+  list, a `Map` or a `Set` need whatever used it up to the last instruction
+  that could change it, or they keep their places. An instruction that
+  could change it makes it unavailable by a failure too (VIEW-79). A
+  property can leave an arm of a condition for a copy of the arm that holds
+  only what it needs, unless both would change a collection from before the
+  condition. A statement that can end the function of a page or a list row
+  runs before all of this, because each value shows that it did not end the
+  function. With it moves what it needs, and what used one of its collections
+  before a change that it can see. If it cannot run first, or if it
+  stands in an arm of a condition, nothing changes its place there.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues
@@ -894,8 +919,8 @@ know about a plan without reading its body.
   ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
   its specifier, its SHA-256 hash, its size, and its media type, which a fixed
   table gives from the specifier's extension. A plan's hash therefore covers a
-  guest's code and its grants, and so do an endorsement of its template
-  (CLIENT-70) and a trust statement over the plan (PLAN-59). The verifier
+  guest's code and its grants. An endorsement of the template covers both
+  (CLIENT-70). The verifier
   rejects a guest node whose bindings do not have the types the node states,
   whose verb binding is neither a bound handler nor a field reference, whose
   list names a file twice, or whose grants hold a name LANG-133 does not list.
@@ -977,9 +1002,7 @@ know about a plan without reading its body.
   hash it computed. A hash that arrives with a plan is a claim and is
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
-  signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, which can name the bundle's hash beside it
-  (LABEL-126), and it is evaluated by the kernel.
+  signature that something verifies.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.
@@ -1010,6 +1033,7 @@ and allows the build to proceed.
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
+| Requirement that cannot hold | A view gives an array that it makes to an input that requires a claim about one value, such as an author (LANG-91) | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |

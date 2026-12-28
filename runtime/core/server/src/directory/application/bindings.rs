@@ -5,10 +5,11 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, install},
+    exec_core::{demand::passes_collection, embedded, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
+    cfc::integrity_floor,
     client::{
         BrowserSubscription, RowEdit,
         release::{CheckedFrame, Recipient, Release},
@@ -17,8 +18,8 @@ use commonfabric_core_exec::{
     eval::Evaluator,
     space_instance::PrincipalId,
 };
-use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label};
-use commonfabric_core_store::schema::Value;
+use commonfabric_core_kernel::{FactoredLabel, Label};
+use commonfabric_core_store::{instances::ExternalInstance, schema::Value};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, Weak},
@@ -91,8 +92,8 @@ impl Ui {
         Some(())
     }
 
-    /// Resolves principal-dependent classes from the live catalog. A branch
-    /// cannot install new authority to satisfy a missing binding.
+    /// Finds the label classes that the plan's policies have for the acting person.
+    /// It adds none. An event adds its own before this, on a branch too.
     pub(super) fn bind(
         &self,
         plan: &ExecutablePlan,
@@ -107,66 +108,12 @@ impl Ui {
             let class = store.find_class(&FactoredLabel::try_from(label).ok()?)?;
             policy.bindings.insert(id, class);
             if definition.integrity != IntegrityExpr::None {
-                let mut floor = vec![];
-                integrity(&definition.integrity, &name, &mut floor)?;
+                let floor = integrity_floor(&definition.integrity, &name).ok()?;
                 policy.floors.insert(id, floor);
             }
         }
         Some(())
     }
-}
-
-pub(super) fn integrity(
-    expr: &IntegrityExpr,
-    principal: &str,
-    floor: &mut Vec<IntegrityPattern>,
-) -> Option<()> {
-    match expr {
-        IntegrityExpr::All { terms } if !terms.is_empty() => {
-            for term in terms {
-                integrity(term, principal, floor)?;
-            }
-        }
-        IntegrityExpr::Any { terms } if terms.len() == 1 => integrity(&terms[0], principal, floor)?,
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [parameter] = atom.parameters.as_slice() else {
-                return None;
-            };
-            if let AtomParameter::Text { value } = parameter
-                && atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED
-            {
-                let id = String::from_utf16(&value.to_utf16()).ok()?;
-                if id.is_empty() {
-                    return None;
-                }
-                floor.push(IntegrityPattern::PolicyCertified {
-                    policy_id: Some(id),
-                    enforcer: None,
-                });
-                return Some(());
-            }
-            let subject = match parameter {
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => principal.to_owned(),
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok()?,
-                _ => return None,
-            };
-            floor.push(match atom.kind {
-                atom_kind::REPRESENTS_PRINCIPAL => {
-                    IntegrityPattern::RepresentsPrincipal { subject }
-                }
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
-                _ => return None,
-            });
-        }
-        _ => return None,
-    }
-    Some(())
 }
 
 pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
@@ -305,12 +252,52 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// Outside links require a checked projection even on a branch. Local
-/// composition could send the source row alongside a withheld destination.
-fn project_windows(
+/// How a page gets the slots that show another view.
+#[derive(Clone, Copy, PartialEq)]
+enum Slots {
+    /// The browser fills all of them from the rows of the page.
+    Browser,
+    /// The server names the instances. The browser draws the parts, because it
+    /// alone has the fields that one of them keeps.
+    Named,
+    /// The server draws the parts and names or draws the instances.
+    Drawn,
+}
+
+fn slots(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
-) -> Option<bool> {
+    opens_parts: bool,
+) -> Option<Slots> {
+    // Only the server has the address of an instance that a row names.
+    let names = |plan: &ExecutablePlan| {
+        let mut templates = plan.templates.values();
+        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
+    };
+    let mut named = names(&installed.plan);
+    if let Some(assets) = assets {
+        let mut needs_window = false;
+        for hash in assets.delivery_hashes([installed.hash]).ok()? {
+            let part = assets.entries.get(&hash)?.installed.verified();
+            named |= names(&part);
+            needs_window |=
+                hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&part);
+        }
+        let keep_field = assets.entries.get(&installed.hash)?.parts.keep_field;
+        if named && keep_field && !needs_window {
+            return Some(Slots::Named);
+        }
+    }
+    Some(if named || draws_parts(installed, assets)? {
+        Slots::Drawn
+    } else {
+        Slots::Browser
+    })
+}
+
+/// Outside links require a checked projection even on a branch. Local
+/// composition could send the source row alongside a withheld destination.
+fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<bool> {
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
@@ -426,6 +413,72 @@ impl Live {
         Some(canonical)
     }
 
+    /// Where the instance of a reference is stored. `None` if it cannot be read.
+    fn part_target(&self, peer: &Peer, id: Id) -> Option<ExternalInstance> {
+        let external = self.reader.borrow_mut().read(|s| s.external_instance(id));
+        if let Some(target) = external.ok()? {
+            return Some(target);
+        }
+        let homes = &self.application.homes;
+        let target = homes.external(peer.session.principal, Some(&peer.verified), id);
+        Some(target.unwrap_or(ExternalInstance {
+            space: self.core.space_id(),
+            instance: id,
+        }))
+    }
+
+    /// The address of an instance that a page shows and opens itself. Whether
+    /// the person may open it is for the server that stores it to say.
+    pub(super) fn part_address(&self, peer: &Peer, id: Id) -> Option<String> {
+        embedded::address(&peer.authority, &self.part_target(peer, id)?)
+    }
+
+    /// Those who can see that `peer` opened `id`. `None` means nobody, also if
+    /// `peer` cannot open it.
+    pub(super) fn part_watchers(
+        &self,
+        peer: &Peer,
+        id: Id,
+        dependencies: &mut BTreeSet<[u8; 32]>,
+    ) -> Option<Label> {
+        dependencies.insert(*id.as_bytes());
+        // Nobody can be shown to read the reference while the plan and the
+        // members of the target are not known.
+        let unknown = Some(Label::default());
+        let Some(target) = self.part_target(peer, id) else {
+            return unknown;
+        };
+        if target.space == self.core.space_id() {
+            return self.watchers(peer, target.instance);
+        }
+        dependencies.insert(target.space);
+        if !peer.verified.covers(&target.space) {
+            return None;
+        }
+        let Some(directory) = self.application.directory.upgrade() else {
+            return unknown;
+        };
+        if directory.elsewhere(target.space) {
+            return unknown;
+        }
+        let source = self.source(target.space);
+        match source.as_ref().and_then(|s| s.slot.live.as_deref()) {
+            Some(live) => live.watchers(peer, target.instance),
+            None => unknown,
+        }
+    }
+
+    /// As [`Self::part_watchers`], for an instance of this space.
+    pub(in crate::directory) fn watchers(&self, peer: &Peer, id: Id) -> Option<Label> {
+        peer.read_access(self).filter(|role| role.can_read())?;
+        self.visible_instance(peer, id, None)?;
+        let members = self.core.store().members();
+        self.inspect_plan(peer, *id.as_bytes(), |_, plan| {
+            embedded::watchers(plan, members)
+        })
+        .unwrap_or_else(|| Some(Label::default()))
+    }
+
     pub(super) fn release_links(
         &self,
         peer: &Peer,
@@ -443,19 +496,6 @@ impl Live {
     }
 }
 
-pub(super) enum Members<'a> {
-    Configured(crate::exec_core::Provider<'a>),
-    Directory(crate::exec_core::composition::Collection),
-}
-impl Members<'_> {
-    pub(super) fn bindings(&self) -> &dyn commonfabric_core_exec::eval::QueryBindings {
-        match self {
-            Self::Configured(p) => p,
-            Self::Directory(c) => c,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collection<'a>(
     classes: &LabelStore,
@@ -469,7 +509,7 @@ pub(super) fn collection<'a>(
     branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
     mut historical: Option<&mut HistoricalRender>,
     dependencies: &mut BTreeSet<[u8; 32]>,
-) -> Option<Option<Members<'a>>> {
+) -> Option<Option<crate::exec_core::Provider<'a>>> {
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
     {
@@ -585,6 +625,7 @@ pub(super) fn collection<'a>(
                             );
                             let mut execution = live.execution();
                             execution.member_asset = asset;
+                            execution.capture = Some(super::Capture::Member);
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
@@ -666,6 +707,7 @@ pub(super) fn collection<'a>(
                 child.ui = Some(ui);
                 let mut execution = live.execution();
                 execution.member_asset = Some(asset);
+                execution.capture = Some(super::Capture::Member);
                 execution.render_positions = render_positions;
                 let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
                 // Publications identify the instance owning the relation. Keep
@@ -685,22 +727,13 @@ pub(super) fn collection<'a>(
             },
         )
         .ok()?;
-        return Some(Some(Members::Configured(provider)));
+        return Some(Some(provider));
     }
-    if !is_directory(installed) {
+    if !is_directory(installed) || inputs::member_input(&installed.plan).is_none() {
         return Some(None);
     }
-    let Some(input) = inputs::member_input(&installed.plan) else {
-        return Some(None);
-    };
-    let program = compose::Program::load(live, installed)?;
-    Some(Some(Members::Directory(
-        crate::exec_core::composition::Collection::new(
-            &program.declaration(),
-            input,
-            labels.public(),
-        )
-        .ok()?,
+    Some(Some(crate::exec_core::Provider::without_members(
+        eval, assets, labels,
     )))
 }
 
@@ -1306,28 +1339,42 @@ impl Subscription {
         let positions = projection.positions;
         let labels = &mut projection.labels;
         let world = &mut projection.world;
+        let slots = if browser {
+            slots(installed, assets, peer.verified.parts)?
+        } else {
+            Slots::Browser
+        };
         let project = if browser {
-            project_windows(installed, assets)?
+            slots != Slots::Browser
         } else {
             plan.views[&request.view].template.is_some()
         };
+        windows.draws_parts = slots == Slots::Drawn;
+        let mut parts = views::PartAddresses::default();
         let mut image = if let Some(inputs) = projection.page.take() {
             let installed = installed.checked()?;
             let identity = live.application.identity.clone();
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
             let (policy, session, request) = (policy.clone(), session.clone(), request.clone());
-            live.projection_worker()
-                .ok()?
-                .run(move |worlds| {
-                    Ok(worlds.project_window(
-                        token, installed, identity, labels, inputs, policy, session, request,
-                        browser, project,
-                    ))
-                })
-                .ok()??
-                .inspect_err(|&error| *failure = Some(error))
-                .ok()?
+            let draw = move |worlds: &mut crate::exec_core::Worlds| {
+                worlds.project_window(
+                    token, installed, identity, labels, inputs, policy, session, request, browser,
+                    project,
+                )
+            };
+            // A one-time read has its own worker and snapshot. Sharing the
+            // live projection cache would put saves behind this read again.
+            if live.application.directory.copied.is_some() {
+                draw(&mut crate::exec_core::Worlds::default())
+            } else {
+                live.projection_worker()
+                    .ok()?
+                    .run(move |worlds| Ok(draw(worlds)))
+                    .ok()?
+            }?
+            .inspect_err(|&error| *failure = Some(error))
+            .ok()?
         } else {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();
@@ -1341,12 +1388,14 @@ impl Subscription {
                 &authority,
             );
             eval.prepared_search = prepared.as_ref();
+            // A list in a view reads its rows through an input operator. Resolve
+            // them in the viewer's snapshot for every client, because the
+            // server evaluates the views of a client without the engine too.
             let assets_for_members;
-            let members = if browser && inputs::member_input(plan).is_some() {
+            let views = crate::exec_core::demand::input_views(plan, request.view);
+            let members = if let Some(views) = views {
                 assets_for_members = windows.assets(live, installed.hash)?;
-                let mut views = super::cursor::mounted(plan, request.view, false)?.0;
-                views.insert(request.view);
-                collection(
+                let members = collection(
                     &projection.classes,
                     &views,
                     live,
@@ -1361,62 +1410,40 @@ impl Subscription {
                         .map(|b| (b, &projection.contextual)),
                     projection.historical.as_deref_mut(),
                     dependencies,
-                )?
-            } else if browser
-                && plan
-                    .inputs
-                    .values()
-                    .any(|input| input.wish.is_none() && plan.is_list(input.ty))
-            {
-                // A list over an array field reads through an input operator,
-                // even on a root without members. Resolve its rows in the
-                // viewer's snapshot so the membership label survives an empty list.
-                let (mut views, _) = super::cursor::mounted(plan, request.view, false)?;
-                views.insert(request.view);
-                let mut lists = views
-                    .iter()
-                    .map(|id| &plan.views[id])
-                    .filter(|view| {
-                        plan.queries[&view.query].nodes.iter().any(|node| {
-                            matches!(&node.operator, Operator::Input { input, arguments }
-                            if arguments.is_empty() && plan.inputs[input].wish.is_none())
-                        })
-                    })
-                    .peekable();
-                if lists.peek().is_some() {
-                    assets_for_members = windows.assets(live, installed.hash)?;
-                    Some(Members::Configured(
-                        crate::exec_core::Provider::arrays(
-                            &eval,
-                            &assets_for_members,
-                            Id::from_bytes(policy.instance),
-                            labels,
-                            lists,
-                        )
-                        .ok()?,
-                    ))
-                } else {
-                    None
-                }
+                )?;
+                let instance = Id::from_bytes(policy.instance);
+                let views = views.iter().map(|id| &plan.views[id]);
+                Some(match members {
+                    Some(mut provider) => {
+                        provider.add_arrays(&eval, instance, labels, views).ok()?;
+                        provider
+                    }
+                    None => crate::exec_core::Provider::arrays(
+                        &eval,
+                        &assets_for_members,
+                        instance,
+                        labels,
+                        views,
+                    )
+                    .ok()?,
+                })
             } else {
                 None
             };
-            let mut scoped;
-            if let Some(Members::Configured(provider)) = &members
-                && !provider.deferred.is_empty()
-            {
-                scoped = eval.world.clone();
-                scoped.deferred.extend_from_slice(&provider.deferred);
-                eval.world = &scoped;
-            }
-            if let Some(members) = &members {
-                eval.query_bindings = Some(members.bindings());
+            let scoped;
+            if let Some(provider) = &members {
+                scoped = provider.scope(eval.world);
+                eval.world = scoped.as_ref().unwrap_or(eval.world);
+                eval.query_bindings = Some(provider);
             }
             let image = projection
                 .mounted
                 .image(live, request, &eval, &display, labels, project, None)?
                 .inspect_err(|&error| {
-                    *failure = Some((error, error.visible(world, &display, labels)))
+                    *failure = Some((error, error.visible(world, &display, labels)));
+                    if error.cause != commonfabric_core_exec::Refusal::Limit {
+                        self.unread.set(eval.world.withheld.read());
+                    }
                 })
                 .ok()?;
             windows.add_origins(policy.instance, projection.origins);
@@ -1450,7 +1477,7 @@ impl Subscription {
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                     return None;
                 }
-                collected?;
+                parts = collected?;
             }
             if browser {
                 let check = if project {
@@ -1485,6 +1512,7 @@ impl Subscription {
                 }
             }
         }
+        views::release_parts(&mut image, &parts);
         if browser && cursor::check_loads() && !projection.narrowed {
             // The reference read must not inherit cached destination decisions.
             live.release_links(peer, plan, &mut image, dependencies);
@@ -1537,7 +1565,8 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
+            let places = windows.draws_parts.then_some(windows.places);
+            crate::exec_core::mounts::Places::deliver(places, &mut policy);
         }
         let release = Release {
             plan: verified,
@@ -1620,6 +1649,10 @@ impl Subscription {
             .into_iter()
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
+        if let Some(read) = projection.publication {
+            drop(admission);
+            read.finish(projection.classes);
+        }
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);
         expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));
@@ -2125,29 +2158,6 @@ export const Page = pattern((s: PatternState<State>) => ({count: s.items.length}
         }
     }
 
-    #[test]
-    fn a_floor_for_writing_on_a_principals_behalf_names_that_principal() {
-        let floor = |kind| {
-            let atom = PolicyAtom {
-                kind,
-                parameters: vec![AtomParameter::Context {
-                    value: ContextValue::Principal,
-                }],
-                guards: Default::default(),
-                evidence: Default::default(),
-            };
-            let mut floor = vec![];
-            integrity(&IntegrityExpr::Atom { atom }, "viewer", &mut floor).map(|()| floor)
-        };
-        assert_eq!(
-            floor(atom_kind::AUTHORED_FOR),
-            Some(vec![IntegrityPattern::AuthoredFor {
-                principal: "viewer".into()
-            }])
-        );
-        assert_eq!(floor(atom_kind::HANDLER), None);
-    }
-
     fn compile_bundle(source: &str) -> commonfabric_core_compiler::CompiledPlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
@@ -2194,9 +2204,15 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let verified = commonfabric_core_verify::verify_plan(&plan)?;
         let identity = SpaceIdentity::new(&[7; 32]);
         let instance = [1; 32];
-        let effects = compose::model_registry(&verified, instance, vec![])?;
+        let effects = compose::model_registry(vec![])?;
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("space"))?;
+        let creator = PrincipalId([1; 32]);
+        store.set_member(
+            commonfabric_core_store::members::Subject::Principal(creator),
+            Some(commonfabric_core_store::schema::Role::Owner),
+        )?;
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let mut classes = LabelStore::open(&store)?;
         let class = classes.write(&mut store, |tx| tx.intern_class(Label::default()))?;
         let rule = *plan.rules.keys().next().unwrap();
@@ -2248,7 +2264,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 &classes,
                 &session,
                 &effects,
-                &|_| true,
+                Some(([1; 32], roles.clone(), creator)),
             ));
             assert_eq!(requests.expiry(&world).0, end);
             world.requests = Some(requests.clone());
@@ -2599,6 +2615,225 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, Id::from_bytes([n; 32]));
         }
+    }
+
+    /// Each view selects with several tests. The rows that the index finds have
+    /// to draw the same page, with the same labels, as all rows do. The labels
+    /// of a list say something about rows that the page does not show.
+    #[test]
+    fn a_page_of_several_tests_is_the_page_of_all_rows() {
+        use commonfabric_core_store::schema::{Index, RelationKey};
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Item={room:string,rank:number,open:boolean,tag?:string,kind:"a"|"b"};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default<string,"x">,on:Default<boolean,true>}>)=>({
+    open:s.items.filter(r=>r.room===s.room&&r.open).map(r=>r.rank),
+    closed:s.items.filter(r=>!r.open&&r.kind==="a"&&r.room===s.room).map(r=>r.rank),
+    untagged:s.items.filter(r=>r.tag===undefined&&r.room===s.room).map(r=>r.rank),
+    tagged:s.items.filter(r=>r.tag===s.room).map(r=>r.rank),
+    before:s.items.filter(r=>s.on&&r.room===s.room).map(r=>r.rank),
+    after:s.items.filter(r=>r.room===s.room&&s.on&&r.open).map(r=>r.rank),
+    partial:s.items.filter(r=>r.open).filter(r=>r.room===s.room).map(r=>r.rank),
+    twice:s.items.filter(r=>r.room===s.room).filter(r=>r.open).map(r=>r.rank),
+    top:s.items.filter(r=>r.room===s.room&&r.open).toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(r=>r.rank),
+    topBefore:s.items.filter(r=>s.on&&r.room===s.room).toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(r=>r.rank),
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let relation = RelationId(lock.relations.active["entry#Feed.items"]);
+        let definition = &plan.relations[&relation];
+        let fields = &lock.fields[&relation.0].active;
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        let instance = [2; 32];
+        let member = link_member(1);
+        let secret = Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                member.principal.clone(),
+            )]],
+            ..Default::default()
+        };
+        let mut seed = 7u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        let mut narrowed = BTreeMap::new();
+        for round in 0..24 {
+            let mut store = Store::open_in_memory().unwrap();
+            store.install_plan(&plan).unwrap();
+            let mut classes = LabelStore::open(&store).unwrap();
+            let private = classes
+                .write(&mut store, |tx| tx.intern_class(secret.clone()))
+                .unwrap();
+            let indexes = store.indexes(key).unwrap();
+            store
+                .write(|w| {
+                    for n in 0..12u64 {
+                        let mut id = [0; 32];
+                        id[..8].copy_from_slice(&n.to_be_bytes());
+                        let mut row = crate::exec_core::empty(id, instance, 0, &indexes);
+                        row.occurrence = Some(n.to_be_bytes().to_vec());
+                        let mut text = |of: [&str; 2]| Value::text(&of[next(2) as usize].into());
+                        row.fields.insert(fields["room"], text(["x", "y"]));
+                        let tag = text(["x", "y"]);
+                        row.fields.insert(fields["open"], Value::Bool(next(2) == 0));
+                        // Only the last row reaches the private condition.
+                        // None passes the final test of the filter.
+                        if round == 4 {
+                            let room = if n == 11 { "x" } else { "a" };
+                            row.fields.insert(fields["room"], Value::text(&room.into()));
+                            row.fields.insert(fields["open"], Value::Bool(false));
+                        }
+                        row.fields
+                            .insert(fields["kind"], Value::Enum(next(2) as u32));
+                        row.fields
+                            .insert(fields["rank"], Value::number(next(5) as f64));
+                        if next(2) == 0 {
+                            row.fields.insert(fields["tag"], tag);
+                        }
+                        // Some rounds have only public rows.
+                        let mut class = || {
+                            if round % 4 != 0 && next(4) == 0 {
+                                private
+                            } else {
+                                0
+                            }
+                        };
+                        row.labels.existence = class();
+                        for &field in fields.values() {
+                            row.field_labels.insert(field, class());
+                        }
+                        for (index, visibility) in &mut row.visibility {
+                            let columns = match index {
+                                Index::Declared(id) => {
+                                    match &definition.indexes[&SearchIndexId(*id)] {
+                                        IndexDef::Ordered { keys } => keys.as_slice(),
+                                        _ => &[],
+                                    }
+                                }
+                                _ => &[],
+                            };
+                            let read = columns.iter().filter_map(|key| match key.column {
+                                OrderColumn::Field { field } => Some(row.field_labels[&field.0]),
+                                _ => None,
+                            });
+                            *visibility = read.fold(row.labels.existence, u32::max);
+                        }
+                        w.upsert(key, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut labels = LabelDictionary::new();
+            let resolved = [
+                (0, labels.public()),
+                (private, labels.intern(secret.clone()).unwrap()),
+            ];
+            let resolved = resolved.into();
+            let mut policy = BrowserPolicy {
+                instance,
+                ..Default::default()
+            };
+            let mut inputs = vec![];
+            bind_locked_inputs(
+                &plan,
+                &lock,
+                &mut policy,
+                &Default::default(),
+                &mut inputs,
+                &labels.public(),
+            )
+            .unwrap();
+            // With no matching room, the open rows still observe the private
+            // selection. A closed row alone cannot represent this class.
+            if round == 0 {
+                let room = &policy.inputs[&InputId(lock.exports.active["input:entry#Feed.room"])];
+                let input = inputs
+                    .iter_mut()
+                    .find(|r| r.relation == room.relation)
+                    .unwrap();
+                input
+                    .row
+                    .fields
+                    .insert(room.field.0, Value::text(&"missing".into()));
+                input.row.field_labels.insert(room.field.0, private);
+            }
+            let on = &policy.inputs[&InputId(lock.exports.active["input:entry#Feed.on"])];
+            let row = inputs.iter_mut().find(|r| r.relation == on.relation);
+            let row = &mut row.unwrap().row;
+            row.fields.insert(on.field.0, Value::Bool(round % 3 != 0));
+            if round == 4 {
+                row.field_labels.insert(on.field.0, private);
+            }
+            let (session, display) = policy.session(&member, 0, &labels).unwrap();
+            let viewer = cursor::Viewer {
+                store: &classes,
+                clearance: &display,
+                has_read_grant: false,
+                grant: None,
+                admits: &|_| true,
+                delegated: &|_| false,
+            };
+            for (name, &view) in &lock.views.active {
+                let root = ViewId(view);
+                let projected = cursor::projected_windows(&plan);
+                let named = cursor::view(&plan, root, &[], None, &projected).unwrap();
+                let lock = lock.to_json().unwrap();
+                let load = cursor::loaded(&plan, Some(lock.as_bytes()), named, None).unwrap();
+                let window = load.windows.get(&relation).expect(name);
+                let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer).expect(name);
+                let page = store
+                    .read(|s| cursor::window_rows(s, &viewer, key, window, 0, &instance, &prefix))
+                    .unwrap();
+                let shared = store
+                    .read(|s| cursor::configured_window(s, key, window, 0, &prefix))
+                    .unwrap();
+                let request = BrowserSubscription {
+                    id: 1,
+                    space: vec![1; 32],
+                    instance: instance.to_vec(),
+                    plan: verified.hash(),
+                    view: root,
+                    params: vec![],
+                    window: Default::default(),
+                };
+                let mut evaluate = |rows: Vec<commonfabric_core_store::binding::Row>| {
+                    let rows = rows.into_iter().map(|row| ConfirmedRow {
+                        relation,
+                        row: row.into(),
+                    });
+                    let rows = inputs.clone().into_iter().chain(rows);
+                    let world =
+                        client::materialize(&policy, &plan, rows, &mut labels, &resolved).unwrap();
+                    let identity = SpaceIdentity::new(&[7; 32]);
+                    let bindings = Default::default();
+                    let authority = Default::default();
+                    let eval = Evaluator::new(
+                        &verified, &world, &session, &identity, &bindings, &authority,
+                    );
+                    view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap()
+                };
+                let full = evaluate(store.read(|s| s.scan_relation(key)).unwrap());
+                if round == 0 && name == "entry#Feed.partial"
+                    || round == 4 && name == "entry#Feed.after"
+                {
+                    assert_eq!(full[&(root, 0)].existence, secret);
+                    assert!(page.is_some() && shared.is_some());
+                }
+                for rows in [page, shared].into_iter().flatten() {
+                    let loaded = narrowed.entry(name.clone()).or_insert(usize::MAX);
+                    *loaded = rows.len().min(*loaded);
+                    assert_eq!(evaluate(rows), full, "{name} in round {round}");
+                }
+            }
+        }
+        assert_eq!(narrowed.len(), lock.views.active.len(), "{narrowed:?}");
+        assert!(narrowed.values().all(|&rows| rows < 6), "{narrowed:?}");
     }
 
     #[test]
@@ -2991,8 +3226,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         for (&id, def) in &plan.policies {
             policy.bindings.insert(id, 0);
             if def.integrity != IntegrityExpr::None {
-                let mut floor = vec![];
-                integrity(&def.integrity, &member.principal, &mut floor).unwrap();
+                let floor = integrity_floor(&def.integrity, &member.principal).unwrap();
                 policy.floors.insert(id, floor);
             }
         }

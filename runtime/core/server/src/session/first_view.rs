@@ -7,21 +7,109 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_ir::plan::UiTarget;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use super::{Bytes, Closing, mpsc, session};
 use crate::{
     directory::Left,
-    protocol::{ClientMessage, SubscribeMessage, ViewWindow},
+    protocol::{ClientMessage, SubscribeMessage, UNSUBSCRIBE, ViewWindow},
 };
 
-/// The most messages that are taken from the mailbox while a view is read, and
-/// their bytes together. A browser can send thirty messages in a second only to
-/// tell others where its person points.
+/// Stop draining the mailbox after either threshold. The last frame can
+/// cross the byte threshold. A browser can send thirty messages per second
+/// just to tell others where its person points.
 const HELD: usize = 1024;
 const HELD_BYTES: usize = 256 * 1024;
-/// The kind of a message that ends a subscription.
-const UNSUBSCRIBE: u8 = 2;
+
+/// A message that can end a read before its turn in the mailbox.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Subscription(u32),
+    Session,
+}
+
+impl End {
+    fn of(message: &Bytes) -> Option<Self> {
+        match session::kind(message) {
+            Some(session::RELEASE) => Some(Self::Session),
+            Some(UNSUBSCRIBE) => match ClientMessage::decode_scoped(message) {
+                Ok((ClientMessage::Unsubscribe(m), ..)) => Some(Self::Subscription(m.sub_id)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn applies(self, sub: u32, releases: bool) -> bool {
+        match self {
+            Self::Session => releases,
+            Self::Subscription(id) => id == sub,
+        }
+    }
+}
+
+/// The sender can see the end of a read even when the inbox has no more
+/// room to take messages out of the mailbox.
+#[derive(Default)]
+struct Ends {
+    /// One entry per release or unsubscribe in the mailbox or held queue.
+    pending: VecDeque<End>,
+    closed: bool,
+    reading: Option<(u32, bool, Left)>,
+}
+
+pub(super) struct Sender {
+    tx: mpsc::Sender<Bytes>,
+    ends: Arc<Mutex<Ends>>,
+}
+
+impl Sender {
+    pub(super) fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    fn notice(&self, message: &Bytes) {
+        if let Some(end) = End::of(message) {
+            let mut ends = self.ends.lock().unwrap();
+            ends.pending.push_back(end);
+            if let Some((sub, releases, left)) = &ends.reading
+                && end.applies(*sub, *releases)
+            {
+                left.set();
+            }
+        }
+    }
+
+    pub(super) fn try_send(&self, message: Bytes) -> Result<(), mpsc::error::TrySendError<()>> {
+        let permit = self.tx.try_reserve()?;
+        self.notice(&message);
+        permit.send(message);
+        Ok(())
+    }
+
+    pub(super) async fn send(&self, message: Bytes) -> Result<(), mpsc::error::SendError<()>> {
+        // A routed stream can wait for a slot behind the very read that
+        // this frame ends. It has one sender and stops on a failed send.
+        self.notice(&message);
+        self.tx
+            .send(message)
+            .await
+            .map_err(|_| mpsc::error::SendError(()))
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        let mut ends = self.ends.lock().unwrap();
+        ends.closed = true;
+        if let Some((_, _, left)) = &ends.reading {
+            left.set();
+        }
+    }
+}
 
 enum Awaiting {
     Resolution,
@@ -32,6 +120,7 @@ enum Awaiting {
 /// requests from supplying the reply that determines the next read.
 pub(super) struct Inbox {
     mailbox: mpsc::Receiver<Bytes>,
+    ends: Arc<Mutex<Ends>>,
     /// Messages that arrived while a view was read, in their order.
     held: VecDeque<Bytes>,
     next: Option<Bytes>,
@@ -41,14 +130,23 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
-    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<Bytes>, draws: bool) -> Self {
-        Self {
-            mailbox,
-            held: VecDeque::new(),
-            awaiting: first.as_ref().map(|_| Awaiting::Resolution),
-            next: first,
-            draws,
-        }
+    pub(super) fn channel(capacity: usize, first: Option<Bytes>, draws: bool) -> (Sender, Self) {
+        let (tx, mailbox) = mpsc::channel(capacity);
+        let ends = Arc::new(Mutex::new(Ends::default()));
+        (
+            Sender {
+                tx,
+                ends: ends.clone(),
+            },
+            Self {
+                ends,
+                mailbox,
+                held: VecDeque::new(),
+                awaiting: first.as_ref().map(|_| Awaiting::Resolution),
+                next: first,
+                draws,
+            },
+        )
     }
 
     /// Supplies each request to the ordinary decoder and admission checks.
@@ -59,59 +157,55 @@ impl Inbox {
         if self.awaiting.is_some() {
             return std::future::pending().await;
         }
-        match self.held.pop_front() {
-            Some(request) => Some(request),
-            None => self.mailbox.recv().await,
+        let message = match self.held.pop_front() {
+            Some(request) => request,
+            None => self.mailbox.recv().await?,
+        };
+        if End::of(&message).is_some() {
+            self.ends.lock().unwrap().pending.pop_front();
         }
+        Some(message)
     }
 
-    /// Awaits a read of the view of subscription `sub`. Meanwhile it
-    /// looks at the messages that follow, and sets `left` when one of them ends
-    /// the subscription, or the session if `releases`, and when the connection
-    /// closes. The session handles those messages after the read, in order.
+    /// Marks the read as abandoned when its subscription or connection ends,
+    /// including when the end is already queued. Messages keep their order.
     pub(super) async fn during<T>(
         &mut self,
         read: impl Future<Output = T>,
         (sub, left): (u32, &Left),
         releases: bool,
     ) -> T {
-        /// The session's task can also be dropped with the read.
-        struct Dropped<'a>(&'a Left);
-        impl Drop for Dropped<'_> {
+        struct Reading<'a>(&'a Mutex<Ends>);
+        impl Drop for Reading<'_> {
             fn drop(&mut self) {
-                self.0.set();
+                // Dropping the session task can leave the worker running.
+                if let Some((_, _, left)) = self.0.lock().unwrap().reading.take() {
+                    left.set();
+                }
             }
         }
-        let _dropped = Dropped(left);
+        {
+            let mut ends = self.ends.lock().unwrap();
+            if ends.closed || ends.pending.iter().any(|end| end.applies(sub, releases)) {
+                left.set();
+            }
+            ends.reading = Some((sub, releases, left.clone()));
+        }
+        let _reading = Reading(&self.ends);
         tokio::pin!(read);
-        let mut open = true;
         let mut room = HELD_BYTES.saturating_sub(self.held.iter().map(Bytes::len).sum());
-        loop {
+        while room > 0 && self.held.len() < HELD {
             tokio::select! {
                 biased;
                 result = &mut read => return result,
-                message = self.mailbox.recv(), if open && room > 0 && self.held.len() < HELD => {
-                    let Some(message) = message else {
-                        open = false;
-                        left.set();
-                        continue;
-                    };
-                    let ends = match message.get(5) {
-                        Some(&session::RELEASE) => releases,
-                        Some(&UNSUBSCRIBE) => matches!(
-                            ClientMessage::decode_scoped(&message),
-                            Ok((ClientMessage::Unsubscribe(m), ..)) if m.sub_id == sub
-                        ),
-                        _ => false,
-                    };
-                    if ends {
-                        left.set();
-                    }
+                message = self.mailbox.recv() => {
+                    let Some(message) = message else { break };
                     room = room.saturating_sub(message.len());
                     self.held.push_back(message);
                 }
             }
         }
+        read.await
     }
 
     /// Stops receiving, and returns what the session has not handled.
@@ -221,14 +315,13 @@ mod tests {
     /// Reads subscription 7 while other messages arrive, and returns whether the
     /// read ended before the client closed the connection.
     async fn left_by(arriving: &[Bytes], releases: bool) -> bool {
-        let (sender, mailbox) = mpsc::channel(arriving.len().max(1));
-        let mut inbox = Inbox::new(mailbox, None, false);
+        let (sender, mut inbox) = Inbox::channel(arriving.len().max(1), None, false);
         let left = Left::default();
         for message in arriving {
             sender.send(message.clone()).await.unwrap();
         }
         let read = async {
-            while sender.capacity() < sender.max_capacity() {
+            while sender.capacity() < sender.tx.max_capacity() {
                 tokio::task::yield_now().await;
             }
             left.is_set()
@@ -254,9 +347,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_inbox_still_notices_the_end_of_a_read() {
+        for message in [
+            Some(unsubscribe(7)),
+            Some(session::release(0).unwrap().into()),
+            None,
+        ] {
+            let (sender, mut inbox) = Inbox::channel(2, None, false);
+            let large = Bytes::from(vec![0; HELD_BYTES]);
+            sender.try_send(large.clone()).unwrap();
+            let left = Left::default();
+            let read = async {
+                drop(sender.tx.reserve_many(2).await.unwrap());
+                if let Some(message) = message.clone() {
+                    sender.try_send(message).unwrap();
+                    assert!(left.is_set());
+                }
+                drop(sender);
+                assert!(left.is_set());
+            };
+            inbox.during(read, (7, &left), true).await;
+            assert_eq!(inbox.held.len(), 1);
+            assert_eq!(inbox.recv().await, Some(large));
+            assert_eq!(inbox.recv().await, message);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsubscribe_waiting_for_a_mailbox_slot_ends_the_read() {
+        let (sender, mut inbox) = Inbox::channel(1, None, false);
+        let large = Bytes::from(vec![0; HELD_BYTES]);
+        sender.try_send(large.clone()).unwrap();
+        let left = Left::default();
+        let mut send = std::pin::pin!(sender.send(unsubscribe(7)));
+        let read = async {
+            sender.send(unsubscribe(8)).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = &mut send => panic!("the mailbox is full"),
+                _ = std::future::ready(()) => assert!(left.is_set()),
+            }
+        };
+        inbox.during(read, (7, &left), true).await;
+        assert_eq!(inbox.recv().await, Some(large));
+        assert_eq!(inbox.recv().await, Some(unsubscribe(8)));
+        send.await.unwrap();
+        assert_eq!(inbox.recv().await, Some(unsubscribe(7)));
+    }
+
+    #[tokio::test]
+    async fn a_queued_unsubscribe_ends_only_reads_ahead_of_it() {
+        let (sender, mut inbox) = Inbox::channel(2, None, false);
+        let message = unsubscribe(7);
+        sender.try_send(message.clone()).unwrap();
+        let first = Left::default();
+        inbox
+            .during(
+                async {
+                    drop(sender.tx.reserve_many(2).await.unwrap());
+                },
+                (8, &first),
+                false,
+            )
+            .await;
+        let second = Left::default();
+        inbox
+            .during(
+                async {
+                    assert!(second.is_set());
+                },
+                (7, &second),
+                false,
+            )
+            .await;
+        assert_eq!(inbox.recv().await, Some(message));
+        let third = Left::default();
+        inbox
+            .during(
+                async {
+                    assert!(!third.is_set());
+                },
+                (7, &third),
+                false,
+            )
+            .await;
+    }
+
+    #[tokio::test]
     async fn a_closed_connection_and_a_dropped_session_end_a_read() {
-        let (sender, mailbox) = mpsc::channel(32);
-        let mut inbox = Inbox::new(mailbox, None, false);
+        let (sender, mut inbox) = Inbox::channel(32, None, false);
         let left = Left::default();
         drop(sender);
         let read = async {
@@ -267,8 +446,7 @@ mod tests {
         inbox.during(read, (7, &left), false).await;
         assert!(inbox.recv().await.is_none());
 
-        let (_sender, mailbox) = mpsc::channel(32);
-        let mut inbox = Inbox::new(mailbox, None, false);
+        let (_sender, mut inbox) = Inbox::channel(32, None, false);
         let left = Left::default();
         let read = inbox.during(std::future::pending::<()>(), (7, &left), false);
         assert!(tokio::time::timeout(Duration::ZERO, read).await.is_err());

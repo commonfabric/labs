@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::any::Any;
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
@@ -73,8 +72,9 @@ impl State {
 struct Long {
     since: Instant,
     ended: Arc<AtomicBool>,
-    /// Dropped when the read has ended.
-    waiting: Vec<Arc<dyn Any + Send + Sync>>,
+    /// Each waiter holds its signal until the last read ends. A canceled
+    /// wait frees its slot when the next waiter arrives.
+    waiting: Vec<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -179,9 +179,10 @@ impl Running {
 
     /// Drops `done` when the long reads that run now have ended. Returns whether
     /// there are any.
-    pub(super) fn after_long_reads(&self, done: Arc<dyn Any + Send + Sync>) -> bool {
+    pub(super) fn after_long_reads(&self, done: Arc<dyn Fn() -> bool + Send + Sync>) -> bool {
         let mut state = self.state.lock().expect("read gate");
         for read in &mut state.long {
+            read.waiting.retain(|waiting| waiting());
             read.waiting.push(done.clone());
         }
         !state.long.is_empty()
@@ -305,5 +306,21 @@ impl Drop for Pause<'_> {
         let mut state = self.0.state.lock().expect("read gate");
         state.paused = false;
         self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_canceled_wait_leaves_room_for_the_next_one() {
+        let gate = ReadGate::default();
+        let _read = gate.enter(true).unwrap();
+        let canceled = Arc::new(|| false);
+        let first = Arc::downgrade(&canceled);
+        assert!(gate.after_long_reads(canceled));
+        assert!(gate.after_long_reads(Arc::new(|| true)));
+        assert!(first.upgrade().is_none());
     }
 }

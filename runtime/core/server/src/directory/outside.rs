@@ -106,12 +106,17 @@ impl Places {
     pub(super) fn new(threads: usize) -> Arc<Self> {
         Arc::new_cyclic(|places| {
             Self(Mutex::new(Occupied {
-                limit: (threads / 2).max(1),
+                limit: threads / 2,
                 running: Default::default(),
                 waiting: Default::default(),
                 places: places.clone(),
             }))
         })
+    }
+
+    /// Whether a copy can run alongside a save.
+    pub(super) fn enabled(&self) -> bool {
+        self.0.lock().expect("copies").limit > 0
     }
 
     /// A place for `space` if one is free and nobody waits for it.
@@ -128,6 +133,9 @@ impl Places {
     pub(super) async fn take(&self, space: SpaceId) -> Option<Place> {
         let wait = {
             let mut occupied = self.0.lock().expect("copies");
+            if occupied.limit == 0 {
+                return None;
+            }
             let (send, wait) = oneshot::channel();
             match occupied.waiting.iter_mut().find(|(id, _)| *id == space) {
                 Some((_, requests)) => requests.push_back(send),
@@ -143,7 +151,7 @@ impl Places {
 impl Occupied {
     fn take(&mut self, space: SpaceId) -> Option<Place> {
         let places = self.places.upgrade()?;
-        (self.running.len() < self.limit && self.running.insert(space)).then_some(Place {
+        (self.running.len() < self.limit && self.running.insert(space)).then(|| Place {
             space,
             places: Some(places),
         })
@@ -272,8 +280,10 @@ enum Work {
 
 /// What one turn did for a request that reads a view once.
 pub(super) enum Step {
-    /// The view, which the person may have.
+    /// A view evaluated in this turn.
     Answer(Box<Found>),
+    /// A view evaluated on a copy and checked against this turn.
+    Copied(Box<Found>),
     /// The request goes on outside the turn.
     Outside,
     /// Nobody waits for the answer any more.
@@ -328,7 +338,7 @@ impl Outside {
                 let verdict = evaluated.verdict(live, peer, m);
                 if verdict == Verdict::Holds {
                     evaluated.compare(live, peer, m, options);
-                    return Step::Answer(Box::new(evaluated.found));
+                    return Step::Copied(Box::new(evaluated.found));
                 }
                 if self.restarts == RESTARTS {
                     if verdict == Verdict::Late {
@@ -548,8 +558,8 @@ struct Rights {
     code: Code,
     /// The instance and those that it reads.
     instances: BTreeMap<SpaceId, Installed>,
-    /// Whether a plan names people by what another instance holds.
-    names_people: bool,
+    /// Lists of people read by the policies of the instance and its providers.
+    roles: BTreeMap<SpaceId, inputs::Roles>,
 }
 
 /// What the space says about one instance.
@@ -564,20 +574,10 @@ impl Rights {
     fn of(live: &Live, peer: &Peer, m: &SubscribeMessage, found: &Found) -> Option<Self> {
         let instance = m.instance.as_slice().try_into().ok()?;
         let installed = live.instance_plan(peer, instance, None);
-        let names_people = match &installed {
-            Some(installed) => {
-                let assets = live
-                    .application
-                    .assets(live.core.store(), installed.hash)
-                    .ok()?;
-                inputs::uses_roles(&installed.plan)
-                    || assets.entries.values().any(|plan| inputs::uses_roles(plan))
-            }
-            None => false,
-        };
         let read = found.application().into_iter();
         let read = read.flat_map(|read| read.dependencies.iter().copied());
         let instances = installed_at(live, read.chain([instance]))?;
+        let roles = roles_at(live, peer, &instances)?;
         Some(Self {
             installed: installed.map(|found| (found.hash, found.lock, found.existence)),
             access: access(live, peer),
@@ -585,7 +585,7 @@ impl Rights {
             policies: LabelStore::open(live.core.store()).ok()?.position(),
             code: live.core.code(),
             instances,
-            names_people,
+            roles,
         })
     }
 
@@ -601,6 +601,40 @@ impl Rights {
             && installed_at(live, self.instances.keys().copied())
                 .is_some_and(|instances| instances == self.instances)
     }
+}
+
+/// Resolves the same stored rosters as a projection. A save to another field
+/// of a roster's instance leaves the decision unchanged.
+fn roles_at(
+    live: &Live,
+    peer: &Peer,
+    instances: &BTreeMap<SpaceId, Installed>,
+) -> Option<BTreeMap<SpaceId, inputs::Roles>> {
+    let mut roles = BTreeMap::new();
+    for (&id, instance) in instances {
+        instance.row.as_ref()?;
+        let plan = live.instance_plan(peer, id, None)?;
+        if !inputs::uses_roles(&plan.plan) {
+            continue;
+        }
+        let mut labels = LabelStore::open(live.core.store()).ok()?;
+        let people = live
+            .reader
+            .borrow_mut()
+            .read(|snapshot| {
+                application::stored_roles(
+                    snapshot,
+                    &live.application.plans,
+                    &plan,
+                    Id::from_bytes(id),
+                    &mut labels,
+                    |_| {},
+                )
+            })
+            .ok()?;
+        roles.insert(id, people);
+    }
+    Some(roles)
 }
 
 fn access(live: &Live, peer: &Peer) -> (Option<Role>, Option<Role>, Option<PrincipalId>) {
@@ -706,10 +740,15 @@ impl Evaluated {
         if later.moved || later.administered && !self.rights.are_those_of(live) {
             return false;
         }
-        // People are named by instances that the view reads, and one changed.
-        let read = self.found.application();
-        if self.rights.names_people
-            && read.is_some_and(|read| !read.dependencies.is_disjoint(&later.owners))
+        // The roster can be stored by the instance itself or by a provider.
+        if !self.rights.roles.is_empty()
+            && self
+                .rights
+                .instances
+                .keys()
+                .any(|id| later.owners.contains(id))
+            && roles_at(live, peer, &self.rights.instances)
+                .is_none_or(|roles| roles != self.rights.roles)
         {
             return false;
         }
@@ -719,10 +758,11 @@ impl Evaluated {
     /// In tests, checks the copy against the space itself: if nothing was
     /// committed since the copy was made, both show the same.
     fn compare(&self, live: &Live, peer: &Peer, m: &SubscribeMessage, options: &ReadOptions) {
+        if !cursor::check_loads() {
+            return;
+        }
         let head = live.reader.borrow_mut().read(|s| s.image_positions());
-        if cursor::check_loads()
-            && head.is_ok_and(|head| (head.generation, head.batch) == (self.generation, self.batch))
-        {
+        if head.is_ok_and(|head| (head.generation, head.batch) == (self.generation, self.batch)) {
             let whole = Found::evaluate(live, peer, m, options, None, None);
             same(&self.found, &whole, self.time);
         }
@@ -757,8 +797,11 @@ pub(super) fn check_copy(
     m: &SubscribeMessage,
     options: &ReadOptions,
     found: &Found,
+    time: u64,
 ) {
-    let time = crate::lifecycle::now() / 1000;
+    if crate::lifecycle::now() / 1000 != time {
+        return;
+    }
     // A store in memory cannot be copied.
     let Ok(copy) = SpaceCopy::at(live, policy, time) else {
         return;

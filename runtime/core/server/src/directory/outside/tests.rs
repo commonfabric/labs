@@ -9,26 +9,13 @@ use crate::{
     directory::{
         DeliveryQueue, Directory,
         routing::tests::{
-            AuthorityCase, administer, connect, connect_as, create_space, grant_role,
-            install_setter, send_event, setter_message,
+            AuthorityCase, NEWEST_NOTES as NOTES, administer, connect, connect_as, create_space,
+            grant_role, install_setter, install_with_event, send_event, setter_message,
         },
     },
     lifecycle::{Deployment, Lease},
     protocol::{ServerMessage, ViewWindow},
 };
-
-const NOTES: &str = r#"
-import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
-interface Note { body: string; at: number; open: boolean }
-interface State { notes: Default<Note[],[]> }
-const add = handler<{body: string},State>(({body},s)=>{
-    for (const at of [3,1,2,5,4]) s.notes.push({body, at, open: at !== 2});
-});
-export const Notes = pattern((s: PatternState<State>) => ({
-    add: add(s),
-    notes: s.notes.filter((n) => n.open).toSorted((a, b) => b.at - a.at),
-}));
-"#;
 
 struct Session {
     lease: Lease,
@@ -46,7 +33,7 @@ struct Fixture {
     instance: SpaceId,
     handler: u32,
     view: u32,
-    events: u8,
+    events: u32,
     owner: Session,
     reader: Session,
 }
@@ -72,7 +59,13 @@ fn fixture() -> HostResult<Fixture> {
         let mut turn = shared.available(space).unwrap();
         turn.slot.wake(shared, space)?;
         let live = turn.slot.live.as_mut().unwrap();
-        let (instance, handler, view, _) = install_setter(live, &owner.peer, NOTES)?;
+        // Each pause tests the same size of view. Growing it on every save
+        // would add more places to pause than the test has passed.
+        let notes = NOTES.replace(
+            "for (const at",
+            "for (const note of s.notes) s.notes.remove(note); for (const at",
+        );
+        let (instance, handler, view, _) = install_setter(live, &owner.peer, &notes)?;
         grant_role(live, &owner.peer, OWNER, &reader.peer, Role::Reader)?;
         // The fixture wrote its rows outside the sequencer.
         turn.slot.live = None;
@@ -114,7 +107,8 @@ impl Fixture {
         let event = crate::protocol::EventMessage {
             instance: self.instance.to_vec(),
             handler: self.handler,
-            ..setter_message(self.events, "note")
+            client_event_id: self.events.to_le_bytes().repeat(8),
+            ..setter_message(0, "note")
         };
         let Session { peer, inbox, .. } = &mut self.owner;
         assert!(send_event(shared, &mut turn, peer, inbox, event)?);
@@ -307,8 +301,8 @@ fn a_view_is_evaluated_again_when_a_pattern_is_installed() -> HostResult<()> {
     let (copies, answer) = fixture.outside(|fixture, step| {
         if !std::mem::replace(&mut installed, true) {
             fixture.in_turn(|live| {
-                let other = NOTES.replace("n.open", "!n.open");
-                install_setter(live, &fixture.owner.peer, &other).map(drop)
+                let other = NOTES.replace("const Notes =", "const Archive =");
+                install_with_event(live, &fixture.owner.peer, &other, 34).map(drop)
             })?;
         }
         Ok(fixture.evaluate(step))
@@ -322,14 +316,14 @@ type Loss = fn(&mut Fixture, &mut Evaluated) -> HostResult<()>;
 
 #[test]
 fn a_result_is_dropped_for_each_right_that_is_lost_before_the_turn() -> HostResult<()> {
-    let losses: [(&str, Loss); 5] = [
+    let losses: [(&str, Loss); 6] = [
         (
             "a row has a label that the reader cannot see",
             |fixture, evaluated| {
                 let owner =
                     crate::exec_core::principal_labels(fixture.owner.peer.session.principal);
                 let class =
-                    fixture.in_turn(|live| Ok(live.core.admin_class(owner[0].clone())?))?;
+                    fixture.in_turn(|live| Ok(live.core.admin_class(owner[0].clone()).unwrap()))?;
                 evaluated.later.as_mut().unwrap().classes.insert(class);
                 Ok(())
             },
@@ -338,6 +332,22 @@ fn a_result_is_dropped_for_each_right_that_is_lost_before_the_turn() -> HostResu
             evaluated.later.as_mut().unwrap().moved = true;
             Ok(())
         }),
+        (
+            "the instance stores a roster that changed",
+            |fixture, evaluated| {
+                evaluated
+                    .rights
+                    .roles
+                    .insert(fixture.instance, Default::default());
+                evaluated
+                    .later
+                    .as_mut()
+                    .unwrap()
+                    .owners
+                    .insert(fixture.instance);
+                Ok(())
+            },
+        ),
         ("the log lacks a commit", |_, evaluated| {
             evaluated.later = None;
             Ok(())
@@ -532,6 +542,9 @@ fn a_space_goes_on_when_a_copy_of_it_is_dropped() -> HostResult<()> {
 /// Two threads serve requests, so that one space can have a copy.
 #[tokio::test]
 async fn spaces_that_wait_for_a_copy_take_turns() {
+    let single = Places::new(1);
+    assert!(!single.enabled());
+    assert!(single.take([1; 32]).await.is_none());
     let places = Places::new(2);
     let [a, b, c] = [[1; 32], [2; 32], [3; 32]];
     let first = places.try_take(a).expect("a free place");

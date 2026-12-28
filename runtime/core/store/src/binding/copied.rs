@@ -258,7 +258,6 @@ impl Store {
             readers: Arc::<ReadGate>::default(),
             idle_reader: Default::default(),
             idle_projections: Default::default(),
-            lineages: self.lineages.clone(),
             retry_limits: self.retry_limits.clone(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
