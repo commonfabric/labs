@@ -61,8 +61,9 @@ pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
     pub(crate) closed: ClosedSpaces,
-    /// The wishes for another type than the one on offer. The log names each
-    /// once, because a page finds the same one at every refresh.
+    /// The wishes for another type than the one on offer, and those with a field
+    /// whose required integrity nothing checks. The log names each once, because
+    /// a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
     /// Set for a read on a copy of its space, which has no homes.
     copied: Option<commonfabric_core_store::binding::Copied>,
@@ -90,7 +91,7 @@ impl Homes {
                 known.clear();
             }
             if known.insert(found) {
-                diagnostics::misfit(found.plan, found.input);
+                diagnostics::misfit(found.plan, found.input, found.unchecked);
             }
         }));
     }
@@ -679,6 +680,24 @@ fn class_counts(
         }
     }
     Ok(counts)
+}
+
+/// The relations that an export reads if its inputs have one of these columns.
+fn reads_with<'a>(
+    plan: &ExecutablePlan,
+    id: ViewId,
+    instances: impl Iterator<Item = &'a BTreeMap<InputId, FieldUse>> + Clone,
+) -> BTreeSet<RelationId> {
+    let inputs = &plan.views[&id].inputs;
+    let mut reads = demand::collections(plan, inputs.iter().cloned());
+    for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+        if let ViewInput::Binding { input } = dependency {
+            let columns = instances.clone().filter_map(|inputs| inputs.get(&input));
+            reads.extend(columns.map(|f| f.relation));
+        }
+    }
+    demand::include_targets(plan, &mut reads);
+    reads
 }
 
 fn plan_exports_instance_handles(plan: &ExecutablePlan) -> bool {
@@ -1659,21 +1678,11 @@ impl BrowserBindings {
                 .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
-    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
-        let inputs = &plan.views[&id].inputs;
-        let mut reads = demand::collections(plan, inputs.iter().cloned());
-        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-            if let ViewInput::Binding { input } = dependency {
-                reads.extend(
-                    self.installations
-                        .values()
-                        .filter(|s| s.lineage == plan.header.lineage)
-                        .filter_map(|s| s.inputs.get(&input).map(|f| f.relation)),
-                );
-            }
-        }
-        demand::include_targets(plan, &mut reads);
-        reads
+    /// The relations that an export reads for any instance of its pattern.
+    pub(super) fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let instances = self.installations.values();
+        let same = instances.filter(|s| s.lineage == plan.header.lineage);
+        reads_with(plan, id, same.map(|s| &s.inputs))
     }
 
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
@@ -1699,20 +1708,7 @@ impl BrowserBindings {
         plan: &ExecutablePlan,
         instance: [u8; 32],
     ) -> HostResult<()> {
-        let mut relations = plan
-            .interface
-            .outputs
-            .keys()
-            .flat_map(|&id| self.export_reads(plan, id))
-            .collect::<BTreeSet<_>>();
-        relations.extend(
-            self.installations
-                .get(&instance)
-                .ok_or("Missing export provider")?
-                .inputs
-                .values()
-                .map(|f| f.relation),
-        );
+        let relations = self.export_relations(plan, instance, plan.interface.outputs.keys())?;
         world::promote(
             &self.publication.dependencies,
             image,
@@ -1720,6 +1716,25 @@ impl BrowserBindings {
             plan,
             relations,
         )
+    }
+
+    /// The relations that some exports of an instance read, and those of its inputs.
+    pub(super) fn export_relations<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+        exports: impl IntoIterator<Item = &'a ViewId>,
+    ) -> HostResult<BTreeSet<RelationId>> {
+        let state = self.installations.get(&instance);
+        let inputs = &state.ok_or("Missing export provider")?.inputs;
+        // A page asks this for each instance that it shows, so the other
+        // instances of the space are not searched.
+        let mut relations = exports
+            .into_iter()
+            .flat_map(|&id| reads_with(plan, id, std::iter::once(inputs)))
+            .collect::<BTreeSet<_>>();
+        relations.extend(inputs.values().map(|f| f.relation));
+        Ok(relations)
     }
 
     /// Offers what the root of the space exports at this commit. The rows that

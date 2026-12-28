@@ -40,7 +40,7 @@ impl Lower<'_, '_> {
         })
     }
 
-    /// A member insertion passes the same two columns as a list projection.
+    /// A member insertion passes the columns declared by the handler.
     pub(super) fn member_rule(&mut self, frame: &Frame, handler: HandlerId) -> Result<()> {
         let row_type = self.plan.handlers[&handler].argument_row_type;
         let id = u32::MAX - handler.0;

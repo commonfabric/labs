@@ -17,28 +17,34 @@ use crate::{
     space::Surface,
 };
 
-pub use crate::schema::admin::Subject;
+pub use crate::schema::admin::{Group, Role, Side, Subject};
 
 impl Subject {
-    fn key(&self) -> &[u8] {
-        match self {
-            Self::Principal(id) => &id.0,
-            Self::Everyone => &[],
-        }
-    }
-
     fn decode(key: &[u8]) -> Result<Self> {
+        let invalid = || Error::Format("Invalid member subject");
         match key {
             [] => Ok(Self::Everyone),
+            [1, space @ .., role] if space.len() == 32 => Ok(Self::Group(Group::Members {
+                space: space.try_into().unwrap(),
+                at_least: Role::decode(*role)?,
+            })),
+            [2, body @ ..] if body.len() == 69 => Ok(Self::Group(Group::List {
+                space: body[..32].try_into().unwrap(),
+                instance: body[32..64].try_into().unwrap(),
+                side: match body[64] {
+                    0 => Side::Input,
+                    1 => Side::State,
+                    2 => Side::Output,
+                    _ => return Err(invalid()),
+                },
+                list: u32::from_le_bytes(body[65..].try_into().unwrap()),
+            })),
             _ => Ok(Self::Principal(PrincipalId(
-                key.try_into()
-                    .map_err(|_| Error::Format("Invalid member subject"))?,
+                key.try_into().map_err(|_| invalid())?,
             ))),
         }
     }
 }
-
-pub use crate::schema::admin::Role;
 
 impl Role {
     pub(crate) fn decode(value: u8) -> Result<Self> {
@@ -303,7 +309,7 @@ fn current(db: &Database, subject: Subject) -> Result<Option<(Role, [u8; 16])>> 
     db.query(
         "SELECT role,entry_id FROM members
          JOIN authority_log ON changed_at=position WHERE subject=?",
-        [subject.key()],
+        [subject.key().as_ref()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?
     .pop()
@@ -311,7 +317,28 @@ fn current(db: &Database, subject: Subject) -> Result<Option<(Role, [u8; 16])>> 
     .transpose()
 }
 
+const MEMBERS: &str = "CREATE TABLE IF NOT EXISTS members (
+    subject BLOB PRIMARY KEY CHECK(length(subject) IN (0,32,34,70)),
+    role INTEGER NOT NULL CHECK(role BETWEEN 0 AND 3 AND (length(subject)>0 OR role<3)),
+    changed_at INTEGER NOT NULL CHECK(changed_at>0)) WITHOUT ROWID;";
+
+/// A rolling deployment can keep a narrow table indefinitely. Widen it in
+/// the same transaction as the first group replay, never on ordinary open.
+fn prepare_group_replay(db: &Database) -> Result<()> {
+    let narrow = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='members' AND sql LIKE '%length(subject) IN (0,32)%'",
+        [], |_| Ok(()),
+    )?;
+    if !narrow.is_empty() {
+        db.batch("ALTER TABLE members RENAME TO narrow_members")?;
+        db.batch(MEMBERS)?;
+        db.batch("INSERT INTO members SELECT * FROM narrow_members; DROP TABLE narrow_members;")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(db: &Database) -> Result<()> {
+    db.batch(MEMBERS)?;
     crate::invitations::records::prepare(db)?;
     if !db
         .query(
@@ -410,6 +437,9 @@ impl Writer<'_> {
         evidence: Option<Evidence>,
         event: Option<Event>,
     ) -> Result<()> {
+        if matches!(subject, Subject::Group(_)) {
+            return Err(Error::Format("Unsupported member subject"));
+        }
         self.write_op(|db| {
             let prior = current(db, subject)?;
             let before = prior.map(|p| p.0);
@@ -419,8 +449,8 @@ impl Writer<'_> {
             if after != Some(Role::Owner)
                 && db
                     .query(
-                        "SELECT 1 FROM members WHERE subject<>? AND role=3 LIMIT 1",
-                        [subject.key()],
+                        "SELECT 1 FROM members WHERE subject<>? AND length(subject)=32 AND role=3 LIMIT 1",
+                        [subject.key().as_ref()],
                         |_| Ok(()),
                     )?
                     .is_empty()
@@ -463,7 +493,11 @@ impl Writer<'_> {
         });
         log(db, position, change)?;
         if let Some(c) = change {
-            let key = c.subject.key();
+            if matches!(c.subject, Subject::Group(_)) {
+                prepare_group_replay(db)?;
+            }
+            let bytes = c.subject.key();
+            let key = bytes.as_ref();
             db.execute(
                 "INSERT INTO member_changes VALUES (?,?,?)",
                 params![position, key, c.after.map(|r| r as u8)],
@@ -563,7 +597,8 @@ impl Store {
             return Err(Error::Format("Conflicting authority history"));
         }
         let origin = self.db().identity()?.instance_id;
-        self.write(|w| {
+        // Restoring a narrow backup may copy its roster along with the log.
+        self.write_batch(|w| {
             w.write_op(|db| {
                 for record in &records[current.len()..] {
                     let position = next_position(db)?;
@@ -614,7 +649,10 @@ impl Store {
                 Ok(true)
             },
         )?;
-        if !state.entries.values().any(|e| e.member.role.is_owner())
+        if !state
+            .entries
+            .values()
+            .any(|e| matches!(e.member.subject, Subject::Principal(_)) && e.member.role.is_owner())
             && (!state.entries.is_empty()
                 || !self
                     .db()
