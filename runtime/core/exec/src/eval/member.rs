@@ -399,6 +399,7 @@ pub fn carry(
     rows: &mut Rows,
     held: impl Fn(&RowKey) -> bool,
     labels: &mut LabelDictionary,
+    remaining: &mut u64,
 ) -> Result<(), Refusal> {
     let mut pending = Vec::new();
     named_rows(value, &mut pending);
@@ -414,19 +415,23 @@ pub fn carry(
         if rows.len() >= MAX_ROWS {
             break;
         }
+        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
         if held(&key) || rows.contains_key(&key) || source.world.omitted.contains_key(&key) {
             continue;
         }
         let Some(relation) = source.plan.relations.get(&key.relation) else {
             continue;
         };
-        let Some(stored) = source.world.referenced(source.session, &key) else {
-            continue;
-        };
         // The rows of one user or session stay with it.
         if relation.scope != Scope::PerSpace {
             continue;
         }
+        *remaining = remaining
+            .checked_sub(relation.fields.len() as u64)
+            .ok_or(Refusal::Limit)?;
+        let Some(stored) = source.world.referenced(source.session, &key) else {
+            continue;
+        };
         let existence = cfc::row_membership(source.world, &key, labels)?;
         let existence = join(labels, &existence, &stored.existence)?;
         let mut fields = PlanTable::new();
@@ -772,7 +777,9 @@ impl Selection<'_> {
             }
             let mut value = self.translate(source, &shape.value, labels, remaining)?;
             value.label = read(labels, &shape.value, &value, &row.record.label)?;
-            if let Translation::Row(stored) = &shape.value {
+            if let Translation::Row(stored) = &shape.value
+                && !matches!(*value.value, Value::Reason(_))
+            {
                 value = self.keep_row(value, stored, row.id)?;
             }
             if shape.sequence {
@@ -2055,6 +2062,35 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             );
             assert_eq!(counts.index_rows, 1);
         }
+    }
+
+    #[test]
+    fn a_single_unavailable_row_keeps_its_reason() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let reason = Value::Reason(UnavailableReason::Syncing);
+        let output = QueryOutput {
+            existence: public.clone(),
+            rows: vec![OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(reason.clone(), public),
+                order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
+            }],
+            cursors: Default::default(),
+        };
+        let shape = MemberResult {
+            view: ViewId(0),
+            column: None,
+            value: Translation::Row(StoredRow {
+                relation: RelationId(1),
+                columns: vec![],
+            }),
+            sequence: false,
+            wrap: false,
+        };
+        let (value, rows) = result(&shape, &output, None, &mut labels, &mut 100).unwrap();
+        assert_eq!(*value.value, reason);
+        assert!(rows.is_empty());
     }
 
     #[test]

@@ -2590,6 +2590,104 @@ fn every_delta_and_paint_reconstructs_three_fresh_reads() {
 }
 
 #[test]
+fn a_reader_pays_for_each_reference_and_its_fields() {
+    use commonfabric_core_exec::{
+        Reference,
+        eval::member::{Rows, carry},
+    };
+
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "a", 0);
+    let mut world = world(&labels);
+    let mut entries = vec![];
+    for n in 1..=2 {
+        let target = key(&identity, n);
+        world.rows.insert(
+            target.clone(),
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(7), labels.public()))].into(),
+            },
+        );
+        entries.push(Datum::new(
+            Value::Reference(Reference::Row(target)),
+            labels.public(),
+        ));
+    }
+    let list = Datum::new(Value::Array(entries), labels.public());
+    let (bindings, writers) = Default::default();
+    let source = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (mut fuel, expected, count) in [
+        (1, Err(Refusal::Limit), 0),
+        (3, Err(Refusal::Limit), 1),
+        (4, Ok(()), 2),
+    ] {
+        let mut rows = Rows::new();
+        let status = carry(&source, &list, &mut rows, |_| false, &mut labels, &mut fuel);
+        assert_eq!(status, expected);
+        assert_eq!(rows.len(), count);
+        for row in rows.values() {
+            assert_eq!(*row.fields[&KEY].value, Value::Int(7));
+        }
+    }
+}
+
+#[test]
+fn a_point_read_reports_syncing_only_to_the_reader_of_the_reference() {
+    use commonfabric_core_exec::{
+        Reference,
+        availability::{Reason, Unavailable},
+        runtime::ReferenceRead,
+    };
+    let mut plan = fixture();
+    let query = QueryId(1);
+    plan.queries.insert(query, point_query());
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("a".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let viewer = session(&labels, "a", 0);
+    let mut world = world(&labels);
+    let target = key(&identity, 1);
+    let args = [Datum::new(
+        Value::Reference(Reference::Row(target.clone())),
+        labels.public(),
+    )];
+    let pending = Value::Reason(UnavailableReason::Syncing);
+    for (reader, reason, value, label) in [
+        ("a", Reason::Syncing, pending, private.clone()),
+        ("a", Reason::Refused, Value::Undefined, labels.public()),
+        ("b", Reason::Syncing, Value::Undefined, labels.public()),
+    ] {
+        let fault = Unavailable {
+            reason,
+            label: private.clone(),
+        };
+        let read = ReferenceRead::new(reader.into(), Err(fault));
+        world.references.insert(target.clone(), read);
+        let output = Evaluator::new(
+            &verified,
+            &world,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(query, &args, &mut labels, 65536, &mut Default::default())
+        .unwrap();
+        assert_eq!(output.rows[0].record, Datum::new(value, label));
+    }
+}
+
+#[test]
 fn point_absence_and_caller_argument_clearance_match_fresh_reads() {
     let mut plan = fixture();
     let query = QueryId(1);

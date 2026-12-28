@@ -346,10 +346,20 @@ impl World {
     /// Finds a row that a reference names. It can be one that another instance
     /// gave this reader.
     pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
-        match self.references.get(key) {
-            Some(read) => read.get(session).ok(),
-            None => self.rows.get(key),
-        }
+        self.lookup_reference(session, key).ok().flatten()
+    }
+
+    /// Only the reader of a pending reference may learn that it is syncing.
+    /// A refused reference looks like an absent row.
+    pub(crate) fn lookup_reference(
+        &self,
+        session: &crate::cfc::Session,
+        key: &RowKey,
+    ) -> Result<Option<&Row>, &TimedLabel> {
+        let Some(read) = self.references.get(key) else {
+            return Ok(self.rows.get(key));
+        };
+        read.lookup(session)
     }
 
     /// Returns whether a display may show the existence and all contents of each row.
@@ -468,13 +478,20 @@ impl ReferenceRead {
 
     /// A result cannot be reused by a different reader.
     pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        self.lookup(session)
+            .map_err(|_| UnavailableReason::Syncing)?
+            .ok_or(UnavailableReason::Refused)
+    }
+
+    fn lookup(&self, session: &crate::cfc::Session) -> Result<Option<&Row>, &TimedLabel> {
         if !session.is_reader(&self.reader) {
-            return Err(UnavailableReason::Refused);
+            return Ok(None);
         }
-        self.outcome.as_ref().map_err(|fault| match fault.reason {
-            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
-            _ => UnavailableReason::Refused,
-        })
+        match &self.outcome {
+            Ok(row) => Ok(Some(row)),
+            Err(fault) if fault.reason == crate::availability::Reason::Syncing => Err(&fault.label),
+            Err(_) => Ok(None),
+        }
     }
 }
 

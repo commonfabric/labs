@@ -8,12 +8,16 @@ use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::{Label, TimedLabel};
 use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
 
+/// Translating an export and projecting the rows it names share this allowance.
+const EXPORT_FUEL: u64 = 16_777_216;
+
 /// An export resolved at the same policy position as its reader.
 pub struct Projection {
     pub(super) view: ViewId,
     pub datum: Datum,
     /// The rows that `datum` names and that its reader can lack.
     pub rows: Rows,
+    remaining: u64,
     pub(super) provider: PlanHash,
     pub(crate) instance: Id,
     // A delegated listing is indexed by its wrapper. Integrity and setter
@@ -780,13 +784,31 @@ impl Frame {
             &authority,
         );
         let held = |key: &RowKey| reader.is_ok_and(|world| world.rows.contains_key(key));
-        checked(member::carry(
+        match member::carry(
             &evaluator,
             &export.datum,
             &mut export.rows,
             held,
             labels,
-        ))?;
+            &mut export.remaining,
+        ) {
+            Err(commonfabric_core_exec::Refusal::Limit) => {
+                report_export(decl, export.view, true);
+                // Which references we reached depends on the fields of the rows
+                // already projected. None of those rows go to the reader on failure.
+                let mut label = export.datum.joined_label(labels)?;
+                for row in export.rows.values() {
+                    label = labels.join_ids(&label, &row.existence)?;
+                    for value in row.fields.values() {
+                        let field = value.joined_label(labels)?;
+                        label = labels.join_ids(&label, &field)?;
+                    }
+                }
+                let reason = Datum::new(Value::Reason(UnavailableReason::Error), label);
+                return self.projection(export.view, reason, labels);
+            }
+            other => checked(other)?,
+        }
         if let Err(handle) = reader {
             member::rename(&mut export.datum, &mut export.rows, handle);
         }
@@ -865,7 +887,8 @@ impl Frame {
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {
-            let (datum, rows) = match member::result(shape, &output, floor, labels, &mut 16_777_216)
+            let mut remaining = EXPORT_FUEL;
+            let (datum, rows) = match member::result(shape, &output, floor, labels, &mut remaining)
             {
                 // A reason stands for an export with too many values. What was
                 // counted decided that, so the reason has its label.
@@ -881,7 +904,11 @@ impl Frame {
                 value => checked(value.map_err(|failed| failed.refusal))?,
             };
             let export = self.projection(view, datum, labels)?;
-            return Ok(export.map(|export| Projection { rows, ..export }));
+            return Ok(export.map(|export| Projection {
+                rows,
+                remaining,
+                ..export
+            }));
         }
         let [row] = output.rows.as_slice() else {
             return Err("Expected singleton export".into());
@@ -951,6 +978,7 @@ impl Frame {
             view,
             datum,
             rows: Rows::new(),
+            remaining: EXPORT_FUEL,
             provider: self.hash,
             instance: self.instance,
             occurrence: self.instance,
@@ -1437,6 +1465,7 @@ impl Frame {
             view,
             datum: Datum::new(Value::Record(record), labels.public()),
             rows: Rows::new(),
+            remaining: EXPORT_FUEL,
             provider: self.hash,
             instance: self.instance,
             occurrence: self.instance,
