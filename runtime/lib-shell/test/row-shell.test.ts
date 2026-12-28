@@ -393,12 +393,43 @@ describe("Compiled-row shell", () => {
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "The pattern says: Choose a room",
     );
-    expect(refusalMessage({ class: "evidence" })).toBe(
-      "The page changed before this action arrived. Check the page and try again.",
+    expect(refusalMessage({ class: "handler" })).toBe(
+      "The pattern refused this action.",
     );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
     );
+  });
+
+  it("keeps the details of earlier or invalid actions out of the notice", () => {
+    expect(refusalMessage({ class: "dependency", detail: "private" })).toBe(
+      "An earlier action did not succeed, so this one was not done.",
+    );
+    expect(refusalMessage({ class: "invalid", detail: 123 })).toBe(
+      "This action does not accept what the page sent.",
+    );
+  });
+
+  it("suggests a retry for a late action or a temporary outage", () => {
+    expect(refusalMessage({ class: "expired", detail: 123n })).toBe(
+      "This action arrived too late. Try it again.",
+    );
+    expect(refusalMessage({ class: "unavailable" })).toBe(
+      "Something that this action needs cannot be reached now. Try it again later.",
+    );
+    expect(refusalMessage({ class: "not-found" })).toBe(
+      "What this action needs does not exist, or you cannot open it.",
+    );
+  });
+
+  it("names a server limit only when the reason supplies one", () => {
+    expect(refusalMessage({ class: "budget" })).toBe(
+      "This action reached a limit of the server.",
+    );
+    expect(refusalMessage({
+      class: "budget",
+      detail: { limit: "rows", value: 65_536n },
+    })).toBe("This action reached the limit “rows” (65536).");
   });
 
   it("says who may act, and tells a missing sign-in from a missing right", () => {
