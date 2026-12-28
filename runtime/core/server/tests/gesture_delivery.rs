@@ -5570,12 +5570,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.shutdown().await;
 }
 
-/// CLIENT-41: the browser composes a page with a part that keeps a field of its
-/// own. The server sends it nothing of the instances that such a page shows, so
-/// their places say that. The part and the button work.
-#[tokio::test]
-async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
-    const NOTES: &str = r#"
+const FORM_AND_NOTES: &str = r#"
 import { handler, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession } from "@commonfabric/pattern-language";
 interface Shown { title: string }
 interface Marks { marks: Default<number, 0> }
@@ -5593,17 +5588,35 @@ export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
   {s.notes.map(({ note }) => <section>{note}</section>)}
 </div> }));
 "#;
-    let compiled = compile(NOTES);
+
+/// The form and button work even when the browser lacks the note's marks.
+#[tokio::test]
+async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
+    show_notes(FORM_AND_NOTES, "section", "This item is not available.").await;
+}
+
+/// Only another export needs the marks. The selected view can draw (CLIENT-41).
+#[tokio::test]
+async fn a_page_with_a_form_shows_a_member_view_that_needs_no_state() {
+    let source = FORM_AND_NOTES.replace(
+        "[UI]: <p>{s.marks}</p>",
+        "marks: s.marks, [UI]: <p>Fixed</p>",
+    );
+    show_notes(&source, "p", "Fixed").await;
+}
+
+async fn show_notes(source: &str, tag: &str, expected: &str) {
+    let compiled = compile(source);
     let lock = compiled.updated_lock.clone();
     let app = Harness::install(compiled, &[1, 2]).await;
     // The handler makes the instance from the saved source. The server starts
     // again, so that the pages open after it was saved.
-    socket::save_pattern(app.addr, installed::id(7), &lock, 1, NOTES).await;
-    let mut app = app.restart(compile(NOTES), &[1, 2]).await;
+    socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+    let mut app = app.restart(compile(source), &[1, 2]).await;
     let shows = |view: &View, count: usize| {
         view.one("h1").text == count.to_string()
             && view.one("i").text == "Nothing typed"
-            && texts(view, "section") == vec!["This item is not available."; count]
+            && texts(view, tag) == vec![expected; count]
     };
     for count in 1..3 {
         app.fire(0, click("Make")).await;

@@ -5,7 +5,7 @@ use crate::{
     InstalledPlan, Reference, World, cfc,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
-    subs::{Subscription, compose},
+    subs::{Subscription, compose_slot},
 };
 use commonfabric_core_kernel::LabelDictionary;
 
@@ -262,7 +262,16 @@ impl<'a> Frame<'a> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel);
+        let missing = matches!(parent, Some((_, ChildKey::Member { instance, .. }))
+            if !self.snapshot.has_member(*instance));
+        let scene = compose_slot(
+            evaluator,
+            request,
+            self.labels,
+            self.counters,
+            self.fuel,
+            missing,
+        );
         // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
         let scene = scene?;
@@ -562,15 +571,6 @@ impl<'a> Frame<'a> {
                 }
             }
         };
-        // A provider plan alone cannot supply the state of a missing
-        // instance. The reader can still show its own minimum text.
-        if let ChildKey::Member { instance, .. } = &key
-            && view.is_some()
-            && !self.snapshot.has_member(*instance)
-            && plan.inputs.values().any(|input| input.wish.is_none())
-        {
-            return Err(Refusal::Missing);
-        }
         let same = old.filter(|old| old.key.as_ref() == Some(&key));
         let (mut root, mut minimum) = (None, None);
         if let ChildKey::Member {

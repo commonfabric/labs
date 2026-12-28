@@ -629,7 +629,9 @@ instance of the sub-pattern's template per item.
   reader's minimum interface of DATA-45. A linked web member selects
   `[UI.web]` when present. Its private adapter supplies the row declared
   by the member contract and mounts the presentation with its own fields.
-  The adapter is not a public `[UI]` export.
+  The adapter is not a public `[UI]` export. Where the browser lacks the
+  instance, it can still draw a view that needs none of its fields, even if
+  another view of the plan uses them.
   An instance or a sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
   viewer affects only its own place. The rest of the page is drawn, and the
   place shows a short text. The text is the same whether an instance is missing,
