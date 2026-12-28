@@ -42,6 +42,9 @@ mod source_event;
 mod source_stage;
 pub(crate) mod steps;
 mod text;
+mod unwanted;
+pub(crate) use unwanted::check as check_wanted;
+pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -1673,6 +1676,7 @@ impl Store {
             self.readers.clone(),
             self.lock.is_none() && !self.projection,
         )?;
+        unwanted::watch(&reader.db.db);
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -2517,11 +2521,13 @@ impl Reader {
 
     /// Runs one request inside a read transaction.
     pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        unwanted::check()?;
         let _request = self
             .pinned
             .is_none()
             .then(|| self.gate.enter())
             .transpose()?;
+        unwanted::check()?;
         let tx = self
             .pinned
             .is_none()
