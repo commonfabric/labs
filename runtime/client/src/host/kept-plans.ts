@@ -18,7 +18,7 @@ import { binaryRecords, recordBytes, type RecordChanges } from "./records.ts";
 /** Lists the keys of the records with plans, the last used first. */
 const listKey = "cf.row.plans";
 
-/** Holds a random value, which changes when the plans of a space are removed. */
+/** Holds removal tokens for the device and for individual spaces. */
 const removalKey = "cf.row.plans-removed";
 
 /** The plans that a server lets one session name. A page uses up to 30. */
@@ -60,6 +60,13 @@ function listed(record: unknown): string[] {
     : [];
 }
 
+/** A device-wide removal supersedes the individual spaces' tokens. */
+function token(removals: unknown, key: string): unknown {
+  return removals instanceof Map
+    ? removals.get(key) ?? removals.get(listKey)
+    : undefined;
+}
+
 /** The checked plans of one record. */
 interface Stored {
   readonly plans: ReadonlyMap<string, Bytes>;
@@ -74,19 +81,28 @@ async function readStored(scope: object, key: string): Promise<Stored> {
     key,
     removalKey,
   ]);
-  let plans = new Map<string, Bytes>();
+  return { plans: checkedPlans(record), removal: token(removal, key) };
+}
+
+/** Returns only intact plans, within the bounds of one space. */
+function checkedPlans(record: unknown): Map<string, Bytes> {
+  const plans = new Map<string, Bytes>();
+  let remaining = maxBytes;
   try {
     if (recordBytes(record)) {
-      plans = new Map(
-        [...readPlanTable(record)].filter(([hash, bytes]) =>
-          sha256(bytes).toHex() === hash
-        ).slice(0, maxPlans),
-      );
+      for (const [hash, bytes] of readPlanTable(record)) {
+        if (bytes.length > remaining || sha256(bytes).toHex() !== hash) {
+          continue;
+        }
+        plans.set(hash, bytes);
+        remaining -= bytes.length;
+        if (plans.size === maxPlans) break;
+      }
     }
   } catch (error) {
     console.warn("Cannot read the kept plans", error);
   }
-  return { plans, removal };
+  return plans;
 }
 
 /** Records that a page started to read before it knew its deployment. */
@@ -162,19 +178,35 @@ export async function updatePlanOwner(
       const changes = linkKeys.map((key, i) => [key, link[i]] as const);
       if (plansStay) return changes;
       prepared.delete(scope);
-      return [
-        ...changes,
-        ...listed(list).map((key) => [key, undefined] as const),
-        [listKey, undefined],
-      ];
+      return [...changes, ...clearPlans(list), [removalKey, undefined]];
     },
   );
 }
 
-/** Removes the plans of every space. */
-export async function forgetPlans(scope: object): Promise<void> {
-  prepared.delete(scope);
-  await updatePlanOwner(scope, [], () => ({ link: [], plansStay: false }));
+/** Deletes all the listed tables and their index together. */
+function clearPlans(list: unknown): RecordChanges {
+  return [
+    ...listed(list).map((key) => [key, undefined] as const),
+    [listKey, undefined],
+  ];
+}
+
+/** Removes the plans of every space, even when the device link stays. */
+export async function forgetPlans(
+  scope: object,
+  owner?: PlanOwner,
+): Promise<void> {
+  await binaryRecords(scope).transaction(
+    [listKey, ...owner?.keys ?? []],
+    ([list, ...link]) => {
+      if (owner && !owner.holds(link)) return [];
+      prepared.delete(scope);
+      return [
+        ...clearPlans(list),
+        [removalKey, new Map([[listKey, crypto.randomUUID()]])],
+      ];
+    },
+  );
 }
 
 /** The plans that one reader's pages of one space used last. */
@@ -245,39 +277,48 @@ export class KeptPlans {
   /**
    * Keeps the plans of a page, whose table has the bytes of each. Plans that
    * other pages of the space used stay as far as the bounds allow. This keeps
-   * nothing if any page removed the plans of a space after this instance was
+   * nothing if any page removed the plans of this space after this instance was
    * made, because the baseline can be older than the loss of access.
    */
   async keep(table: Bytes): Promise<void> {
     // The baseline's buffer goes to the worker before the read below ends.
-    const used = readPlanTable(table.slice());
+    const used = checkedPlans(table.slice());
+    if (!used.size) return;
     await this.#loaded;
     if (this.#ended) return;
-    const added = [...used.keys()].some((hash) => !this.#plans.has(hash));
-    const plans = new Map<string, Bytes>();
-    let bytes = 0;
-    for (const [hash, plan] of [...used, ...this.#plans]) {
-      if (plans.size === maxPlans) break;
-      if (plans.has(hash) || bytes + plan.length > maxBytes) continue;
-      plans.set(hash, plan);
-      bytes += plan.length;
-    }
     const key = this.#key;
-    const change = ([list, removal, ...link]: unknown[]): RecordChanges => {
+    const change = (
+      [list, removal, record, ...link]: unknown[],
+    ): RecordChanges => {
       if (
-        this.#ended || !this.#owner.holds(link) || removal !== this.#removal
+        this.#ended || !this.#owner.holds(link) ||
+        token(removal, key) !== this.#removal
       ) return [];
+      // Another page can add or evict plans while this session is open.
+      const stored = checkedPlans(record);
+      const plans = new Map<string, Bytes>();
+      let remaining = maxBytes;
+      for (const [hash, plan] of [...used, ...stored]) {
+        if (plans.has(hash) || plan.length > remaining) continue;
+        plans.set(hash, plan);
+        remaining -= plan.length;
+        if (plans.size === maxPlans) break;
+      }
+      if (!plans.size) return [];
+      const order = [...stored.keys()];
+      const changed = plans.size !== stored.size ||
+        [...plans.keys()].some((hash, i) => hash !== order[i]);
       const before = listed(list);
-      if (!added && before[0] === key) return [];
+      if (!changed && before[0] === key) return [];
       const keys = [key, ...before.filter((other) => other !== key)];
       return [
         [listKey, keys.slice(0, maxSpaces)],
         ...keys.slice(maxSpaces).map((other) => [other, undefined] as const),
-        ...(added ? [[key, writePlanTable(plans)] as const] : []),
+        ...(changed ? [[key, writePlanTable(plans)] as const] : []),
       ];
     };
     await binaryRecords(this.#scope).transaction(
-      [listKey, removalKey, ...this.#owner.keys],
+      [listKey, removalKey, key, ...this.#owner.keys],
       change,
     );
   }
@@ -289,17 +330,31 @@ export class KeptPlans {
   async forgetSpace(): Promise<void> {
     this.#ended = true;
     const key = this.#key;
-    await binaryRecords(this.#scope).transaction([listKey], ([list]) => [
-      [listKey, listed(list).filter((other) => other !== key)],
-      [key, undefined],
-      [removalKey, crypto.randomUUID()],
-    ]);
+    prepared.delete(this.#scope);
+    await binaryRecords(this.#scope).transaction(
+      [listKey, removalKey],
+      ([list, removal]) => {
+        const tokens = removal instanceof Map ? removal : new Map();
+        tokens.set(key, crypto.randomUUID());
+        // Bound the history of refusals. When it fills, bar all older
+        // sessions from writing without deleting any other space's plans.
+        if (tokens.size > maxSpaces) {
+          tokens.clear();
+          tokens.set(listKey, crypto.randomUUID());
+        }
+        return [
+          [listKey, listed(list).filter((other) => other !== key)],
+          [key, undefined],
+          [removalKey, tokens],
+        ];
+      },
+    );
   }
 
   /** Removes the plans of every space, and keeps none from now on. */
   async forget(): Promise<void> {
     this.#ended = true;
-    await forgetPlans(this.#scope);
+    await forgetPlans(this.#scope, this.#owner);
   }
 
   #take({ plans, removal }: Stored) {

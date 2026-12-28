@@ -42,6 +42,7 @@ commonfabric-core-abi = { path = "../abi" }
 commonfabric-core-address = { path = "../address" }
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-protocol = { path = "../protocol" }
 commonfabric-core-server = { path = "../server", features = ["measure"] }
 commonfabric-core-verify = { path = "../verify", features = ["measure"] }
 harness-fabric = { path = "../harness/fabric" }

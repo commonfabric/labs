@@ -224,6 +224,54 @@ describe("kept-plans", () => {
           expect(await records(scope)).toContain(removed);
         });
 
+        it("merges the plans of two pages opened together", async () => {
+          const scope = await browser();
+          const [first, second] = await Promise.all([page(scope), page(scope)]);
+          await first.keep(table([plan(1)]));
+          await second.keep(table([plan(2)]));
+
+          expect(hashes(await page(scope))).toEqual(
+            [plan(1)[0], plan(2)[0]].sort(),
+          );
+        });
+
+        it("discards a wrong digest before writing the record", async () => {
+          const scope = await browser();
+          await (await page(scope)).keep(table([[plan(1)[0], plan(2)[1]]]));
+
+          expect(await records(scope)).toEqual([]);
+        });
+
+        it("keeps a page used again after other spaces evict it", async () => {
+          const scope = await browser();
+          const plans = table([plan(1)]);
+          await (await page(scope)).keep(plans);
+          const open = await page(scope);
+          for (let i = 0; i < 16; i++) {
+            await (await page(scope, { space: "space" + i })).keep(plans);
+          }
+          expect(hashes(await page(scope))).toEqual([]);
+
+          await open.keep(plans);
+
+          expect(hashes(await page(scope))).toEqual([plan(1)[0]]);
+          expect(await records(scope)).toHaveLength(16);
+        });
+
+        it("keeps the last page first even when its plans were already stored", async () => {
+          const scope = await browser();
+          const first = plan(1, 550_000);
+          const second = plan(2, 400_000);
+          const third = plan(3, 450_000);
+          await (await page(scope)).keep(table([first, second]));
+          await (await page(scope)).keep(table([second]));
+          await (await page(scope)).keep(table([third]));
+
+          expect(hashes(await page(scope))).toEqual(
+            [second[0], third[0]].sort(),
+          );
+        });
+
         it("keeps the plans of a table whose buffer is transferred away", async () => {
           const scope = await browser();
           const plans = table([plan(1)]);
@@ -265,6 +313,18 @@ describe("kept-plans", () => {
           ]);
         });
 
+        it("allows a page of another space to keep its plans", async () => {
+          const scope = await browser();
+          const other = await page(scope, { space: "bb" });
+
+          await (await page(scope)).forgetSpace();
+          await other.keep(table([plan(1)]));
+
+          expect(hashes(await page(scope, { space: "bb" }))).toEqual([
+            plan(1)[0],
+          ]);
+        });
+
         it("keeps the plans in memory that the open session named", async () => {
           const scope = await browser();
           await (await page(scope)).keep(table([plan(1)]));
@@ -301,7 +361,9 @@ describe("kept-plans", () => {
           const keys = await records(scope);
           expect(keys).toHaveLength(2);
 
+          const other = await page(scope);
           await kept.forget();
+          await other.keep(table([plan(3)]));
           await kept.keep(table([plan(2)]));
 
           expect(await records(scope)).toEqual([]);
@@ -359,12 +421,26 @@ describe("kept-plans", () => {
       await (await page(scope)).keep(table([plan(1)]));
       const other = await page(scope);
       await preparePlans(scope, [linkKey], () => "aa");
+      const prepared = await page(scope);
+      await preparePlans(scope, [linkKey], () => "aa");
       await other.forgetSpace();
 
-      const kept = await page(scope);
-      await kept.keep(table([plan(2)]));
+      await prepared.keep(table([plan(2)]));
 
       expect(await records(scope)).toEqual([]);
+      expect(hashes(await page(scope))).toEqual([]);
+    });
+
+    it("preserves plans of a newer link when the old one expires", async () => {
+      const scope = await browser("bob");
+      await (await page(scope, { link: "bob" })).keep(table([plan(1)]));
+
+      await forgetPlans(scope, {
+        keys: [linkKey],
+        holds: ([link]) => link === "ada",
+      });
+
+      expect(hashes(await page(scope, { link: "bob" }))).toEqual([plan(1)[0]]);
     });
 
     it("holds nothing after the person has signed out", async () => {

@@ -25,6 +25,7 @@ export {
   type FrameScheduler,
 } from "./scheduler.ts";
 export {
+  holdsWrites,
   type RowTransport,
   type RowTransportListener,
   WebSocketRowTransport,

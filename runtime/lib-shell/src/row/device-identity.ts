@@ -1156,7 +1156,16 @@ export class DeviceIdentity {
         // An older build cannot read a held key, even one with an expired link.
         if (saved === records[0] && "deviceKey" in data) await move();
         try {
-          await forgetPlans(storage);
+          await forgetPlans(storage, {
+            keys: deviceKeys,
+            holds(records) {
+              const current = storedDevice(records);
+              if (current === undefined) return saved === undefined;
+              const active = storedLink(current);
+              return active?.delegate === did &&
+                active.expires === link.expires;
+            },
+          });
         } catch (error) {
           // The next opening finds the expired link again.
           console.error("Could not remove the kept plans", error);

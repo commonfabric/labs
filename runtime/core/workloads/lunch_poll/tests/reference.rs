@@ -421,6 +421,7 @@ impl ReferenceSubject {
                         evidence: None,
                         admitted_at_ms: request.at * 1000,
                         random_seed: [0; 32],
+                        provenance: None,
                     });
                 }
                 Admission::Redelivery { ingress, outcome } => {
@@ -1063,10 +1064,11 @@ fn run_cast(
     .map(|(field, value)| (field.0, Datum::new(value, source.clone())))
     .collect();
     let issuer = machine.datum(Value::Principal(string(&profile_id(viewer).to_string())));
-    machine
-        .world
-        .context
-        .insert(ContextValue::Principal, issuer.clone());
+    let time = machine.datum(Value::Time(request.at));
+    machine.world.context.extend([
+        (ContextValue::Principal, issuer.clone()),
+        (ContextValue::Time, time),
+    ]);
     fields.insert(ISSUER.0, issuer);
     fields.insert(VOTER.0, machine.link(PROFILES, profile_id(viewer)));
     fields.insert(JOINED.0, machine.datum(Value::Bool(joined)));

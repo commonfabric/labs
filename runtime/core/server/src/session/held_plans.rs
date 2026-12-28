@@ -5,14 +5,10 @@
 //! out bytes, so what a browser names has no effect on what it may read, on
 //! what the server computes, or on which plans the message names.
 
-use commonfabric_core_protocol::wire::Reader;
-
 /// The plans that one session can name. A page uses up to about 30.
 const MAX_HELD_PLANS: usize = 64;
 
 const HASH_BYTES: usize = 32;
-const BODY_LENGTH_AT: usize = 6;
-const BODY_AT: usize = 10;
 
 /// The hashes from one `open`, in increasing order.
 #[derive(Default)]
@@ -31,47 +27,7 @@ impl HeldPlans {
     /// Returns the encoded `first` with an empty byte string for each plan
     /// that the browser holds, or `None` if it holds none of them.
     pub(super) fn leave_out(&self, first: &[u8]) -> Option<Vec<u8>> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let (4, mut body) = Reader::message(first).ok()? else {
-            return None;
-        };
-        // The sequence, the subscription, the request and the positions.
-        body.take(8 + 4 + 4 + 8).ok()?;
-        if body.byte().ok()? == 1 {
-            body.take(8).ok()?;
-        }
-        let table_at = first.len() - body.remaining().len();
-        let size = body.u32().ok()? as usize;
-        let table = body.take(size).ok()?;
-        let after = body.remaining();
-
-        let mut plans = Reader::payload(table);
-        let count = plans.count(65_536, HASH_BYTES + 4).ok()?;
-        let mut shorter = (count as u32).to_le_bytes().to_vec();
-        for _ in 0..count {
-            let hash = plans.take(HASH_BYTES).ok()?;
-            let size = plans.u32().ok()? as usize;
-            let bytes = plans.take(size).ok()?;
-            let held = self.0.binary_search_by(|held| held.as_slice().cmp(hash));
-            let bytes = if held.is_ok() { &[] } else { bytes };
-            shorter.extend(hash);
-            shorter.extend((bytes.len() as u32).to_le_bytes());
-            shorter.extend(bytes);
-        }
-        plans.finish().ok()?;
-        if shorter.len() == table.len() {
-            return None;
-        }
-
-        let mut message = first[..table_at].to_vec();
-        message.extend((shorter.len() as u32).to_le_bytes());
-        message.extend(shorter);
-        message.extend(after);
-        let length = (message.len() - BODY_AT) as u32;
-        message[BODY_LENGTH_AT..BODY_AT].copy_from_slice(&length.to_le_bytes());
-        Some(message)
+        commonfabric_core_protocol::protocol::omit_held_plans(first, &self.0)
     }
 }
 

@@ -935,7 +935,7 @@ export default pattern((s:PatternState<State>)=>({
     {s.entries.length === 0 && <cf-empty-state message="Nothing here" />}
     <button className={s.entries.length === 0 ? "empty" : "full"}
       style={{backgroundColor:s.entries.length === 0 ? "gray" : "blue", opacity:0.5}}>Status</button>
-    {s.entries.map(x=><cf-link-preview url={`https://example.org/${x.title}`} />)}
+    {s.entries.map(x=><cf-badge>{x.title}</cf-badge>)}
   </section>
 }));"#;
 
@@ -947,7 +947,7 @@ export const checks=test("rendered controls", t=>{
   const board=Board({});
   return [
     ada.sees(control("cf-empty-state","").message,"Nothing here"),
-    ada.sees(control("cf-link-preview","").count,0),
+    ada.sees(control("cf-badge","").count,0),
     ada.sees(field("New item")["aria-label"],"New item"),
     ada.sees(button("Status").className,"empty"),
     ada.sees(button("Status").style.backgroundColor,"gray"),
@@ -962,13 +962,11 @@ export const checks=test("rendered controls", t=>{
     ada.sees(button("Status").className,"full"),
     ada.sees(button("Status").style,"background-color:blue;opacity:0.5;"),
     ada.sees(button("Status").style.backgroundColor,"blue"),
-    ada.sees(control("cf-link-preview","").url,"https://example.org/Tea"),
+    ada.sees(control("cf-badge","").textContent,"Tea"),
     other.presses(field("New item")),
     ada.presses(field("Another")),
-    ada.sees(control("cf-link-preview","").count,3),
-    ada.sees(control("cf-link-preview","").all.url,[
-      "https://example.org/Tea","https://example.org/Milk","https://example.org/Jam"
-    ]),
+    ada.sees(control("cf-badge","").count,3),
+    ada.sees(control("cf-badge","").all.textContent,["Tea","Milk","Jam"]),
   ];
 });"#;
 
@@ -1065,7 +1063,7 @@ export const parts=test("parts",t=>{{const ada=t.owner("Ada");const app=App({{}}
 fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
     for (step, detail) in [
         (
-            r#"ada.sees(control("cf-link-preview","").url,"x")"#,
+            r#"ada.sees(control("cf-badge","").textContent,"x")"#,
             "ambiguous control",
         ),
         (
@@ -1081,7 +1079,7 @@ fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
             "received \"full\"",
         ),
         (
-            r#"ada.lacks(control("cf-link-preview",""))"#,
+            r#"ada.lacks(control("cf-badge",""))"#,
             "unexpected or ambiguous control",
         ),
         (r#"ada.presses(field("New item"))"#, "missing field message"),
@@ -1193,6 +1191,48 @@ export const fill = test("a fill sends both events", (t) => {
             "{tag}"
         );
     }
+}
+
+/// LABEL-103. A page can name the handler that may write its title and have parts with
+/// handlers of their own.
+#[test]
+fn a_page_with_a_named_writer_has_parts_with_handlers_of_their_own() {
+    let dir = scenario(
+        r#"
+        import {handler,pattern,UI,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Both = {title:string;n:number};
+        const add = handler<{},{n:number}>((_,s)=>{s.n = s.n + 1;});
+        const write = handler<{},{title:string}>((_,s)=>{s.title = "part";});
+        const Shows = pattern((s:PatternState<Both>)=>({
+            [UI]:<section><cf-button onClick={add(s)}>Add here</cf-button><cf-button onClick={write(s)}>Write here</cf-button>{s.title}</section>
+        }));
+        const Counts = pattern((s:PatternState<{n:number}>)=>({
+            [UI]:<section><cf-button onClick={add(s)}>Add there</cf-button></section>
+        }));
+        type State = {n:Default<number,0>;title:WriteAuthorizedBy<Default<string,"">,typeof save>};
+        const save = handler<{},Pick<State,"title">>((_,s)=>{s.title = "saved";});
+        export default pattern((s:PatternState<State>)=>({
+            title:s.title, n:s.n,
+            [UI]:<div><cf-button onClick={save(s)}>Save</cf-button><Shows title={s.title} n={s.n}/><Counts n={s.n}/></div>
+        }));
+        "#,
+        r#"
+        import {button,test} from "@commonfabric/pattern-language/test";
+        import Page from "./main.tsx";
+        export const presses = test("the page writes its title",t=>{
+            const ada = t.owner("Ada");
+            const page = Page({});
+            return [
+                ada.presses(button("Save")),
+                ada.sees(page.title,"saved"),
+            ];
+        });
+        "#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS the page writes its title\n"
+    );
 }
 
 #[test]

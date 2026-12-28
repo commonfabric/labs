@@ -131,6 +131,8 @@ pub struct Client {
     pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
     pub(crate) lock_edits: bool,
+    /// Whether the server reads what this client states with an event.
+    pub(crate) statements: bool,
     pub(crate) system_patterns: Option<Arc<Json>>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
@@ -721,6 +723,7 @@ impl Client {
             writer: None,
             auto_reconnect: true,
             lock_edits: ready.lock_edits,
+            statements: ready.statements,
             system_patterns: None,
         }
     }
@@ -783,6 +786,18 @@ impl Client {
         Ok(client)
     }
 
+    /// Opens another session on this socket for the same principal, branch and
+    /// grant. The server counts subscriptions by session, so a caller that
+    /// follows many views can spread them over several.
+    pub async fn open_parallel_session(&self) -> Result<Self> {
+        let mut client = self
+            .open_further_session_with_grant(self.credentials.clone(), self.reads_for.clone())
+            .await?;
+        client.branch = self.branch;
+        client.auto_reconnect = self.auto_reconnect;
+        Ok(client)
+    }
+
     /// The lineage the deployment signed for a system pattern.
     pub fn system_lineage(&self, name: &str) -> Option<Id> {
         crate::fixed(self.system_patterns.as_ref()?[name].as_str()?).ok()
@@ -832,6 +847,7 @@ mod tests;
 struct Ready {
     interaction: commonfabric_core_protocol::interaction::Session,
     lock_edits: bool,
+    statements: bool,
     session: u32,
     principal: MlDsa65Did,
     routes: Arc<Routes>,
@@ -1266,6 +1282,8 @@ impl Connection {
                 let ready = Ready {
                     interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
+                    statements: (offers.iter())
+                        .any(|name| name == commonfabric_core_protocol::statement::FEATURE),
                     session: id,
                     principal: proof.principal.clone(),
                     routes: routes.clone(),

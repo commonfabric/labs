@@ -167,6 +167,20 @@ describe("EngineSession", () => {
         });
       }
 
+      it("ignores a refusal for a view that already closed", () => {
+        const spaces: (string | undefined)[] = [];
+        const session = new EngineSession(signedSocket(), {
+          fill: (table) => table,
+          refused: (space) => spaces.push(space),
+        });
+        const view = session.mount();
+        view.close();
+
+        session.receive({ ...refused, subId: view.subId }, new Uint8Array());
+
+        expect(spaces).toEqual([]);
+      });
+
       it("reports the space of a view that this session opened", async () => {
         const spaces: (string | undefined)[] = [];
         const session = new EngineSession(signedSocket(), {

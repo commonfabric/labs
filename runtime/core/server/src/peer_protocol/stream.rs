@@ -148,6 +148,7 @@ fn gate_stop(gate: &dyn InterconnectGate, space: &str, epoch: u64, refusal: Gate
 struct Watched {
     instance: [u8; 32],
     names: BTreeSet<String>,
+    open_levels: usize,
     basis: Option<Basis>,
     /// The digest of the last image sent, apart from its cut.
     sent: Option<[u8; 32]>,
@@ -160,6 +161,7 @@ impl Watched {
         Self {
             instance: watch.instance,
             names: watch.export_names,
+            open_levels: watch.open_levels.unwrap_or(0).into(),
             basis: None,
             sent: None,
             plans: BTreeSet::new(),
@@ -207,7 +209,7 @@ impl Watched {
                     )
                 })
                 .collect(),
-            height: exports.height.try_into().map_err(|_| ())?,
+            height: exports.levels.try_into().map_err(|_| ())?,
         };
         self.basis = Some(exports.basis);
         let encode = |image: &Image| {
@@ -258,7 +260,8 @@ fn update(
         {
             return true;
         }
-        let Some(exports) = source.exports(watched.instance, &watched.names) else {
+        let exports = source.exports(watched.instance, &watched.names, watched.open_levels);
+        let Some(exports) = exports else {
             update.frames.push(encode(Reply::Refused {
                 watch_id: Some(watch_id),
             }));

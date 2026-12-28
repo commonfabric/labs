@@ -845,7 +845,9 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                 "lock-edits",
                 "d52-compact",
                 "first-view",
-                "held-plans"
+                "held-plans",
+                "editor-occurrence",
+                "event-provenance"
             ])
         );
         let (mut socket, welcome) = server.connect().await;

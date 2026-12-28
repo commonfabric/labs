@@ -57,11 +57,11 @@ T-REPLICA-13
 T-REPLICA-14
 
 # Client replica: the plans that a browser keeps. Run by
-# client/test/host/kept-plans.test.ts and lib-shell/test/held-plans.test.ts.
+# runtime/client/test/host/kept-plans.test.ts and runtime/lib-shell/test/held-plans.test.ts.
 T-REPLICA-15
 
 # Connection and compatibility: the plans that an `open` names. Run by
-# server/tests/describe_read.rs and server/src/session/held_plans.rs.
+# runtime/core/server/tests/describe_read.rs and runtime/core/server/src/session/held_plans.rs.
 T-CONN-17
 T-SERVER-19
 
@@ -94,7 +94,7 @@ T-EFFECT-24
 T-CORE-20
 
 # Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
-# LIFE-93), which are not built.
+# LIFE-93), which are not built except for LIFE-99.
 T-LIFE-26
 T-LIFE-27
 
@@ -112,12 +112,29 @@ T-LIFE-29
 # verify/tests/upgrade.rs.
 T-LIFE-30
 
+# Lifecycle and migration: compiling an installed plan again (LIFE-99). Run by
+# server/tests/support/recompiled_plans.rs.
+T-LIFE-31
+
+# An update that may not loosen a pattern (LIFE-91). Run by
+# server/tests/space_admin_wire.rs, exec/tests/space_admin.rs and verify/tests/compare.rs.
+T-LIFE-32
+
 # Which slots of a page stay without a view, and what stands there.
 T-CLIENT-40
+T-CLIENT-42
 
 # How large writes let commits pass.
 T-STORE-32
 T-STORE-33
+
+# A large write waits for the log outside the turn (STORE-94). Run by
+# store/tests/store.rs, server/src/directory/create.rs and
+# server/src/directory/remote/tests.rs.
+T-STORE-34
+
+# The entries of the change index. Run by `cargo test -p commonfabric-core-store`.
+T-STORE-35
 
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,

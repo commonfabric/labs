@@ -571,6 +571,41 @@ describe("held plans", () => {
     expect(await browser.records()).toHaveLength(1);
   });
 
+  it("removes only the inline space's plans on a refusal after reconnect", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    const space = "44".repeat(32);
+    await device.keptPlans(space)!.keep(whole);
+    await browser.page(device, whole);
+    expect(await browser.records()).toHaveLength(2);
+    const { connection, deliver } = await browser.open(device);
+    const view = connection.engine.mount();
+    view.adopt({
+      kind: "subscribe",
+      requestId: 1,
+      space,
+      view: 0,
+      subId: view.subId,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 1 },
+      heldPlanHashes: [],
+      includeChanges: true,
+    });
+
+    deliver(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId: view.subId,
+      requestId: 1,
+      reason: "refused",
+      code: "not-found",
+    }));
+    await turn();
+
+    expect(await browser.records()).toHaveLength(1);
+    expect(claim((await browser.page(device, named)).open)).toEqual([hash]);
+  });
+
   it("are removed when the server does not find the page's address", async () => {
     const browser = new Browser();
     const device = await browser.link(new SigningKey());
