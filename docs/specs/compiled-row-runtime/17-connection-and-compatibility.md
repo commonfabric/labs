@@ -120,11 +120,21 @@ named features.
   With `failed-parts`, the policy of a browser delivery also names the places
   of sub-patterns that the server could not draw
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
-  session without it, those places stay empty.
+  session without it, those places stay empty except at the depth limit
+  (XSPACE-59), where every session gets the same text.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
   With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
   page that does not list it receives the refusal of the whole view instead,
   because a list without rows would look empty. A server that opens a view of
   another server for a page does not list it either.
+  The optional `parts` feature says that the page opens the instances it shows
+  with subscriptions of their own. The server then sends the address of each
+  instance and draws none of them (CLIENT-41).
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -303,7 +313,8 @@ closes that connection without an `open`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. It asks for a change list if the session listed
+     `first-drawing`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.

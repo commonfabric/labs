@@ -706,6 +706,36 @@ fn internal_events_survive_reopen_in_unsigned_ingress_order_and_complete_once() 
 }
 
 #[test]
+fn an_event_names_the_batch_of_its_outcome_to_its_own_principal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let boundary = i64::MAX as u64;
+    let mut events = open_with_memory_journal(store, 4, boundary).unwrap();
+    let event = events.reserve_internal(PRINCIPAL, TARGET).unwrap();
+    let ingress = event.ingress();
+    assert!(ingress > boundary);
+    let batch = |events: &EventAdmission<'_>, ingress, principal| {
+        let mut reader = events.store().reader().unwrap();
+        reader.read(|s| s.event_batch(ingress, principal)).unwrap()
+    };
+    assert_eq!(batch(&events, ingress, PRINCIPAL), None);
+
+    events
+        .write_batch(1, &[], |writer| enqueue_internal(writer, &event, Some(1)))
+        .unwrap();
+    assert_eq!(batch(&events, ingress, PRINCIPAL), None, "no outcome yet");
+
+    events
+        .write_batch(2, &[], |writer| {
+            complete_internal(writer, ingress, 2, b"outcome")
+        })
+        .unwrap();
+    assert_eq!(batch(&events, ingress, PRINCIPAL), Some(2));
+    assert_eq!(batch(&events, ingress, PrincipalId([4; 32])), None);
+    assert_eq!(batch(&events, ingress + 1, PRINCIPAL), None);
+}
+
+#[test]
 fn an_internal_event_cannot_complete_in_its_enqueue_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");

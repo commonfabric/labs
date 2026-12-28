@@ -1053,6 +1053,15 @@ impl Survey {
         &mut self,
         tree: &mut render::Composition,
     ) -> Result<Vec<render::Command>, Refusal> {
+        self.paint_with_budget(tree, &mut EvalCounters::default(), 1_000_000)
+    }
+
+    fn paint_with_budget(
+        &mut self,
+        tree: &mut render::Composition,
+        counters: &mut EvalCounters,
+        fuel: u64,
+    ) -> Result<Vec<render::Command>, Refusal> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let plan = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
@@ -1084,15 +1093,8 @@ impl Survey {
             world: &self.world,
         };
         eval.query_bindings = Some(&snapshot);
-        tree.refresh(
-            &eval,
-            &request,
-            &snapshot,
-            &mut self.labels,
-            &mut EvalCounters::default(),
-            1_000_000,
-        )
-        .map(|batch| batch.commands)
+        tree.refresh(&eval, &request, &snapshot, &mut self.labels, counters, fuel)
+            .map(|batch| batch.commands)
     }
 }
 
@@ -3831,6 +3833,50 @@ fn structured_claims_bind_the_issuer_and_reject_an_unlisted_writer() {
     );
 }
 
+/// A certificate says that the named writer wrote the value. Nobody wrote the
+/// declared default of a new row.
+#[test]
+fn a_default_in_a_new_row_gives_no_evidence() {
+    let mut app = Survey::source(
+        r#"import {pattern,handler,type PatternState,type Default,
+            type AddIntegrity,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Item = {title:string;seal:WriteAuthorizedBy<AddIntegrity<Default<string,"open">,"desk">,typeof settle>};
+        type State = {items:Default<Item[],[]>};
+        const settle=handler<void,State>((_,s)=>{for(const item of s.items)item.seal="closed";});
+        const add=handler<void,State>((_,s)=>{s.items.push({title:"plain"})});
+        const forge=handler<void,State>((_,s)=>{s.items.push({title:"forged",seal:"open"})});
+        export const App=pattern((s:PatternState<State>)=>({
+            items:s.items,settle:settle(s),add:add(s),forge:forge(s)}));"#,
+    );
+    let relation = app.relation("items");
+    let field = app.field(relation, "seal");
+    let seal = |app: &Survey| {
+        let mut rows = app
+            .world
+            .rows
+            .iter()
+            .filter(|(k, _)| k.relation == relation);
+        let (_, row) = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        let value = &row.fields[&field];
+        let label = app.labels.resolve(&value.label).unwrap();
+        ((*value.value).clone(), label.integrity().to_vec())
+    };
+    assert!(
+        app.invoke("forge", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+    app.send("add", vec![]);
+    assert_eq!(seal(&app), (Value::Text("open".into()), vec![]));
+    app.send("settle", vec![]);
+    let (value, claims) = seal(&app);
+    assert_eq!(value, Value::Text("closed".into()));
+    assert!(claims.contains(&IntegrityAtom::PolicyCertified {
+        policy_id: "desk".into(),
+        enforcer: None,
+    }));
+}
+
 #[test]
 fn handler_draws_advance_within_an_event_and_replay_on_retry() {
     let mut app = Survey::source(
@@ -4400,6 +4446,66 @@ fn t_xspace_15_per_reference_guards_strict_count_and_storing_a_link() {
             .iter()
             .any(|(k, r)| k.relation == saved && *r.fields[&field].value == reference(&key(1)))
     );
+}
+
+#[test]
+fn scalar_parts_share_the_fuel_of_the_page() {
+    let mut host = Survey::source(
+        r#"import {pattern,UI,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+        type Input={editor:PatternRef<{},{title:string}>};
+        export const Composer=pattern((s:PatternState<Input>)=>{
+            const current=s.editor({});
+            return {[UI]:<div>{current.title}{current.title}</div>};
+        });"#,
+    );
+    let child = Survey::source(
+        r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        export const Editor=pattern((_:PatternState<{}>)=>({title:"Editor",[UI]:<p>edit</p>}));"#,
+    );
+    let hash = executable_hash(&child.plan).unwrap();
+    let installed =
+        InstalledPlan::install_with_imports(&encode_executable(&child.plan).unwrap(), hash, &[])
+            .unwrap();
+    let view = ViewId(child.lock.views.active[&format!("{}.[UI]", child.root)]);
+    host.library.push((installed, view));
+    let use_id = SubPlanUseId(100);
+    host.plan.sub_plans.insert(
+        use_id,
+        SubPlanUse {
+            mode: SubPlanMode::Once,
+            site: SiteId([1; 32]),
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    host.set_input(
+        "editor",
+        Value::Reference(commonfabric_core_exec::Reference::Pattern {
+            use_id,
+            bindings: Default::default(),
+        }),
+    );
+    let mut counters = EvalCounters::default();
+    let commands = host
+        .paint_with_budget(&mut Default::default(), &mut counters, 65536)
+        .unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command,
+                render::Command::Minimum { text: Some(shown), .. } if *shown.value == text("Editor")
+            ))
+            .count(),
+        2
+    );
+    assert!(matches!(
+        host.paint_with_budget(
+            &mut Default::default(),
+            &mut Default::default(),
+            counters.fuel_used - 1
+        ),
+        Err(Refusal::Limit)
+    ));
 }
 
 #[test]

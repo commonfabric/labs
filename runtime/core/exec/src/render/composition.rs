@@ -668,6 +668,7 @@ impl<'a> Frame<'a> {
             );
             eval.query_bindings = child.provider;
             if let Some(field) = scalar {
+                let start = self.counters.fuel_used;
                 let text = crate::client::projected::slot_text(
                     &eval,
                     sub.view,
@@ -675,7 +676,10 @@ impl<'a> Frame<'a> {
                     &sub.display,
                     self.labels,
                     self.counters,
-                )?;
+                    self.fuel,
+                );
+                self.charge(self.counters.fuel_used - start)?;
+                let text = text?;
                 self.output.commands.push(Command::Minimum {
                     parent: address.clone(),
                     text: Some(text.clone()),

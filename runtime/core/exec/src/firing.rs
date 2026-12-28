@@ -452,16 +452,27 @@ pub fn answer(
         return Err(Refusal::InvalidInput);
     };
     let label = LabelDictionary::new().public();
-    let decoded = answer.and_then(|bytes| {
+    let answer = answer.and_then(|bytes| {
         let text = Text::from_index_key(bytes).ok()?;
-        let json = serde_json::from_str(&String::from_utf16(&text.to_utf16()).ok()?).ok()?;
-        let result = native::decode(schema, &json, &label)?;
+        String::from_utf16(&text.to_utf16()).ok()
+    });
+    let json = answer
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    // A result is JSON. A harness that ends a request without one sends the
+    // reason as plain text.
+    let reason = answer
+        .as_deref()
+        .filter(|text| json.is_none() && !text.trim().is_empty())
+        .unwrap_or("Agent request failed");
+    let decoded = json.as_ref().and_then(|json| {
+        let result = native::decode(schema, json, &label)?;
         crate::client::encode_field(plan, ty, &Datum::new(result, label.clone())).ok()
     });
     value.insert(1, Stored::Bool(false));
     match decoded {
         Some(result) => value.insert(3, result),
-        None => value.insert(0, Stored::text(&"Agent request failed".into())),
+        None => value.insert(0, Stored::text(&reason.into())),
     };
     row.fields.insert(8, Stored::Int(1));
     Ok(())
@@ -478,6 +489,61 @@ fn member(plan: &ExecutablePlan, output: TypeId, field: u32) -> Result<TypeId, R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_firings_leave_the_public_allowance_available() {
+        use crate::{Row, RowKey};
+        use commonfabric_core_ir::identity::Id;
+
+        let mut labels = LabelDictionary::new();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("ada".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut world = World::default();
+        let budget = RuleBudget {
+            fuel: 1000,
+            effects: 2,
+            interval_seconds: 1,
+        };
+        for (n, (relation, time, existence)) in [
+            (1, 999, labels.public()),
+            (1, 1000, private.clone()),
+            (1, 1001, private.clone()),
+            (1, 1002, labels.public()),
+            (2, 1003, labels.public()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = RowKey {
+                relation: RelationId(relation),
+                id: Id::from_bytes([n as u8; 32]),
+            };
+            let at = Datum::new(Value::Int(time), labels.public());
+            world.rows.insert(
+                key,
+                Row {
+                    existence,
+                    fields: [(FieldId(6), at)].into(),
+                },
+            );
+        }
+        let allowance = Allowance::at(&budget, 1003);
+        let usage = allowance.usage(RuleId(1), &world, &labels).unwrap();
+        assert!(!allowance.permits(usage[labels.resolve(&private).unwrap()]));
+        assert_eq!(usage[labels.resolve(&labels.public()).unwrap()], 1);
+        assert!(allowance.permits(usage[labels.resolve(&labels.public()).unwrap()]));
+        let renewed = Allowance::at(&budget, 2000);
+        assert!(
+            renewed
+                .usage(RuleId(1), &world, &labels)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn an_allowance_renews_at_the_next_interval() {

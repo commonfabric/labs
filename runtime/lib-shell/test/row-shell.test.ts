@@ -1,6 +1,9 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
-import type { PendingEvents } from "../../client/src/host/pending-events.ts";
-import { changedReview } from "@commonfabric/client";
+import {
+  type PendingEvents,
+  PendingEventsStore,
+} from "../../client/src/host/pending-events.ts";
+import { changedReview, type UnseenReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
@@ -62,6 +65,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
@@ -361,19 +365,64 @@ function first(generation: bigint, subId = 1): FirstMessage {
   };
 }
 
+const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
+  ({ class: "evidence", unseen, value }) satisfies UnseenReview;
+
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
+      "The page changed while you pressed. Look again and press once more.",
+    );
+    expect(refusalMessage(unseen("covered"))).toBe(
+      "Nothing happened, because a part of this control is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("covered", " 20 euros\n to Ana "))).toBe(
+      "Nothing happened, because “20 euros to Ana” is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("away", "a".repeat(80)))).toBe(
+      `Nothing happened, because “${
+        "a".repeat(59)
+      }…” was out of view. Look at it and press once more.`,
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
-      "The action could not be completed (guard).",
+      "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
+    );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
+    );
+  });
+
+  it("says who may act, and tells a missing sign-in from a missing right", () => {
+    expect(refusalMessage({ class: "role", case: "owner" })).toBe(
+      "Only an owner of this space can do this.",
+    );
+    expect(refusalMessage({ class: "role", case: "writer" })).toBe(
+      "Only people who can edit this space can do this.",
+    );
+    expect(refusalMessage({ class: "session", case: "ended" })).toBe(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(refusalMessage({ class: "session", case: "scope" })).toBe(
+      "The access that this session was given does not cover this action.",
+    );
+    expect(refusalMessage({ class: "unsupported", case: "branch" })).toBe(
+      "This action is not supported yet.",
+    );
+    // A later server can state something that this page does not know.
+    expect(refusalMessage({ class: "role" })).toBe(
+      "Your role in this space does not allow this.",
+    );
+    expect(refusalMessage({ class: "session" })).toBe(
+      "This session cannot do this.",
     );
   });
 
@@ -416,6 +465,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
@@ -821,6 +878,55 @@ describe("Compiled-row shell", () => {
     expect(went).toEqual([]);
   });
 
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
+    const asked: unknown[] = [];
+    let fails = false;
+    const bindings = {
+      navigate() {},
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
+      lifetimeMs: 1000n,
+    };
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
+  });
+
   it("locates a guest holder on the page's origin only where one is named", () => {
     const assets = { worker: "/worker.js", wasm: "/core.wasm" };
     const original = Object.getOwnPropertyDescriptor(globalThis, "location");
@@ -944,6 +1050,153 @@ describe("Compiled-row shell", () => {
       "Invalid action",
     );
     expect(original.pending).toEqual([]);
+    original.close();
+  });
+
+  it("sends an action again when the server cannot open its space yet", async () => {
+    using time = new FakeTime();
+    const { original, peer, events } = run(disk());
+    let attempts = 0;
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      return ++attempts === 1
+        ? Promise.reject(new DirectoryBusy(250))
+        : Promise.resolve({
+          kind: "undisclosed",
+          generation: 1n,
+          clientEventId: event.clientEventId,
+        });
+    };
+    await original.boot();
+    const receipt = original.invoke(events[0], "Edit");
+    await time.tickAsync(249);
+    expect([attempts, original.pending.length]).toEqual([1, 1]);
+    await time.tickAsync(1);
+    expect((await receipt).kind).toBe("undisclosed");
+    expect(attempts).toBe(2);
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one", async () => {
+    const { original, peer, events } = run(disk());
+    peer.send = () => true;
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    expect(original.discard("e1")).toBe(2);
+    expect((await first).kind).toBe("rejected");
+    expect(await later).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one after a reconnection", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => true;
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: {
+          kind: "refused",
+          clientEventId,
+          generation: 1n,
+          reason: { class: "handler", detail: "No" },
+        },
+      });
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    await original.reconnected();
+    expect((await first).kind).toBe("refused");
+    expect(original.pending).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(await Promise.race([later, undefined])).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("reports the saved actions before there is a connection", async () => {
+    const storage = disk();
+    const { original, peer, events, server } = run(storage);
+    const saved = new PendingEventsStore(
+      server.identity,
+      "actor",
+      "tab",
+      storage,
+    );
+    saved.track(events[0], "Edit");
+    await saved.persist();
+
+    peer.connect = () => new Promise(() => {});
+    const seen: number[] = [];
+    original.watch(() => seen.push(original.waiting.length));
+    original.boot();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(seen).toEqual([1]);
+    original.close();
+  });
+
+  it("gives up one waiting action with those that depend on it, and sends the others", async () => {
+    using time = new FakeTime(1000);
+    const { original, peer, events } = run(disk());
+    const sent: string[] = [];
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind === "event") sent.push(event.clientEventId);
+      return true;
+    };
+    const shown: EventOutcome[] = [];
+    const detach = original.attach((outcome) => shown.push(outcome));
+    let changes = 0;
+    original.watch(() => changes++);
+    await original.boot();
+    expect(original.waiting).toEqual([]);
+    // The second action depends on the first.
+    for (const event of events) original.submit(event, "Edit");
+    original.submit(
+      { ...events[2], clientEventId: "e4", space: "cc" },
+      "Elsewhere",
+    );
+    await original.settle({
+      kind: "busy",
+      clientEventId: "e1",
+      retryAfterMs: 30_000,
+    });
+    time.tick(500);
+    // The first one waits after its answer, and the third one behind it.
+    expect(original.hasUnsent).toBe(true);
+    const [here, elsewhere] = original.waiting;
+    expect([here.space, here.first.clientEventId, here.count, here.since])
+      .toEqual(["aa", "e1", 3, 1000]);
+    expect([elsewhere.space, elsewhere.count]).toEqual(["cc", 1]);
+    expect(changes).toBeGreaterThan(0);
+
+    sent.length = 0;
+    changes = 0;
+    expect(original.discard("e1")).toBe(2);
+    expect(sent).toEqual(["e3"]);
+    expect(shown.map(({ kind, clientEventId }) => [kind, clientEventId]))
+      .toEqual([["rejected", "e1"]]);
+    expect([original.discarded("e1"), original.discarded("e3")]).toEqual([
+      true,
+      false,
+    ]);
+    expect(original.waiting.map(({ count }) => count)).toEqual([1, 1]);
+    // Both are on their way.
+    expect(original.hasUnsent).toBe(false);
+    expect(changes).toBeGreaterThan(0);
+
+    detach();
+    expect(original.discard("e1")).toBe(0);
+    expect(shown).toHaveLength(1);
     original.close();
   });
 
