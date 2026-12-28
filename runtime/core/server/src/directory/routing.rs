@@ -5411,7 +5411,7 @@ impl Shared {
                 };
                 let mut dictionaries = frame().dictionaries;
                 let left = admission.left.as_ref();
-                let evaluate = || {
+                let mut evaluate = || {
                     let mut demand = available
                         .then(|| Demand::new(live, peer, m, options, branch, presented))??;
                     let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
@@ -5428,7 +5428,19 @@ impl Shared {
                     Some((demand, rows, issues, activation))
                 };
                 let evaluated = self.beside_withdrawals(peer, authority, || {
-                    Left::during(left.filter(|_| available), evaluate)
+                    Left::during(left.filter(|_| available), || {
+                        if !available || m.instance == live.instance {
+                            return Ok(evaluate());
+                        }
+                        // Opening an application view looks up its instance, renders
+                        // it and gathers issues and activation for the same turn.
+                        // Keep one read mark until those lookups have finished.
+                        commonfabric_core_store::binding::Reader::with_snapshot(
+                            &live.reader,
+                            crate::lifecycle::now() / 1000,
+                            evaluate,
+                        )
+                    })
                 });
                 let Some(evaluated) = evaluated else {
                     live.application.forget_reads();
@@ -5442,7 +5454,7 @@ impl Shared {
                     live.application.forget_reads();
                     return Ok(());
                 }
-                if let Some((mut demand, rows, issues, activation)) = evaluated {
+                if let Some((mut demand, rows, issues, activation)) = evaluated? {
                     let Some(rows) = rows else {
                         // A view that needs the closed Home for all that it
                         // shows opens when the Home does.
@@ -13757,6 +13769,29 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             "expected reconnected browser session to receive projected 'ready' and 'Fresh idea'"
         );
         Ok(())
+    }
+
+    #[test]
+    fn opening_a_directory_member_view_uses_one_read_mark() -> HostResult<()> {
+        with_editor_page(
+            DIRECTORY_MEMBER_VIEW,
+            |shared, turn, [(owner, inbox), _], page| {
+                let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                close_view(shared, turn, owner, inbox, 1)?;
+                let work =
+                    |turn: &Turn| turn.slot.live.as_ref().unwrap().reader.borrow().take_work();
+                work(turn);
+                open_view(shared, turn, owner, inbox, page.instance, view, 2)?;
+                let rows = work(turn).rows_read;
+                let live = turn.slot.live.as_ref().unwrap();
+                assert!(live.subscribers[&owner.id].demands.contains_key(&2));
+                // Reopening the installed page includes one read of the
+                // snapshot versions for all the application lookups.
+                assert!((1..=5).contains(&rows), "read {rows} rows");
+                Ok(())
+            },
+        )
     }
 
     #[test]
