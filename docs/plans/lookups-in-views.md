@@ -1,23 +1,23 @@
 # Look up the rows of a filtered list on a page
 
-A page that shows `rows.filter((r) => r.room === current)` reads every row of
-the list, unless the filter has one of a few forms that an index can serve. The
-time and the memory of opening such a page grow with the whole list and not with
-the rows that match. A press can load the same list again, if the page also
-shows instances of other patterns. This plan extends the forms.
+A page that shows `rows.filter((r) => r.room === current && r.open)` can
+read one range of an index. Where no index serves the page, the time and
+memory of opening it grow with the whole list. A press can load the same
+list again. This plan extends the forms that an index can serve.
 
 - [ ] Step 1: lists whose rows have references, records or arrays
-- [ ] Step 2: a filter without a window
-- [ ] Step 3: several tests in one filter
+- [x] Step 2: a filter without a window
+- [x] Step 3: several tests in one filter
 - [ ] Step 4: a test for the row itself
-- [ ] Step 5: a test for an absent field
+- [x] Step 5: a test for an absent field
 - [ ] Step 6: a test for a field behind a reference
 - [ ] Step 7: a page that reads one list in several ways
 
 ## What the patterns need
 
-The 140 entries of `patterns/` compile to 199 queries that read a stored list
-for a page. Five of them use an index. These are the other 194:
+The survey for this plan covers 140 entries of `patterns/` and 199 queries
+that read a stored list for a page. Five use an index in the survey. The
+table groups the other 194 by the work each query needs.
 
 | Queries | Filter | What makes them faster |
 | --- | --- | --- |
@@ -58,10 +58,10 @@ handlers and the key of an absent field. This plan covers the filters of views.
 ## Steps
 
 1. **Lists with references, records or arrays.** `plain_columns` in
-   `exec/src/eval/indexed.rs` refuses an index if any field of the list holds
-   one of these, also a field that the filter does not read. Only the fields in
-   the index key have to be scalars. Of the 31 filters that an index can serve,
-   11 read lists of scalars only, one reads a list with records, 14 read a list
+   `verify/src/plan/lookup.rs` accepts records and arrays of scalars. A stored
+   reference elsewhere in a row still prevents an indexed view of that list.
+   Of the 31 filters that an index can serve, 11 read lists of scalars
+   only, one reads a list with records, 14 read a list
    with references to rows, and 5 read a list with references to instances.
 
    Records and arrays of scalars need no other row, and neither does a
@@ -71,26 +71,31 @@ handlers and the key of an absent field. This plan covers the filters of views.
    that the selected rows name, and not those of the whole list. The labels of
    the reference and of the row that it names count as they do today.
 
-   `sorted_window_for` has two more limits. It needs a window with constant
-   bounds, and FabriChat's window grows with a value of the page. It also
-   refuses a list that each person has for themselves, as the rooms of
-   FabriChat's manager are.
-2. **A filter without a window.** `row_lookup` in the verifier accepts a final
-   projection only behind a window, and `sorted_window_for` in the server
-   accepts none. The projection cannot change which rows the filter selects, so
-   the window is not needed. The two parts of a `concat` are two lookups.
-3. **Several tests.** `equality` accepts one comparison. The index key gets one
-   column for each test. The order of the tests does not matter, and two filters
-   after each other count as one. `!row.deleted` compares with `false`. A
-   condition that reads no row is computed first. If it is false, the page reads
-   no row, and the result carries the label of the condition.
+   `sorted_window_for` has two more limits. When a window is present,
+   it needs constant bounds. FabriChat's window grows with a value of the
+   page. The lookup also needs a per-space list. Each person has their own
+   list of rooms in FabriChat's manager.
+2. **A filter without a window.** A final projection can draw the selected
+   rows without a window when it does not need another scan. The evaluator
+   presents the matches in input order. On a page with a scalar input
+   and a filtered list, the server binds the input before reading the
+   range. A configured root with per-user fields keeps its session so the
+   viewer gets the stored values and their labels.
+3. **Several tests.** One index key holds up to four distinct fields in the
+   order the filter tests them. Consecutive filters contribute to the same
+   key. `!row.deleted` compares with `false`. The evaluator runs the whole
+   predicate, including conditions independent of the row. On a miss the
+   server reads a row matching the longest available prefix in each class,
+   so later conditions keep their labels. When a class cannot be observed
+   through these rows the server reads the whole list. Both signs of zero
+   share a key. A comparison with `NaN` uses the whole list.
 4. **The row itself.** `rows.filter((r) => r === chosen)` reads one row by its
    identity. A row that was removed gives an empty list. No index compares
    anything here, so the label of the list's membership comes from the classes
    that the store keeps for each list, as it does for a window.
 5. **An absent field.** An index keeps the rows without the field in a range of
-   their own (CORE-91). `equality` has to accept the test and seek that range. A
-   lookup of a value goes on to skip them.
+   their own (CORE-91). A test for `undefined` seeks that range. A lookup of a
+   present value skips it.
 6. **A field behind a reference.** `reference_lookup` in the verifier accepts
    such a filter for a number and one required reference. The page then looks up
    the row that is referred to, and the rows that refer to it by the inverse
@@ -110,12 +115,13 @@ handlers and the key of an absent field. This plan covers the filters of views.
   step run with it before the merge, with a private field in the filter.
 - Each step reports the rows that an opening and a press read, with 100 and with
   10,000 rows in the list, without `CF_CHECK_LOADS`.
-- The compiler and the verifier decide with the same function, so a form that
-  the verifier accepts would be written at once. A step that adds a form
-  therefore lands in two releases. In the first the function accepts the form,
-  and the compiler has a separate check that leaves it out. The second removes
-  that check, once the published browser module and the deployed server accept
-  the form.
+- The compiler can add a physical index without declaring the read. The
+  server finds the matching key directly. The new filter forms stay out of
+  `index_reads` and the CLI listing until deployed verifiers accept those
+  declarations.
+- A new declaration needs two releases. The first teaches verifiers to
+  accept it. Once the published browser module and the deployed server
+  accept it, the compiler can emit it.
 - A new index makes each insertion write one more key. The second release of a
   step names the patterns that get an index.
 

@@ -200,7 +200,7 @@ pub(super) async fn open_with_reader(
 ) -> (Socket, [u8; 32]) {
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
-        understands.push("list-reason".into());
+        understands.extend(["list-reason".into(), "failed-parts".into()]);
     }
     open_with_features(url, signer, kind, reads_for, understands).await
 }

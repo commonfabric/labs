@@ -2597,6 +2597,50 @@ fn member_verb_accepts_the_same_optional_arguments_from_ui_and_handler() {
 }
 
 #[test]
+fn a_part_calls_a_verb_with_no_data_or_with_one_value() {
+    let source = |props: &str, body: &str| {
+        format!(
+            r#"import {{UI,pattern,handler,type Default,type PatternState,type Verb}} from '@commonfabric/pattern-language';
+type State = {{ n:Default<number,0>; label:Default<string,""> }};
+type Props = {{ next:Verb<void>; name:Verb<string>; note:Verb<{{text:string}}>; typed:Verb<{{detail:{{value:string}}}}> }};
+const next = handler<void,State>((_,s)=>{{s.n=s.n+1;}});
+const name = handler<string,State>((text,s)=>{{s.label=text;}});
+const typed = handler<{{detail:{{value:string}}}},State>(({{detail}},s)=>{{s.label=detail.value;}});
+const note = handler<{{text:string}},State>(({{text}},s)=>{{s.label=text;}});
+export const Part = pattern((s:PatternState<Props>)=>({{[UI]:
+  {body}
+}}));
+export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));"#
+        )
+    };
+    let props = "next={next(s)} name={name(s)} note={note(s)} typed={typed(s)}";
+    let button = |event: &str| source(props, &format!("<button onClick={{{event}}}>Go</button>"));
+    for event in [
+        "s.next",
+        "()=>s.next()",
+        r#"()=>s.name("Ada")"#,
+        r#"()=>s.note({text:"Ada"})"#,
+    ] {
+        linked(&request(&button(event)));
+    }
+    // Each refusal names the event of the button, or a place in it.
+    for (event, rule) in [
+        ("s.name", "Type error"),
+        ("s.note", "Type error"),
+        ("()=>{s.next();}", "PLAN-61"),
+        ("(at)=>s.next()", "Type error"),
+        ("()=>s.name(1)", "Type error"),
+        ("()=>s.next(1)", "Type error"),
+    ] {
+        let error = refused(&request(&button(event)), rule);
+        assert_eq!(error.line, 9, "{event}: {error:?}");
+        assert!(error.column >= 19, "{event}: {error:?}");
+    }
+    let input = "<cf-input oncf-input={s.typed}/>";
+    linked(&request(&source(props, input)));
+}
+
+#[test]
 fn child_verb_captures_only_the_compacted_handler_arguments() {
     use commonfabric_core_ir::plan::{Binding, InputId, ParameterId, TemplateNode};
     let (app, plan) = linked(&request(
@@ -5043,6 +5087,44 @@ fn written_handler_and_identical_inherited_policy_link_to_the_writer() {
             .values()
             .any(|p| p.authorized_writers.is_some())
     );
+}
+
+/// LABEL-103. A page can name the writers of a list and give the list to a card. No
+/// handler of the card's plan is one of them.
+#[test]
+fn a_card_gets_a_list_whose_writer_is_a_handler_of_the_page() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let source = r#"
+        import {UI,handler,pattern,type InstanceRef,type JSX,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        interface Line {text:string}
+        interface Shown {[UI]:JSX.Element}
+        type Given = {lines:Line[]};
+        const add = handler<{text:string},Given>(({text},s)=>{s.lines.push({text});});
+        const Card = pattern((s:PatternState<Given>)=>({add:add(s),[UI]:<p>{s.lines.length}</p>}));
+        type State = {lines:WriteAuthorizedBy<Line[],typeof own>;card?:InstanceRef<Shown>};
+        const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+        const make = handler<void,State>((_,s)=>{const card:InstanceRef<Shown>=Card({lines:s.lines});s.card=card;});
+        export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),[UI]:<p>{s.card}</p>}));
+    "#;
+    let (compiled, page) = linked(&request(source));
+    let writers = |plan: &ExecutablePlan| {
+        let policies = plan.policies.values();
+        let mut writers = policies.filter_map(|p| p.authorized_writers.clone());
+        let found = writers.next().expect("the list names its writers");
+        assert_eq!(found.clauses.len(), 1);
+        found.clauses.first().unwrap().alternatives.clone()
+    };
+    let own = writers(&page);
+    assert_eq!(own.len(), 1);
+    assert_eq!(own.iter().next().unwrap().kind, atom_kind::HANDLER);
+    let card = &compiled.links[0];
+    let (card, _) = decode_hashed_executable(&card.plan_bytes).unwrap();
+    assert!(writers(&card).is_empty());
+
+    // The list of a pattern itself has to name one of its own handlers.
+    let mut own = source.replace("own:own(s),", "");
+    own = own.replace("Card({lines:s.lines})", "Card({lines:[]})");
+    refused(&request(&own), "PLAN-50");
 }
 
 #[test]
@@ -11249,8 +11331,67 @@ fn t_plan_25_mail_thread_uses_the_conversation_and_sent_time() {
             plan.queries[&id]
         );
         let read = commonfabric_core_verify::row_lookup(&plan, id).unwrap();
-        assert_eq!(read.equality.is_some(), name == "thread");
+        assert_eq!(read.filter.tests.len(), usize::from(name == "thread"));
         assert!(read.sort.is_some());
+    }
+}
+
+/// The key of an index has a column for each test of a filter. A verifier that
+/// knows filters of one test only refuses a declared read of the others.
+#[test]
+fn t_plan_101_a_filter_of_several_tests_has_one_key() {
+    use commonfabric_core_ir::plan::IndexDef;
+    let source = |filter: &str| {
+        format!(
+            r#"import {{pattern,UI,type PatternState,type Default}} from "@commonfabric/pattern-language";
+            type Item={{room:string,rank:number,open:boolean,tag?:string,kind:"a"|"b"}};
+            export default pattern((s:PatternState<{{items:Default<Item[],[]>,room:Default<string,"">,on:Default<boolean,true>}}>)=>({{
+                [UI]:<div>{{s.items.{filter}.map((r)=><i>{{r.rank}}</i>)}}</div>
+            }}));"#
+        )
+    };
+    let keys = |filter: &str| {
+        let (_, plan) = accepted(&request(&source(filter)));
+        assert!(plan.interface.index_reads.is_empty(), "{filter}");
+        let (relation, _) = plan
+            .relations
+            .iter()
+            .find(|(_, r)| r.fields.len() == 5)
+            .unwrap();
+        let ordered = plan.relations[relation].indexes.values();
+        let mut keys = ordered.filter_map(|index| match index {
+            IndexDef::Ordered { keys } => Some(keys.len()),
+            _ => None,
+        });
+        let first = keys.next();
+        assert_eq!(keys.next(), None, "{filter}");
+        first
+    };
+    // Each has the tested fields and the row's identity.
+    for (filter, columns) in [
+        ("filter((r)=>r.room===s.room)", 2),
+        ("filter((r)=>r.open)", 2),
+        ("filter((r)=>r.rank===0&&r.open)", 3),
+        ("filter((r)=>r.rank===-0&&r.open)", 3),
+        ("filter((r)=>r.rank===NaN&&r.open)", 3),
+        ("filter((r)=>r.tag===undefined)", 2),
+        ("filter((r)=>r.tag===s.room)", 2),
+        ("filter((r)=>s.on&&r.room===s.room)", 2),
+        ("filter((r)=>r.room===s.room&&!r.open)", 3),
+        ("filter((r)=>r.room===s.room).filter((r)=>r.open)", 3),
+        ("filter((r)=>r.room===s.room&&r.open&&r.kind==='a')", 4),
+    ] {
+        assert_eq!(keys(filter), Some(columns), "{filter}");
+    }
+    for filter in [
+        "filter((r)=>r.room===s.room||r.open)",
+        "filter((r)=>r.room!==s.room)",
+        "filter((r)=>r.rank>1&&r.open)",
+        "filter((r)=>r.tag!==undefined)",
+        "filter((r)=>r.room===s.room&&r.room==='x')",
+        "filter(()=>s.on)",
+    ] {
+        assert_eq!(keys(filter), None, "{filter}");
     }
 }
 
@@ -12443,6 +12584,29 @@ export const App = pattern((s: PatternState<{}>) => {
     let d = refused(&request(src), "EFFECT-21");
     assert_eq!((d.line, d.column), (3, 3));
     assert!(d.message.contains("fetch()") && d.message.contains("handler"));
+}
+
+/// The lock names each `fetch` of a handler, and several handlers can call a
+/// function that is outside of them.
+#[test]
+fn a_function_outside_a_handler_cannot_call_fetch() {
+    let send = "const send = (text: string) => { fetch({ url: 'https://example.com/', method: 'POST', body: text }); };";
+    let source = |top: &str, inside: &str| {
+        request(&format!(
+            r#"import {{ fetch, handler, pattern, type PatternState }} from '@commonfabric/pattern-language';
+{top}
+const submit = handler<{{ text: string }}, {{}}>(({{ text }}) => {{ {inside} send(text); }});
+export default pattern((s: PatternState<{{}}>) => ({{ submit: submit(s) }}));"#
+        ))
+    };
+    let found = refused(&source(send, ""), "PLAN-61");
+    assert_eq!(found.line, 2, "{found:?}");
+    assert_eq!(
+        found.message,
+        "A function outside a handler cannot call `fetch`. Declare the function in the handler."
+    );
+    let (_, plan) = accepted(&source("", send));
+    assert_eq!(plan.effects.len(), 1);
 }
 
 #[test]

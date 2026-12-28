@@ -1169,6 +1169,9 @@ impl<'a> Lower<'a, '_> {
         for (id, read) in reads {
             let relation = read.relation;
             let def = &self.plan.relations[&relation];
+            let Some(declared) = read.declares_read(&self.plan, id) else {
+                continue;
+            };
             let existing = def.indexes.iter().find_map(|(&id, index)| {
                 matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
             });
@@ -1184,9 +1187,9 @@ impl<'a> Lower<'a, '_> {
                             0
                         }
                 });
-                if let Some(eq) = &read.equality {
+                for test in &read.filter.tests {
                     number = number.rotate_left(13)
-                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ test.field.0.wrapping_mul(0x9e3779b1)
                         ^ keys.len() as u32;
                 }
                 while indexes.contains_key(&SearchIndexId(number)) {
@@ -1196,14 +1199,7 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
-            // An older verifier refuses a declared read of a window whose
-            // rows are mapped before the view draws them. The server finds
-            // the index without it.
-            let nodes = &self.plan.queries[&id].nodes;
-            if let [.., before, last] = nodes.as_slice()
-                && matches!(before.operator, Operator::Map { .. })
-                && matches!(last.operator, Operator::Project { .. })
-            {
+            if !declared {
                 continue;
             }
             self.plan

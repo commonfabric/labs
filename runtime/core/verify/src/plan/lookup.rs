@@ -3,15 +3,22 @@
 
 use super::*;
 
+mod filter;
+
+pub use filter::{Filter, Operand, Test};
+
 pub struct Lookup {
     pub relation: RelationId,
-    pub equality: Option<Equality>,
+    /// The tests that every selected row passes. They have the first columns of
+    /// the index key.
+    pub filter: Filter,
     pub sort: Option<(FieldId, Direction)>,
     group_keys: Vec<OrderKey>,
     pub grouped: Option<SearchIndexId>,
     pub window: Option<Window>,
 }
 
+/// The one test of a provider's method.
 pub struct Equality {
     pub field: FieldId,
     pub argument: QueryArgument,
@@ -19,6 +26,28 @@ pub struct Equality {
 }
 
 impl Lookup {
+    /// Whether the plan's interface names the index of this lookup, or `None` if no
+    /// index serves the query.
+    pub fn declares_read(&self, plan: &ExecutablePlan, query: QueryId) -> Option<bool> {
+        let relation = &plan.relations[&self.relation];
+        let nodes = &plan.queries[&query].nodes;
+        let projects = matches!(
+            nodes.last().map(|n| &n.operator),
+            Some(Operator::Project { filter: false, .. })
+        );
+        if declared_lookup(plan, query).is_none() {
+            // An older verifier refuses a declared read of these forms. The server
+            // finds the index without the entry, but only for such a list.
+            let served = relation.scope == Scope::PerSpace && plain_columns(plan, relation);
+            return served.then_some(false);
+        }
+        // The same holds for a window whose rows are mapped before the view draws
+        // them.
+        let mapped = matches!(nodes.as_slice(), [.., before, _]
+        if matches!(before.operator, Operator::Map { .. }));
+        Some(!(mapped && projects))
+    }
+
     pub fn keys(&self) -> Vec<OrderKey> {
         if self.grouped.is_some() && self.sort.is_none() {
             return self.group_keys.clone();
@@ -28,8 +57,8 @@ impl Lookup {
             direction: Direction::Ascending,
         };
         let mut keys = Vec::new();
-        if let Some(eq) = &self.equality {
-            keys.push(asc(OrderColumn::Field { field: eq.field }));
+        for test in &self.filter.tests {
+            keys.push(asc(OrderColumn::Field { field: test.field }));
         }
         if let Some((field, direction)) = &self.sort {
             keys.extend(sorted_window_key(*field, direction.clone()));
@@ -49,11 +78,12 @@ impl Lookup {
         if keys == expected {
             return true;
         }
+        let tests = self.filter.tests.len();
         self.sort.is_none()
             && self.window.is_none()
-            && self.equality.is_some()
-            && keys.first() == expected.first()
-            && keys.iter().skip(1).all(|k| match k.column {
+            && tests > 0
+            && keys.get(..tests) == expected.get(..tests)
+            && keys.iter().skip(tests).all(|k| match k.column {
                 OrderColumn::Field { field } => def.fields.get(&field).is_some_and(|f| {
                     f.floor.is_none()
                         && f.write_ceiling.is_none()
@@ -66,6 +96,17 @@ impl Lookup {
 
 /// Recognizes one chain of row-preserving operators and a final projection.
 pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
+    lookup::<true>(plan, id)
+}
+
+/// The plan format declares at most one equality. The compiler and server
+/// can also infer a compound lookup from the ordered keys. Checking a
+/// declaration in the browser needs only the grammar of a declared read.
+pub fn declared_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
+    lookup::<false>(plan, id)
+}
+
+fn lookup<const INFER: bool>(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
     let q = plan.queries.get(&id)?;
     let [scan, rest @ ..] = q.nodes.as_slice() else {
         return None;
@@ -83,13 +124,15 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
     }
     let mut read = Lookup {
         relation,
-        equality: None,
+        filter: Filter::default(),
         sort: None,
         group_keys: vec![],
         grouped: None,
         window: None,
     };
+    let mut filtering = true;
     for (i, node) in rest.iter().enumerate() {
+        let filters = matches!(node.operator, Operator::Project { filter: true, .. });
         let from = match &node.operator {
             Operator::FirstRows {
                 from,
@@ -174,8 +217,24 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 function,
                 filter: true,
                 first: false,
-            } if i == 0 && sources.is_empty() => {
-                read.equality = Some(equality(plan, relation, *function, arguments)?);
+            } if filtering && sources.is_empty() => {
+                if INFER {
+                    let next = Filter::new(plan, relation, *function, arguments)?;
+                    read.filter = std::mem::take(&mut read.filter).and(next)?;
+                } else {
+                    if i != 0 {
+                        return None;
+                    }
+                    let eq = equality(plan, relation, *function, arguments)?;
+                    read.filter.tests.push(Test {
+                        field: eq.field,
+                        value: Operand::Argument {
+                            argument: eq.argument,
+                            member: eq.member,
+                        },
+                    });
+                    read.filter.unconditional = 1;
+                }
                 from
             }
             Operator::Sort { from, compare } if read.sort.is_none() && read.window.is_none() => {
@@ -223,6 +282,23 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
             {
                 from
             }
+            // The same holds for all rows of a filter without a window, as long
+            // as the projection does not list the rows itself.
+            Operator::Project {
+                from,
+                sources,
+                first: false,
+                filter: false,
+                function,
+                ..
+            } if INFER
+                && !read.filter.tests.is_empty()
+                && i + 1 == rest.len()
+                && sources.is_empty()
+                && !filter::lists_rows(plan, *function)? =>
+            {
+                from
+            }
             Operator::Map {
                 from,
                 function,
@@ -242,7 +318,10 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                     return None;
                 }
                 let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
-                if reads.relations.iter().any(|r| *r != relation)
+                // A declaration describes the index. Actually substituting
+                // its rows also requires the map to leave the list alone.
+                if (INFER && !read.filter.tests.is_empty() && filter::lists_rows(plan, *function)?)
+                    || reads.relations.iter().any(|r| *r != relation)
                     || reads.fields.iter().any(|r| r.relation != relation)
                     || !reads.queries.is_empty()
                     || !reads.inputs.is_empty()
@@ -256,9 +335,10 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
         if from.node.0 as usize != i {
             return None;
         }
+        filtering &= filters;
     }
     (read.grouped.is_some()
-        || read.equality.is_some()
+        || !read.filter.tests.is_empty()
         || (read.window.is_some()
             && (read.sort.is_some()
                 || matches!(
@@ -266,6 +346,57 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                     Operator::Project { filter: false, .. }
                 ))))
     .then_some(read)
+}
+
+/// Whether every field of the relation holds only scalars, possibly inside
+/// records, arrays, optional values and unions. A row of such a relation is
+/// decoded without any other row, so the index's reader materializes it as the
+/// loader of the whole relation does.
+pub fn plain_columns(plan: &ExecutablePlan, definition: &RelationDef) -> bool {
+    definition.fields.values().all(|f| {
+        f.ty.requires_integrity.is_none()
+            && f.nested_path.is_none()
+            && f.storage != StorageClass::CollaborativeText
+            && plain_type(plan, f.ty.ty)
+    })
+}
+
+/// Whether a capture can be decoded without looking up another row.
+pub fn plain_type(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    // An interface can contain an array of itself.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut types = vec![ty];
+    while let Some(ty) = types.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &plan.types[ty.0 as usize] {
+            TypeDef::Int
+            | TypeDef::Unit
+            | TypeDef::Null
+            | TypeDef::Decimal { .. }
+            | TypeDef::Number
+            | TypeDef::Bool
+            | TypeDef::Time
+            | TypeDef::Date
+            | TypeDef::String
+            | TypeDef::Bytes
+            | TypeDef::Enum { .. }
+            | TypeDef::Opaque
+            | TypeDef::Principal => {}
+            TypeDef::Union { cases } => types.extend(cases.values()),
+            TypeDef::Optional { value } => types.push(*value),
+            TypeDef::Array { element } => types.push(*element),
+            TypeDef::Record { fields } => {
+                if fields.values().any(|f| f.requires_integrity.is_some()) {
+                    return false;
+                }
+                types.extend(fields.values().map(|f| f.ty));
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Recognizes just the leading predicate of a provider method. The caller

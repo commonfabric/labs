@@ -840,7 +840,15 @@ async fn a_row_does_not_show_what_a_filter_said_about_another_one() {
 /// it if the filter does not read that field.
 #[tokio::test]
 async fn a_row_that_an_index_finds_does_not_show_what_the_filter_said_about_another_one() {
-    for (test, own) in [("item.rank === 2 || item.done", 0), ("item.rank === 2", 1)] {
+    for (test, own) in [
+        ("item.rank === 2 || item.done", 0),
+        ("item.rank === 2", 1),
+        // One index answers both tests. The private one counts, whatever it says.
+        ("item.rank === 2 && item.open", 1),
+        ("item.rank === 2 && !item.done", 0),
+        ("!item.done && item.rank === 2", 0),
+        (r#"item.rank === 2 && item.open && s.note === """#, 0),
+    ] {
         for (element, done) in [(PLAIN, false), (PLAIN, true), ("<cf-map zoom={3} />", true)] {
             let body = format!(
                 "{element}{{s.items.filter((item) => {test}).map((item) => <p>{ADA}</p>)}}"
@@ -851,11 +859,11 @@ async fn a_row_that_an_index_finds_does_not_show_what_the_filter_said_about_anot
             let (start, rest) = source.split_once(hidden).unwrap();
             let (hint, rest) = rest.split_once(" }\n").unwrap();
             let flag = hint.replace("<string,", "<boolean,");
-            *source = format!("{start}{hidden}{hint}; rank: number; done: {flag} }}\n{rest}")
+            *source = format!("{start}{hidden}{hint}; rank: number; open: boolean; done: {flag} }}\n{rest}")
                 .replace(
                     r#"s.items.push({ name: "Ada", hint: "secret" });"#,
                     &format!(
-                        r#"s.items.push({{ name: "Bob", hint: "secret", rank: 1, done: {done} }}); s.items.push({{ name: "Ada", hint: "secret", rank: 2, done: false }});"#
+                        r#"s.items.push({{ name: "Bob", hint: "secret", rank: 1, open: {done}, done: {done} }}); s.items.push({{ name: "Ada", hint: "secret", rank: 2, open: true, done: false }});"#
                     ),
                 );
             let plan = with_buttons_replaced(compile_modules(modules));
@@ -863,7 +871,7 @@ async fn a_row_that_an_index_finds_does_not_show_what_the_filter_said_about_anot
             let result = app.fire(0, click("Add")).await;
             assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
             let view = app.view(0);
-            let rows = if done && own == 0 { 2 } else { 1 };
+            let rows = if done && test.contains("||") { 2 } else { 1 };
             assert_eq!(view.all("p").count(), rows, "{body}");
             let there = handed(view) + view.all("cf-map").count();
             assert_eq!(there, 1 + own, "{done} {body}");
@@ -973,6 +981,72 @@ async fn a_page_with_a_missing_element_shows_the_rest() {
         let card = usize::from(body.contains("Card"));
         assert_eq!(texts(app.view(0), "i").len(), card, "{body}");
         app.shutdown().await;
+    }
+}
+
+/// Changes the pattern that the page draws.
+fn with_drawn(
+    mut compiled: CompiledPlan,
+    change: impl FnOnce(CompiledPlan) -> CompiledPlan,
+) -> CompiledPlan {
+    use commonfabric_core_ir::plan::*;
+    let mut drawn = compiled.clone();
+    let [link] = &mut compiled.links[..] else {
+        panic!("one drawn pattern")
+    };
+    drawn.plan_bytes = std::mem::take(&mut link.plan_bytes);
+    drawn.plan_hash = link.plan_hash;
+    let old = PlanHash(link.plan_hash);
+    let drawn = change(drawn);
+    (link.plan_bytes, link.plan_hash) = (drawn.plan_bytes, drawn.plan_hash);
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    for sub in plan.sub_plans.values_mut() {
+        assert_eq!(sub.target, SubPlanTarget::Plan { hash: old });
+        let hash = PlanHash(link.plan_hash);
+        sub.target = SubPlanTarget::Plan { hash };
+    }
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    compiled
+}
+
+/// The page shows a text in the place of a drawn pattern that is refused. That is
+/// a pattern from before, which has a guest in its rows without a condition. The
+/// text is public, so it is there for every private value: one that lets no row in,
+/// one that lets rows in, and one that fails. Without a private value the pattern
+/// is drawn.
+#[tokio::test]
+async fn a_text_in_the_place_of_a_drawn_pattern_does_not_show_a_private_value() {
+    for (test, drawn) in [
+        (r#"strict(box.text) !== "" && box.text !== """#, false),
+        (r#"strict(k.title) !== """#, true),
+    ] {
+        let card = format!(
+            r#"const Card = pattern((k: PatternState<{{ title: string; note: PerUser<Private<string>> }}>) => {{
+  const box = {{ text: k.note, title: k.title }};
+  return {{ [UI]: <section>{{members().filter((one) => {test}).map((one) => <p><Plain /></p>)}}<i>card</i></section> }};
+}});"#
+        );
+        for note in ["", "secret", "other"] {
+            let body = "<b>open</b><div><Card title={s.title} note={s.note} /></div>";
+            let mut modules = modules("PerUser", "CurrentPrincipal", body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            *source = source.replace(CARD, &card).replace(
+                r#"Private<Default<string, "">>"#,
+                &format!(r#"Private<Default<string, "{note}">>"#),
+            );
+            let plan = with_drawn(compile_modules(modules), with_elements_in_place);
+            let app = Harness::install(plan, &[1]).await;
+            let view = app.view(0);
+            assert_eq!(texts(view, "b"), ["open"], "{test} {note}");
+            let text = match drawn {
+                true => "card",
+                false => "This item is not available.",
+            };
+            assert_eq!(texts(view, "div"), [text], "{test} {note}");
+            assert_eq!(handed(view), usize::from(drawn), "{test} {note}");
+            app.shutdown().await;
+        }
     }
 }
 
