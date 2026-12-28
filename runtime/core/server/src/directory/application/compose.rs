@@ -3839,7 +3839,13 @@ pub(super) struct Effects {
 
     /// How many requests the event makes for a person, by the limit that they
     /// count against.
-    pub asked: BTreeMap<(crate::connectors::Counted, PrincipalId), u32>,
+    pub asked: BTreeMap<
+        (
+            crate::connectors::Counted,
+            commonfabric_core_exec::roles::Payer,
+        ),
+        u32,
+    >,
     /// A call into another space, which is the event's only change.
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
@@ -5930,6 +5936,13 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
                 );
             }
             if reader.is_some() {
+                super::demand::check_recomputed_sender(
+                    live,
+                    *id,
+                    *rule,
+                    row.id,
+                    PrincipalId(key(viewer).did().digest()),
+                )?;
                 let audience = commonfabric_core_kernel::FactoredLabel::try_from(Label {
                     confidentiality: vec![vec![Atom::User(key(viewer).did().to_string())]],
                     ..Default::default()

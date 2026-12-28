@@ -1638,7 +1638,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
             },
             Asking {
                 person: WRITER,
-                payer: WRITER,
+                payer: commonfabric_core_exec::roles::Payer::Person(WRITER),
             },
             0,
             b"unchanged".to_vec(),

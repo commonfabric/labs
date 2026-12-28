@@ -34,6 +34,7 @@ use super::{
     Failure, OutboxCheck, OutboxRequest, OutboxResponse, RequestId, Senders, SinkId, State,
     current_labels, idempotency_key,
 };
+use crate::roles::Payer;
 use crate::{
     Datum, VerifiedPlan,
     demand::Consumer,
@@ -132,7 +133,7 @@ pub struct Asking {
 
     /// For whom the request counts. This is another person if an event of theirs
     /// started the rule that asks.
-    pub payer: PrincipalId,
+    pub payer: Payer,
 }
 
 #[derive(Clone, Debug)]
@@ -293,7 +294,7 @@ pub struct DerivedRequests {
     binding: Binding,
     inputs: BTreeMap<Demand, Input>,
     previous: BTreeSet<DerivedRequestKey>,
-    usage: BTreeMap<PrincipalId, Usage>,
+    usage: BTreeMap<Payer, Usage>,
     errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
 }
 
@@ -656,7 +657,7 @@ impl DerivedRequests {
                 .interval_ms
                 .get()
                 .max(budget.interval_seconds.saturating_mul(1000));
-        let mut charges = BTreeMap::<PrincipalId, Usage>::new();
+        let mut charges = BTreeMap::<Payer, Usage>::new();
         // A standing rule can create several readers' partitions in one batch.
         // Resolve each class once so the row issuer and durable owner agree.
         let mut partitions = BTreeMap::new();
@@ -775,7 +776,7 @@ impl DerivedRequests {
                                 (5, Value::Bytes(request.to_vec())),
                                 (6, Value::Int(time)),
                                 // For whom the request counts. No view shows it.
-                                (7, Value::Bytes(input.asking.payer.0.to_vec())),
+                                (7, Value::Bytes(input.asking.payer.id().to_vec())),
                                 (8, Value::Int(0)),
                             ]),
                             field_labels: Default::default(),

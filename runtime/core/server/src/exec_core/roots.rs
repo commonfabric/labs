@@ -1314,7 +1314,13 @@ impl Roots {
     /// The people whose access the requests of a page can have.
     pub(super) fn askers(&self, actor: ActingSession) -> Askers {
         let session = self.sessions.get(&actor.id);
-        Askers::of(actor.principal, session, self.space, self.roles.clone())
+        Askers::of(
+            actor.principal,
+            session,
+            self.space,
+            self.roles.clone(),
+            None,
+        )
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {

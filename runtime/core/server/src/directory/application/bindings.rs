@@ -2222,7 +2222,10 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         // person has a rate of their own. A request over the rate is kept with
         // the start of the next interval.
         let call = crate::connectors::Counted::Call(instance, site.call_site);
-        effects.rates().add(call, creator, (10_000, 11_000), 2);
+        use commonfabric_core_exec::roles::Payer;
+        effects
+            .rates()
+            .add(call, Payer::Person(creator), (10_000, 11_000), 2);
         let other = PrincipalId([2; 32]);
         for (time, payer, status, end, held) in [
             (10, creator, "Budget", Some(10), Some(11_000)),
@@ -2241,7 +2244,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                     roles: roles.clone(),
                     space: [3; 32],
                     people: vec![creator],
-                    payer,
+                    payer: Payer::Person(payer),
                 }),
             ));
             assert_eq!(requests.expiry().0, end);

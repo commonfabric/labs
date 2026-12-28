@@ -128,7 +128,7 @@ impl<'a> Senders<'a> {
     }
 }
 
-/// A verified effect site's inputs. Both classes belong to the event's space.
+/// A verified effect site's inputs. The request label belongs to the event's space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxRequest {
     pub sink_id: SinkId,

@@ -560,6 +560,7 @@ impl Subscription {
                     &windows,
                     Some(super::Capture::Window(publication.take())),
                     true,
+                    None,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();

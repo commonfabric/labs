@@ -1256,7 +1256,7 @@ impl Live {
         &self,
         verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
-        actor: PrincipalId,
+        (actor, payer): (PrincipalId, PrincipalId),
         (instance, installed): ([u8; 32], &InstancePlan),
         rule: RuleId,
         whole: bool,
@@ -1268,12 +1268,21 @@ impl Live {
             Some(peer) => {
                 let windows = Default::default();
                 self.projection_of(
-                    peer, instance, installed, false, named, &windows, None, true,
+                    peer,
+                    instance,
+                    installed,
+                    false,
+                    named,
+                    &windows,
+                    None,
+                    true,
+                    Some(payer),
                 )
             }
             None => {
                 let labels = &mut LabelDictionary::new();
-                let execution = self.execution();
+                let mut execution = self.execution();
+                execution.began = Some(payer);
                 execution.project_with(actor, None, instance, installed, false, labels, named)
             }
         }?;
@@ -1439,7 +1448,7 @@ impl Live {
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                        |whole| self.rule_events(&verified, peer, (actor, payer), place, id, whole);
                     let rows = evaluate(false);
                     if check {
                         #[cfg(test)]

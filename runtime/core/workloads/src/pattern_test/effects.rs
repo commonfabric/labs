@@ -376,7 +376,7 @@ impl Runner<'_> {
         };
         let asking = Asking {
             person: principal(actor),
-            payer: principal(cause.unwrap_or(actor)),
+            payer: commonfabric_core_exec::roles::Payer::Person(principal(cause.unwrap_or(actor))),
         };
         let plan = self.instances[index].plan.verified();
         let now = self.time as u64;

@@ -1088,8 +1088,10 @@ impl Live {
         windows: &std::collections::BTreeSet<RelationId>,
         capture: Option<Capture>,
         wishes: bool,
+        began: Option<commonfabric_core_store::events::PrincipalId>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
+        execution.began = began;
         execution.capture = capture;
         execution.windows = Some(windows);
         let mut current = execution.project_with(
@@ -2594,7 +2596,7 @@ impl Execution<'_> {
                         let session = peer
                             .filter(|peer| peer.session.principal == actor)
                             .map(|peer| &peer.verified);
-                        Askers::of(actor, session, core.space_id(), roles)
+                        Askers::of(actor, session, core.space_id(), roles, self.began)
                     }),
                 ));
                 provider_expiry.include(host.expiry());

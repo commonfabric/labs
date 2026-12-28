@@ -199,7 +199,7 @@ mod index {
             let person = PrincipalId(event.principal);
             let asking = Asking {
                 person,
-                payer: person,
+                payer: crate::roles::Payer::Person(person),
             };
             for (id, change) in changes {
                 let demand = self.demand(id);

@@ -55,7 +55,7 @@ fn clearance(now: u64, facts: &[commonfabric_core_kernel::Atom]) -> Clearance {
 
 const ASKING: Asking = Asking {
     person: USER,
-    payer: USER,
+    payer: commonfabric_core_exec::roles::Payer::Person(USER),
 };
 
 struct Title {

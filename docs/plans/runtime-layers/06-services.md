@@ -26,13 +26,15 @@ Paths are in `runtime/core/`. An entry of `services` in `server.json`
 **The person who asks decides what is sent.** `LabelDictionary::may_send`
 (`kernel/src/denied.rs`) says whether they may send a value to the recipient of
 the service. A page asks it before it shows a request as pending
-(`Requests::key` in `server/src/directory/application/demand.rs`), a commit asks
+(`Requests::ask` in `server/src/directory/application/demand.rs`), a commit asks
 it for each request (`submit_using`), and so does each attempt (`verify`, both
 in `exec/src/outbox/mod.rs`).
 
 **An `everyone` service takes requests only from a space that everybody may
 read** (`SinkSpec::serves`, asked in the same three places), because ordinary
-data has no clause for its space yet. Plan 2, change 2 removes this condition.
+data has no clause for its space yet. The request label must also have no confidentiality restrictions. Applying
+release rules to an `everyone` service awaits the ruling in specs#166. Plan 2,
+change 2 removes the condition on the space.
 
 **Requests count for each person**, in memory: `max_requests` for a service and
 `maxRequests` for a call. A visitor without an entry in the member list counts

@@ -9,6 +9,24 @@ use commonfabric_core_store::{
     members::Members,
 };
 
+/// Whose requests count together. A space and a listed person can have
+/// identical identifier bytes and still have separate limits.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Payer {
+    Person(PrincipalId),
+    Visitors([u8; 32]),
+}
+
+impl Payer {
+    /// The identifier recorded with a request. Accounting uses the full key.
+    pub(crate) fn id(self) -> [u8; 32] {
+        match self {
+            Self::Person(person) => person.0,
+            Self::Visitors(space) => space,
+        }
+    }
+}
+
 /// A live view of the durable member relation.
 #[derive(Clone, Default)]
 pub struct SpaceRoles(Members);
@@ -30,12 +48,14 @@ impl SpaceRoles {
         Self(members.clone())
     }
 
-    /// For whom the requests of this person count in the space `space`. A new key
-    /// costs nothing, so everybody without an entry of their own counts as one
-    /// person, who has the identifier of the space.
-    pub fn payer(&self, space: [u8; 32], person: PrincipalId) -> PrincipalId {
-        let listed = self.0.get(Subject::Principal(person)).is_some();
-        if listed { person } else { PrincipalId(space) }
+    /// A new key costs nothing, so everybody without an entry of their own
+    /// shares one limit in this space.
+    pub fn payer(&self, space: [u8; 32], person: PrincipalId) -> Payer {
+        if self.0.get(Subject::Principal(person)).is_some() {
+            Payer::Person(person)
+        } else {
+            Payer::Visitors(space)
+        }
     }
 }
 

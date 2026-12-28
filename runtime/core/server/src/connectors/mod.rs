@@ -21,6 +21,7 @@ use std::{
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
+use commonfabric_core_exec::roles::Payer;
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
@@ -159,7 +160,7 @@ pub struct Registry {
 #[derive(Clone, Default)]
 pub(crate) struct Rates(Arc<Mutex<Counts>>);
 
-type Counts = BTreeMap<(Counted, PrincipalId), (u64, u32)>;
+type Counts = BTreeMap<(Counted, Payer), (u64, u32)>;
 
 /// What has a limit of its own for each person.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -181,19 +182,13 @@ impl Rates {
         (now / Self::SERVICE_INTERVAL_MS + 1) * Self::SERVICE_INTERVAL_MS
     }
 
-    pub(crate) fn sent(&self, what: Counted, payer: PrincipalId, now: u64) -> u32 {
+    pub(crate) fn sent(&self, what: Counted, payer: Payer, now: u64) -> u32 {
         let entries = self.entries();
         let entry = entries.get(&(what, payer));
         entry.map_or(0, |&(end, count)| if end > now { count } else { 0 })
     }
 
-    pub(crate) fn add(
-        &self,
-        what: Counted,
-        payer: PrincipalId,
-        (now, end): (u64, u64),
-        requests: u32,
-    ) {
+    pub(crate) fn add(&self, what: Counted, payer: Payer, (now, end): (u64, u64), requests: u32) {
         let mut entries = self.entries();
         if entries.len() >= Self::LIMIT {
             entries.retain(|_, (end, _)| *end > now);

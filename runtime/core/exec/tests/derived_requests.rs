@@ -95,7 +95,7 @@ fn asking(id: u8) -> Asking {
     let person = PrincipalId([id; 32]);
     Asking {
         person,
-        payer: person,
+        payer: commonfabric_core_exec::roles::Payer::Person(person),
     }
 }
 fn integrity() -> IntegrityAtom {
@@ -826,7 +826,7 @@ fn people_who_count_as_one_share_the_charge_limit() {
     f.binding.charge_limit = 9;
     f.reset();
     let visitor = |id| Asking {
-        payer: PrincipalId([42; 32]),
+        payer: commonfabric_core_exec::roles::Payer::Visitors([42; 32]),
         ..asking(id)
     };
     f.rule.demand(demand(1), visitor(1), 0, b"one".to_vec(), 0);
@@ -841,6 +841,18 @@ fn people_who_count_as_one_share_the_charge_limit() {
         })
     );
     assert_eq!(f.rows()[0].fields[&7], Value::Bytes(vec![42; 32]));
+    // A listed person with the same identifier as the space pays separately.
+    f.rule.demand(
+        demand(1),
+        Asking {
+            payer: commonfabric_core_exec::roles::Payer::Person(PrincipalId([42; 32])),
+            ..asking(1)
+        },
+        0,
+        b"three".to_vec(),
+        2,
+    );
+    assert_eq!(f.fire(2).outbox.len(), 1);
 }
 
 #[test]

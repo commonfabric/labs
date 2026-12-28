@@ -23,7 +23,7 @@ use commonfabric_core_exec::{
         native, sender_facts,
     },
     requests::{Asked, Classes, Host},
-    roles::{Role, SpaceRoles, role},
+    roles::{Payer, Role, SpaceRoles, role},
     space_instance::{PrincipalId, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -63,16 +63,18 @@ pub(crate) struct Askers {
     pub people: Vec<PrincipalId>,
 
     /// For whom the requests count.
-    pub payer: PrincipalId,
+    pub payer: Payer,
 }
 
 impl Askers {
-    /// The people of a session. Their requests count for the first of them.
+    /// Requests count for the person whose event began the chain, or for
+    /// the first reader of the session when a page asks.
     pub(crate) fn of(
         actor: PrincipalId,
         session: Option<&Verified>,
         space: [u8; 32],
         roles: SpaceRoles,
+        began: Option<PrincipalId>,
     ) -> Self {
         let reads = |person| role(person, &roles).is_some_and(Role::can_read);
         let own = reads(actor) && session.is_none_or(|session| session.admits_space(&roles));
@@ -82,7 +84,10 @@ impl Askers {
             .filter(|&person| person != actor && reads(person));
         let people = own.then_some(actor).into_iter().chain(person);
         let people = people.collect::<Vec<_>>();
-        let payer = roles.payer(space, *people.first().unwrap_or(&actor));
+        let payer = roles.payer(
+            space,
+            began.or_else(|| people.first().copied()).unwrap_or(actor),
+        );
         Self {
             roles,
             space,
@@ -128,11 +133,7 @@ impl<'a> Reader<'a> {
             .peer
             .filter(|peer| peer.session.principal == self.actor)
             .map(|peer| &peer.verified);
-        let mut askers = Askers::of(self.actor, session, space, roles);
-        if let Some(payer) = self.payer {
-            askers.payer = askers.roles.payer(space, payer);
-        }
-        askers
+        Askers::of(self.actor, session, space, roles, self.payer)
     }
 
     /// A rule reads whether or not its writer is still connected (EFFECT-19).
@@ -301,6 +302,48 @@ impl Subscription {
     }
 }
 
+/// A page saw a different request before dispatch recomputed its inputs.
+/// The delegated reader must still be the sender of the current request.
+#[cfg(test)]
+pub(super) fn check_recomputed_sender(
+    live: &Live,
+    instance: [u8; 32],
+    rule: RuleId,
+    row: [u8; 32],
+    person: PrincipalId,
+) -> HostResult<()> {
+    let peer = live
+        .subscribers
+        .values()
+        .find_map(|s| s.peer.upgrade())
+        .unwrap();
+    let missing = Missing {
+        rule,
+        response: [0; 32],
+        rows: vec![],
+        label: Label::default(),
+        held_until: None,
+    };
+    let calls = Subscription::activation_for(live, instance, None, vec![], &[missing], || {
+        live.instance_plan(&peer, instance, None)
+    })
+    .unwrap();
+    let [call] = calls.as_slice() else {
+        panic!("Expected one request")
+    };
+    let reader = Reader::viewer(&peer, 1)?;
+    let mut fuel = u64::MAX;
+    call.arguments(
+        &live.execution(),
+        &reader,
+        &mut LabelDictionary::new(),
+        &mut fuel,
+    )
+    .unwrap();
+    assert_eq!(call.people.borrow().get(&row), Some(&person));
+    Ok(())
+}
+
 /// How many requests of one person something takes in an interval.
 pub(super) struct Limit {
     what: Counted,
@@ -359,7 +402,15 @@ impl Activation {
         let before = (worker.busy_sources.take(), worker.blocked.take());
         worker.remote.borrow_mut().request = true;
         let rows = live.projection_of(
-            peer, instance, installed, false, named, &windows, None, true,
+            peer,
+            instance,
+            installed,
+            false,
+            named,
+            &windows,
+            None,
+            true,
+            reader.payer,
         );
         worker.remote.borrow_mut().request = false;
         worker.blocked.replace(before.1);
@@ -480,14 +531,18 @@ impl Activation {
                     return Err(ReasonClass::Invalid);
                 }
                 request.label = record.label.clone();
-                let (_, person) = requests
+                let (mut key, person) = requests
                     .ask(self.id, &request, &mut viewer.labels)
                     .map_err(|_| ReasonClass::Policy)?;
                 requests
                     .reserve(&self.limits)
                     .map_err(|_| ReasonClass::Budget)?;
                 let argument = transfer(&record, &viewer.labels, labels)?;
-                self.people.borrow_mut().insert(asked.response, person);
+                // The inputs and the freshness interval may have changed since
+                // the page asked. Dispatch uses this activation's clock.
+                key.freshness_bucket = self.site.freshness_bucket(self.time as u64);
+                let row = key.row_id(&execution.application.identity);
+                self.people.borrow_mut().insert(row, person);
                 Ok(argument)
             };
             match accept() {
@@ -923,7 +978,7 @@ pub(crate) struct Requests {
     askers: Vec<(PrincipalId, Clearance)>,
 
     /// For whom the requests count.
-    payer: Option<PrincipalId>,
+    payer: Option<Payer>,
     /// An error stands for a rule whose answers cannot be named.
     routes: BTreeMap<RuleId, Result<Route, &'static str>>,
     classes: Classes,
