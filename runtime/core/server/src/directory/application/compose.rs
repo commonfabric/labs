@@ -162,6 +162,7 @@ struct SourceLoan<'a> {
 impl<'a> SourceLoan<'a> {
     fn new(consumer: &'a Worker, space: Space, provider: &'a Worker) -> Self {
         consumer.sources.swap(&provider.sources);
+        consumer.checked_sources.swap(&provider.checked_sources);
         let touched = std::mem::take(&mut consumer.remote.borrow_mut().touched);
         consumer.remote.swap(&provider.remote);
         let mut held = consumer.held.borrow().clone();
@@ -193,6 +194,9 @@ impl<'a> SourceLoan<'a> {
 impl Drop for SourceLoan<'_> {
     fn drop(&mut self) {
         self.consumer.sources.swap(&self.provider.sources);
+        self.consumer
+            .checked_sources
+            .swap(&self.provider.checked_sources);
         self.consumer.remote.swap(&self.provider.remote);
         self.consumer
             .remote
@@ -257,6 +261,11 @@ impl Worker {
             Entry::Occupied(entry) => {
                 let first = entry.get();
                 if first.basis != observation.basis || !first.cut.same(&observation.cut) {
+                    if first.basis == observation.basis
+                        && let Some(check) = self.checked_sources.borrow_mut().as_mut()
+                    {
+                        check.republished = true;
+                    }
                     self.disagree(provider, [&first.cut, &observation.cut]);
                     return None;
                 }
@@ -816,6 +825,58 @@ impl Projection {
     }
 }
 
+/// The sources first requested during a load comparison.
+#[derive(Default)]
+pub(super) struct Comparison {
+    sources: BTreeMap<Space, CheckedSource>,
+    republished: bool,
+}
+
+/// What the first lookup found, including a turn kept in `Worker::sources`.
+enum CheckedSource {
+    Reserved,
+    Busy,
+    Closed,
+}
+
+/// Keeps the same source turns for the narrow and full reads of a view or event.
+/// A source that was busy stays busy for this comparison. Turns that the
+/// caller lent the view belong to it after the comparison too.
+pub(super) struct CheckedSources<'a>(&'a Worker);
+
+impl<'a> CheckedSources<'a> {
+    pub(super) fn new(worker: &'a Worker) -> Self {
+        assert!(
+            worker
+                .checked_sources
+                .replace(Some(Default::default()))
+                .is_none()
+        );
+        Self(worker)
+    }
+
+    /// Loading a second relation can publish a new head at the same position.
+    /// The first read then saw two heads and the caller already owes a retry.
+    /// Compare both loads with the conflict visible from the first reference.
+    pub(super) fn republished(&self) -> bool {
+        self.0
+            .checked_sources
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .republished
+    }
+}
+
+impl Drop for CheckedSources<'_> {
+    fn drop(&mut self) {
+        let mut sources = self.0.sources.borrow_mut();
+        for space in self.0.checked_sources.take().unwrap().sources.keys() {
+            sources.remove(space);
+        }
+    }
+}
+
 /// The turn of another space for one read. A turn that the evaluation was lent
 /// goes back to it, because a later read can need the same space.
 pub(super) struct SourceTurn<'a> {
@@ -886,27 +947,43 @@ impl Live {
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
         let reservation = worker.sources.borrow_mut().remove(&space);
-        let reserved = reservation.is_some();
-        let mut turn = match reservation {
-            Some(turn) => turn,
-            None => match directory.available(space) {
-                Ok(turn) => turn,
-                // Any refusal from an installed gate (including a space this
-                // host has no view of because it is hosted elsewhere or
-                // unmounted) marks the source unavailable/busy rather than
-                // silently reading it as absent and committing wrong state.
-                Err(_) => {
-                    worker.busy_sources.borrow_mut().insert(space);
-                    // An earlier read could still use it.
-                    if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
-                        blocked.obstacles.insert(space);
-                    }
-                    worker.remote.borrow_mut().lacking.insert(space);
-                    return None;
+        let mut comparison = worker.checked_sources.borrow_mut();
+        let mut checked = comparison.as_mut().map(|check| &mut check.sources);
+        let reserved = reservation.is_some() || checked.is_some();
+        let mut turn = if let Some(turn) = reservation {
+            turn
+        } else {
+            let previous = checked.as_ref().and_then(|sources| sources.get(&space));
+            if matches!(previous, Some(CheckedSource::Closed)) {
+                worker.remote.borrow_mut().closed.insert(space);
+                return None;
+            }
+            let Some(turn) = previous
+                .is_none()
+                .then(|| directory.available(space).ok())
+                .flatten()
+            else {
+                if let Some(sources) = checked.as_mut() {
+                    sources.insert(space, CheckedSource::Busy);
                 }
-            },
+                // A gate refusal also leaves the source unavailable. Treating
+                // it as absent would let a handler commit the wrong state.
+                worker.busy_sources.borrow_mut().insert(space);
+                if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
+                    blocked.obstacles.insert(space);
+                }
+                worker.remote.borrow_mut().lacking.insert(space);
+                return None;
+            };
+            if let Some(sources) = checked.as_mut() {
+                sources.insert(space, CheckedSource::Reserved);
+            }
+            turn
         };
         if turn.slot.wake(&directory, space).is_err() {
+            if let Some(sources) = checked.as_mut() {
+                sources.insert(space, CheckedSource::Closed);
+            }
             worker.remote.borrow_mut().closed.insert(space);
             return None;
         }
@@ -930,6 +1007,11 @@ impl Live {
             && peer.verified.covers(&space)
             && !worker.held.borrow().contains(&space)
             && !worker.sources.borrow().contains_key(&space)
+            && !worker
+                .checked_sources
+                .borrow()
+                .as_ref()
+                .is_some_and(|check| check.sources.contains_key(&space))
             && worker.directory.upgrade().is_some_and(|directory| {
                 directory.heads.get(space).is_none() && !directory.elsewhere(space)
             })
@@ -950,7 +1032,11 @@ impl Live {
         {
             let spaces: Vec<_> = reads.keys().copied().collect();
             for turn in directory.wake_together(&spaces) {
-                opened.reads.insert(turn.id, reads[&turn.id]);
+                if let Some(checked) = worker.checked_sources.borrow_mut().as_mut() {
+                    checked.sources.insert(turn.id, CheckedSource::Reserved);
+                } else {
+                    opened.reads.insert(turn.id, reads[&turn.id]);
+                }
                 worker.sources.borrow_mut().insert(turn.id, turn);
             }
         }
@@ -4514,6 +4600,64 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn both_loads_of_a_view_find_the_same_spaces_available() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [page, free, busy, lent, closed]) = some_spaces(root.path(), [1, 2, 3, 4, 5]);
+    let shared = &directory.shared;
+    let turn = shared.turn(page).await.unwrap();
+    let live = turn.slot.live.as_ref().unwrap();
+    let worker = &live.application;
+    worker
+        .sources
+        .borrow_mut()
+        .insert(lent, shared.available(lent).unwrap());
+    let held = shared.available(busy).unwrap();
+    shared
+        .hold_fences
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    shared
+        .turn(closed)
+        .await
+        .unwrap()
+        .slot
+        .fence(&std::fmt::Error);
+    let check = CheckedSources::new(worker);
+    assert!(live.source(closed).is_none());
+    assert!(live.source(busy).is_none());
+    assert!(live.source(free).is_some());
+    drop(held);
+    assert!(shared.available(free).is_err());
+    assert!(live.source(busy).is_none());
+    assert!(live.source(free).is_some());
+    assert!(live.source(lent).is_some());
+    assert!(live.source(closed).is_none());
+    assert!(worker.remote.borrow().closed.contains(&closed));
+    assert!(!worker.busy_sources.borrow().contains(&closed));
+    drop(check);
+    assert!(shared.available(free).is_ok());
+    assert!(live.source(busy).is_some());
+    assert!(shared.available(lent).is_err());
+    worker.sources.borrow_mut().clear();
+}
+
+#[tokio::test]
+async fn a_checked_read_detects_a_new_head_at_the_same_position() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [page, provider]) = two_spaces(root.path());
+    let turn = directory.shared.turn(page).await.unwrap();
+    let live = turn.slot.live.as_ref().unwrap();
+    let check = CheckedSources::new(&live.application);
+    drop(live.acquire_source(provider).unwrap());
+    let head = directory.shared.heads.get(provider).unwrap();
+    let earlier = Arc::new((*head).clone());
+    live.record_head(provider, &earlier).unwrap();
+    assert!(!check.republished());
+    assert!(live.source(provider).is_none());
+    assert!(check.republished());
+    assert!(live.source(provider).is_none());
 }
 
 #[tokio::test]

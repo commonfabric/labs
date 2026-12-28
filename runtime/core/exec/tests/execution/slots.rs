@@ -215,6 +215,11 @@ fn member(kind: u8) -> Id {
 }
 
 impl Snapshot for Library {
+    // The third instance supplies no state. The reader owns its minimum.
+    fn has_member(&self, instance: Id) -> bool {
+        instance != member(3)
+    }
+
     fn child(
         &self,
         key: &ChildKey,
@@ -1562,14 +1567,21 @@ fn a_child_that_is_installed_on_its_own_is_located_in_its_own_instance() {
 /// T-CLIENT-40. The text stands in the slot only while no window does.
 #[test]
 fn a_member_without_a_window_shows_a_text_until_it_has_one() {
+    // The second window shows a member, the third one a part of the page.
+    for window in [1, 2] {
+        shows_a_text_without(window);
+    }
+}
+
+fn shows_a_text_without(window: usize) {
     let mut first = nested_delivery(Selection::Member);
     let drawn = first.policy.clone();
-    let member = first.policy.mounts.as_mut().unwrap().remove(1);
+    let place = first.policy.mounts.as_mut().unwrap().remove(window);
     first.policy.undrawn.push(views::Undrawn {
-        parent: member.parent,
-        template: member.template,
-        row: member.row,
-        slot: member.slot,
+        parent: place.parent,
+        template: place.template,
+        row: place.row,
+        slot: place.slot,
     });
     let missing = first.policy.clone();
     let mut core = BrowserCore::default();

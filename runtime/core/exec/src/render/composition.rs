@@ -6,7 +6,7 @@ use crate::{
     client::Step,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
-    subs::{Subscription, compose},
+    subs::{Subscription, compose_slot},
 };
 use commonfabric_core_kernel::LabelDictionary;
 
@@ -43,6 +43,11 @@ pub struct ChildSnapshot<'a> {
 
 /// Resolves instance identities and the reader's declared minimum text.
 pub trait Snapshot {
+    /// Whether the snapshot supplies the instance behind a member view.
+    fn has_member(&self, _instance: Id) -> bool {
+        true
+    }
+
     fn child(
         &self,
         key: &ChildKey,
@@ -261,7 +266,16 @@ impl<'a> Frame<'a> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel);
+        let missing = matches!(parent, Some((_, ChildKey::Member { instance, .. }))
+            if !self.snapshot.has_member(*instance));
+        let scene = compose_slot(
+            evaluator,
+            request,
+            self.labels,
+            self.counters,
+            self.fuel,
+            missing,
+        );
         // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
         let scene = scene?;
