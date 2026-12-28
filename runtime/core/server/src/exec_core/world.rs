@@ -70,12 +70,25 @@ impl PageRows {
     pub(super) const LIMIT: usize = 256;
     const BYTES: usize = 1024 * 1024;
 
+    /// Reads candidates from the same sequenced image as the rest of the
+    /// projection. A relation that the writer has loaded is complete, so
+    /// each viewer can use it without keeping a separate copy of the row.
     pub(super) fn get(
         &mut self,
+        root: &image::Root,
         snapshot: &binding::Snapshot,
         relation: RelationKey,
         id: &[u8; 32],
     ) -> binding::Result<Option<image::Row>> {
+        if let Some(source) = root.relation(relation) {
+            let Some(slot) = source.slot(id) else {
+                return Ok(None);
+            };
+            return source
+                .unindexed_row(slot)
+                .map(Some)
+                .ok_or(binding::Error::Format("Unreadable window row"));
+        }
         let key = (relation, *id);
         if let Some(row) = self.rows.get(&key) {
             return Ok(Some(row.clone()));
@@ -1756,7 +1769,8 @@ mod tests {
                 None,
             )?;
             projection.inspected.insert(fixture::REL, 1);
-            let (found, work) = store.read_counted(|s| projection.pages.get(s, relation, &id))?;
+            let (found, work) = store
+                .read_counted(|s| projection.pages.get(image.sequenced(), s, relation, &id))?;
             Ok((found.map(|r| r.version), work.rows_decoded))
         };
         assert_eq!(read(&mut worlds, &store, 1)?, (Some(1), 1));
@@ -1773,16 +1787,57 @@ mod tests {
     }
 
     #[test]
+    fn a_window_reads_promoted_rows_without_another_store_lookup() -> HostResult<()> {
+        let mut store = Store::open_in_memory()?;
+        let plan = fixture::fixture();
+        store.install_plan(&plan)?;
+        let relation = key(&plan, fixture::REL);
+        let row = fixture::confirmed(1, 2).row;
+        let head = store.read(|s| s.image_positions())?;
+        let mut image = MemoryImage::new(head.clone());
+        let columns = client::storage_columns(&plan, fixture::REL).unwrap();
+        let data = image
+            .accounting()
+            .build_relation(relation, &columns, [row.clone()])?;
+        image.install_relation(data, &head, &[])?;
+        let mut pages = PageRows::default();
+        let (_, empty) = store.read_counted(|_| Ok(()))?;
+        let ((found, missing), work) = store.read_counted(|s| {
+            let root = image.sequenced();
+            Ok((
+                pages.get(root, s, relation, &row.id)?,
+                pages.get(root, s, relation, &[99; 32])?,
+            ))
+        })?;
+        assert_eq!(found.as_ref(), Some(&row));
+        assert!(missing.is_none());
+        assert_eq!(work.rows_read, empty.rows_read);
+        assert_eq!(work.read_steps, empty.read_steps);
+        assert!(pages.rows.is_empty());
+
+        pages.remember((relation, row.id), &fixture::confirmed(1, 1).row);
+        let current = store.read(|s| pages.get(image.sequenced(), s, relation, &row.id))?;
+        assert_eq!(current, Some(row));
+        Ok(())
+    }
+
+    #[test]
     fn page_rows_distinguish_absent_ids_from_storage_errors() -> HostResult<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("db"))?;
         let source = fixture::fixture();
         store.install_plan(&source)?;
         let mut pages = PageRows::default();
-        let absent = store.read(|s| pages.get(s, key(&source, fixture::REL), &[1; 32]))?;
+        let image = MemoryImage::new(Default::default());
+        let absent = store
+            .read(|s| pages.get(image.sequenced(), s, key(&source, fixture::REL), &[1; 32]))?;
         assert!(absent.is_none());
         let unknown = key(&source, RelationId(u32::MAX));
-        assert!(store.read(|s| pages.get(s, unknown, &[1; 32])).is_err());
+        assert!(
+            store
+                .read(|s| pages.get(image.sequenced(), s, unknown, &[1; 32]))
+                .is_err()
+        );
         assert!(pages.rows.is_empty());
         Ok(())
     }
