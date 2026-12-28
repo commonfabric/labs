@@ -165,7 +165,9 @@ named features.
   decoder skips a kind and a field it does not know. A sender does not
   rely on that: the server sends a kind or a field of a feature only to a
   session that listed the feature, and a client sends one only when the
-  server offers it.
+  server offers it. A new reason, class or kind of outcome is such an
+  addition: a session that did not list its feature gets the known one that
+  asks the same of the client.
 - **CONN-7.** A client lists the features it understands and the features
   it requires. The server refuses a session that requires a feature the
   server does not offer, and a session that does not list a feature the
@@ -525,26 +527,26 @@ struct Welcome {
     states a time to wait. A server states a time with each later reason that
     can pass by itself.
   - _It waits_ before each such connection: the longer of the stated time, if
-    any, and its own wait, and then a random time between zero and that wait.
+    any, and its own wait, and then a random time of at most that length and at
+    most a minute.
     Its own wait starts at 250 ms and doubles with each attempt up to 10 s.
     Each session that a client keeps has its own, which starts again only
-    after that session has stayed open for more than 30 s. A program can ask
+    after that session has stayed open for more than 30 s. A person can ask
     during a wait, and the client then tries at once. A program can limit how
     long its client goes on, as the command line does for one command.
   - _Otherwise it stops_, or loads a newer build (CONN-21), and connects again
     only when its program asks. An interactive program asks only when its
-    person asks. Any other program waits in the same way between its requests.
+    person asks. Any other program waits in the same way between its requests,
+    and its own wait goes on to double up to a minute.
   - _It keeps its unsettled events_, and returns them to its program with the
     reason, or with `unknown`. A view that stays on the page keeps them with
     the rest of what [CLIENT-7](09-client-and-rendering.md#the-browser-host)
-    names. When the client stops, and before it loads its page again, it
-    writes them to storage that it reads when it starts. Where it cannot, it
-    tells the person which actions were not confirmed. When the person closes
+    names. Before the client ends or loads its page again, it writes them to
+    storage that its next start reads for the same principal. Where it cannot,
+    it tells the person which actions were not confirmed. When the person closes
     the page or loads it again,
     [CLIENT-136](09-client-and-rendering.md#the-protocol) says what happens
     to the events that are not in that storage.
-
-  A `closing` ends only the session it names.
 - **CONN-28.** An answer to one request that the client does not know ends
   only that request.
 
@@ -556,14 +558,13 @@ struct Welcome {
   - _An unknown kind of outcome leaves the event uncertain_, and so does an
     unknown answer to an `outcome` query, because the event may have taken
     effect. On this session the client neither sends it again nor reports it
-    as refused, and does not hold back later events for it. After that,
+    as refused, and does not hold back later events for it. It removes the
+    event's prediction, and tells the person or the program that it does not
+    know whether the action took effect. After that session,
     CONN-15 and
     [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. An
     unknown answer to another request that changes something, such as
     `create`, is reported as uncertain too.
-
-  A session that did not list the feature of a new answer (CONN-6) gets the
-  general one.
 
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
@@ -795,24 +796,28 @@ rest of CONN-27, and CONN-28, are not built.
   of CONN-11 and CONN-17 and with one that no version defines, with and
   without a time to wait. The client connects by itself in the cases of
   CONN-27 and in no other, counted over more than its longest wait. No
-  attempt comes before the stated time, and many clients that are ended at
+  attempt that a client makes by itself comes before the stated time, and many
+  clients that are ended at
   one moment do not return at one moment. With a time of zero, the waits grow
   to 10 s. They do so also when each session delivers a `first` and then ends,
   and while another session of the client stays open. A session that was open
   for more than 30 s starts them again. During the longest time that a message
   can state, the client makes no attempt by itself, and one at once when its
-  program asks. A `closing` with the number 4 is read as `protocol`, and
+  person asks. A program without a person that asks without pause is held to the
+  same waits, which then grow to a minute. A `closing` with the number 4 is read as `protocol`, and
   another session on the same connection continues.
   After each end, a client with an event that was not sent and one that was
   sent and not answered returns both. After the client has loaded its page
-  again, it still has both, or the person was told which they are. The browser shell, an
+  again, it still has both, or the person was told which they are. Another
+  principal who starts the client gets neither. The browser shell, an
   embedded shell and the native client each pass.
 - **T-CONN-18. Answers the client does not know.** A `refusal` and a
   `rejected` with a reason that no version defines each end their own request
   as refused, with `unknown` as the reason, and the request is not sent again.
   An outcome of a kind that no version defines, and such an answer to an
   `outcome` query, each leave the event uncertain, and it is not sent again on
-  that session. A later event to the same space settles. On the next session
+  that session. Its prediction is gone, the saved rows show its effect at most
+  once, and the person or the program is told. A later event to the same space settles. On the next session
   a client that knows the kind learns the outcome of the first one. One that
   does not still holds it as uncertain, and reports it as `Unknowable` after
   the retry window. After each of these, the
