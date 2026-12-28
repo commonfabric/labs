@@ -28,6 +28,7 @@ export type {
 export {
   changedReview,
   isUnseenReview,
+  type PaintedTemplate,
   Renderer,
   type RendererOptions,
   type UnseenReview,

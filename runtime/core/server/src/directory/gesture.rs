@@ -633,7 +633,7 @@ pub(super) fn challenge(
 }
 
 /// Authenticates only the gesture carried inside the verified invocation.
-/// Independent challenges and succession certificates retain their own signatures.
+/// Independent challenges retain their own signatures.
 struct GestureCrypto<'a> {
     verified: Option<&'a SignedGesture>,
     principal: [u8; 32],

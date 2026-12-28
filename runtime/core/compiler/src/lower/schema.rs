@@ -907,8 +907,9 @@ impl Lower<'_, '_> {
         path: &str,
         f: &Field,
         base: Option<PolicyId>,
+        lent: bool,
     ) -> Result<Option<PolicyId>> {
-        let mut id = self.writer(path, f, base)?;
+        let mut id = self.writer(path, f, base, lent)?;
         for role in ["ownerPrincipal", "uiContract", "AddIntegrity"] {
             let paired = role == "uiContract" && attribute(f, "pairedContract").is_some();
             let Some(value) = attribute(f, if paired { "pairedContract" } else { role }) else {
@@ -1016,11 +1017,16 @@ impl Lower<'_, '_> {
     }
 
     /// Resolves each writer by lexical binding into one clause of alternatives.
+    ///
+    /// The rows of another pattern can name a handler that this plan does not have. A
+    /// card gets such rows, and a part gets the record of its page. This plan leaves that
+    /// handler out. A clause without alternatives admits none of its handlers.
     fn writer(
         &mut self,
         path: &str,
         f: &Field,
         base: Option<PolicyId>,
+        lent: bool,
     ) -> Result<Option<PolicyId>> {
         let Some(t) = attribute(f, "WriteAuthorizedBy") else {
             return Ok(None);
@@ -1037,7 +1043,14 @@ impl Lower<'_, '_> {
                 Ty::ReviewedWriter(key, contract) => (key, Some(contract)),
                 _ => return Err(fail()),
             };
-            let handler = self.writer_handler(key).ok_or_else(fail)?;
+            let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+                return Err(fail());
+            };
+            let handler = match self.handlers.get(&(key.0.clone(), call.span.start)) {
+                Some(handler) => *handler,
+                None if lent => continue,
+                None => return Err(fail()),
+            };
             let mut parameters = vec![AtomParameter::Int {
                 value: i64::from(handler.0),
             }];
@@ -1522,6 +1535,8 @@ impl Lower<'_, '_> {
         });
         for row in rows {
             let relation = RelationId(self.lock.relations.active[&row.path]);
+            let within = row.path.strip_prefix(root);
+            let lent = within.is_none_or(|rest| !rest.starts_with(['.', '/']));
             let mut fields = Map::new();
             let mut policies = RelationPolicies::default();
             for (name, f) in &row.fields {
@@ -1587,7 +1602,12 @@ impl Lower<'_, '_> {
                     None
                 };
                 let write_ceiling = self
-                    .write_conditions(&path, policy.as_ref().unwrap_or(f), write_ceiling.or(floor))?
+                    .write_conditions(
+                        &path,
+                        policy.as_ref().unwrap_or(f),
+                        write_ceiling.or(floor),
+                        lent,
+                    )?
                     .or(write_ceiling);
                 self.declare_commands(&path, f, [(FieldUse { relation, field }, ty)])?;
                 let floor = self.claims(&path, f, floor);
@@ -1632,7 +1652,7 @@ impl Lower<'_, '_> {
                     .unwrap_or(row.floor);
                 policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
-                policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
+                policies.authorized_writers = self.write_conditions(&row.path, &f, None, lent)?;
                 let columns = fields.iter();
                 let columns =
                     columns.map(|(&field, def)| (FieldUse { relation, field }, def.ty.ty));

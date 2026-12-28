@@ -482,6 +482,7 @@ impl Page {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         socket
             .send(Message::Binary(leave.encode().unwrap().into()))

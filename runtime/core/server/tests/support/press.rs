@@ -218,6 +218,7 @@ impl SignedPage {
                     session_scope_values: vec![0; 4],
                     sealed_burst: None,
                     after_burst_id: None,
+                    statement: vec![],
                 })),
             }),
         };

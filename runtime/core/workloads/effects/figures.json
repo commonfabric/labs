@@ -1,7 +1,7 @@
 {
   "dialog": {
     "author_only": "refused",
-    "confirmed": "authored",
+    "confirmed": "model",
     "model_write": "accepted",
     "private_prompt": "refused",
     "proposal": {

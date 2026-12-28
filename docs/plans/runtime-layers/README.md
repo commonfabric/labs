@@ -107,7 +107,6 @@ only a part of the change needs it.
 | 11.6a | No endorsed plans, no reviewed actions |  | specs#158 | `Supplied::proposals` stays until 7.3. Removes `CreationPolicy::names_plans` and its use in `follow/recompile.rs` (LIFE-99) |
 | 11.11 | A restored value keeps its author |  | D |  |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
-| 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 16.1, 16.2 | A label lets nobody into a space; servers read group entries |  | G |  |
@@ -140,7 +139,7 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | 11.7 | One function decides who reads source | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
-| 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | 12.7a, branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
+| 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 15.3 | Requirements that contradict the guide | 15.1 |  |  |
 | 8.11 | Each part of a tool's result has its own label | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | Tools that state no parts have one label, as today |
 | 8.6 | No setting names who may give a command |  | specs#169 | Fields that it removes stop a harness from starting, with their names |

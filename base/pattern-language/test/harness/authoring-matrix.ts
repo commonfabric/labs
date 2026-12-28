@@ -231,6 +231,16 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       { match: "plum", end: 4, ordered: ["plum", "pear"] },
     ),
   },
+  {
+    exports: "PatternOptions",
+    test: typed(`
+      import { pattern, type PatternOptions, type PatternState } from "@commonfabric/pattern-language";
+      export const view = pattern(
+        (state: PatternState<{ text: string }>) => ({ text: state.text }),
+        { runtimeUpdates: "never-relax" } satisfies PatternOptions,
+      );
+    `),
+  },
 ];
 
 /** Adds the exports whose fixtures the native agreement check leaves out. */

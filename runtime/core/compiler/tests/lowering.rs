@@ -1054,6 +1054,43 @@ fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
 }
 
 #[test]
+fn a_pattern_states_that_no_runtime_update_loosens_it() {
+    let page = |options: &str| {
+        let render = "(s: PatternState<{ title: string }>) => ({ [UI]: <p>{s.title}</p> })";
+        format!(
+            "import {{ pattern, type PatternOptions, type PatternState, UI }} from '@commonfabric/pattern-language';\n\
+             const render = {render};\n\
+             const stated: PatternOptions = {{ runtimeUpdates: 'never-relax' }} as const;\n\
+             export const Page = pattern({options});"
+        )
+    };
+    let (plain, mut expected) = accepted(&request(&page("render")));
+    assert!(!expected.interface.never_relax);
+    expected.interface.never_relax = true;
+    let mut stated = request(&page(
+        "render, { runtimeUpdates: 'never-relax' } satisfies PatternOptions",
+    ));
+    stated.lock = Some(plain.updated_lock.clone());
+    stated.lock_mode = LockMode::Check;
+    let (compiled, plan) = accepted(&stated);
+    assert_eq!(plan, expected);
+    assert_ne!(compiled.plan_hash, plain.plan_hash);
+
+    for options in [
+        "{}",
+        "{ runtimeUpdates: 'allow' }",
+        "{ updates: 'never-relax' }",
+        "stated",
+    ] {
+        let source = page(&format!("render, {options}"));
+        let CompileResponse::Rejected(errors) = parity(&request(&source)) else {
+            panic!("accepted {options}")
+        };
+        assert!(!errors.is_empty(), "{options}");
+    }
+}
+
+#[test]
 fn local_names_and_verb_roles_outputs_leave_writer_admission_unchanged() {
     let local = COUNTER.replacen("handler<void", "handler<AdmitsSender<void>", 1);
     let (_, plan) = accepted(&request(&format!("type AdmitsSender<T> = T;\n{local}")));
@@ -1247,6 +1284,37 @@ fn unknown_space_roles_cannot_become_public_labels() {
             "PLAN-50",
         );
     }
+}
+
+/// The people of a role are a list of its instance. A part that gets only a copy
+/// of the list, or a pattern that reads it from another instance, cannot write it.
+#[test]
+fn a_list_can_be_written_only_where_its_field_is_lent() {
+    let part = r#"
+import {handler, pattern, UI, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type PartState = {people: Principal[]};
+const take = handler<void, PartState>((_, s, {issuer}) => { s.people = [issuer]; });
+export const Part = pattern((s: PatternState<PartState>) => ({
+    [UI]: <button onClick={take(s)}>Take</button>
+}));
+export default pattern((s: PatternState<{bakers: Principal[]}>) => ({
+    [UI]: <div><Part people={LIST}/></div>
+}));
+"#;
+    for copy in ["[...s.bakers]", "s.bakers.filter(() => true)"] {
+        let source = part.replace("LIST", copy);
+        let message = "pass a stored field of this page";
+        refused_with(&request(&source), message, copy);
+    }
+    let other = r#"
+import {handler, pattern, UI, type InstanceRef, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type State = {card: InstanceRef<{bakers: Principal[]}>};
+const take = handler<void, State>((_, s, {issuer}) => { s.card.bakers = [issuer]; });
+export default pattern((s: PatternState<State>) => ({
+    take: take(s), [UI]: <p>{s.card.bakers.length}</p>
+}));
+"#;
+    refused_with(&request(other), "expected a stored row", "another instance");
 }
 
 #[test]
@@ -5087,6 +5155,44 @@ fn written_handler_and_identical_inherited_policy_link_to_the_writer() {
             .values()
             .any(|p| p.authorized_writers.is_some())
     );
+}
+
+/// LABEL-103. A page can name the writers of a list and give the list to a card. No
+/// handler of the card's plan is one of them.
+#[test]
+fn a_card_gets_a_list_whose_writer_is_a_handler_of_the_page() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let source = r#"
+        import {UI,handler,pattern,type InstanceRef,type JSX,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        interface Line {text:string}
+        interface Shown {[UI]:JSX.Element}
+        type Given = {lines:Line[]};
+        const add = handler<{text:string},Given>(({text},s)=>{s.lines.push({text});});
+        const Card = pattern((s:PatternState<Given>)=>({add:add(s),[UI]:<p>{s.lines.length}</p>}));
+        type State = {lines:WriteAuthorizedBy<Line[],typeof own>;card?:InstanceRef<Shown>};
+        const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+        const make = handler<void,State>((_,s)=>{const card:InstanceRef<Shown>=Card({lines:s.lines});s.card=card;});
+        export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),[UI]:<p>{s.card}</p>}));
+    "#;
+    let (compiled, page) = linked(&request(source));
+    let writers = |plan: &ExecutablePlan| {
+        let policies = plan.policies.values();
+        let mut writers = policies.filter_map(|p| p.authorized_writers.clone());
+        let found = writers.next().expect("the list names its writers");
+        assert_eq!(found.clauses.len(), 1);
+        found.clauses.first().unwrap().alternatives.clone()
+    };
+    let own = writers(&page);
+    assert_eq!(own.len(), 1);
+    assert_eq!(own.iter().next().unwrap().kind, atom_kind::HANDLER);
+    let card = &compiled.links[0];
+    let (card, _) = decode_hashed_executable(&card.plan_bytes).unwrap();
+    assert!(writers(&card).is_empty());
+
+    // The list of a pattern itself has to name one of its own handlers.
+    let mut own = source.replace("own:own(s),", "");
+    own = own.replace("Card({lines:s.lines})", "Card({lines:[]})");
+    refused(&request(&own), "PLAN-50");
 }
 
 #[test]
@@ -16245,3 +16351,6 @@ mod loops;
 
 #[path = "lowering/statements.rs"]
 mod statements;
+
+#[path = "lowering/tab_lists.rs"]
+mod tab_lists;

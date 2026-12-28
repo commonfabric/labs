@@ -606,7 +606,9 @@ declared input and result types.
 - **EFFECT-45.** Where a policy requires a person's confirmation, the tool
   call is stored as a proposal. A person's gesture commits it, as a
   [trusted action](09-client-and-rendering.md#trusted-actions) where the
-  policy asks for one, and the write then carries that person's integrity.
+  policy asks for one. The approval is evidence for that call alone.
+  Its confidentiality limits apply to the arguments, which keep the
+  integrity of the model's response.
 - **EFFECT-46.** A tool that reads evaluates a view as the dialog's
   principal, under a ceiling the dialog declares. The result is a message
   row, and its label joins the conversation's. A later request to the model
@@ -1021,7 +1023,8 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   handle outside the turn's table is refused. In one turn, a tool call that
   writes a field requiring a person's authorship is refused and one that
   writes a field the model's output satisfies is accepted. A proposal
-  confirmed by a person's gesture commits with that person's integrity.
+  confirmed by its principal's gesture keeps the model's integrity. It
+  cannot supply a person's authorship or approve another call.
 - **T-EFFECT-12. An agent's bounds.** An agent whose model always returns a
   tool call stops at its step budget. `stop` ends it between steps. Other
   events to the space commit between its steps.

@@ -1299,6 +1299,12 @@ impl Client {
                     dependencies,
                     session_scope_values: m.session_values.clone(),
                     authority: Authority::Ordinary,
+                    // An earlier server takes no signature over a statement.
+                    statement: if self.statements {
+                        m.statement.clone()
+                    } else {
+                        vec![]
+                    },
                 })),
             }),
             signature: vec![],
