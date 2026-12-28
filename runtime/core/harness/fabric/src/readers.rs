@@ -31,6 +31,16 @@ fn of_space(clause: &Clause, space: Id) -> bool {
         .any(|atom| matches!(atom, Atom::SpaceReader { space: s, .. } if *s == space))
 }
 
+/// The limits of `label` as an event states them. The mark of what a space
+/// governs stays here: no message can hold it, and it admits nobody else.
+pub fn stated(label: &Label) -> Vec<Clause> {
+    let mut limits = label.0.confidentiality.clone();
+    for clause in &mut limits {
+        clause.retain(|atom| !matches!(atom, Atom::SpaceReader { .. }));
+    }
+    limits
+}
+
 /// The confidentiality that content with the label `label` still needs when it
 /// is written into the space of `target`, which governs the rest.
 pub fn floor(label: &Label, target: &Address) -> Result<Label> {
@@ -200,9 +210,13 @@ impl Engine {
     /// The label of what is known of `call` before it asks the server: of the
     /// target the session opened on, and of what the call refers to.
     pub(super) fn known(&self, call: Call<'_>) -> Label {
-        let referents = call.references.iter().map(|r| self.label(r));
-        referents.fold(self.catalog.label.clone(), |all, one| {
-            views::join(&all, &one)
+        self.with_references(self.catalog.label.clone(), call.references)
+    }
+
+    /// A handle can carry limits of its own as well as those of its referent.
+    pub(super) fn with_references(&self, label: Label, references: &[Reference]) -> Label {
+        references.iter().fold(label, |all, reference| {
+            views::join(&all, &self.label(reference))
         })
     }
 
@@ -308,6 +322,8 @@ mod tests {
         assert_eq!(reads(&own).unwrap(), std::slice::from_ref(&person));
         assert!(floor(&own, &here).unwrap().is_public());
         assert_eq!(floor(&own, &elsewhere).unwrap(), own);
+        // An event names the readers, without the mark that no message can hold.
+        assert_eq!(stated(&own), people(&["did:ben"]).0.confidentiality);
 
         // The same readers stated by a value keep their clause, once.
         let mut read = own.clone();

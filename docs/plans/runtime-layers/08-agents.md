@@ -58,7 +58,7 @@ kind of session:
 | --- | --- | --- |
 | `directory/routing.rs`: `prepare_view`, the tests beside `Editor`, `FetchSource` and `DesignateRoot`; `directory/create.rs`: `bootstrap`; `server/src/files/access.rs`: `plan_file` | Pages, shared text editing, pattern source, choosing a root, files of a plan | Goes: role and verbs |
 | `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
-| `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
+| `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish for the person's home is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
 | `routing.rs`: `Peer::permits` with `needs_person`; `store/src/invitations/mod.rs`; `exec/src/space_instance/{verbs,invitations}.rs` | Leave, withdraw, redeem, preview an invitation | Goes with change 2 of plan 10. None of them needs evidence |
 | `permits_follow`; `RecordDelegation` and `RevokeDelegation` | Publish; record a delegation | Goes. `identity/src/{delegation,releases}.rs` already refuse the signature of an agent |
@@ -317,7 +317,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `evidence`, and from change 2 of plan 7 on, Home asks; "Mail Bob my note",
    typed, sends the private note with change 9 and is refused with `label`
    before it. _A person notices:_ pressing "Ask" gets the work done, with no
-   setup. +100 −450. Depends on change 3 of plan 3.
+   setup. +100 −450.
 7. **One gate.** `may_leave` replaces both tests in `loop/src/calls.rs` and the
    one for the model in `run.rs`. Remove `SinkVerdict`, `labels::batch`,
    `write_label` and `write_reason`, with their replay in

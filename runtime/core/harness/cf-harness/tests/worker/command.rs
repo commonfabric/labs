@@ -7,10 +7,10 @@ use super::{
     stock::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
     },
-    stock::{fields, instantiate, work_for},
+    stock::{asked_by, fields, instantiate, scoped_for, work_for},
     support::{LIMIT, World, calls, held, says},
 };
-use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
+use commonfabric_core_client::{Address, Client, Entity, Read, TypedEdit, at, parse_lenient};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
@@ -160,6 +160,49 @@ async fn a_press_in_a_private_space_lets_the_run_change_a_row() {
     assert_eq!(command.subject, key(1).did().as_str());
     assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
     assert_eq!(ran.baked, "rye", "{ran:?}");
+}
+
+/// The engine supplies a default that happens to match the button. The handler
+/// writes only the urgency of the order.
+#[tokio::test]
+async fn an_omitted_field_carries_no_command() {
+    for (push, written) in [
+        ("s.orders.push({ urgent: true });", false),
+        ("s.orders.push({ text: undefined, urgent: true });", false),
+        (
+            r#"s.orders.push({ text: s.order === "" ? undefined : s.order, urgent: true });"#,
+            false,
+        ),
+        (
+            r#"const item = { text: s.order === "" ? undefined : s.order, urgent: true }; s.orders.push(item);"#,
+            false,
+        ),
+        (
+            r#"s.orders.push({ text: s.order === "" ? "Order bread" : undefined, urgent: true });"#,
+            true,
+        ),
+    ] {
+        let ran = run(Case::new(&[
+            (
+                "{ text: string; urgent: boolean }",
+                r#"{ text: Default<string, "Order bread">; urgent: boolean }"#,
+            ),
+            (r#"s.order = "Order bread";"#, push),
+            (
+                "const command = s.order;",
+                r#"const last = s.orders.at(0);
+        const command = last === undefined ? "" : last.text;"#,
+            ),
+        ]))
+        .await;
+        assert_eq!(ran.text, "Order bread", "{push}");
+        assert_eq!(ran.command.is_some(), written, "{push}");
+        if written {
+            assert_eq!(ran.baked, "rye", "{ran:?}");
+        } else {
+            ran.assert_no_command();
+        }
+    }
 }
 
 /// Another person wrote the text that the control shows. The press makes it the
@@ -333,19 +376,41 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
     let outcome = bench.press(1, &[], None).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
-    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
     // Each request takes several durable writes in the queue and in the Home.
-    let commands = timeout(4 * LIMIT, async {
+    // The delegation must cover connecting and the entire wait for all rows.
+    let wait = 4 * LIMIT;
+    let mut worker = scoped_for(
+        bench.dir.path(),
+        bench.serving.addr,
+        2,
+        1,
+        Some(&[]),
+        Scope::ALL,
+        LIMIT + wait,
+    )
+    .await;
+    let queued = timeout(wait, async {
+        // The queue appends requests in admission order. Read all the prompts
+        // once, after the last request arrives, even if it is in the baseline.
+        let mut stream = worker
+            .follow_handle(&bench.requests, Read::default())
+            .await
+            .unwrap();
         loop {
-            let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-            let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
-            if commands.len() == ROWS {
-                return commands;
+            let delivery = stream.next().await.unwrap();
+            let mut edits = delivery.changes.into_values().flatten();
+            if edits
+                .any(|edit| matches!(edit, TypedEdit::Place { at, .. } if at as usize == ROWS - 1))
+            {
+                break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        drop(stream);
+        worker.read(&bench.requests, Read::default()).await.unwrap()
     });
-    let commands = commands.await.expect("every request is queued");
+    let queued = queued.await.expect("every request is queued");
+    let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
+    assert_eq!(commands.len(), ROWS);
     assert!(commands.iter().all(|command| *command == commands[0]));
     let command = commands[0].as_ref().expect("the press gives a command");
     assert_eq!(command.subject, key(1).did().as_str());
@@ -552,6 +617,10 @@ async fn a_text_from_another_space_is_no_command_after_a_later_event() {
 #[ignore = "a commit runs no rule of another instance that reads the changed one"]
 async fn a_press_alone_gives_the_run_of_another_instance_a_command() {
     take_a_wish_from(10, true).await;
+}
+
+#[tokio::test]
+async fn a_press_alone_gives_the_run_in_another_space_a_command() {
     take_a_wish_from(11, true).await;
 }
 
@@ -563,14 +632,14 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
     let (wishes, wishes_lineage) = install_pattern(root, n, "Wishes", WISHES);
-    let (shop, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
+    let (_, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
     everyone_reads(root, 10);
     if n != 10 {
         everyone_reads(root, n);
     }
     let queue = install_queue(root);
     home(root);
-    let serving = serve_work(root, &shop, queue, &[], CreationPolicy::default()).await;
+    let serving = serve_work(root, queue, &[], CreationPolicy::default()).await;
     let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
     make_home(&mut owner).await;
 
@@ -706,7 +775,7 @@ impl Bench {
         }
         let queue = install_queue(root);
         home(root);
-        let serving = serve_work(root, &plan, queue, &[], CreationPolicy::default()).await;
+        let serving = serve_work(root, queue, &[], CreationPolicy::default()).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -728,7 +797,7 @@ impl Bench {
         self.serving.task.await.unwrap().unwrap();
         let root = self.dir.path();
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, &self.plan, self.queue, &[], policy).await;
+        let serving = serve_work(root, self.queue, &[], policy).await;
         let owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, self.queue, "requests");
         Self {
@@ -821,7 +890,10 @@ async fn run(case: Case) -> Ran {
     };
     let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, readers).await;
     let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-    let (text, label) = prompts(&queued)[0][1].clone();
+    // A press by someone else can put that person's request in the same queue.
+    let parts = asked_by(&queued, 1)["9"].as_str().unwrap();
+    let parts: Vec<(String, Label)> = serde_json::from_str(parts).unwrap();
+    let (text, label) = parts[1].clone();
     let command = command(&label);
 
     let steps = [

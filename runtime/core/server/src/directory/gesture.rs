@@ -220,6 +220,11 @@ impl super::CreationPolicy {
         self.surface(plan, verb.0, None).is_some()
     }
 
+    /// Whether a setting names plans by their hashes.
+    pub(crate) fn names_plans(&self) -> bool {
+        self.require_plan_endorsement || !self.reviewed_actions.is_empty()
+    }
+
     /// The exported verbs for which the deployment configured a surface. The
     /// decisions on agent proposals, which `reviews` includes, are not in it.
     pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
@@ -628,7 +633,7 @@ pub(super) fn challenge(
 }
 
 /// Authenticates only the gesture carried inside the verified invocation.
-/// Independent challenges and succession certificates retain their own signatures.
+/// Independent challenges retain their own signatures.
 struct GestureCrypto<'a> {
     verified: Option<&'a SignedGesture>,
     principal: [u8; 32],

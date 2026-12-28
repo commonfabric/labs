@@ -573,6 +573,50 @@ fn once_asks_for_the_export_of_its_verb() {
 }
 
 #[test]
+fn once_names_the_field_of_another_instance_that_it_cannot_read() {
+    for (field, event, named) in [
+        (
+            "source: InstanceRef<Source>",
+            "{ text: s.source.title }",
+            "`source.title`",
+        ),
+        (
+            r#"near: Wish<InstanceRef<Source>, "space", "near">"#,
+            "isReady(s.near) ? { text: s.near.title } : undefined",
+            "`near.title`",
+        ),
+        (
+            r#"draft: PerSession<Default<string, "">>"#,
+            "{ text: s.draft }",
+            "session",
+        ),
+    ] {
+        let source = r#"import { handler, isReady, once, pattern, type Default, type InstanceRef, type PatternState, type PerSession, type Wish } from "@commonfabric/pattern-language";
+interface Source { title: string }
+interface State { saved: Default<string, "">; FIELD }
+const save = handler<{ text: string }, State>(({ text }, s) => { s.saved = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const sent = once(save(s), EVENT);
+    return { save: save(s), waits: sent.pending };
+});"#
+            .replace("FIELD", field)
+            .replace("EVENT", event);
+        let mut imported = request("export { Work as default } from './other.tsx';");
+        imported.modules.insert("other.tsx".into(), source.clone());
+        for req in [request(&source), imported] {
+            let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+                panic!("accepted {event}")
+            };
+            let [error] = errors.as_slice() else {
+                panic!("{errors:?}")
+            };
+            assert_eq!((error.rule.as_str(), error.line), ("LANG-136", 6));
+            assert!(error.message.contains(named), "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn issue_in_ui_has_an_independent_trigger() {
     let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
 interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
@@ -1522,8 +1566,28 @@ fn a_declared_control_has_a_fixed_name() {
     let CompileResponse::Rejected(errors) = &response else {
         panic!("{response:?}")
     };
+    assert_eq!(errors[0].rule, "LANG-122");
+    assert_eq!(errors[0].file, "main.tsx");
+    assert_eq!((errors[0].line, errors[0].column), (9, 5));
     let hint = "declares the control `Orders` on `Bakery`. The declared control is `Order` on";
     assert!(errors[0].message.contains(hint), "{errors:?}");
+}
+
+/// A disclosure covers only the value it names.
+#[test]
+fn the_whole_text_requires_every_shown_value() {
+    let source = bakery("CommandByAction", "s.order")
+        .replace(
+            "interface State {",
+            r#"interface State { kind: Default<string,"rye">; count: Default<string,"two">;"#,
+        )
+        .replace("onClick=", "discloses={[s.kind]} onClick=")
+        .replace(">Order bread<", ">Order {s.count} {s.kind}<");
+    let warnings = notices(&source);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("List it, and"), "{warnings:?}");
+    let all = source.replace("[s.kind]", "[s.kind, s.count]");
+    assert!(notices(&all).is_empty());
 }
 
 /// Words beside a value that the control does not disclose are not all that the

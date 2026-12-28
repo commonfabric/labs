@@ -118,8 +118,8 @@ const COMMAND: &str = "command";
 impl Ty {
     /// Whether this is the UI contract of a `CommandByAction`.
     pub(crate) fn gives_command(&self) -> bool {
-        self.policy_fields()
-            .is_some_and(|fields| fields.contains_key(COMMAND))
+        let marker = self.policy_fields().and_then(|fields| fields.get(COMMAND));
+        matches!(marker.map(|field| &field.ty), Some(T::Literal(value)) if value.index_key() == COMMAND.as_bytes())
     }
 }
 
@@ -951,6 +951,11 @@ impl<'a> Checker<'a, '_> {
                         T::Function(vec![].into(), T::Number.into(), Effect::PURE),
                     ),
                 ]),
+                ("PatternOptions", []) => {
+                    let mut f = Field::new(T::Literal("never-relax".into()));
+                    f.readonly = true;
+                    T::Record(Rc::new(Map::from([("runtimeUpdates".into(), f)])))
+                }
                 ("PatternContext", []) => T::record([
                     ("viewer", T::Principal),
                     ("utcDay", T::Number),

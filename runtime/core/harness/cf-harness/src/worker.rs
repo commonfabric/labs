@@ -12,9 +12,11 @@ use commonfabric_core_client::{
     self as client, Address, Id, Read, Result, TypedEdit, TypedField, TypedValue as Value,
 };
 use commonfabric_core_ir::plan::Text;
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, can_write, links::is_direct_event};
+use commonfabric_core_kernel::{
+    Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use harness_fabric::{Delegated, Settings, floor};
+use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
@@ -762,13 +764,13 @@ impl Worker {
             if unbounded(row, governed) && !can_write(&row.response.0, &label.0) {
                 label = confine(&label, &row.response);
             }
-            // The writer of a quoted request stated its parts, and the label is
-            // that of the whole field. So none of them is a command.
-            let quoted = row.task.as_ref().is_some_and(|task| task.quoted);
-            let evidence = match quoted {
-                true => None,
-                false => command(&label, subject, prompt),
-            };
+            // Only the connector's parts attest which press began this run.
+            // A plain queue carries the stored label of the whole field.
+            let evidence = row
+                .task
+                .as_ref()
+                .filter(|task| !task.quoted)
+                .and_then(|_| command(&label, subject, prompt));
             if let Some(evidence) = &evidence {
                 parts.push(context(origin(&evidence.influence.0.surface)));
             }
@@ -789,7 +791,16 @@ impl Worker {
 
     /// A durable event is replayed with its original signed bytes. A new
     /// claim after expiry has a different history length and event ID.
-    async fn verb(&self, name: &str, args: serde_json::Value, id: Id) -> Result<bool> {
+    ///
+    /// `limits` are the clauses of the label of the conversation that the
+    /// arguments come from, if a model wrote them.
+    async fn verb(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        id: Id,
+        limits: &[Clause],
+    ) -> Result<bool> {
         let mut client = self.engine.client.clone();
         let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
             if verb != name || stored != args {
@@ -798,7 +809,7 @@ impl Worker {
             client.replay(id).await?
         } else {
             client
-                .call_pinned(&self.address(name)?, args, id, self.plan)
+                .call_pinned(&self.address(name)?, args, id, self.plan, limits)
                 .await?
                 .json
         };
@@ -833,7 +844,7 @@ impl Worker {
                 *attempt += 1;
                 continue;
             }
-            return self.verb("claim", self.lease_args(row), id).await;
+            return self.verb("claim", self.lease_args(row), id, &[]).await;
         }
     }
 
@@ -974,7 +985,7 @@ impl Worker {
                 let ended = tokio::select! {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
-                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
+                        || async { self.verb("renew", self.lease_args(&row), client::random()?, &[]).await }) => result,
                     result = self.run(&row, lease.clone()) => result,
                 };
                 // The next pass records the cancellation, which leaves the
@@ -1285,16 +1296,15 @@ impl Worker {
         args: serde_json::Value,
         id: Id,
     ) -> Result<bool> {
+        let conversation = conversation.as_ref().unwrap_or(&self.ceiling);
+        let limits = &stated(conversation);
         if !unbounded(row, &self.governed) {
-            return self.verb(name, args, id).await;
+            return self.verb(name, args, id, limits).await;
         }
-        let bound = output_bound(
-            &row.response,
-            conversation.as_ref().unwrap_or(&self.ceiling),
-        );
+        let bound = output_bound(&row.response, conversation);
         let bound = floor(&bound, &self.engine.target)?;
         if bound.0.confidentiality == row.response.0.confidentiality {
-            return self.verb(name, args, id).await;
+            return self.verb(name, args, id, limits).await;
         }
         let journal = format!(
             "output:{}:{}:{bound:?}",
@@ -1313,7 +1323,7 @@ impl Worker {
             service: self.service.clone(),
             grant: self.grant.clone(),
         }
-        .verb(name, args, id)
+        .verb(name, args, id, limits)
         .await
     }
 
@@ -1809,6 +1819,55 @@ mod tests {
 
     use super::*;
 
+    /// An input to a run keeps the request's space and the response label,
+    /// whether the input is one row, a collection or an instance.
+    #[test]
+    fn a_run_gets_the_labeled_handles_of_its_inputs() {
+        let space = commonfabric_core_identity::SigningKey::from_seed(&[7; 32])
+            .did()
+            .to_string();
+        let target = client::parse_lenient(&format!("cf://127.0.0.1:8000/{space}"), None).unwrap();
+        let response = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        let id = "01".repeat(32);
+        for (input, kind, shape, path) in [
+            (
+                json!({"row":id,"relation":5,"space":space}),
+                "row",
+                "relation/5",
+                vec![],
+            ),
+            (
+                json!({"collection":6,"instance":id,"path":"orders"}),
+                "collection",
+                "relation/6",
+                vec!["orders".into()],
+            ),
+            (json!({"instance":id}), "instance", "instance", vec![]),
+        ] {
+            let handle = input_handle(&target, &input, &response).unwrap();
+            let address = client::at(&target, client::Entity::Row([1; 32]), path).unwrap();
+            assert_eq!(handle.identity, address.to_string());
+            assert_eq!(handle.kind, kind);
+            assert_eq!(handle.shape, shape);
+            assert_eq!(handle.space.as_deref(), Some(space.as_str()));
+            assert_eq!(handle.label.as_ref(), Some(&response));
+        }
+        for invalid in [
+            json!({"row":id,"relation":5,"space":"other"}),
+            json!({"row":id,"space":space}),
+            json!({"collection":6,"instance":id,"path":""}),
+            json!({"instance":"short"}),
+        ] {
+            assert!(
+                input_handle(&target, &invalid, &response).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn a_completed_run_keeps_its_label_without_report_fields() {
         let conversation = Label(commonfabric_core_kernel::Label {
@@ -2228,6 +2287,79 @@ mod stock_tests {
             granted(&worker, &private).commands.0[&press.surface],
             ["Ada"]
         );
+
+        // A plain queue can still hold the words and label of an earlier press.
+        request.task = None;
+        (request.prompt, request.label) = pressed("Order rye", "first");
+        let plain = Worker::parts(&request, "Ada", &Label::default());
+        assert!(plain.iter().all(|part| part.evidence.is_none()));
+        assert!(granted(&worker, &plain).commands.0.is_empty());
+    }
+
+    /// A queue can store the text of a press without recording which press
+    /// started this request. Parsing such a row must keep it a plain request.
+    #[test]
+    fn a_stored_press_without_prompt_parts_gives_no_command() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        for id in [3, 6, 7, 9, 10, 14, 16] {
+            field.labels.remove(1 + row.range(..id).count());
+            row.remove(&id);
+        }
+        let capture = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "Ada".into(),
+            surface: json!(["Bakery", "Order", "1f", "2e", 0]).to_string(),
+            event_id: "press".into(),
+            value_digest: Digest::of(b"do").to_bytes(),
+        };
+        field.labels[1 + row.range(..8).count()].integrity =
+            vec![IntegrityAtom::PromptSlotBound(capture.into())];
+        let plain = request(&field, "Ada", "worker", true).unwrap();
+        assert!(plain.task.is_none());
+        assert!(command(&plain.label, "Ada", &plain.prompt).is_some());
+        let parts = Worker::parts(&plain, "Ada", &Label::default());
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].evidence.is_none());
+        assert!(granted(&Grant::default(), &parts).commands.0.is_empty());
+    }
+
+    /// A different requester or a row with misplaced labels cannot supply
+    /// the evidence for a run.
+    #[test]
+    fn prompt_parts_require_the_issuer_and_their_own_labels() {
+        let mut field = fixture();
+        assert!(request(&field, "Ben", "worker", true).is_none());
+        let Some(Value::Record(row)) = &field.value else {
+            panic!()
+        };
+        let prompt = 1 + row.range(..8).count();
+        let parts = 1 + row.range(..9).count();
+        field.labels.swap(prompt, parts);
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        field.labels.swap(prompt, parts);
+        assert!(request(&field, "Ada", "worker", true).is_some());
+        field.labels.pop();
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        for (id, value) in [
+            (1, Value::Text("history".into())),
+            (4, Value::Text("until".into())),
+            (5, Value::Text("milestone".into())),
+            (9, Value::Number(0.)),
+        ] {
+            let mut field = fixture();
+            let Some(Value::Record(row)) = &mut field.value else {
+                panic!()
+            };
+            if row.insert(id, value).is_none() {
+                field
+                    .labels
+                    .insert(1 + row.range(..id).count(), Default::default());
+            }
+            assert!(request(&field, "Ada", "worker", true).is_none(), "{id}");
+        }
     }
 
     #[test]

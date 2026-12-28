@@ -162,7 +162,10 @@ impl Store {
         } else {
             "0"
         };
-        self.db.query(
+        // A reviewed event commits alone or with its paired edit. Limit the
+        // join before sorting so the store never collects more than two
+        // reviewed ingress numbers per batch of the search budget.
+        let mut presses: Vec<u64> = self.db.query(
             &format!(
                 "WITH RECURSIVE chain(batch) AS (
                    VALUES(?) UNION
@@ -170,11 +173,13 @@ impl Store {
                    WHERE NOT {answered} LIMIT {CHAIN_BATCHES})
                  SELECT ingress FROM chain JOIN events e USING(batch)
                  JOIN reviewed_origins USING(ingress)
-                 WHERE e.outcome IS NOT NULL ORDER BY ingress"
+                 WHERE e.outcome IS NOT NULL LIMIT {CHAIN_BATCHES} * 2"
             ),
             [batch as i64],
             |r| r.get(0),
-        )
+        )?;
+        presses.sort_unstable();
+        Ok(presses)
     }
 
     /// Whether an event that `batch` caused has not been sent.
@@ -429,6 +434,65 @@ mod tests {
         let store = Store::open(file).unwrap();
         let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
         assert_eq!(presses, [vec![1], vec![1], vec![]]);
+    }
+
+    /// Both events of a paired press survive the search. Encountering the
+    /// later batch first does not change ingress order.
+    #[test]
+    fn a_chain_keeps_both_halves_of_a_paired_press() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        store
+            .transact(|db, _| {
+                for (ingress, batch) in [(1u8, 10), (2, 10), (3, 11)] {
+                    let row = params![ingress, [1u8; 32], [ingress; 68], [ingress; 32], batch];
+                    db.execute("INSERT INTO events VALUES(?,?,?,?,?,x'00')", row)?;
+                }
+                db.batch("INSERT INTO rule_sources(batch,source) VALUES(11,10)")
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                for ingress in 1..=3 {
+                    w.record_reviewed_origin(ingress)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.chain_presses(11).unwrap(), [1, 2, 3]);
+    }
+
+    /// A full chain can have a paired edit and a press in every batch.
+    /// Even a store with extra reviewed events stays within that budget.
+    #[test]
+    fn the_press_search_bounds_the_ingress_numbers_it_collects() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        store
+            .transact(|db, _| {
+                db.batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
+                    SELECT i+1 FROM n WHERE i<2000)
+                 INSERT INTO events SELECT i,zeroblob(32),zeroblob(68),NULL,(i+1)/2,x'00' FROM n;
+                 INSERT INTO reviewed_origins SELECT ingress FROM events WHERE ingress>1;
+                 INSERT INTO rule_sources SELECT DISTINCT batch,batch-1 FROM events WHERE batch>1;",
+                )
+            })
+            .unwrap();
+        let presses = store.chain_presses(1000).unwrap();
+        assert_eq!(presses, (1..=2000).collect::<Vec<_>>());
+        store
+            .transact(|db, _| {
+                db.batch(
+                    "INSERT INTO events VALUES(2001,zeroblob(32),zeroblob(68),NULL,1000,x'00');
+                 INSERT INTO reviewed_origins VALUES(2001);",
+                )
+            })
+            .unwrap();
+        let presses = store.chain_presses(1000).unwrap();
+        assert_eq!(presses.len(), 2000);
+        assert!(presses.is_sorted());
     }
 
     /// The event of batch 20 is a press that makes a request. Batch 21 has the

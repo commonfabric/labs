@@ -24,12 +24,16 @@ struct Pipeline {
     ready: Set<InputId>,
     wishes: Set<String>,
     guards: Vec<GuardedInput>,
+    /// The inputs whose availability a stage tests. Rows reach the other stages
+    /// although such an input has no value, so these get the reason as well.
+    tested: Set<InputId>,
 }
 
 pub(super) struct PipelineOutput {
     pub nodes: Vec<QueryNode>,
     pub inputs: Set<ViewInput>,
     pub parameters: Vec<Parameter>,
+    pub guards: Vec<GuardedInput>,
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
@@ -65,6 +69,50 @@ impl Pipeline {
             self.parameters.push(p.clone());
         }
         QueryArgument::Parameter { id: p.id }
+    }
+
+    /// Adds inputs whose availability a new stage tests, and gives the reason of
+    /// a missing one to the stages before it.
+    fn test_inputs(&mut self, inputs: Vec<InputId>) {
+        let known = self.tested.len();
+        self.tested.extend(inputs);
+        if self.tested.len() == known {
+            return;
+        }
+        let missing = |id| {
+            self.parameters.iter().any(|p| {
+                p.id == id
+                    && matches!(p.source, ParameterSource::Input { input }
+                        if self.tested.contains(&input))
+            })
+        };
+        for node in &mut self.nodes {
+            if let Operator::Project {
+                function,
+                arguments,
+                ..
+            } = &mut node.operator
+            {
+                let shared = QueryArgument::shared_function(arguments);
+                for argument in arguments {
+                    if let QueryArgument::Parameter { id } = *argument
+                        && missing(id)
+                    {
+                        let consumers = shared.into_iter().chain([*function]);
+                        self.guards.extend(consumers.map(|consumer| GuardedInput {
+                            parameter: id,
+                            path: vec![],
+                            consumer,
+                        }));
+                        *argument = QueryArgument::GuardedParameter {
+                            id,
+                            path: vec![],
+                            available: false,
+                        };
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -666,11 +714,34 @@ impl<'a> Lower<'a, '_> {
         let prefix = sources.len() as u32;
         prune(&mut sources, live);
         let mut arguments = vec![];
-        for param in params {
-            if !live.contains_key(&ValueId(prefix + param.id.0)) {
-                continue;
+        let types = &self.projection.as_ref().unwrap().base.types;
+        let is_wrapper = |param: &Parameter| {
+            let ty = types[param.id.0 as usize];
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Available { .. })
+        };
+        let is_live = |param: &&Parameter| live.contains_key(&ValueId(prefix + param.id.0));
+        // The inputs whose availability the callback itself tests. It then handles
+        // that the value is missing.
+        let mut tested = vec![];
+        for param in params.iter().filter(is_live) {
+            if let ParameterSource::Input { input } = param.source
+                && is_wrapper(param)
+                && !guards.contains(&ValueId(param.id.0))
+            {
+                tested.push(input);
             }
-            if guards.contains(&ValueId(param.id.0)) {
+        }
+        pipe.test_inputs(tested);
+        for param in params.iter().filter(is_live) {
+            let wrapper = is_wrapper(param);
+            let mut guarded = guards.contains(&ValueId(param.id.0));
+            if let ParameterSource::Input { input } = param.source
+                && pipe.tested.contains(&input)
+            {
+                pipe.inputs.insert(ViewInput::Binding { input });
+                guarded = true;
+            }
+            if guarded {
                 pipe.parameter(param);
                 pipe.guards.push(GuardedInput {
                     parameter: param.id,
@@ -680,14 +751,16 @@ impl<'a> Lower<'a, '_> {
                 arguments.push(QueryArgument::GuardedParameter {
                     id: param.id,
                     path: vec![],
-                    available: true,
+                    available: wrapper,
                 });
                 continue;
             }
             match param.source {
                 ParameterSource::Input { input } => {
+                    // The rows of a wished list are not stored in this instance.
                     if let Some(slot) = self.state.values().find(|s| s.input == input)
                         && slot.field.is_none()
+                        && self.plan.inputs[&input].wish.is_none()
                     {
                         let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
                         else {
@@ -724,7 +797,11 @@ impl<'a> Lower<'a, '_> {
         Some((key, init))
     }
 
-    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    pub(super) fn list_initializer(
+        &self,
+        file: &str,
+        mut e: &'a Expression<'a>,
+    ) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Some((_, init)) = self.list_alias(file, e) else {
                 break;
@@ -1092,6 +1169,9 @@ impl<'a> Lower<'a, '_> {
         for (id, read) in reads {
             let relation = read.relation;
             let def = &self.plan.relations[&relation];
+            let Some(declared) = read.declares_read(&self.plan, id) else {
+                continue;
+            };
             let existing = def.indexes.iter().find_map(|(&id, index)| {
                 matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
             });
@@ -1107,9 +1187,9 @@ impl<'a> Lower<'a, '_> {
                             0
                         }
                 });
-                if let Some(eq) = &read.equality {
+                for test in &read.filter.tests {
                     number = number.rotate_left(13)
-                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ test.field.0.wrapping_mul(0x9e3779b1)
                         ^ keys.len() as u32;
                 }
                 while indexes.contains_key(&SearchIndexId(number)) {
@@ -1119,6 +1199,9 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
+            if !declared {
+                continue;
+            }
             self.plan
                 .interface
                 .index_reads
@@ -1516,6 +1599,7 @@ impl<'a> Lower<'a, '_> {
             nodes: pipe.nodes,
             inputs: pipe.inputs,
             parameters: pipe.parameters,
+            guards: pipe.guards,
             edge,
             value,
             mapped,
@@ -2473,6 +2557,7 @@ impl<'a> Lower<'a, '_> {
         }
         let callback = f.block.instructions.len();
         let start = f.callback_start();
+        let mut public = Set::new();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2494,6 +2579,7 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            public = self.public_columns(&mut projection);
             self.record_public(&f.file, &mut projection)?;
             self.item = outer;
             let fields = projection
@@ -2533,7 +2619,7 @@ impl<'a> Lower<'a, '_> {
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
             && let Some(function) =
-                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments, &public)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2546,6 +2632,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        self.compute_first(&mut f, &public)?;
         let file = f.file.clone();
         let function = self
             .finish(f, value.ty, false)
@@ -2572,6 +2659,39 @@ impl<'a> Lower<'a, '_> {
                 first: false,
             },
         ))
+    }
+
+    /// Tells the author that the server computes these rows because they read
+    /// stored values, and that it finds a list of the tab empty (CLIENT-142).
+    fn notice_tab_list(&mut self, file: &str, span: Span, inputs: &Set<ViewInput>) {
+        let of_tab =
+            |relation: &RelationId| self.plan.relations[relation].scope == Scope::PerSession;
+        let read = |slot: &Slot| {
+            let relation = slot.relation;
+            slot.field.is_none() && inputs.contains(&ViewInput::Relation { relation })
+        };
+        let Some(name) = (self.state.iter())
+            .find(|(_, slot)| of_tab(&slot.relation) && read(slot))
+            .map(|(name, _)| name.clone())
+        else {
+            return;
+        };
+        let stored = inputs.iter().any(|input| match input {
+            ViewInput::Relation { relation }
+            | ViewInput::ThroughField {
+                target: relation, ..
+            }
+            | ViewInput::BindingRelation { relation, .. } => !of_tab(relation),
+            // An engine can bind a stored field in the browser. A server
+            // that computes the list without that binding finds no tab rows.
+            ViewInput::Binding { input } => {
+                (self.state.values()).any(|slot| slot.input == *input && !of_tab(&slot.relation))
+            }
+            _ => false,
+        });
+        if stored {
+            self.notice(file, span, TAB_LIST, &empty_tab_list(&name));
+        }
     }
 
     pub(super) fn list(
@@ -2702,6 +2822,7 @@ impl<'a> Lower<'a, '_> {
             from: NodeId(from as u32),
         };
         let inputs = pipe.inputs;
+        self.notice_tab_list(&f.file, c.span, &inputs);
         self.plan.views.insert(
             view,
             ViewDef {

@@ -4,6 +4,8 @@ use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
+use commonfabric_core_kernel::TimedLabel;
+
 use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
 /// A mounted instance or the implicit instance of an active region.
@@ -131,32 +133,82 @@ pub(crate) struct Node {
     /// For each of `lists`, why it could not be computed.
     reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
+    /// The label of the value that selected this part of a condition.
+    condition: Option<TimedLabel>,
+    /// The holes that fill a text field.
+    texts: Vec<HoleId>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Scene {
     /// Visit the owners in a fresh mount's command order. Lists mount from
-    /// the end so each item can name its already mounted successor.
-    pub(crate) fn visit_owners(self, mut visit: impl FnMut(TemplateId, OutputRow)) {
-        fn walk(node: Node, visit: &mut impl FnMut(TemplateId, OutputRow)) {
+    /// the end so each item can name its already mounted successor. The last
+    /// argument of `visit` holds the labels of what selected the template: the
+    /// rows around it, and the selector of each region that it is in.
+    pub(crate) fn visit_owners(
+        self,
+        plan: &ExecutablePlan,
+        mut visit: impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+    ) {
+        fn walk(
+            node: Node,
+            plan: &ExecutablePlan,
+            selected_by: &mut Vec<TimedLabel>,
+            visit: &mut impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+        ) {
+            let outer = selected_by.len();
+            let def = &plan.templates[&node.template];
+            // The row has the selectors. A scene keeps only shown holes.
+            let label = |selector: &HoleId| {
+                let row = node.row.as_ref()?;
+                let value = row.field(def.holes[selector].field).ok()?;
+                Some(value.label.clone())
+            };
+            let selectors: Vec<_> = region_selectors(&def.root).iter().map(label).collect();
+            let row = node.row.as_ref().map(|row| row.record.label.clone());
             if let Some(row) = node.row {
-                visit(node.template, row);
+                visit(node.template, row, selected_by);
             }
-            for (_, child) in node.regions {
+            selected_by.extend(row);
+            for (selector, (_, child)) in selectors.into_iter().zip(node.regions) {
                 if let Some(child) = child {
-                    walk(child, visit);
+                    let inner = selected_by.len();
+                    selected_by.extend(selector);
+                    walk(child, plan, selected_by, visit);
+                    selected_by.truncate(inner);
                 }
             }
             for list in node.lists {
                 for (_, child) in list.into_iter().rev() {
-                    walk(child, visit);
+                    walk(child, plan, selected_by, visit);
                 }
             }
+            selected_by.truncate(outer);
         }
         if let Some(root) = self.root {
-            walk(root, &mut visit);
+            walk(root, plan, &mut vec![], &mut visit);
         }
     }
+}
+
+/// The selectors of a template's regions, in the order of [`Node::regions`].
+fn region_selectors(root: &TemplateNode) -> Vec<HoleId> {
+    fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
+        match node {
+            TemplateNode::Region { selector, .. } => out.push(*selector),
+            TemplateNode::Element { children, .. }
+            | TemplateNode::Fragment { children }
+            | TemplateNode::Component { children, .. } => {
+                for child in children {
+                    collect(child, out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut selectors = Vec::new();
+    collect(root, &mut selectors);
+    selectors
 }
 
 #[derive(Clone)]
@@ -216,22 +268,7 @@ impl Scene {
                         old.record = Datum::new(Value::Record(fields), new.record.label.clone());
                     }
                 }
-                let mut selectors = Vec::new();
-                fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
-                    match node {
-                        TemplateNode::Region { selector, .. } => out.push(*selector),
-                        TemplateNode::Element { children, .. }
-                        | TemplateNode::Fragment { children }
-                        | TemplateNode::Component { children, .. } => {
-                            for child in children {
-                                collect(child, out)
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                collect(&def.root, &mut selectors);
-                for (index, key) in selectors.iter().enumerate() {
+                for (index, key) in region_selectors(&def.root).iter().enumerate() {
                     if holes.contains(key)
                         && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
                     {
@@ -384,8 +421,12 @@ impl Builder<'_, '_, '_> {
             lists: Vec::new(),
             reasons: Vec::new(),
             slots: Vec::new(),
+            condition: None,
+            texts: Vec::new(),
         };
         let targets = &self.targets[&id];
+        let texts = targets.iter().filter(|(_, target)| target.entered);
+        node.texts.extend(texts.map(|(&hole, _)| hole));
         if let Some(row) = row {
             for (key, hole) in &definition.holes {
                 let target = targets.get(key).copied().unwrap_or_default();
@@ -456,7 +497,24 @@ impl Builder<'_, '_, '_> {
                 for child in children {
                     self.visit(child, node, depth, previous)?;
                 }
+                Ok(())
             }
+            _ => self.part(template, node, depth, previous),
+        }
+    }
+
+    /// Draws a part of a template that is not an element around others. Elements
+    /// nest deeply, and each of them would keep room on the stack for the values
+    /// that are only used here if this was in [`Self::visit`].
+    #[inline(never)]
+    fn part(
+        &mut self,
+        template: &TemplateNode,
+        node: &mut Node,
+        depth: usize,
+        previous: Option<&Mounted>,
+    ) -> Result<(), Refusal> {
+        match template {
             TemplateNode::Region {
                 selector,
                 arms,
@@ -464,16 +522,19 @@ impl Builder<'_, '_, '_> {
             } => {
                 let value = node.holes.get(selector);
                 let arm = value.and_then(selector_arm);
-                let unavailable = node.row.as_ref().is_some_and(|row| {
-                    let field = self.plan.templates[&node.template].holes[selector].field;
-                    row.field(field).is_ok_and(|v| v.reason().is_some())
-                });
+                let field = self.plan.templates[&node.template].holes[selector].field;
+                let row = node.row.as_ref();
+                let condition = row.and_then(|row| row.field(field).ok());
+                let unavailable = condition.is_some_and(|v| v.reason().is_some());
                 let template = value
                     .map_or(*default, |value| selected(value, arms, *default))
                     .filter(|_| !unavailable);
-                let child = template
-                    .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
+                let mut child = template
+                    .map(|template| self.node(template, row, depth + 1, None))
                     .transpose()?;
+                if let Some(child) = &mut child {
+                    child.condition = condition.map(|value| value.label.clone());
+                }
                 node.regions.push((arm, child));
             }
             TemplateNode::List {
@@ -522,7 +583,9 @@ impl Builder<'_, '_, '_> {
             } => {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
-                    Some(Value::Undefined) | None => None,
+                    // The slot of an instance that the page opens itself is
+                    // empty here (CLIENT-41).
+                    Some(Value::Undefined | Value::Opaque(_)) | None => None,
                     _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));
@@ -630,7 +693,7 @@ fn selector_arm(value: &Datum) -> Option<u32> {
 }
 
 mod targets;
-pub(crate) use targets::{Target, bound_text, hole_targets};
+pub(crate) use targets::{Target, bound_text, hole_targets, text_payloads};
 
 fn collect_constants(
     plan: &ExecutablePlan,
@@ -668,7 +731,7 @@ fn collect_constants(
 }
 
 /// The renderer's depth-first, per-template event index.
-pub(crate) fn event_binding<'a>(
+pub fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {
@@ -699,14 +762,13 @@ pub(crate) fn event_binding<'a>(
 }
 
 mod composition;
-pub(crate) use composition::MountedRoot;
-pub(crate) use composition::replaced;
 pub use composition::{
     ChildKey, ChildSnapshot, Command, ComposedBatch, Composition, SlotRef, Snapshot,
 };
+pub(crate) use composition::{MountedRoot, UNAVAILABLE, replaced};
 
 mod diff;
-pub(crate) use diff::{Mounted, Renderer};
+pub(crate) use diff::{Given, Mounted, Renderer, Typed, text_hash};
 
 #[cfg(test)]
 mod tests {
@@ -792,5 +854,60 @@ mod tests {
         let (hidden, batch) = paint(Some(&current), next, false);
         assert_eq!(batch.changes.len(), 50);
         assert!(hidden.lists[0].iter().all(|(_, m)| m.holes.is_empty()));
+    }
+
+    /// A plan holds at most 64 values inside each other, and a page at most 32
+    /// templates. A page with elements nearly that deep in each of its templates
+    /// fits on the stack of a browser, which is 1 MiB.
+    #[test]
+    fn the_deepest_page_fits_on_the_stack() {
+        const TEMPLATES: u32 = 32;
+        const ELEMENTS: usize = 56;
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let page = plan.templates[&TemplateId(0)].clone();
+        let selector = *page.holes.keys().next().unwrap();
+        for id in 0..TEMPLATES {
+            let next = (id + 1 < TEMPLATES).then_some((1, TemplateId(id + 1)));
+            let mut template = page.clone();
+            template.root = TemplateNode::Region {
+                selector,
+                arms: next.into_iter().collect(),
+                default: None,
+            };
+            for _ in 0..ELEMENTS {
+                template.root = TemplateNode::Element {
+                    tag: "div".into(),
+                    attributes: Default::default(),
+                    children: vec![template.root],
+                    events: Default::default(),
+                };
+            }
+            plan.templates.insert(TemplateId(id), template);
+        }
+        let public = LabelDictionary::default().public();
+        let key = Datum::new(Value::Int(1), public.clone());
+        let row = OutputRow {
+            id: Id::from_bytes([1; 32]),
+            record: Datum::new(Value::Record([(fixture::KEY.0, key)].into()), public),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        };
+        let scene = scene(
+            &plan,
+            executable_hash(&plan).unwrap(),
+            fixture::VIEW,
+            &[row],
+            None,
+            &mut |_, _| Err(Refusal::Missing),
+            &mut |_, _, _, value| Ok(Some(value.clone())),
+        );
+        let scene = scene.unwrap();
+        let mut at = scene.root.as_ref();
+        let mut templates = 0;
+        while let Some(node) = at {
+            at = node.regions[0].1.as_ref();
+            templates += 1;
+        }
+        assert_eq!(templates, TEMPLATES);
     }
 }

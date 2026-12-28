@@ -51,6 +51,11 @@ struct ListedAttempt {
 }
 
 impl Restore {
+    /// Whether the entries must hold an attempt to send a request.
+    pub fn attempted(&self) -> bool {
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
+    }
+
     /// Requires the entries to hold as many rows as the lists named.
     fn count_lists(&mut self) {
         let attempts = std::mem::take(&mut self.attempts);
@@ -1138,6 +1143,21 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// Whether a rule could not tell which of its events are due, because its
+    /// trigger query reads a Home that could not be read, or because the calls
+    /// of a creator have not seen the refusals yet. The scan then runs again as a
+    /// whole. `failed` decides nothing, and `targets` only says what is held.
+    #[serde(default)]
+    pub again: bool,
+    /// The Homes that rules of this scan need and that could not be read.
+    #[serde(default)]
+    pub homes: BTreeSet<super::SpaceId>,
+    /// When the scan runs again even if none of `homes` can be read.
+    #[serde(default)]
+    pub due: Option<u64>,
+    /// The rule firings that a scan follows which runs as a whole (VIEW-70).
+    #[serde(default)]
+    pub depth: u32,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -1713,6 +1733,9 @@ fn write_causes(
     }
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
+    if replace {
+        delete_causes(&tx, requests.iter().map(|request| **request))?;
+    }
     if let Some((_, Some(limits))) = person {
         tx.execute(
             "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
@@ -1720,9 +1743,6 @@ fn write_causes(
         )?;
     }
     for request in requests {
-        if replace {
-            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
-        }
         if let Some((person, _)) = person {
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
@@ -2921,7 +2941,6 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         digest: [3; 32],
                         principal: id,
                         binding: Binding {
-                            grant: [4; 32],
                             idempotent: true,
                             response_label: Default::default(),
                             instance: [5; 32],

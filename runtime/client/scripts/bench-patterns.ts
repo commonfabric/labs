@@ -10,15 +10,17 @@ import { z } from "zod";
 import { spread, summarize } from "./bench-stats.ts";
 import { buildRelease } from "./bench-workloads.ts";
 
-const usage = `deno task bench-patterns [--iterations 50] [--output FILE]
+const usage = `deno task bench-patterns [--iterations 50] [--source DIR]
+  [--output FILE]
 
 Compiles, checks and installs a small and a large pattern with release builds of
 cf and the compiler, each time in a new space of a local server. One round is
-discarded first. --output writes the timings as JSON.
+discarded first. --source names the directory that holds the patterns, which is
+patterns/ of this checkout by default. --output writes the timings as JSON.
 CF_RELEASE_DIR reuses release binaries.`;
 
 /** The measured patterns, by the size that the timings name. */
-const patterns = {
+export const patterns = {
   small: { entry: "apps/bookmarks/main.tsx", bindings: {} },
   large: { entry: "system/fabrichat/main.tsx", bindings: { attachments: [] } },
 };
@@ -26,9 +28,25 @@ const patterns = {
 type Size = keyof typeof patterns;
 
 /** What an author does with a pattern, in order. */
-const steps = ["compile", "check", "install"] as const;
+export const steps = ["compile", "check", "install"] as const;
 
 type Step = typeof steps[number];
+
+/** A program that ended with a failure. */
+export class ProgramError extends Error {
+  readonly #printed: string;
+
+  constructor(command: string, args: string[], printed: string) {
+    super(`${command} ${args.join(" ")} failed\n${printed}`);
+    this.name = "ProgramError";
+    this.#printed = printed;
+  }
+
+  /** What the program printed. */
+  get printed(): string {
+    return this.#printed;
+  }
+}
 
 /** Runs a program and returns what it prints. */
 export async function output(command: string, args: string[]): Promise<string> {
@@ -36,11 +54,7 @@ export async function output(command: string, args: string[]): Promise<string> {
   const decoder = new TextDecoder();
   const text = decoder.decode(result.stdout);
   if (!result.success) {
-    throw new Error(
-      `${command} ${args.join(" ")} failed\n${text}${
-        decoder.decode(result.stderr)
-      }`,
-    );
+    throw new ProgramError(command, args, text + decoder.decode(result.stderr));
   }
   return text;
 }
@@ -117,6 +131,24 @@ async function deploy(
   };
 }
 
+/** A pattern that the programs cannot compile, check or install. */
+export class PatternError extends Error {
+  constructor(printed: string) {
+    super(printed);
+    this.name = "PatternError";
+  }
+}
+
+/** Runs a step with a pattern. A program's failure is then the pattern's. */
+export async function withPattern<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof ProgramError) throw new PatternError(error.printed);
+    throw error;
+  }
+}
+
 /** The time in milliseconds that `action` takes, and what it returns. */
 async function timed<T>(action: () => Promise<T>) {
   const start = performance.now();
@@ -133,21 +165,25 @@ async function round(
   dir: string,
 ) {
   const path = join(root, entry);
-  const compile = await timed(() =>
-    output(compiler, ["--compile", path, "--root", root, "--out-dir", dir])
+  const compile = await withPattern(() =>
+    timed(() =>
+      output(compiler, ["--compile", path, "--root", root, "--out-dir", dir])
+    )
   );
   const { address: space } = createdSchema.parse(
     JSON.parse(await cf("create")),
   );
   const source = [space, path, "--root", root, "--first"];
-  const check = await timed(() => cf("check", ...source));
-  const install = await timed(async () => {
-    const saved = savedSchema.parse(JSON.parse(await cf("save", ...source)));
-    await cf(
-      ...["instantiate", space, saved.lineage],
-      ...["--bindings", JSON.stringify(bindings)],
-    );
-  });
+  const check = await withPattern(() => timed(() => cf("check", ...source)));
+  const install = await withPattern(() =>
+    timed(async () => {
+      const saved = savedSchema.parse(JSON.parse(await cf("save", ...source)));
+      await cf(
+        ...["instantiate", space, saved.lineage],
+        ...["--bindings", JSON.stringify(bindings)],
+      );
+    })
+  );
   const manifest = manifestSchema.parse(
     JSON.parse(await Deno.readTextFile(join(dir, "manifest.json"))),
   );
@@ -157,21 +193,18 @@ async function round(
   };
 }
 
-async function main() {
-  const flags = parseArgs(Deno.args, {
-    string: ["iterations", "output"],
-    boolean: ["help"],
-    default: { iterations: "50" },
-    unknown() {
-      throw new Error(usage);
-    },
-  });
-  if (flags.help) return console.log(usage);
-  const iterations = Number(flags.iterations);
-  if (!Number.isInteger(iterations) || iterations < 1) throw new Error(usage);
-  const root = fromFileUrl(new URL("../../../patterns", import.meta.url));
+/** The release programs that are timed, by name. */
+export interface Programs {
+  cf: string;
+  "commonfabric-compiler": string;
+}
 
-  const { binaries } = await buildRelease(false, false, true, false);
+/** Takes each step `iterations` times with the patterns under `source`. */
+export async function timePatterns(
+  programs: Programs,
+  source: string,
+  iterations: number,
+) {
   const temp = await Deno.makeTempDir({ prefix: "bench-patterns-" });
   const sizes = Object.keys(patterns) as Size[];
   const samples = Object.fromEntries(
@@ -180,7 +213,7 @@ async function main() {
   const plans: Partial<Record<Size, string>> = {};
   try {
     const deployment = await deploy(
-      binaries.cf,
+      programs.cf,
       temp,
       (iterations + 1) * sizes.length,
     );
@@ -189,8 +222,8 @@ async function main() {
         for (const size of sizes) {
           const { ms, planHash } = await round(
             deployment,
-            binaries["commonfabric-compiler"],
-            root,
+            programs["commonfabric-compiler"],
+            source,
             patterns[size],
             join(temp, `${size}-${i}`),
           );
@@ -206,7 +239,7 @@ async function main() {
     await Deno.remove(temp, { recursive: true });
   }
 
-  const record = {
+  return {
     iterations,
     patterns: Object.fromEntries(
       sizes.map((size) => [size, {
@@ -221,6 +254,33 @@ async function main() {
       }]),
     ),
   };
+}
+
+async function main() {
+  const flags = parseArgs(Deno.args, {
+    string: ["iterations", "source", "output"],
+    boolean: ["help"],
+    default: { iterations: "50" },
+    unknown() {
+      throw new Error(usage);
+    },
+  });
+  if (flags.help) return console.log(usage);
+  const iterations = Number(flags.iterations);
+  if (!Number.isInteger(iterations) || iterations < 1 || flags.source === "") {
+    throw new Error(usage);
+  }
+  const source = flags.source ??
+    fromFileUrl(new URL("../../../patterns", import.meta.url));
+  const { binaries } = await buildRelease(false, false, true, false);
+  const record = await timePatterns(
+    {
+      cf: binaries.cf,
+      "commonfabric-compiler": binaries["commonfabric-compiler"],
+    },
+    source,
+    iterations,
+  );
   const text = JSON.stringify(record, null, 2) + "\n";
   console.log(text);
   if (flags.output) await Deno.writeTextFile(flags.output, text);
