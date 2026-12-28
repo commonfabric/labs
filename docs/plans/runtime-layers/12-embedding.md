@@ -40,13 +40,10 @@ Facts that decide the design:
   space in `BrowserCore` (`exec/src/client/mod.rs`).
 - **What one commit changes arrives in one frame** (`batch.deltas` in
   `server/src/directory/routing.rs`), except views evaluated in the background.
-- **A trusted control works only in the page's own template.** Three tests in
-  `client/src/host/row-client-host.ts` (lines 525, 572, 1013) expect one
-  subscription. In way 3 the evidence names the outer instance. In ways 1 and 2
-  the instance is right, but `review_action`
-  (`server/src/directory/application/windows.rs`) looks for the control in the
-  outer plan only, and `review_path` skips `Application`. It works in way 4,
-  where each part has a host of its own.
+- **A press names the subscription that drew the control.** In ways 1 and 2
+  the evidence includes the path of applications. The server checks each
+  template, row and slot in the instance of the subscription. Way 3 needs
+  a subscription for the referenced instance. Way 4 has a host of its own.
 - **The outer pattern cannot read what a person types in a part.** `#dispatch`
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.

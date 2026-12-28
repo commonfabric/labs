@@ -194,7 +194,7 @@ const mountScreen: Change = {
   kind: "Mount",
   instance: 1,
   templateKey: key(1, oldHash),
-  parent: { kind: "root" },
+  parent: { kind: "root", subId: 1 },
 };
 const rootList = { instance: 1, list: 0 };
 
@@ -2967,7 +2967,7 @@ describe("host", () => {
               kind: "Mount",
               instance: 1,
               templateKey: key(1, newHash),
-              parent: { kind: "root" },
+              parent: { kind: "root", subId: 1 },
             },
             setHole(1, 0, "kept"),
           ]);
@@ -4212,6 +4212,7 @@ describe("host", () => {
       expect(counts()).toEqual(["1", "1"]);
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: { bytes: Uint8Array.of(1, 2, 3) },
@@ -4265,6 +4266,7 @@ describe("host", () => {
       expect(counts()).toEqual(["2", "1"]);
       host.submit({
         instance: 999,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},

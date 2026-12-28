@@ -300,18 +300,18 @@ impl BrowserCore {
             })
         });
         let mut painted = gesture.instance.clone();
-        let (instance, path) = self.receiver(&place);
+        let location = self.location(&place)?;
         Some(Pressed {
             control: Control {
                 subscription: id,
                 node: gesture.binding,
                 mount: *slots::explicit(&mut painted),
-                space: self.snapshots[&id].request.space.clone(),
-                instance: instance.to_vec(),
-                path: path.to_vec(),
-                plan: place.plan,
-                template: place.template,
-                row: place.row.map(|row| row.id),
+                space: location.space.to_vec(),
+                instance: location.instance.to_vec(),
+                path: location.path.to_vec(),
+                plan: location.plan,
+                template: location.template,
+                row: location.row,
             },
             around: around
                 .iter()

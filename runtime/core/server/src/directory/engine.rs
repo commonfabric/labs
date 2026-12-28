@@ -777,6 +777,7 @@ impl Live {
 
 /// Resolves a link under the receiving session and the writer's current cut.
 struct Destinations {
+    session: SpaceId,
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
     columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
@@ -817,6 +818,10 @@ impl Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn session_id(&self) -> SpaceId {
+        self.session
+    }
+
     fn departed(&self) -> bool {
         self.departed.load(Ordering::Relaxed)
     }
@@ -1148,6 +1153,22 @@ pub(super) enum Invocation {
     Export(VerbId),
 }
 
+/// A handler in a nested pattern uses its own plan and handler numbers.
+/// The directory verifies the path in the mounted view before dispatch.
+pub(super) fn applied_control(
+    event: &crate::protocol::EventMessage,
+) -> Option<commonfabric_core_protocol::statement::Control> {
+    let control = crate::lifecycle::statement::read(&event.statement)
+        .ok()??
+        .control?;
+    let at = &control.at;
+    (!at.path.is_empty()
+        && Some(at.plan) == event.plan
+        && event.space == at.space
+        && event.instance == at.instance)
+        .then_some(control)
+}
+
 /// Selects the authenticated engine writer for reviewed actions, row verbs
 /// and calls into another space. A mounted browser uses its handler namespace
 /// for ordinary input.
@@ -1191,6 +1212,9 @@ pub(super) fn invocation(
     // Only the queue keeps the versions of a shared text.
     if event.handler == commonfabric_core_abi::collaborative::EDIT {
         return None;
+    }
+    if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
+        return Some(Invocation::Action);
     }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
@@ -1307,6 +1331,7 @@ pub(super) fn upgraded_plan(
         && let Some(previous) = event.plan
         && let Ok(instance) = event.instance.as_slice().try_into()
         && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+        && applied_control(event).is_none()
         && let Some(current) = live.instance_plan(peer, instance, None)
         // Evidence and a paired edit describe the view of the earlier plan.
         && !(action
@@ -1484,6 +1509,7 @@ impl Connecting<'_> {
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
                 Arc::new(Destinations {
+                    session: peer.id,
                     departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: engine.link_reads.clone(),
@@ -4423,6 +4449,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             let sources = (source()?, source()?);
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
+                    session: peer.id,
                     departed: Default::default(),
                     columns: peer.columns.clone(),
                     reads: reads.clone(),

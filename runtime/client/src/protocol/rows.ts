@@ -2,6 +2,7 @@
 
 import { utf8Compare } from "@commonfabric/text/utf8";
 import { type Bytes, FrameReader } from "./binary.ts";
+import type { PatternStep } from "./collaborative.ts";
 import type { Described, InterfaceField, StructuralType } from "./describe.ts";
 import type { FirstMessage, FrameMessage } from "./messages.ts";
 import { readValue, type ResultValue } from "./outcome.ts";
@@ -174,7 +175,8 @@ export function projectionEdits(
   return windows ?? [];
 }
 
-function readWindows(r: FrameReader) {
+/** Reads the windows of a page or one applied pattern. */
+export function readWindows(r: FrameReader) {
   const classes: Bytes[] = [];
   const label = () => {
     const index = r.u32();
@@ -396,4 +398,121 @@ export function listItems(
       }),
     ),
   }));
+}
+
+export interface MountAddress {
+  parent: number;
+  step: PatternStep;
+  plan: string;
+}
+
+export type DeliveredMount =
+  | number
+  | MountAddress & {
+    windows: ReturnType<typeof readWindows>;
+  };
+
+/** Skips a subscription parameter before its browser policy. */
+function parameter(r: FrameReader, depth = 0): void {
+  if (depth >= 32) throw new RangeError("Too many nested parameters");
+  switch (r.u8()) {
+    case 0:
+    case 6:
+    case 27:
+      return;
+    case 1:
+      r.bool();
+      return;
+    case 2:
+    case 3:
+      r.u64();
+      return;
+    case 4:
+      r.text();
+      return;
+    case 5:
+      r.blob();
+      return;
+    case 8:
+      r.list(() => parameter(r, depth + 1));
+      return;
+    case 9:
+      r.list(() => {
+        r.u32();
+        parameter(r, depth + 1);
+      });
+      return;
+    default:
+      throw new TypeError("Invalid subscription parameter");
+  }
+}
+
+/** Reads the checked windows inside a browser policy, in delivery order. */
+function mountedWindows(r: FrameReader): DeliveredMount[] {
+  // Position, time, partition, evidence, bindings and floors precede
+  // the optional policy tables in abi/src/browser/server.rs.
+  r.bytes(3 * 8 + 4);
+  r.blob();
+  r.list(() => r.bytes(8));
+  r.list(() => {
+    r.u32();
+    r.blob();
+  });
+  // Reserved input counts introduce the viewer role, space members,
+  // undrawn slots and mounted views, in that order.
+  let count = r.u32();
+  if (count === 0xffff_fffe) {
+    r.u8();
+    count = r.u32();
+  }
+  if (count === 0xffff_fffd) {
+    r.list(() => {
+      r.bytes(33);
+      if (r.bool()) r.bytes(32);
+    });
+    count = r.u32();
+  }
+  if (count === 0xffff_fffc) {
+    r.list(() => r.bytes(44));
+    count = r.u32();
+  }
+  const mounts = count === 0xffff_ffff
+    ? r.list(() => {
+      const parent = r.u32();
+      if (parent === 0xffff_ffff) return r.u32();
+      const step = {
+        template: r.u32(),
+        row: r.bytes(32).toHex(),
+        slot: r.u32(),
+      };
+      r.bytes(32);
+      const plan = r.bytes(32).toHex();
+      r.u32();
+      return { parent, step, plan, windows: readWindows(r) };
+    })
+    : [];
+  if (count === 0xffff_ffff) count = r.u32();
+  r.bytes(count * 12); // Input, relation and field numbers.
+  return mounts;
+}
+
+/** Returns the mounts replaced by this delivery, by subscription. */
+export function reviewMounts(bytes: Bytes, first?: number) {
+  const result = new Map<number, DeliveredMount[]>();
+  if (!bytes.length) return result;
+  const r = new FrameReader(bytes, "payload");
+  if (first !== undefined) {
+    r.identifier();
+    r.text();
+    r.identifier();
+    r.identifier(true);
+    r.bytes(36);
+    r.list(() => parameter(r));
+    if (r.bool()) r.bytes(32);
+    if (r.bool()) r.u32();
+    result.set(first, mountedWindows(r));
+  } else {
+    r.list(() => result.set(r.u32(), mountedWindows(r)));
+  }
+  return result;
 }

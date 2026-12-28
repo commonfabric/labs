@@ -22,7 +22,11 @@ import {
   readEnvelope,
 } from "../protocol/binary.ts";
 import { statementTag } from "../protocol/codec.ts";
-import { editorOccurrence } from "../protocol/collaborative.ts";
+import {
+  editorOccurrence,
+  type PatternStep,
+  writePatternPath,
+} from "../protocol/collaborative.ts";
 import {
   lockModes,
   writeAdministration,
@@ -34,7 +38,12 @@ import type {
   SavePattern,
 } from "../protocol/messages.ts";
 import type { ResultValue } from "../protocol/outcome.ts";
-import { projectionEdits } from "../protocol/rows.ts";
+import {
+  type DeliveredMount,
+  type MountAddress,
+  projectionEdits,
+  type readWindows,
+} from "../protocol/rows.ts";
 import { type CoreSupport, decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -1041,17 +1050,56 @@ interface ReviewWindow {
   rows: Map<string, ReviewRow>;
 }
 
+interface ReviewMount extends MountAddress {
+  key: string;
+  labels: ReviewLabels;
+}
+
+function stepKey({ template, row, slot }: PatternStep) {
+  return "/" + template + "/" + row + "/" + slot;
+}
+
 /** Keeps confirmed labels across incremental edits until focus pins a review. */
 export class ReviewLabels {
   readonly #windows = new Map<string, ReviewWindow>();
+  #mounts: ReviewMount[] = [];
+  #parts = new Map<string, ReviewMount>();
+
+  /** Replaces the mounted windows, including any retained by ordinal. */
+  mount(mounts: readonly DeliveredMount[]) {
+    const next: ReviewMount[] = [];
+    const parts = new Map<string, ReviewMount>();
+    for (const mount of mounts) {
+      const entry = typeof mount === "number" ? this.#mounts[mount] : mount;
+      check(!!entry);
+      const parent = entry.parent === 0 ? "" : next[entry.parent - 1]?.key;
+      check(parent !== undefined);
+      const key = parent + stepKey(entry.step);
+      const labels = "labels" in entry ? entry.labels : new ReviewLabels();
+      if ("windows" in entry) labels.#apply(entry.windows);
+      const part = {
+        parent: entry.parent,
+        step: entry.step,
+        plan: entry.plan,
+        key,
+        labels,
+      };
+      parts.set(key, part);
+      next.push(part);
+    }
+    this.#mounts = next;
+    this.#parts = parts;
+  }
 
   /** Applies label-only edits as well as replacements and removals. */
   apply(bytes: Bytes, delta: boolean) {
     if (!delta) this.#windows.clear();
     if (!bytes.length) return;
-    for (
-      const { view, template, edits } of projectionEdits(bytes, delta, "review")
-    ) {
+    this.#apply(projectionEdits(bytes, delta, "review"));
+  }
+
+  #apply(windows: ReturnType<typeof readWindows>) {
+    for (const { view, template, edits } of windows) {
       const key = view + "/" + template;
       const window: ReviewWindow = this.#windows.get(key) ??
         { rows: new Map() };
@@ -1084,6 +1132,7 @@ export class ReviewLabels {
       view: number;
       template: number;
       owningRow?: string;
+      path?: readonly PatternStep[];
       columns: ReadonlyMap<string, number>;
       cases?: ReadonlyMap<string, ReadonlyMap<number, string>>;
       disclosed: Record<string, string>;
@@ -1091,6 +1140,15 @@ export class ReviewLabels {
     },
     source: "shown" | "confirmed" = "shown",
   ): Binding[] | undefined {
+    if (target.path?.length) {
+      const part = this.#parts.get(target.path.map(stepKey).join(""));
+      if (!part || part.plan !== target.planHash) return;
+      return part.labels.bindings({
+        ...target,
+        path: [],
+        owningRow: target.template === 0 ? undefined : target.owningRow,
+      }, source);
+    }
     if (!target.columns.size) return [];
     const window = this.#windows.get(target.view + "/" + target.template);
     if (!window?.label) return;
@@ -1140,6 +1198,7 @@ export function templateEvidence(
   sub: { subId: number; view: number },
   positions: { space: bigint; user?: bigint },
   json: string,
+  path: readonly PatternStep[] = [],
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -1156,6 +1215,7 @@ export function templateEvidence(
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);
+      if (path.length) writePatternPath(w, path);
       w.bytes(text.encode(json));
     }),
     instanceHandle: Uint8Array.fromHex(e.instance),

@@ -193,6 +193,7 @@ function recoveryHost(
     });
   const click = {
     instance: 1,
+    subId: 1,
     bindingIndex: 1,
     eventType: "click",
     handles: {},

@@ -221,6 +221,7 @@ export async function mountPattern(
   onSpaceAct?: (
     input: Readonly<Record<string, unknown>>,
     planHash: string,
+    view: ViewSubscription,
   ) => Promise<void>,
   callbacks: MountCallbacks & {
     onWithdrawn?: () => void;
@@ -275,13 +276,15 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string) =>
-      fileSession(
-        server.base,
-        () => current.welcome.token.toHex(),
-        sub.space,
-        instance,
-      );
+    const currentFiles = ({ space, instance, branch }: ViewSubscription) =>
+      instance && branch === undefined
+        ? fileSession(
+          server.base,
+          () => current.welcome.token.toHex(),
+          space,
+          instance,
+        )
+        : undefined;
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
@@ -321,6 +324,8 @@ export async function mountPattern(
       codec: browserCoreCodec,
       confirmReview: (review) =>
         device.reviewPattern(() => Promise.resolve(review)),
+      onSpaceAct,
+      files: currentFiles,
       renderer: {
         onOpenAddress(address, newTab) {
           if (!closed && root.isConnected) {
@@ -343,12 +348,9 @@ export async function mountPattern(
             }
           },
         },
-        onSpaceAct,
         components: componentBindings,
         guests,
-        files: sub.instance && sub.branch === undefined
-          ? currentFiles(sub.instance)
-          : undefined,
+
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {

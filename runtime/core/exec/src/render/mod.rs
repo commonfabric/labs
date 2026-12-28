@@ -25,7 +25,7 @@ pub struct ListRef {
 /// Destination of a new explicit mount.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Parent {
-    Root,
+    Root(u32),
     ListItem(ListRef),
 }
 
@@ -810,7 +810,7 @@ mod tests {
             .unwrap();
             let mut batch = RenderBatch::default();
             let root = renderer
-                .render(previous, scene, &mut batch)
+                .render(1, previous, scene, &mut batch)
                 .unwrap()
                 .unwrap();
             (root, batch)

@@ -24,7 +24,10 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
-import { parseAddressStrict } from "@commonfabric/client/address";
+import {
+  formatAddress,
+  parseAddressStrict,
+} from "@commonfabric/client/address";
 import { binaryRecords, holdsWrites } from "@commonfabric/client/host";
 import {
   type Bytes,
@@ -264,6 +267,16 @@ export function identityConnections<
   }
 
   return { connect, retire };
+}
+
+/** A proposal must resolve to the instance of the subscription that showed it. */
+function proposalAddress(address: string, space: string, instance: string) {
+  return formatAddress({
+    authority: parseAddressStrict(address).authority,
+    space: didFromDigest(Uint8Array.fromHex(space)),
+    entity: { kind: "row", id: Uint8Array.fromHex(instance) },
+    tokens: [],
+  });
 }
 
 /** Only a direct pattern route can run ahead of Home on this identity. */
@@ -865,13 +878,20 @@ async function browserRuntime(
               current.embed || self !== top || !sub.instance ||
                 sub.branch !== undefined
                 ? undefined
-                : async (input, planHash) => {
+                : async (input, planHash, view) => {
+                  if (!view.instance || view.branch !== undefined) return;
                   try {
                     await proposeSpaceAct(
                       device,
                       connect,
-                      current.address,
-                      sub.instance!,
+                      view.subId === sub.subId
+                        ? current.address
+                        : proposalAddress(
+                          current.address,
+                          view.space,
+                          view.instance,
+                        ),
+                      view.instance,
                       planHash,
                       input,
                       server.identity,
@@ -994,13 +1014,16 @@ async function browserRuntime(
               report,
               current.embed || self !== top || !sub.instance
                 ? undefined
-                : async (input, planHash) => {
+                : async (input, planHash, view) => {
+                  if (!view.instance || view.branch !== undefined) return;
                   try {
                     await proposeSpaceAct(
                       device,
                       connect,
-                      address,
-                      sub.instance!,
+                      view.subId === sub.subId
+                        ? address
+                        : proposalAddress(address, view.space, view.instance),
+                      view.instance,
                       planHash,
                       input,
                       server.identity,

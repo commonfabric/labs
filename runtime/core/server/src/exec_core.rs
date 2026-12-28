@@ -42,6 +42,9 @@ mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
+    /// The public identifier of the connection that owns these subscriptions.
+    fn session_id(&self) -> [u8; 32];
+
     /// Whether an external read has lost the recipient of this session.
     fn departed(&self) -> bool;
 
@@ -502,6 +505,18 @@ pub(crate) fn state_id(
 }
 
 impl BrowserBindings {
+    // A page can receive both a direct projection and a composed window.
+    // Both deliveries extend the same connection's label dictionary.
+    fn browser(&self, actor: ActingSession) -> BrowserSession {
+        match self.directory_links.get(&actor.id) {
+            Some(links) => BrowserSession {
+                id: links.session_id().to_vec(),
+                principal: subject(actor.principal),
+            },
+            None => browser(&self.connections, actor),
+        }
+    }
+
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
             effects: Default::default(),
@@ -1237,7 +1252,7 @@ impl BrowserBindings {
         let direct = self.compose_inputs(
             &mut guard,
             actor,
-            &browser(&self.connections, actor),
+            &self.browser(actor),
             &policy,
             labels,
             columns::Source::Overlay(overlay),
@@ -1254,7 +1269,7 @@ impl BrowserBindings {
             plan,
             self.roots.access(actor),
             &policy,
-            &browser(&self.connections, actor),
+            &self.browser(actor),
             projection,
             labels,
             columns::Source::Overlay(overlay),
@@ -1265,8 +1280,7 @@ impl BrowserBindings {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (mut session, viewer) =
-            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        let (mut session, viewer) = checked(policy.session(&self.browser(actor), 0, dictionary))?;
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
             session.bind_owner(subject(directory.creator).as_str().into());
         }
@@ -1843,7 +1857,7 @@ impl BrowserBindings {
                 }
             }
         }
-        let session = browser(&self.connections, actor);
+        let session = self.browser(actor);
         let store = read.sequencer.store();
         let labels = &*read.labels;
         let mut required = BTreeSet::new();
@@ -3212,7 +3226,7 @@ impl Bindings for BrowserBindings {
             None,
         )?;
         let labels = &mut projection.dictionary;
-        let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
+        let (session, _) = checked(policy.session(&self.browser(actor), 0, labels))?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         // An argument can name a row of a list that the event states.
