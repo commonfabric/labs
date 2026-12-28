@@ -310,6 +310,7 @@ pub struct Submission {
     pub independent_of: Vec<Vec<u8>>,
 }
 
+#[derive(Clone)]
 struct SessionOverlay {
     ordinal: u64,
     space: Vec<u8>,
@@ -1761,6 +1762,9 @@ impl BrowserCore {
         } else {
             self.world(&request, &policy)?
         };
+        if let Some(press) = &waited {
+            press.lists.restore(&mut world, &request, policy.partition);
+        }
         let next_event = match &waited {
             Some(press) => press.number,
             None => self.last_event.checked_add(1).ok_or(Refusal::Limit)?,
@@ -1774,6 +1778,7 @@ impl BrowserCore {
         let bindings = PlanTable::new();
         let mut candidates = Vec::new();
         Replay {
+            through: u64::from(next_event),
             local: &self.session_local,
             request: &request,
             plan: &verified,
@@ -1992,6 +1997,7 @@ impl BrowserCore {
                     argument: args[0].clone(),
                     shown: Vec::new(),
                     values: stated,
+                    lists: Default::default(),
                     read,
                     writes,
                     footprint: own.and_then(|handler| {
@@ -2006,6 +2012,9 @@ impl BrowserCore {
             if !earlier.is_empty() {
                 // The first look decides what the person saw and typed.
                 if first {
+                    press
+                        .lists
+                        .keep(&verified, &policy, &self.session_local, &request);
                     for number in open {
                         if let Some(shown) =
                             waiting::shows(number, &press.sent, &fields, row.as_ref())
@@ -2167,6 +2176,7 @@ impl BrowserCore {
                 &evaluator,
                 &policy,
                 handler,
+                fields.values(),
                 &mut session_fields,
                 &mut observed,
                 &mut self.labels,
@@ -2383,7 +2393,13 @@ impl BrowserCore {
                 // owning_row. An item review signs its rendered row even
                 // when the projection omits the row from local storage.
                 // The server checks the write destination separately.
+                // The server does not have a row of a tab's list. The handler
+                // finds it in the lists that the event states.
                 owning_row: row
+                    .filter(|r| {
+                        let key = world.rows.keys().find(|key| key.id == r.id);
+                        key.is_none_or(|key| !tab_lists::is_list(&verified, &policy, key.relation))
+                    })
                     .filter(|r| {
                         if root_event
                             && matches!(binding.target, EventBindingTarget::Reviewed { .. })
@@ -2840,11 +2856,15 @@ impl BrowserCore {
     }
 
     // A finalized session owns current row state, independent of pending capacity.
-    fn finalize(&mut self, mut overlay: SessionOverlay) {
+    fn finalize(&mut self, overlay: SessionOverlay) {
+        Self::apply_answer(&mut self.session_local, overlay);
+    }
+
+    fn apply_answer(local: &mut Vec<SessionOverlay>, mut overlay: SessionOverlay) {
         if overlay.edits.is_empty() {
             return;
         }
-        for current in &mut self.session_local {
+        for current in &mut *local {
             if current.space == overlay.space
                 && current.instance == overlay.instance
                 && current.plan == overlay.plan
@@ -2856,9 +2876,9 @@ impl BrowserCore {
                 }
             }
         }
-        self.session_local.retain(|state| !state.edits.is_empty());
+        local.retain(|state| !state.edits.is_empty());
         if !overlay.edits.is_empty() {
-            self.session_local.push(overlay);
+            local.push(overlay);
         }
     }
 
@@ -2885,6 +2905,7 @@ impl BrowserCore {
             });
             if let Ok((session, mut world)) = state {
                 Replay {
+                    through: u64::MAX,
                     local: &self.session_local,
                     request: &request,
                     plan: &installed.verified(),
@@ -2958,16 +2979,39 @@ impl BrowserCore {
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
             let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
+            let own = Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            );
             views::overlay(
-                &Evaluator::new(
-                    &verified, &world, &session, &identity, &bindings, &authority,
-                ),
+                &own,
                 &policy,
                 &request,
                 &self.session_local,
                 &mut delivered,
                 &mut self.labels,
             )?;
+            // A presence write can add or remove a list item. The ordinary
+            // prediction mask can update only scalar holes. Paint these
+            // session edits separately so other stored predictions remain masked.
+            let mut preview = presence::preview(
+                &world,
+                &verified,
+                &request,
+                &self.pending,
+                &self.session_local,
+                session.partition(),
+            );
+            let visible = Evaluator {
+                world: preview.as_ref().unwrap_or(&world),
+                ..own
+            };
+            tab_lists::show(
+                &visible,
+                &policy,
+                &sub.parameters,
+                &mut delivered,
+                &mut self.labels,
+            );
             let mut sub = sub;
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
@@ -2998,17 +3042,6 @@ impl BrowserCore {
                 )
                 .ok()
             };
-            // A presence write can add or remove a list item. The ordinary
-            // prediction mask can update only scalar holes. Paint these
-            // session edits separately so other stored predictions remain masked.
-            let mut preview = presence::preview(
-                &world,
-                &verified,
-                &request,
-                &self.pending,
-                &self.session_local,
-                session.partition(),
-            );
             let start = self.counters.fuel_used;
             self.counters.limit = None;
             let mut scene = compose(
@@ -3117,6 +3150,7 @@ impl BrowserCore {
             }
             trees.remove(request.id);
             Replay {
+                through: u64::MAX,
                 local: &self.session_local,
                 request: &request,
                 plan: &verified,
@@ -3154,6 +3188,8 @@ fn writes_to(effects: &EffectSummary, matches: impl Fn(&RelationId) -> bool) -> 
 /// Each replay starts from an authenticated snapshot. A failed dependency
 /// suppresses later predictions in the same pass.
 struct Replay<'a> {
+    /// A press that waited sees only the edits of the tab up to that press.
+    through: u64,
     local: &'a [SessionOverlay],
     request: &'a BrowserSubscription,
     plan: &'a crate::VerifiedPlan<'a>,

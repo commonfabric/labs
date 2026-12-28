@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/press.rs"]
+mod press;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -826,15 +829,29 @@ async fn installing_saves_require_a_signed_invocation() {
 }
 
 async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32] {
+    instantiate_with(owner, target, lock, &[]).await
+}
+
+/// Creates an instance and binds these inputs, by their names in the lock.
+async fn instantiate_with(
+    owner: &mut Socket,
+    target: Space,
+    lock: &[u8],
+    inputs: &[(String, call::Value)],
+) -> [u8; 32] {
     use call::Value;
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_compiler::PlanLock;
 
     let lock = PlanLock::parse(std::str::from_utf8(lock).unwrap()).unwrap();
+    let inputs = inputs
+        .iter()
+        .map(|(name, value)| (lock.exports.active[name], value.clone()))
+        .collect();
     let args = arguments(
         &[
             (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
-            (2, Value::Record(Default::default())),
+            (2, Value::Record(inputs)),
             (3, Value::Bool(false)),
         ]
         .into(),
@@ -2238,6 +2255,40 @@ async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity
     assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
 }
 
+/// The page of a person whom a handler takes off the list of a role shows the
+/// same as before, and the server sends it a new view. The person can press on
+/// neither view, and can press again after a handler has put them back.
+#[tokio::test]
+async fn t_client_24_a_press_is_refused_after_a_handler_took_the_role_away() {
+    let press = |validity_ms, meanwhile, newest| {
+        press_template(Press {
+            source: FOR_A_ROLE,
+            validity_ms,
+            meanwhile,
+            newest,
+            ..Default::default()
+        })
+    };
+    let late = press(1, &[Meanwhile::Alone], false).await;
+    assert_eq!(late.unwrap_err(), wire::Reason::StaleRender);
+
+    for (validity_ms, newest) in [(60_000, false), (60_000, true), (1, true)] {
+        assert_committed(&press(validity_ms, &[], newest).await.unwrap());
+
+        // The answer does not tell a person who may not read the value why.
+        let removed = press(validity_ms, &[Meanwhile::Alone], newest).await;
+        let removed = removed.unwrap();
+        let Outcome::Receipt(receipt) = &removed.replies[0].kind else {
+            panic!("{removed:?}")
+        };
+        let undisclosed = matches!(receipt.disposition, Disposition::Undisclosed);
+        assert!(undisclosed, "{validity_ms} {newest}: {removed:?}");
+    }
+
+    let returned = press(1, &[Meanwhile::Alone, Meanwhile::Together], true).await;
+    assert_committed(&returned.unwrap());
+}
+
 /// A refused press is recorded with the state that its delivery showed.
 #[tokio::test]
 async fn t_client_24_an_old_delivery_is_not_rebuilt_for_the_record_of_a_refusal() {
@@ -2264,11 +2315,12 @@ fn recorded_state(dir: &Path) -> Vec<u8> {
     let data = dir.join("spaces/data");
     let file =
         commonfabric_core_server::directory::sharded_path(&data, id(10)).join("space.sqlite");
+    // The press is the only event of this person.
     let batch: u64 = rusqlite::Connection::open(&file)
         .unwrap()
         .query_row(
-            "SELECT batch FROM events WHERE retry_key=?",
-            [[77u8; 32]],
+            "SELECT batch FROM events WHERE principal=?",
+            [id(2)],
             |row| row.get(0),
         )
         .unwrap();
@@ -2291,10 +2343,67 @@ enum Meanwhile {
 
     /// Gives the person who presses another role in the space.
     Role(Role),
+
+    /// Takes everybody but the owner off the list of `FOR_A_ROLE`.
+    Alone,
+
+    /// Puts everybody back on the list of `FOR_A_ROLE`.
+    Together,
 }
+
+/// A page with one reviewed control.
+const REVIEWED: &str = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+type State = {
+  title: Default<string, "Room">;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
+};
+const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.saved = detail.value;
+});
+const rename = handler<{ title: string }, State>(({ title }, s) => {
+  s.title = title;
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), rename: rename(s), saved: s.saved,
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+}));
+"#;
+
+/// The same page, but only the bakers may send its event and read what it saves.
+/// A handler can change who they are, and the page shows neither.
+const FOR_A_ROLE: &str = r#"
+import { pattern, handler, UI, type Confidential, type PatternState, type Default, type Principal, type TrustedActionWrite, type UserRole } from "@commonfabric/pattern-language";
+type Bakers = readonly [UserRole<"bakers">];
+type State = {
+  bakers: Principal[];
+  everybody: Principal[];
+  title: Default<string, "Room">;
+  saved: Confidential<TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">, Bakers>;
+};
+const save = handler<{ detail: Confidential<{ value: string }, Bakers> }, State>(({ detail }, s) => {
+  s.saved = detail.value;
+});
+const rename = handler<{ title: string }, State>(({ title }, s) => {
+  s.title = title;
+});
+const alone = handler<void, State>((_, s, { issuer }) => {
+  s.bakers = [issuer];
+});
+const together = handler<void, State>((_, s) => {
+  s.bakers = s.everybody;
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), rename: rename(s), alone: alone(s), together: together(s), saved: s.saved,
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} /></div>
+}));
+"#;
 
 /// How a person presses a reviewed control.
 struct Press {
+    /// The page with the control.
+    source: &'static str,
+
     /// How far the clock of the device is ahead of the server's.
     clock_ms: i64,
 
@@ -2306,15 +2415,20 @@ struct Press {
 
     /// What happens before the press. The page still shows what it showed.
     meanwhile: &'static [Meanwhile],
+
+    /// Whether the press names the newest delivery and not the first one.
+    newest: bool,
 }
 
 impl Default for Press {
     fn default() -> Self {
         Self {
+            source: REVIEWED,
             clock_ms: 0,
             validity_ms: 60_000,
             sends: "committed",
             meanwhile: &[],
+            newest: false,
         }
     }
 }
@@ -2335,31 +2449,11 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
-    use commonfabric_core_ir::plan::{VerbId, decode_executable, template_hash};
-    use commonfabric_core_kernel::trusted::interaction::{
-        Binding, Review, discloses_digest, snapshot_digest,
-    };
+    use commonfabric_core_ir::plan::decode_executable;
     use serde_json::json;
-    const REVIEWED: &str = r#"
-import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
-type State = {
-  title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
-};
-const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
-  s.saved = detail.value;
-});
-const rename = handler<{ title: string }, State>(({ title }, s) => {
-  s.title = title;
-});
-export default pattern((s: PatternState<State>) => ({
-  save: save(s), rename: rename(s), saved: s.saved,
-  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
-}));
-"#;
 
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), REVIEWED.to_owned())]);
+    let modules = std::collections::BTreeMap::from([(entry.clone(), press.source.to_owned())]);
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -2384,9 +2478,7 @@ export default pattern((s: PatternState<State>) => ({
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let verb =
         |name| compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)];
-    let export = &plan.interface.verbs[&VerbId(verb("save"))];
     let template = plan.templates.values().next().unwrap();
-    let template_hash = template_hash(template).unwrap();
 
     let settings = json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]});
     fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
@@ -2421,24 +2513,34 @@ export default pattern((s: PatternState<State>) => ({
             panic!("{response:?}")
         };
         assert_eq!(plan_hash, hash);
-        instantiate(&mut owner, target, &lock).await
+        let both = [1, 2].map(|n| Some(Value::text(&did(&id(n)).as_str().into())));
+        let list = |name: &str| {
+            let input = format!("input:{}.{name}", compiled.root);
+            (input, Value::Array(both.clone().into()))
+        };
+        let inputs = match press.source {
+            FOR_A_ROLE => vec![list("bakers"), list("everybody")],
+            _ => vec![],
+        };
+        instantiate_with(&mut owner, target, &lock, &inputs).await
     };
-    let rename = |n: u8, title: &str| EventMessage {
-        handler: verb("rename"),
+    let send = |n: u8, name, values: &[(u32, Value)]| EventMessage {
+        handler: verb(name),
         instance: instance.to_vec(),
         ..event(
             target,
             n,
             SpaceVerbId::Grant,
-            arguments(&[(0, Value::text(&title.into()))].into()).unwrap(),
+            arguments(&values.iter().cloned().collect()).unwrap(),
             None,
         )
     };
+    let rename = |n: u8, title: &str| send(n, "rename", &[(0, Value::text(&title.into()))]);
     assert_committed(&invoke(&mut owner, rename(40, "Room")).await);
     let writer = SpaceVerb::Grant(person(2), Role::Writer);
     commit(&mut owner, target, 41, writer).await;
     let (browser, session) = signed_socket_as(&server, 2).await;
-    let (mut browser, first) = socket::subscription(
+    let (browser, first) = socket::subscription(
         browser,
         target.0.to_vec(),
         instance.to_vec(),
@@ -2446,12 +2548,14 @@ export default pattern((s: PatternState<State>) => ({
         template.view.0,
     )
     .await;
-    let mut positions = json!({"space":first.positions.space});
-    let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
-    if let Some(user) = first.positions.user {
-        positions["user"] = json!(user);
-        rendered_positions.extend(user.to_le_bytes());
-    }
+    let mut page = press::SignedPage {
+        socket: browser,
+        session,
+        first,
+        signer: 2,
+        space: 10,
+        clock_ms: press.clock_ms,
+    };
     // An unrelated membership change advances the space without changing the title.
     let reader = SpaceVerb::Grant(person(3), Role::Reader);
     commit(&mut owner, target, 45, reader).await;
@@ -2461,7 +2565,7 @@ export default pattern((s: PatternState<State>) => ({
                 assert_committed(&invoke(&mut owner, rename(n, title)).await);
                 // The new view replaces the one that the press names.
                 let text: Vec<u8> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                while !receive(&mut browser)
+                while !receive(&mut page.socket)
                     .await
                     .windows(text.len())
                     .any(|part| part == text)
@@ -2470,6 +2574,33 @@ export default pattern((s: PatternState<State>) => ({
             Meanwhile::Role(role) => {
                 commit(&mut owner, target, n, SpaceVerb::Grant(person(2), *role)).await;
             }
+            Meanwhile::Alone | Meanwhile::Together => {
+                let verb = match change {
+                    Meanwhile::Alone => "alone",
+                    _ => "together",
+                };
+                let reply = invoke(&mut owner, send(n, verb, &[])).await;
+                let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+                    panic!("{reply:?}")
+                };
+                let Disposition::Committed { positions, .. } = &receipt.disposition else {
+                    panic!("{reply:?}")
+                };
+                let shown = loop {
+                    let (frame, _) =
+                        FrameMessage::decode_batch(&receive(&mut page.socket).await).unwrap();
+                    let mut deltas = frame.deltas.iter();
+                    if let Some(delta) = deltas.find(|delta| {
+                        delta.sub_id == page.first.sub_id
+                            && delta.positions.space >= positions.space
+                    }) {
+                        break (frame.seq, delta.positions);
+                    }
+                };
+                if press.newest {
+                    (page.first.seq, page.first.positions) = shown;
+                }
+            }
         }
     }
     let changed = now();
@@ -2477,108 +2608,17 @@ export default pattern((s: PatternState<State>) => ({
     while press.validity_ms < 1000 && now() <= changed + press.validity_ms {
         tokio::task::yield_now().await;
     }
-    let created = now().saturating_add_signed(press.clock_ms);
-    let payload = json!({
-        "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
-        "instance":hex::encode(instance),"owning_row":hex::encode(instance),"positions":positions,
-        "disclosed_digest":hex::encode(content_hash(br#"[["0","Room"]]"#)),
-        "user_inputs":{"detail":"committed"},"nonce":hex::encode([88;32]),"gesture_time":created
-    })
-    .to_string();
-    let mut path = first.sub_id.to_le_bytes().to_vec();
-    path.extend(template.view.0.to_le_bytes());
-    path.extend(payload.as_bytes());
-    use commonfabric_core_protocol::{
-        payload::{Edit, decode_projection, evidence},
-        wire::Writer,
-    };
-    let projection = decode_projection(&first.rows, false).unwrap();
-    let edits = &projection[&(template.view, 0)];
-    let column = template.holes.first_key_value().unwrap().1.field.0;
-    let mut labels = Writer::payload();
-    let mut provenance = template.view.0.to_le_bytes().to_vec();
-    for edit in edits {
-        match edit {
-            Edit::Existence(l) => evidence::encode(&mut labels, l).unwrap(),
-            Edit::Update {
-                id,
-                label: Some(label),
-                fields,
-                support: None,
-            } => {
-                evidence::encode(&mut labels, label).unwrap();
-                for l in &fields[&column].as_ref().unwrap().labels {
-                    evidence::encode(&mut labels, l).unwrap();
-                }
-                provenance.extend(id.as_bytes());
-                provenance.extend(column.to_le_bytes());
-            }
-            _ => {}
-        }
-    }
-    let shown = [Binding {
-        name: b"0",
-        value: b"Room",
-        label: &labels.finish(),
-        provenance: &provenance,
-        threshold: &hash,
-    }];
-    let inputs = [Binding {
-        name: b"detail",
-        value: b"committed",
-        label: &[],
-        provenance: &[],
-        threshold: &[],
-    }];
-    let evidence = Review {
-        template_hash,
-        action_node: 0,
-        path,
-        instance_handle: instance.to_vec(),
-        row_handle: instance.to_vec(),
-        rendered_positions,
-        render_seq: first.seq,
-        snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
-        discloses_digest: discloses_digest(&shown, sha256).unwrap(),
-        inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
-    };
-    let detail = Value::Record([(0, Value::text(&press.sends.into()))].into());
-    let mut signed = wire::Signed {
-        request_id: 43,
-        session_slot: 0,
-        space: key(10).public_key().to_vec(),
-        signature: vec![],
-        body: wire::Body::Invoke(wire::Invocation {
-            client_event_id: vec![77; 32],
-            event_seq: 1,
-            created_at_ms: created,
-            branch: None,
-            action: wire::Action::Event(Box::new(wire::Event {
-                target: wire::Target {
-                    instance,
-                    handler: export.handler.0,
-                    owning_row: None,
-                },
-                plan_hash: hash,
-                arguments: arguments(&[(0, detail)].into()).unwrap(),
-                authority: wire::Authority::Reviewed(Box::new(evidence)),
-                dependencies: vec![],
-                session_scope_values: vec![0; 4],
-                sealed_burst: None,
-                after_burst_id: None,
-                statement: vec![],
-            })),
-        }),
-    };
-    signed.signature = key(2)
-        .try_sign_cose(
-            &signed
-                .payload(session.session_anchor, None, sha256)
-                .unwrap(),
-        )
-        .unwrap()
-        .to_vec();
-    let mut reply = exchange(&mut browser, signed.encode().unwrap()).await;
+    let signed = page.sign(press::Press {
+        plan: &plan,
+        hash,
+        template,
+        node: 0,
+        shown: &["Room"],
+        typed: Some("committed"),
+        sends: Some(press.sends),
+        sequence: 1,
+    });
+    let mut reply = exchange(&mut page.socket, signed.encode().unwrap()).await;
     let answer = loop {
         if let Ok(failure) = wire::Failure::decode(&reply) {
             break Err(failure.reason);
@@ -2586,9 +2626,26 @@ export default pattern((s: PatternState<State>) => ({
         // The changes before the press reach the page before its answer.
         match FrameMessage::decode_batch(&reply).unwrap() {
             (frame, _) if !frame.replies.is_empty() => break Ok(frame),
-            _ => reply = receive(&mut browser).await,
+            _ => reply = receive(&mut page.socket).await,
         }
     };
+    // Whatever the answer says, the owner reads what was written.
+    let view = compiled.updated_lock.views.active[&format!("{}.saved", compiled.root)];
+    let (_, shown) =
+        socket::subscription(owner, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let written: Vec<u8> = "committed"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let written = shown
+        .rows
+        .windows(written.len())
+        .any(|part| part == written);
+    let committed = answer.as_ref().is_ok_and(|frame| {
+        let first = frame.outcomes.first();
+        first.is_some_and(|outcome| matches!(outcome.kind, Outcome::Committed { .. }))
+    });
+    assert_eq!(written, committed, "{answer:?}");
     server.stop().await;
     answer
 }

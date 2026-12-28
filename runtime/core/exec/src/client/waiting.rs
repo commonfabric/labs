@@ -42,6 +42,7 @@ pub(super) struct Waiting {
 
     /// The fields of the tab at the time of the press.
     pub values: Vec<Kept>,
+    pub lists: Lists,
 
     /// The fields of the tab that its handler reads, and those that it can
     /// change.
@@ -80,6 +81,9 @@ impl Waiting {
     /// Takes over what an answer says about other presses and about rows.
     pub fn settle(&mut self, rejected: &PlanSet<Vec<u8>>, rekeys: &PlanMap<Id, Id>) {
         self.over |= (self.repeats.as_ref()).is_some_and(|id| rejected.contains(id));
+        for overlay in &mut self.lists.edits {
+            rekey_edits(&mut overlay.edits, rekeys);
+        }
         let shown = self.shown.iter_mut().map(|(_, value)| value);
         let kept = self.values.iter_mut().map(|field| &mut field.value);
         for value in shown.chain([&mut self.argument]).chain(kept) {
@@ -105,6 +109,13 @@ impl Waiting {
         {
             return;
         }
+        let mut removed = lost.clone();
+        for overlay in &mut self.lists.edits {
+            if overlay.ordinal > event.ordinal {
+                matching::forget_rows(plan, &mut overlay.edits, &mut removed, public);
+            }
+        }
+        let lost = &removed;
         self.over |= matching::names(&self.argument, lost)
             || self
                 .shown
@@ -130,6 +141,9 @@ impl Waiting {
                 != (&self.space, &self.instance, self.plan)
         {
             return;
+        }
+        if let Some(edits) = self.lists.list_edits(answered) {
+            BrowserCore::apply_answer(&mut self.lists.edits, edits);
         }
         for edit in &answered.edits {
             if let RowChange::Set(row, set, value) = &edit.change {
@@ -158,6 +172,74 @@ impl Waiting {
                 row.fields.insert(kept.field, kept.value.clone());
             }
         }
+    }
+}
+
+/// A later removal can discard the edit that created a row. Keep the edits
+/// that give the lists their rows, order and labels until the press resumes.
+#[derive(Default)]
+pub(super) struct Lists {
+    relations: Vec<RelationId>,
+    edits: Vec<SessionOverlay>,
+}
+
+impl Lists {
+    pub fn keep(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        local: &[SessionOverlay],
+        request: &BrowserSubscription,
+    ) {
+        for &id in plan.relations.keys() {
+            if tab_lists::is_list(plan, policy, id) {
+                self.relations.push(id);
+            }
+        }
+        for overlay in local {
+            if overlay.belongs(request)
+                && let Some(edits) = self.list_edits(overlay)
+            {
+                self.edits.push(edits);
+            }
+        }
+    }
+
+    fn list_edits(&self, overlay: &SessionOverlay) -> Option<SessionOverlay> {
+        if self.relations.is_empty() {
+            return None;
+        }
+        let in_list = |edit: &Staged| match &edit.change {
+            RowChange::Set(key, ..)
+            | RowChange::Create(key, _)
+            | RowChange::Remove(key)
+            | RowChange::MoveAfter(key, _) => self.relations.contains(&key.relation),
+            _ => false,
+        };
+        if !overlay.edits.iter().any(in_list) {
+            return None;
+        }
+        let mut kept = overlay.clone();
+        kept.edits.retain(in_list);
+        Some(kept)
+    }
+
+    pub fn restore(&self, world: &mut World, request: &BrowserSubscription, partition: u32) {
+        for &relation in &self.relations {
+            for key in world.ordered_keys(relation) {
+                world.rows.remove(&key);
+                world.row_order.remove(&key);
+                world.partitions.remove(&key);
+            }
+        }
+        apply_session(
+            world,
+            &self.edits,
+            &request.space,
+            &request.instance,
+            request.plan,
+            partition,
+        );
     }
 }
 

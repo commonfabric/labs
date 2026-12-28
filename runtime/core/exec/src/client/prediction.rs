@@ -507,12 +507,19 @@ impl Pending {
         };
         for state in replay.local {
             if state.ordinal > self.ordinal
+                && state.ordinal <= replay.through
                 && state.space == self.space
                 && state.plan == self.plan
                 && state.instance == self.instance
             {
                 run.changes.retain(|edit| !state.replaces(edit));
             }
+        }
+        // A later entry can already have made an event. Its stored changes
+        // still count for prediction, but the press preceded its tab edits.
+        if self.ordinal > replay.through {
+            run.changes
+                .retain(|edit| !edit.is_session(replay.plan.executable()));
         }
         if let Some(changes) = &mut revisions {
             for entry in &run.changes {
