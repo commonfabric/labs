@@ -605,8 +605,6 @@ fn publication_keeps_history_across_deprecation_and_changes_publisher_only_by_ha
         sinks: vec![(1, 3)],
         verbs: vec![(2, 4)],
     };
-    assert_eq!(map.paired_sink(1), Some(3));
-    assert_eq!(map.paired_sink(2), None);
     assert_eq!(map.paired_verb(2), Some(4));
     assert_eq!(map.paired_verb(1), None);
     let deprecate = |map| {
@@ -766,7 +764,6 @@ fn release_schema_needs_the_same_transaction_and_the_exact_signed_plan() {
         digest,
         restored_position: None,
         migration: None,
-        evidence: None,
     };
     for attempt in 0..3 {
         let admission = fresh(&mut store, OWNER, 11, 2 + attempt);
@@ -1230,6 +1227,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 evidence: None,
                 admitted_at_ms: 100,
                 random_seed: [0; 32],
+                provenance: None,
             },
             overlay,
         )
@@ -1404,7 +1402,6 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 digest: signed.digest().unwrap(),
                 restored_position: None,
                 migration: Some(&migration),
-                evidence: None,
             },
         )?;
         Ok(Value::Unit.into())

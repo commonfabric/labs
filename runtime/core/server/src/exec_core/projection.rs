@@ -74,6 +74,8 @@ pub(super) struct Basis {
     positions: Positions,
     policy: BrowserPolicy,
     grants: (usize, usize),
+    /// Which members can make the requests of a page.
+    roles: u64,
     // Includes rows that a query read through an index.
     expiry: ProviderExpiry,
 }
@@ -327,12 +329,15 @@ impl Read<'_> {
         Ok(false)
     }
 
-    /// The batch of the last change to `relation`. A commit without a list of
-    /// its rows makes the space load its image again, which counts as a change
-    /// to each relation.
+    /// The last change to rows in this reader's collection. Loading a new
+    /// image counts as a change to every collection.
     pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
-        let changed = self.revisions.get(&key(plan, relation)).copied();
-        changed.unwrap_or(0).max(self.host.loaded)
+        let selection = &self.host.installations[&self.policy.instance].selection;
+        let scope = plan.relations[&relation].scope;
+        let key = key(plan, relation);
+        self.revisions
+            .selected(key, selection, scope, self.actor.principal)
+            .max(self.host.loaded)
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
@@ -424,6 +429,8 @@ impl Read<'_> {
             applied,
             member_interfaces,
             wishes,
+            // The instances that references lead to have no position here, and
+            // neither have the ones that those read.
             targets_read,
             // The basis has the positions of what these name, and the expiry.
             mounted: _,
@@ -435,6 +442,7 @@ impl Read<'_> {
             expiry,
             // `unchanged` or its caller compares these.
             position: _,
+            policies: _,
             viewer_role: _,
             role_revision: _,
             withdrawn: _,
@@ -457,6 +465,10 @@ impl Read<'_> {
             text_properties: _,
             projected_only: _,
             remote: _,
+            // `targets_read` tells whether the page met a reference. The basis
+            // has the position of the place that a later one is written to.
+            shows_exports: _,
+            reads_members: _,
             // These are results of a projection, or calls that wait for one.
             links: _,
             leaves: _,
@@ -525,6 +537,7 @@ impl Read<'_> {
             positions,
             policy: self.policy.clone(),
             grants: self.labels.grant_revision(),
+            roles: self.host.publication.role_revision,
             expiry,
         })))
     }
@@ -549,6 +562,7 @@ impl Read<'_> {
             && demand.position == self.policy.position
             && policy == *self.policy
             && basis.grants == self.labels.grant_revision()
+            && basis.roles == self.host.publication.role_revision
             && basis.policy.time <= self.policy.time
             && !basis.expiry.passed(self.policy.time as i64)
             && basis.positions.current(&self.page_positions(plan, demand))
@@ -603,19 +617,24 @@ impl Read<'_> {
         let (actual, expected) = for_recipient(
             || self.departed(),
             || {
+                let offers = cursor::check_loads().then(|| self.roots.home_offers(self.actor));
                 let actual = self.to_recipient(|| {
                     self.project_at(verified, demand, worlds, ProjectionMode::Live)
                 });
-                let expected = cursor::check_loads()
-                    .then(|| self.to_recipient(|| self.fresh(verified, demand)));
+                let expected = offers.map(|before| {
+                    let fresh = self.to_recipient(|| self.fresh(verified, demand));
+                    (before, fresh)
+                });
                 (actual, expected)
             },
         );
-        if let Some(expected) = expected {
-            // Compare complete checked windows, including child mounts.
+        if let Some((before, expected)) = expected {
+            // A Home can publish a new snapshot between loads. That publication
+            // asks for another projection with the new offers.
             assert!(
-                actual.as_ref().map_err(ToString::to_string)
-                    == expected.as_ref().map_err(ToString::to_string),
+                self.roots.offers_changed(self.actor, &before)
+                    || actual.as_ref().map_err(ToString::to_string)
+                        == expected.as_ref().map_err(ToString::to_string),
                 "Incremental projection disagrees with fresh hydration"
             );
         }
@@ -665,6 +684,7 @@ impl Read<'_> {
         )?;
         demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
+            let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
                 &mut projection,
@@ -675,6 +695,7 @@ impl Read<'_> {
                 columns::Source::Store(self.store),
                 &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
+                read,
                 &Trail::new(self.policy.instance),
             )?;
         }
@@ -736,10 +757,11 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
-        if demand.position != self.policy.position {
+        if demand.position != self.policy.position || demand.policies != self.policy.bindings {
             demand.cache.park();
             demand.links = Default::default();
             demand.position = self.policy.position;
+            demand.policies.clone_from(&self.policy.bindings);
         }
         let plan = verified.executable();
         let expiry = demand.period_end(plan, self.policy.time);
@@ -822,7 +844,9 @@ impl Read<'_> {
                     self.labels,
                     &session,
                     &self.host.effects,
-                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                    self.host.installations[&self.policy.instance]
+                        .creator
+                        .map(|creator| (self.roots.space, self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {
@@ -835,23 +859,18 @@ impl Read<'_> {
             // A page with a text editor stays here even if one of its parts
             // reads an instance. Any other page here needs only the instances
             // that its own views look up.
-            let has_editor = !plan.interface.text_editors.is_empty();
-            let externals = provider::resolve_external_handles(
+            let has_editor = plan.shared_editors().next().is_some();
+            let wishes = demand.wishes.clone();
+            let externals = self.resolve_handles(
                 verified,
                 &supplied,
                 world,
                 &session,
-                self.identity,
                 dictionary,
-                &self.roots.homes,
-                self.host
-                    .directory_links
-                    .get(&self.actor.id)
-                    .map(Arc::as_ref),
-                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
-                &|wish| has_editor || demand.wishes.contains(&wish),
-                Some((&mut demand.targets_read, &mut demand.expiry)),
-                &Trail::new(self.policy.instance),
+                worlds,
+                demand,
+                &|wish| has_editor || wishes.contains(&wish),
+                (&Trail::new(self.policy.instance), false),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -987,6 +1006,7 @@ impl Read<'_> {
                         .collect::<BTreeSet<_>>();
                     let mut evaluate = || {
                         let scoped;
+                        let index;
                         let mut reader = &evaluator;
                         let source = q.nodes.first().and_then(|n| match n.operator {
                             Operator::Scan { relation }
@@ -1007,12 +1027,15 @@ impl Read<'_> {
                             scoped = if plan.interface.index_reads.contains_key(&view.query)
                                 && has_indexes(relation)
                             {
-                                evaluator.with_instance_prefix(
-                                    view.query,
+                                index = indexed::InstanceIndex::new(
                                     snapshot,
                                     key(plan, relation),
-                                    &projection.classes,
                                     directory.collection_instance(relation),
+                                );
+                                evaluator.with_instance_prefix(
+                                    view.query,
+                                    &index,
+                                    &projection.classes,
                                 )
                             } else {
                                 evaluator.with_instance_lookup(
@@ -1230,7 +1253,7 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && (self.host.has_instances(self.policy.instance)
+            ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world
                     .member_unavailable
                     .values()
@@ -1315,7 +1338,12 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    places: Default::default(),
+                    places: mounts::Places::naming_parts(
+                        self.roots
+                            .sessions
+                            .get(&self.actor.id)
+                            .is_none_or(|verified| verified.failed_parts),
+                    ),
                 };
                 parts = mounts::collect(
                     &mut children,
@@ -1344,20 +1372,22 @@ impl Read<'_> {
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private
             // copies only. Keep presence, labels and computed fields intact.
+            // A shared editor receives the versioned stream separately.
+            let mut shared = BTreeMap::new();
+            for (template, hole, _) in plan.shared_editors() {
+                let template = &plan.templates[&template];
+                shared
+                    .entry(template.view)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(template.holes[&hole].field);
+            }
             for ((id, _), output) in &mut result {
-                // A shared editor receives the versioned stream separately.
-                if let Some(editors) = plan.interface.text_editors.get(id) {
-                    let template = &plan.templates[&plan.views[id]
-                        .template
-                        .ok_or("Missing text editor template")?];
-                    for hole in editors.keys() {
-                        let column = template.holes[hole].field;
-                        for row in &mut output.rows {
-                            if let Some(copy) = row.fields.get_mut(&column.0)
-                                && copy.value.is_some()
-                            {
-                                copy.value = Some(Stored::text(&Text::from("")));
-                            }
+                for column in shared.get(id).into_iter().flatten() {
+                    for row in &mut output.rows {
+                        if let Some(copy) = row.fields.get_mut(&column.0)
+                            && copy.value.is_some()
+                        {
+                            copy.value = Some(Stored::text(&Text::from("")));
                         }
                     }
                 }
@@ -1648,6 +1678,7 @@ impl ExecSpaceCore {
         // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
             || provider::declares_instances(plan)
+            || demand.reads_members
             || plan.reads_membership()
             || demand.project_children
             || demand.opens_parts
@@ -1656,6 +1687,9 @@ impl ExecSpaceCore {
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()
             || !current.controls.is_empty()
+            // The old rows would be read with the people of today, so nothing
+            // would tell the page to drop what its reader may not read any more.
+            || crate::directory::application::inputs::uses_roles(plan)
         {
             return Err("Subscription requires a fresh baseline".into());
         }

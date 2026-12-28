@@ -20,6 +20,11 @@ export type Connect = (did: string) => Promise<DeviceConnection>;
 
 /** The empty subject in the members view and reserved verbs denotes everyone. */
 export function membershipSubject(value: Uint8Array) {
+  // The two group keys have no grant or revoke action.
+  if (
+    (value.length === 34 && value[0] === 1) ||
+    (value.length === 70 && value[0] === 2)
+  ) return undefined;
   return value.length ? didFromDigest(value) : "everyone";
 }
 

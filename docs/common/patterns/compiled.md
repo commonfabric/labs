@@ -189,6 +189,61 @@ A handler can take a list from its state by name, as in
 `const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
 that the list had then, and `push` on it is refused.
 
+## Leave out arguments
+
+A function can have optional last parameters and default values, and a call can
+leave them out. A field that a handler takes from its event can have a default
+too, and so can a field that a view's callback takes from a row.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Item {
+  title: string;
+  size?: number;
+}
+type State = { items: Default<Item[], []> };
+
+function label(title: string, size?: number, unit = "kg"): string {
+  return size === undefined ? title : `${title}, ${size} ${unit}`;
+}
+
+const add = handler<{ title: string; times?: number }, State>(
+  ({ title, times = 1 }, state) => {
+    for (let i = 0; i < times; i++) state.items.push({ title });
+  },
+);
+
+export default pattern((state: PatternState<State>) => ({
+  example: label("Flour"),
+  add: add(state),
+  [UI]: (
+    <ul>
+      {state.items.map((item) => <li>{label(item.title, item.size)}</li>)}
+    </ul>
+  ),
+}));
+```
+
+A default stands for `undefined` and not for `null`. It can use the parameters
+before it, as in `(width: number, height = width)`. A parameter without `?` and
+without a default always needs an argument. A field of the state has its default
+in the state type, as in `Default<number, 0>`. A default for a whole event or
+for a whole value in a `toSorted` comparator is refused.
+
+A record can leave out optional fields. For example,
+`state.items.push({ title: "Flour" })` adds an item without a size. If a record has a field that the expected type
+does not name, the compiler may say that it "also has the field". Add that field
+to the type with a `?`, as in `size?: number`, or write a record with only the
+fields of the type, as in `{ title: item.title }`.
+
 ## Write a loop
 
 A handler or a function at module scope can use `for (const item of items)`,
@@ -302,7 +357,9 @@ field had no default. Creation is also refused when its view starts to need
 another index, for example for the first five rows of a list in another order.
 The server's log names the pattern or the list whose fields or indexes changed.
 Creation works again when you save the earlier version. A new list is no
-problem, because it gets a table of its own.
+problem, because it gets a table of its own. When several patterns in the source
+share a list, saving the installed pattern adds every ordered index that
+any of those patterns needs on the list.
 
 If you remove the created pattern from the source, its instances stay too. The
 pages that refer to them still show them. If the server cannot load the version
@@ -370,11 +427,35 @@ the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
 
 To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
-rows, also the ones that you add later. Only the instance that owns the
-collection can change them. The server refuses a change from the new instance
-with `unsupported`. Neither pattern may give that collection a default, and both
-declare it as a list of the same `interface`. The creating pattern can have only
-one list of that `interface`.
+rows, also the ones that you add later. A handler of either instance can add,
+change and remove a row. The rows stay with the instance that owns the
+collection: its rules run for each change, and what it declares about writers
+and readers holds for both. Neither pattern may give that collection a default,
+and both declare it as a list of the same `interface`. The creating pattern can
+have only one list of that `interface`. If the new instance adds a row and
+leaves out a field that names its writer, needs a press or belongs to one
+person, the row gets the default that the owner of the collection declares.
+
+The server refuses these changes from the new instance. The first two get
+`policy`, and the others `unsupported`:
+
+- The collection names its writers, as in
+  `WriteAuthorizedBy<Review[], typeof addReview>`. The server's log names the
+  missing writer. Give the new instance a reference to the one that owns the
+  collection, and call its verb.
+- Only the owner may write the collection, as with `ownerPrincipal`, and somebody
+  else presses. The owner is the person who created the instance that owns it.
+- The change comes from a `once` rule or a member event, or is made on a branch.
+- The handler changes the list and also calls another instance.
+- The change sets a `PerSession` field of a row.
+
+A handler cannot create an instance with a collection that is `PerUser`, or that
+is `Confidential` as a whole. The server refuses it with `policy`, because it
+cannot store yet that only some people may know of the new instance. Use
+`Confidential` for the fields of a row instead. If such a field names a role, as
+`UserRole<"team">` does, give the new instance the same people for that role, or
+some of them. If it names anybody else, it does not open, and the log of the
+server says so.
 
 You can add a field to that `interface` later if the field is optional or has a
 default, unless the `interface` refers to itself. An instance that exists does
@@ -452,9 +533,9 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
-- An input that names the readers of the new instance, as `UserRole<"owner">`
-  uses it, must name at least one person. Otherwise the event is refused with
-  `invalid`.
+- The list for `UserRole<"owner">` can be empty. If the role is the only way
+  to read a value, nobody can read it, even the person who made the instance.
+  Another alternative in the same `AnyOf` can still grant access.
 - A web address that a person typed opens as an outside link only from a field
   that their event wrote, or from a row that it added with `push`. An address in
   an argument or a first row does not open.
@@ -536,6 +617,10 @@ unavailable, while the provider's other members and a direct prefix slice
 stay readable. Publish a count or a query from a provider whose collection
 can grow past that.
 
+The provider decides the order of its list, and a new version of the provider
+can change that order. If you need a certain order, sort the list yourself.
+Sorting transfers the whole list, also if you then take only the first rows.
+
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
@@ -559,6 +644,13 @@ a chain can have 16 instances after the page. An instance beyond that, or one
 that lies in a space the chain already left, is unavailable to its reader. For
 example, when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
+
+The root of a space and a page with a text editor cannot read an instance of
+another pattern from their own source, such as one that their handler made. The
+same holds for any instance of the space that a handler made of a pattern other
+than the first one in its source, or that stays on an earlier version. Its members
+are unavailable there, while an ordinary page shows them. Save such a pattern as a
+lineage of its own to read it from a root.
 
 ## Choose with a switch
 
@@ -680,8 +772,8 @@ instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
 The instance can use any pattern that exports the declared fields. Its controls
-work as on its own page, except for shared editors and `PerSession` fields
-([their limits](#choose-the-lifetime-and-the-readers)).
+work as on its own page, with limits on `PerSession` fields and shared editors
+([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
 If the instance was removed, its pattern has no `[UI]`, the reader has no access
 to it, or its view fails, its place shows "This item is not available." and the
@@ -1182,10 +1274,44 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 `headers.get` takes a name from `responseHeaders`, written the same way, and
-gives `undefined` if the response has no such header. The server that runs the
-pattern has to allow each header for the destination. If it does not, `error` is
-`Destination`, nothing is sent, and the server prints the name of the header.
-Cookies and authentication headers never reach a pattern.
+gives `undefined` if the response has no such header. The service has to allow
+each header. If it does not, `error` is `Destination`, nothing is sent, and the
+server logs which service refused the request. Cookies and authentication
+headers never reach a pattern.
+
+A request goes to a _service_ that the operator of the server
+[configured](../../development/cf.md#configure-services) under a name. Web
+requests use the name `http`, and model calls use the name `model`. Choose
+another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
+same name works in every space of the server. If the server has no service with
+this name, or if a value in the request has declared readers, nothing is sent
+and `error` is set. A service whose answers or requests everybody can read, such
+as a public web API, takes requests only from a space that everybody may read.
+
+Each server offers its own models, and it chooses one for a call that names
+none. State `model` only if the pattern needs that model.
+
+`error` is one of these names:
+
+| `error` | What happened |
+| --- | --- |
+| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
+| `Denied` | A value in the request has declared readers |
+| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
+| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
+| `Budget` | The call site has used its requests of this second. The request is sent later |
+| `Unsent` | The rule could not store the request. A request of 1,000,000 bytes or more uses more than the rule’s fuel and always gets this error if no answer is stored. The server remembers up to 256 other failures per instance for one hour. Beyond that limit, a request can stay pending. The page tries again when its inputs change |
+| `Expired` | The server did not send the request in time |
+| `Timeout` | The service did not answer in time |
+| `Closed`, `Connector` | The service could not be reached, or it failed |
+| `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
+| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+
+Not every model can answer a `generateObject`. For example, on December 24,
+2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
+refused it for `claude-sonnet-5` (`Destination`), and returned plain text from
+`claude-opus-5` (`Decode`).
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.
@@ -1233,7 +1359,7 @@ send `null` yet.
 |---|---|
 | `PerSpace<T>` | A count shared by the space. This is the default scope. |
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
-| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
+| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost or the pattern is updated. If the new version removes the field or its scope, or its type does not take the value, the value is gone. After a lost connection or an update, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
 `PerUser` and `PerSession` do not make a value private. A value keeps the
@@ -1252,6 +1378,10 @@ the wish shows nothing until then, and the rest of the page stays. A page with a
 list that is filtered by the wish shows nothing at all until then. An event
 whose handler reads the wish waits.
 
+A handler can read fields of instances that the tab keeps in `PerSession`
+values. One press resolves up to 64 instances named only by the tab. Reading
+a field of another such instance beyond this limit fails.
+
 A handler can read a `PerSession` list and store what it finds there, as in
 `s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
 of the list to the server, with the fields that the handler reads. A long list
@@ -1261,9 +1391,25 @@ with a value that not everybody may read, or stores a reference to a row of the
 list. Store the texts and numbers of the row instead. If a handler reads a
 stored value as well, as in `s.count = s.count + 1`, the page can lose what the
 handler changes in the list. Change the list in a handler that reads no stored
-value. A page cannot show a `PerSession` list of objects yet: in a view it has
-no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
-field.
+value.
+
+A view shows such a list with `map`, `filter` and `length`, as it shows a stored
+one. Only the browser holds the rows of the tab. An expression that also needs
+stored values the browser lacks, such as
+`s.lines.length + s.topics.length` or
+`s.lines.map((line) => s.topics.find((topic) => topic.title === line.text))`,
+finds the list of the tab empty. For example, `s.count + s.lines.length`
+includes the lines only if the browser has the stored field `count`. Write two
+expressions, as in
+`{s.lines.length} lines and {s.topics.length} topics`, or copy the stored texts
+into the row when a handler adds it. The list is empty too in a row that a view
+draws for a stored one, and in an embedded pattern that gets it as an input. An
+embedded pattern can show a `PerSession` list of its own. In a view that also
+reads stored rows, a list with one row that cannot be computed shows no rows,
+and `isUnavailable` does not report it. The compiler has a notice (CLIENT-142)
+for a list drawn from both kinds of rows and for a list that an embedded pattern
+gets as an input, and not for the other cases. For all of them, keep the list in
+a `PerUser` field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
@@ -1280,13 +1426,15 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
-An optional wish reads as `undefined` only if the home or the space offers
-nothing under that name. A required wish refuses the whole page then. If there
-is an offer of another type, or one that this person may not read, either wish
-is unavailable. An expression that uses it then shows nothing, and the rest of
-the page stays. That also holds for a comparison with `undefined`. To show
-something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the `filter` of a list uses the wish and
+An optional wish reads as `undefined` if the home or the space offers nothing
+under that name. A required wish refuses the whole page then. In a view or
+query, an optional wish also reads as `undefined` if the offer lacks the
+integrity the wish requires. If the offer has another type or this person may
+not read it, either wish is unavailable. An expression that uses it then shows
+nothing, and the rest of the page stays. That also holds for a comparison with
+`undefined`. To show something else, ask `isUnavailable` first. To offer to
+make a missing profile, check for `undefined` on a wish with no integrity
+requirement. If the `filter` of a list uses the wish and
 no callback of that list asks `isUnavailable`, the page shows "This list is not
 available." instead. Ask in the callback, as in
 `filter((row) => !isUnavailable(s.profile) && …)`, or show the list only where
@@ -1323,7 +1471,12 @@ read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has
 no profile. A handler is refused with a message that names the wish if it uses a
 required wish without a value, or if the offer has another type. A handler that
-does not use the wish runs, even if its state type lists it.
+does not use the wish runs, even if its state type lists it. If something that
+only some people may read decided that the caller gets no offer, the handler
+can store that it found none only where every reader may also read what
+decided it. The same limits apply to the answer a rule gets from
+`isUnavailable`. A handler that uses an offer below the required integrity
+is refused even if the wish is optional.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
@@ -1512,14 +1665,23 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
-**Browser limitation for shared editors in a shown instance.**
+**Shared editors in a shown instance.**
 A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
-`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
-cannot change it there, and the editor says so. The address of an editor does
-not name an instance, so the server could store the change in a field of the
-page. Give the instance a page of its own, and link to it, so that people can
-edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+`<cf-code-editor $value={note.body} />`. When the server offers
+`editor-occurrence`, a person can edit text in the shown instance's own view,
+including its conditions and lists. The instance saves the text. Without that
+offer, the shown editor is read-only. Open the instance's own page if its
+main template has an editor for the field.
+
+An editor in a pattern that the view applies stays read-only. The server
+cannot yet open that text by its path. Put the editor in the view itself,
+or show an instance that has it.
+
+One session can have 1,024 editors open in each space. An editor past that
+number shows the text that was there when it opened, does not show later
+changes, is read-only, and says why. For a page that shows more notes than that,
+show the text of each note as plain text and link to the note's own page.
 
 **Browser limitation for tab fields in a shown instance.**
 The `PerSession` fields of an instance do not work where a page shows it from a
@@ -1527,16 +1689,47 @@ stored reference. If a person types a draft there, the text does not appear, and
 the instance's handlers do not save it. Keep the draft in a `PerUser` field if
 other pages show the instance.
 
+**Limitation for stored fields in a part.**
+A pattern that a page applies as an element, such as
+`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
+browser draws the parts. Where the server draws them, for example because the
+page also shows the result of `generateText`, a part with such a field is
+missing. Where the browser draws them, a part can be missing if one part of the
+page has such a field and the page passes a list or a `Verb` to that part or to
+another one. To make it work everywhere, keep the field in the page, so that no
+part has a `PerSession` field of its own. Pass the part the value, and pass a
+handler of the page as a `Verb` for its control.
+A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
+reads its declared default without storing it. Without a default, the place of
+the part shows "This item is not available." and the rest of the page works.
+The same applies when a handler of the part reads or writes a field that the page
+passed, as in `<Rating stars={state.stars} />`. A part that fails for another
+reason shows the same text.
+One case still refuses the whole page: where the browser draws the parts, they
+share the limits of the page, and reaching one of these limits ends it. On a
+page that can show instances, a part whose handler writes a passed field is
+drawn, but its control changes nothing, and no message says so. A part can show
+a stored field that the page passes. Keep the field in the page, and put the
+control that writes it there too, or pass a handler of the page to the part as a
+`Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
+handler that uses a stored field, whether the page passes it or not, or a list
+or a `Verb` that the page passes. It gives none about a `PerSession` field that
+the page does not pass. A page can also show an
+[instance](#show-another-instances-view) of the pattern, which stores its own
+fields.
+
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
 itself. The server resolves it and composes the page. A wish does not make the
 server compose a page that has, at any depth, a part with a field of its own.
-Such a field is `PerSession` or `PerUser` or has a default, and the page does
-not bind it. Unless something else on the page needs the server to compose it,
-the browser does. The browser cannot resolve a wish, so each wish that a part of
+This applies to an unbound `PerSession` field or an unbound `PerUser` field
+without a default. Unless something else on the page needs the server to
+compose it, the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+A part with an unbound `PerUser` or shared field that has no default shows
+"This item is not available."
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.
@@ -1563,13 +1756,46 @@ For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
 Each listed principal can satisfy that clause. Everyone must be able to read who
 is listed, but it does not matter who chose the names. Use `AnyOf` for
-alternatives across several inputs. In a composed instance a committed change to
-the bound `participants: Principal[]` field changes the audience on the next
-snapshot. Restrict who can edit that field. A list inside an unrelated row
-cannot supply this binding. To manage access to a whole room, use a separate
-space and change its membership.
+alternatives across several inputs. To change the audience, update the input
+binding for `participants: Principal[]`. Restrict who can edit that field.
+A list inside an unrelated row cannot supply this binding. To manage access to
+a whole room, use a separate space and change its membership.
+
+If the role is the only way to read a field, an empty list means nobody can
+read it yet. The rest of the instance works as usual. A person with permission
+to write the field can still write it. People who join later can read earlier
+values unless those values have restrictions of their own.
+
+A person who loses the role can no longer read a field that names the role
+alone. That does not hold for every value. A value can keep the people whom a
+role had when the value was written. That happens to an event argument that
+declares readers itself, to what a handler copies or computes from a protected
+field, and to a row that a new instance gets if one clause names both the role
+and `CurrentPrincipal`. Such a value does not open to somebody who comes into the
+list later. If its field also names `CurrentPrincipal` in the same clause, as in
+"the person who writes it or a baker", **somebody who has left the list still
+reads it**. This is a known fault, SIDE-323.
+
+To end somebody's access, store the value in a field whose readers are the role
+alone, `Confidential<string, readonly [UserRole<"participants">]>`, or use a
+separate space and take the person out of it. Neither takes back what they have
+already received. An event argument that only the people of a role may read is
+refused if its sender is not one of them.
+
+An instance that names a role needs a value for that input when it is made. Pass
+an empty list, also if the input has a default.
+
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
+
+When a handler changes the stored `participants` list, open pages gain or
+lose the protected values. The event runs with the people on the list before
+the change. The new list applies to the next event. If the stored list becomes
+private, nobody has the role (SIDE-271). When an instance borrows a collection
+from another instance of the same pattern, fixed reader lists must match at
+creation. A role that a handler can edit contains the people who have it in
+both instances. A branch shows its rows to the current members of the role in
+the live space.
 
 When a pattern has one editing tier, editors hold `writer` or `owner` and
 read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
@@ -1627,9 +1853,9 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-`members()` lists who belongs to the space, with the role of each. If everyone
-has a role in the space, one more entry says so. Its `subject` is `undefined`,
-so it matches no person in your own rows. The entries have a fixed order that
+`members()` lists the entries in the space and their roles. A person's entry
+has a `subject` and a group's entry has a `group` string. Only an entry where
+both are `undefined` names everyone. The entries have a fixed order that
 means nothing to a person, with the entry for everyone last. Sort them before
 you show them, for example by role and then by the name that your own rows hold.
 The [Loom](../../../patterns/system/loom/main.tsx) does this for its roster.
@@ -1912,6 +2138,9 @@ send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
+
+No server can run an agent for a pattern yet. On a server, an `agent` call gets
+the `error` `unsupported` at once. In `cf test`, a mock answers it.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the

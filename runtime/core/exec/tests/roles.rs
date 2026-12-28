@@ -112,12 +112,14 @@ fn member_projection_rechecks_row_and_field_labels_after_demotion_and_revocation
 /// stays (READ-21), so a change of a role moves no row.
 #[test]
 fn members_keep_their_places_when_a_role_changes() {
-    use commonfabric_core_exec::runtime::{MemberSnapshot, SpaceMember};
+    use commonfabric_core_exec::runtime::{MemberSnapshot, MemberSubject, SpaceMember};
     use commonfabric_core_kernel::LabelDictionary;
 
     let member = |subject: Option<u8>, role| SpaceMember {
         id: commonfabric_core_ir::identity::Id::from_bytes([subject.unwrap_or(9); 32]),
-        subject: subject.map(|n| [n; 32]),
+        subject: subject.map_or(MemberSubject::Everyone, |n| {
+            MemberSubject::Principal([n; 32])
+        }),
         role,
     };
     let labels = LabelDictionary::new();
@@ -142,4 +144,121 @@ fn members_keep_their_places_when_a_role_changes() {
     ];
     assert_eq!(order(&before), [1, 2, 3, 9]);
     assert_eq!(order(&after), order(&before));
+}
+
+#[path = "support/compiler.rs"]
+mod compiler;
+
+#[test]
+fn only_a_plan_with_a_group_column_gets_group_entries() {
+    use commonfabric_core_exec::{
+        Value, World,
+        client::{BrowserPolicy, BrowserSession},
+        eval::Evaluator,
+        runtime::SpaceMember,
+    };
+    use commonfabric_core_ir::{
+        identity::SpaceIdentity,
+        plan::{Operator, decode_executable},
+    };
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_store::members::{Group, Member, MemberEntry};
+
+    // The fixture exports `people: members().map(m => m.role)` with the
+    // two-column record. Its plan bytes exercise the reader and verifier.
+    let two = include_bytes!("fixtures/two-column-members.bin");
+    let three = compiler::compile(
+        r#"
+import {members,pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((_s:PatternState<{}>)=>({
+    people: members().map(m=>m.group === undefined ? m.role : m.group)
+}));
+"#,
+    );
+    let entry = |n, subject| {
+        SpaceMember::from(MemberEntry {
+            id: [n; 16],
+            member: Member {
+                subject,
+                role: Role::Reader,
+                changed_at: n.into(),
+            },
+        })
+    };
+    let subject = Subject::Group(Group::Members {
+        space: [7; 32],
+        at_least: Role::Reader,
+    });
+    let mut roles = commonfabric_core_exec::space_instance::PublishedRoles::default();
+    roles.update(subject, Some(Role::Owner));
+    assert_eq!(roles.role(PrincipalId([7; 32])), None);
+    let group = entry(1, subject);
+    let person = entry(2, Subject::Principal(PrincipalId([3; 32])));
+    let everyone = entry(3, Subject::Everyone);
+    let mut labels = LabelDictionary::new();
+    let (session, _) = BrowserPolicy {
+        viewer_role: Some(Role::Reader),
+        space_members: vec![everyone.clone(), group.clone(), person.clone()],
+        ..Default::default()
+    }
+    .session(
+        &BrowserSession {
+            principal: "Dan".into(),
+            id: vec![],
+        },
+        0,
+        &labels,
+    )
+    .unwrap();
+    for (bytes, groups) in [(two.as_slice(), false), (three.plan_bytes.as_slice(), true)] {
+        let plan = decode_executable(bytes).unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let (world, identity) = (World::default(), SpaceIdentity::new(&[8; 32]));
+        let (bindings, authority) = Default::default();
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let (&query, def) = plan.queries.first_key_value().unwrap();
+        let rows = evaluator
+            .query(query, &[], &mut labels, 100_000, &mut Default::default())
+            .unwrap()
+            .rows;
+        let mut ids = vec![person.id, everyone.id];
+        if groups {
+            ids.insert(0, group.id);
+        }
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+        let Operator::ApplyWithArguments { function, .. } = def.nodes[0].operator else {
+            panic!()
+        };
+        let value = evaluator
+            .function(function, vec![], &mut labels, 100_000)
+            .unwrap()
+            .result
+            .unwrap();
+        let Value::Array(entries) = &*value.value else {
+            panic!()
+        };
+        assert_eq!(entries.len(), ids.len());
+        let offset = usize::from(groups);
+        let Value::Record(person) = &*entries[offset].value else {
+            panic!()
+        };
+        let Value::Record(public) = &*entries[offset + 1].value else {
+            panic!()
+        };
+        assert!(matches!(
+            &*person[&(offset as u32 + 1)].value,
+            Value::Principal(_)
+        ));
+        assert!(matches!(&*public[&(offset as u32)].value, Value::Enum(1)));
+        assert_eq!(public.len(), 1);
+        if groups {
+            let Value::Record(fields) = &*entries[0].value else {
+                panic!()
+            };
+            assert!(matches!(&*fields[&0].value, Value::Text(_)));
+            assert!(!fields.contains_key(&2));
+        }
+    }
 }

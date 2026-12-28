@@ -336,6 +336,7 @@ describe("ReviewTarget", () => {
       const { press, field, editor, enter, renderer } = ownText(false);
       const button = {
         instance: 1,
+        subId: 1,
         bindingIndex: 9,
         eventType: "click",
         handles: {},
@@ -352,6 +353,7 @@ describe("ReviewTarget", () => {
       const edits = renderer.pendingEdits;
       const change = {
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "cf-change",
         handles: {},

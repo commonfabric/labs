@@ -338,6 +338,34 @@ async fn addresses(source: &str) {
     pair.stop().await;
 }
 
+/// A page that also shows a value of each instance gets this value from the server
+/// of the page, whichever engine prepares the page. A part that keeps a field of
+/// its own does not change that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_gets_a_value_beside_the_address_of_an_instance() {
+    let named = DRAWING.replace("{row.profile}<", "{row.profile}{row.profile.name}<");
+    assert_ne!(named, DRAWING);
+    let form = with_form(&named);
+    let sources = [named.clone(), editing(&named), form.clone(), editing(&form)];
+    join_all(sources.iter().map(|source| beside_a_value(source))).await;
+}
+
+async fn beside_a_value(source: &str) {
+    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    pair.replace_home(&mut owner, 40, source).await;
+    let near = pair.neighbor(&mut owner, 44, DRAWN).await;
+    show(&mut owner, &pair.home.instance, &near, 46).await;
+    let page = pair.first(OWNER).await;
+    assert_eq!(parts(&page), opened(&[&near]), "{source}");
+    // The server draws no instance, so the name is the value on the page.
+    let name: Vec<_> = "Ada".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut texts = page.rows.windows(name.len());
+    assert!(texts.any(|text| text == name), "{source}");
+    drop(owner);
+    pair.stop().await;
+}
+
 /// A viewer who cannot read an instance gets its address with the reference,
 /// and the server that stores it refuses the subscription.
 #[tokio::test(flavor = "multi_thread")]
@@ -414,6 +442,50 @@ async fn private_choice(source: &str) {
     if source.contains("profiles: PerUser") {
         assert_eq!(pair.parts(READER).await, [], "{source}");
     }
+    drop(owner);
+    pair.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_choice_asks_when_the_directory_cannot_read_the_instance_label() {
+    unreadable_instance_label(PRIVATE).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_choice_asks_when_the_editor_engine_cannot_read_the_instance_label() {
+    unreadable_instance_label(&editing(PRIVATE)).await;
+}
+
+async fn unreadable_instance_label(source: &str) {
+    let pair = Pair::start_with("source", source, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let quiet = pair.neighbor(&mut owner, 40, DRAWN).await;
+    let broken = pair
+        .neighbor(&mut owner, 44, &DRAWN.replace("Profile", "OtherProfile"))
+        .await;
+    let unknown = pair.neighbor(&mut owner, 48, BLANK).await;
+    for (n, part) in (52..).zip([&quiet, &broken, &unknown]) {
+        show(&mut owner, &pair.home.instance, part, n).await;
+    }
+    // One label cannot be decoded and another names a missing class.
+    let data = pair.consumer.dir.path().join("directory/data");
+    let file = sharded_path(&data, pair.home.space()).join("space.sqlite");
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute(
+            "INSERT INTO instance_labels(instance, label) VALUES (?1, -1), (?2, 999999)",
+            [row(&broken), row(&unknown)],
+        )
+        .unwrap();
+    assert_eq!(
+        pair.parts(OWNER).await,
+        marked([
+            (Opening::Private, &quiet),
+            (Opening::Asks, &broken),
+            (Opening::Asks, &unknown),
+        ])
+    );
+    assert_eq!(pair.parts(READER).await, []);
     drop(owner);
     pair.stop().await;
 }
@@ -587,8 +659,8 @@ fn with_form(source: &str) -> String {
     source
         .replace("type Default}", "type Default, type PerSession}")
         .replace(
-            "const make",
-            "const Form = pattern((s: PatternState<{draft: PerSession<Default<string, \"\">>}>)=>({[UI]: <i>{s.draft}</i>}));\nconst make",
+            "type State",
+            "const Form = pattern((s: PatternState<{draft: PerSession<Default<string, \"\">>}>)=>({[UI]: <i>{s.draft}</i>}));\ntype State",
         )
         .replace("<main>", "<main><Form/>")
 }
