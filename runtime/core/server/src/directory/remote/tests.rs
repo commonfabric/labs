@@ -1031,6 +1031,87 @@ async fn t_store_36_a_large_event_waits_for_a_long_read_without_the_turn() -> Ho
     Ok(())
 }
 
+/// A large event waits outside the queue for a long read. A later event of its
+/// session is answered `busy` at admission meanwhile, and the one after that
+/// waits for it (SERVER-21). Sent again, they commit behind the large event in
+/// the order in which the session first sent them.
+#[tokio::test]
+async fn an_event_busy_at_admission_keeps_its_place_behind_one_that_waits_for_a_read()
+-> HostResult<()> {
+    use commonfabric_core_store::binding::COMMIT_PAGES;
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let (mut importer, mut other) = (host.connect(), host.connect());
+    let shared = host.directory.shared.clone();
+    let mut turn = shared.turn(host.home).await?;
+    let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+    reader.let_commits_end(true);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let read = std::thread::spawn(move || {
+        reader.read(|snapshot| {
+            snapshot.image_positions()?;
+            started.send(()).unwrap();
+            let _ = finished.recv();
+            Ok(())
+        })
+    });
+    ready.await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        store.fill_wal_for_test(COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    drop(turn);
+
+    let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
+    // The small event of another session commits, so the import waits outside
+    // the queue by now.
+    let position = committed(host.settle(&mut other, host.sign("small", 9)).await?);
+    assert!(!import.is_finished());
+
+    let second = host.sign("second", 2);
+    shared.bound_waiting(host.home, 0);
+    let mut request = Request::View(ClientMessage::Event(second.clone()), Default::default());
+    let place = Some(crate::directory::next_place());
+    assert!(
+        shared
+            .admit(&importer.peer, &mut request, true, place)
+            .is_none()
+    );
+    shared.bound_waiting(host.home, 100);
+    let third = host.sign("third", 3);
+    let sent = host.send(&importer, third.clone());
+    let sent = tokio::time::timeout(Duration::from_secs(10), sent).await;
+    sent.expect("an event waited behind one that its sender repeats")??;
+    for id in [2, 3] {
+        let (event, outcome) = importer.outcome().await;
+        assert_eq!(event, [id; 32]);
+        assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    }
+
+    let again = [host.send(&importer, second), host.send(&importer, third)];
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(again.iter().all(|sent| !sent.is_finished()));
+    assert!(importer.is_silent());
+
+    drop(finish);
+    assert!(read.join().unwrap().is_ok(), "a large event ended the read");
+    for id in [1, 2, 3] {
+        let (settled, outcome) = importer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        assert_eq!(committed(outcome), position + u64::from(id));
+    }
+    import.await??;
+    for sent in again {
+        sent.await??;
+    }
+    Ok(())
+}
+
 /// A save waits only until the long read has noticed that it has to end.
 #[tokio::test]
 async fn t_store_36_a_save_ends_a_long_read_that_keeps_the_log_full() -> HostResult<()> {
