@@ -1629,10 +1629,12 @@ other pages show the instance.
 A pattern that a page applies as an element, such as
 `<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
 browser draws the parts. Where the server draws them, for example because the
-page also shows the result of `generateText`, such a part is missing. It is also
-missing if the page passes it a list or a `Verb`. To make it work everywhere,
-keep the field in the page. Pass the part the value, and pass a handler of the
-page as a `Verb` for its control.
+page also shows the result of `generateText`, a part with such a field is
+missing. Where the browser draws them, a part can be missing if one part of the
+page has such a field and the page passes a list or a `Verb` to that part or to
+another one. To make it work everywhere, keep the field in the page, so that no
+part has a `PerSession` field of its own. Pass the part the value, and pass a
+handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
 the part shows "This item is not available." and the rest of the page works.
