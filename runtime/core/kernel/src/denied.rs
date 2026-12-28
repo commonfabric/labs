@@ -87,16 +87,15 @@ impl LabelDictionary {
     }
 
     /// Decides whether a request of the person `asking` may carry the value to a
-    /// service. The person must be allowed to read it. A service that everyone
-    /// can read counts as a reader without any facts, so it receives only what
-    /// everyone may read, also through a release rule of the label.
+    /// service. The person must be allowed to read it. A service that others
+    /// can read takes only labels without confidentiality restrictions.
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
         let read = self.check_read(asking, value)?;
-        if to == Recipient::Service || read != Access::Allowed {
-            return Ok(read);
+        if to == Recipient::Everyone && read == Access::Allowed && !self.is_public(value) {
+            return Ok(refused(Check::Readers, value, None));
         }
-        self.check_read(&asking.anybody(), value)
+        Ok(read)
     }
 
     /// Decides whether everybody who can read the field may read the value. The
@@ -241,7 +240,17 @@ mod tests {
             labels.intern(label).unwrap()
         };
         let (note, shared, public) = (readers(&["ada"]), readers(&["ada", "ben"]), readers(&[]));
+        // Anybody can read it now, but a service that publishes it could
+        // keep showing it after the deadline.
+        let timed = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::Expires(20)]],
+                ..Label::default()
+            })
+            .unwrap();
         for (name, value, to, expected) in [
+            ("ada", &timed, Recipient::Service, None),
+            ("ada", &timed, Recipient::Everyone, Some(Check::Readers)),
             ("ada", &note, Recipient::Service, None),
             ("ben", &note, Recipient::Service, Some(Check::Readers)),
             ("ben", &shared, Recipient::Service, None),

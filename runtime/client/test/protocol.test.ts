@@ -185,6 +185,7 @@ describe("protocol", () => {
       "hops",
       "call-depth",
       "value-depth",
+      "daily-calls",
     ]);
     for (const limit of limits) {
       const message = {
@@ -203,13 +204,13 @@ describe("protocol", () => {
   it("validates observations even when it skips a future bound", async () => {
     const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
     const vectors = (await Deno.readTextFile(path)).trim().split("\n");
-    expect(vectors.length).toBe(13);
+    expect(vectors.length).toBe(limits.length + 4);
     for (const [index, vector] of vectors.entries()) {
       const w = new FrameWriter("payload");
       w.blob(Uint8Array.fromHex(vector));
       const bytes = w.finish();
       const decode = () => readResponse(new FrameReader(bytes, "payload"));
-      if (index >= 11) {
+      if (index >= limits.length + 2) {
         expect(decode).toThrow();
         continue;
       }
@@ -219,7 +220,7 @@ describe("protocol", () => {
         generation: 1n,
         reason: { class: "budget" },
       };
-      if (index >= 9) {
+      if (index >= limits.length) {
         expect(reply).toEqual(bare);
         continue;
       }
@@ -631,6 +632,8 @@ describe("CLIENT-7", () => {
       sessionValues: Uint8Array.of(0, 0xff),
     };
     expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+    const stated = { ...message, provenance: new Uint8Array(16) };
+    expect(decodeClientMessage(encodeMessage(stated))).toEqual(stated);
   });
 });
 
@@ -682,6 +685,34 @@ describe("browserCoreCodec.decodeSubmit", () => {
       event: undefined,
       reason: { class: "handler", detail: "The list is full." },
     }]);
+  });
+
+  it("names the pending events that a new one can run before", () => {
+    const message = {
+      kind: "event" as const,
+      clientEventId: "07",
+      instance: "0300",
+      space: "0200",
+      planHash: "11".repeat(32),
+      handler: 1,
+      createdAtMs: 5,
+      arguments: new Uint8Array(),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(1);
+    write.u32(7);
+    write.blob(encodeMessage(message));
+    write.list(["05", "0600"], (id) => write.identifier(id));
+    const result = abi.browserCoreCodec.decodeSubmit(write.finish());
+    expect(result).toMatchObject({
+      subId: 7,
+      event: message,
+      independentOf: ["05", "0600"],
+    });
   });
 });
 

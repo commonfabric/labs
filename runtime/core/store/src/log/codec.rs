@@ -403,21 +403,16 @@ mod recorded_class_tests {
         },
     };
 
-    /// The server before EFFECT-87 does not open a log with a limit that it does
-    /// not know.
     #[test]
-    fn a_verdict_states_no_limit_that_earlier_servers_cannot_read() {
-        let reason = |limit| {
-            let detail = Detail::Limit { limit, value: 1000 };
-            EventOutcome::Refused(RefusalReason::Denied(Reason::detailed(detail)))
+    fn a_daily_limit_keeps_its_value_in_the_log() {
+        let detail = Detail::Limit {
+            limit: Limit::DailyCalls,
+            value: 1000,
         };
-        let told = reason(Limit::DailyCalls);
-        let class = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
-        assert_eq!(told.encode().unwrap(), class.encode().unwrap());
-        let known = reason(Limit::EventBytes);
+        let outcome = EventOutcome::Refused(RefusalReason::Denied(Reason::detailed(detail)));
         assert_eq!(
-            EventOutcome::decode(&known.encode().unwrap()).unwrap(),
-            known
+            EventOutcome::decode(&outcome.encode().unwrap()).unwrap(),
+            outcome
         );
     }
 

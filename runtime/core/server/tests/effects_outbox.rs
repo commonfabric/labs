@@ -265,6 +265,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 1000,
         random_seed: [8; 32],
+        provenance: None,
     }
 }
 
@@ -826,7 +827,8 @@ async fn a_turn_without_time_sends_one_request_and_records_one_response() {
         let waker = Waker::from(woken.clone());
         for done in 1..=3 {
             woken.0.store(false, Ordering::Relaxed);
-            d.drive(&registry, now, &waker, Duration::ZERO).unwrap();
+            d.drive([0; 32], &registry, now, &waker, Duration::ZERO)
+                .unwrap();
             let sent = TestSink::new(dir.path(), true).record().received.len();
             assert_eq!(sent, if registered { done } else { 0 });
             assert_eq!(d.outbox().ready().unwrap().len(), 3 - done);
@@ -849,7 +851,7 @@ async fn a_request_waits_for_its_service_until_it_expires() {
         let mut d = OutboxDispatcher::open(store, BTreeMap::new()).unwrap();
         let drive = |d: &mut OutboxDispatcher, now| {
             let registry = Registry::default();
-            let driven = d.drive(&registry, now, Waker::noop(), Duration::ZERO);
+            let driven = d.drive([0; 32], &registry, now, Waker::noop(), Duration::ZERO);
             assert_eq!(driven.unwrap(), (None, false));
         };
         drive(&mut d, DEADLINE - 1);
@@ -893,7 +895,7 @@ async fn a_timeout_does_not_take_the_turn_of_a_waiting_request() {
         };
         submit(&mut d, spec(true), ingress, vec![request]);
         let (_, unsent) = d
-            .drive(&registry, now, Waker::noop(), Duration::ZERO)
+            .drive([0; 32], &registry, now, Waker::noop(), Duration::ZERO)
             .unwrap();
         assert!(!unsent);
         let sent = TestSink::new(dir.path(), true).record().received.len();

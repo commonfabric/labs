@@ -95,7 +95,7 @@ fn asking(id: u8) -> Asking {
     let person = PrincipalId([id; 32]);
     Asking {
         person,
-        payer: person,
+        payer: commonfabric_core_exec::roles::Payer::Person(person),
     }
 }
 fn integrity() -> IntegrityAtom {
@@ -226,6 +226,7 @@ impl Fixture {
             evidence: None,
             admitted_at_ms: time,
             random_seed: [0; 32],
+            provenance: None,
         }
     }
 
@@ -392,6 +393,58 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
     let after = positions(&f);
     assert_eq!(after.space_position, before.space_position);
     assert!(after.partitions.get(&row.partition) > before.partitions.get(&row.partition));
+}
+
+#[test]
+fn standing_embedding_counts_visitors_together_and_a_member_separately() {
+    use commonfabric_core_exec::effects::embed::{EmbeddingBinding, EmbeddingIndex, EmbeddingText};
+    use commonfabric_core_ir::identity::Id;
+
+    let mut f = Fixture::new();
+    f.outbox
+        .store_mut()
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
+    let model = EmbeddingBinding {
+        sink_id: SINK,
+        model_id: [7; 32],
+        dimension: 256,
+    };
+    f.binding.charge_limit = f.binding.charge_per_request;
+    let mut index = EmbeddingIndex::new(f.site.clone(), model, f.binding.clone()).unwrap();
+
+    for (person, word, expected) in [(7, "first", 1), (8, "second", 0), (1, "member", 1)] {
+        let mut event = f.event(1);
+        f.ingress += 1;
+        event.principal = [person; 32];
+        let text = EmbeddingText {
+            position: 1,
+            existence: 0,
+            class: 0,
+            text: word.into(),
+        };
+        let report = index
+            .write(
+                [(Id::from_bytes([person; 32]), Some(text))],
+                &mut f.outbox,
+                &OutboxCheck { sinks: &f.sinks },
+                event,
+            )
+            .unwrap();
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.outbox.len(), expected, "{word}");
+        if let [sent] = report.outbox.as_slice() {
+            assert_eq!(sent.principal, [person; 32]);
+        }
+    }
+    let rows = f.rows();
+    assert_eq!(rows.len(), 2);
+    for payer in [INSTANCE, WRITER.0] {
+        assert!(
+            rows.iter()
+                .any(|row| row.fields[&7] == Value::Bytes(payer.to_vec()))
+        );
+    }
 }
 
 #[test]
@@ -653,6 +706,14 @@ fn a_shared_request_goes_on_for_the_next_reader() {
     f.ask(3, 0, b"x", 0);
     let first = f.fire(0).outbox[0].idempotency_key;
     f.reserve(first, 1);
+    let reader = Subject::Principal(PrincipalId([3; 32]));
+    f.outbox.store_mut().set_member(reader, None).unwrap();
+    let request = f.outbox.request(first).unwrap().unwrap();
+    let check = OutboxCheck { sinks: &f.sinks };
+    assert!(matches!(
+        check.verify(f.outbox.store(), &request, 2),
+        Err(Failure::Canceled)
+    ));
     f.settle(first, OutboxResponse::Error(Failure::Canceled), 2);
     assert!(f.rows().is_empty());
     f.ask(1, 0, b"x", 1000);
@@ -818,7 +879,7 @@ fn people_who_count_as_one_share_the_charge_limit() {
     f.binding.charge_limit = 9;
     f.reset();
     let visitor = |id| Asking {
-        payer: PrincipalId([42; 32]),
+        payer: commonfabric_core_exec::roles::Payer::Visitors([42; 32]),
         ..asking(id)
     };
     f.rule.demand(demand(1), visitor(1), 0, b"one".to_vec(), 0);
@@ -833,6 +894,18 @@ fn people_who_count_as_one_share_the_charge_limit() {
         })
     );
     assert_eq!(f.rows()[0].fields[&7], Value::Bytes(vec![42; 32]));
+    // A listed person with the same identifier as the space pays separately.
+    f.rule.demand(
+        demand(1),
+        Asking {
+            payer: commonfabric_core_exec::roles::Payer::Person(PrincipalId([42; 32])),
+            ..asking(1)
+        },
+        0,
+        b"three".to_vec(),
+        2,
+    );
+    assert_eq!(f.fire(2).outbox.len(), 1);
 }
 
 #[test]

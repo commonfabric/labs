@@ -26,20 +26,22 @@ Paths are in `runtime/core/`. An entry of `services` in `server.json`
 **The person who asks decides what is sent.** `LabelDictionary::may_send`
 (`kernel/src/denied.rs`) says whether they may send a value to the recipient of
 the service. A page asks it before it shows a request as pending
-(`Requests::key` in `server/src/directory/application/demand.rs`), a commit asks
+(`Requests::ask` in `server/src/directory/application/demand.rs`), a commit asks
 it for each request (`submit_using`), and so does each attempt (`verify`, both
 in `exec/src/outbox/mod.rs`).
 
 **An `everyone` service takes requests only from a space that everybody may
 read** (`SinkSpec::serves`, asked in the same three places), because ordinary
-data has no clause for its space yet. Plan 2, change 2 removes this condition.
+data has no clause for its space yet. The request label must also have no confidentiality restrictions. Applying
+release rules to an `everyone` service awaits the ruling in specs#166. Plan 2,
+change 2 removes the condition on the space.
 
 **Requests count for each person**, in memory: `max_requests` for a service and
 `maxRequests` for a call. A visitor without an entry in the member list counts
 as one person with all other visitors of the space.
 
-**A press still needs the role `writer`** to send a request (`authorized`),
-wherever its answer is written.
+**A press still needs the role `writer`** to send a request
+(`Senders::admits`), wherever its answer is written.
 
 **No request of `agent()` is stored.** The call fails at once with
 `unsupported` (`Execution::service` in `event.rs`), because nothing could take
@@ -82,8 +84,8 @@ delegation, may use this. They pay for the run of their harness.
 ## Changes
 
 **2b. The role follows from where the answer is written.** The role test in
-`authorized` goes for presses too. A press needs what `needed_role` (plan 5,
-change 1) says for the fields that the receiving handler can write. _Tests,_
+`Senders::admits` goes for presses too. A press needs what `needed_role`
+(plan 5, change 1) says for the fields that the receiving handler can write. _Tests,_
 `stock_effects.rs`: a reader's press stores an answer in their `PerUser` field,
 and with a shared field nothing is sent. _A person notices:_ somebody who may
 only read can use "Explain this". +100 −50. Depends on plan 5, change 1.
@@ -168,9 +170,10 @@ and tool endpoints too.
 
 ## Stored data and running clients
 
-- Unknown fields stop startup. So the server still accepts `sinks`, which it
-  ignores with one line in the log, until `commonfabric/infra` has `services` in
-  the settings of every host. The field `sinks` goes with change 2c.
+- Unknown fields stop startup. The server accepts `sinks` and records the
+  identifiers of its bindings so that pages keep their stored answers when
+  `commonfabric/infra` switches the hosts to `services`. Only `services` supplies
+  connectors. The field `sinks` goes with change 2c.
 - For 5 to 7, whoever runs a harness changes `configuration.json` and
   `profiles.json`. Startup names the fields. A stored request with a grant can
   still be read. No deployed `HarnessRequests` instance should have requests;

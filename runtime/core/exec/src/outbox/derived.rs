@@ -34,6 +34,7 @@ use super::{
     Failure, OutboxCheck, OutboxRequest, OutboxResponse, RequestId, Senders, SinkId, State,
     current_labels, idempotency_key,
 };
+use crate::roles::Payer;
 use crate::{
     Datum, VerifiedPlan,
     demand::Consumer,
@@ -44,6 +45,11 @@ use crate::{
 /// Canonical binding parameters for the runtime's embedding read.
 pub fn embedding_parameters(model: [u8; 32], dimension: usize) -> Vec<u8> {
     [&model[..], &(dimension as u64).to_be_bytes()].concat()
+}
+
+/// A demand rule pays for one response row and each byte of the request.
+pub fn request_fuel(payload: &[u8]) -> u64 {
+    1 + payload.len() as u64
 }
 
 /// The binding includes canonical model parameters, including vector dimension.
@@ -70,6 +76,14 @@ pub struct DerivedRequestKey {
 }
 
 impl DerivedRequestKey {
+    /// Names the response that the same request stored under another sink.
+    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+        Self {
+            digest: request_digest(sink, &[], payload),
+            ..self
+        }
+    }
+
     pub fn row_id(&self, space: &SpaceIdentity) -> [u8; 32] {
         *mint(
             space,
@@ -119,7 +133,7 @@ pub struct Asking {
 
     /// For whom the request counts. This is another person if an event of theirs
     /// started the rule that asks.
-    pub payer: PrincipalId,
+    pub payer: Payer,
 }
 
 #[derive(Clone, Debug)]
@@ -280,7 +294,7 @@ pub struct DerivedRequests {
     binding: Binding,
     inputs: BTreeMap<Demand, Input>,
     previous: BTreeSet<DerivedRequestKey>,
-    usage: BTreeMap<PrincipalId, Usage>,
+    usage: BTreeMap<Payer, Usage>,
     errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
 }
 
@@ -476,7 +490,7 @@ impl DerivedRequests {
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
-        let fuel = 1 + payload.len() as u64;
+        let fuel = request_fuel(&payload);
         self.track(
             demand,
             Input {
@@ -643,7 +657,7 @@ impl DerivedRequests {
                 .interval_ms
                 .get()
                 .max(budget.interval_seconds.saturating_mul(1000));
-        let mut charges = BTreeMap::<PrincipalId, Usage>::new();
+        let mut charges = BTreeMap::<Payer, Usage>::new();
         // A standing rule can create several readers' partitions in one batch.
         // Resolve each class once so the row issuer and durable owner agree.
         let mut partitions = BTreeMap::new();
@@ -762,7 +776,7 @@ impl DerivedRequests {
                                 (5, Value::Bytes(request.to_vec())),
                                 (6, Value::Int(time)),
                                 // For whom the request counts. No view shows it.
-                                (7, Value::Bytes(input.asking.payer.0.to_vec())),
+                                (7, Value::Bytes(input.asking.payer.id().to_vec())),
                                 (8, Value::Int(0)),
                             ]),
                             field_labels: Default::default(),

@@ -62,16 +62,20 @@ owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
+A home can have one collection of instances (`Members`) in each state that its
+space shares. Setup refuses an entry with a second one in the same state, or
+with one per person or session, and names the field before it makes the space.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
-Each matching follow keeps source and has no hold. Repeating setup preserves
-existing follow settings and withdrawals. To edit a followed lineage yourself,
-use `cf unfollow` before `cf save`. Custom Home sources, a different Home
-lineage, an explicit `cf dev --home-entry` and servers without system
-publications leave setup under manual control.
+The browser selects automatic updates for new Homes and for the Profile it
+creates with a new persona. Each follow keeps source and has no hold.
+Repeating setup preserves existing follow settings and withdrawals. To edit a
+followed lineage yourself, use `cf unfollow` before `cf save`. Custom Home
+sources, a different Home lineage, an explicit `cf dev --home-entry` and servers
+without system publications leave setup under manual control.
 
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
@@ -172,6 +176,13 @@ answers and refusals: pages and rules send their `GET` requests and model calls
 again, and the model calls cost money again. What a handler sent is not sent
 again.
 
+For a deployment with `sinks`, start the server once with that field in
+`server.json` before removing it. The server records the identifiers of the
+sites and their destinations in `answer-sites.msgpack` in the data directory.
+Keep that file with the deployment. It lets a page read its stored answers
+and errors even while the operator configures `services`. Only `services`
+can send a new request.
+
 If a pattern uses `generateObject`, list under `models` only models that accept
 an answer schema (`response_format` with `json_schema`). The call sends one and
 fails without it. `generateText` sends none. A model writes at most 16,384
@@ -213,7 +224,7 @@ A pattern's `fetch` can read the response headers `Cache-Control`,
 `Content-Encoding`, `Content-Language`, `Content-Type`, `ETag` and
 `Last-Modified`. To allow others, list every header that a request may ask for,
 as in `"response_headers": ["Link", "Retry-After"]`. A request for a header that
-is not listed is not sent, and the server's log has the name. Cookies and
+is not listed is refused. The log omits the header name. Cookies and
 authentication headers such as `WWW-Authenticate` stop startup.
 
 The lock names a `fetch` in a handler by its address as the source has it, and
@@ -228,16 +239,17 @@ No server can run an agent for a pattern yet. A call of `agent` fails at once
 with the error `unsupported`, and no entry changes that. The name `harness` is
 reserved for these calls.
 
-If an entry is missing or does not allow what a pattern asks for, the server's
-log names the service and the reason, and also if a model refuses a request or
-its answer has the wrong form. A line holds no text of a space, so it does not
-name a model that is not listed. The same line appears again only after an hour,
-and at most 1,000 different lines appear in an hour.
+If a handler names a missing service, the server logs the reason without the
+name. A page reads `MissingService` for a missing entry. For a configured
+service, the log names the service and explains a refusal or an invalid model
+response. It omits text from the space, including names of unlisted models.
+The same line appears at most once an hour, and at most 1,000 different lines
+appear in an hour.
 
 Restart after changing the configuration or rotating credentials. If you remove
 an entry, its waiting requests stay until their `request_ms` is over. With an
-entry of the same name and kind they are sent after all, and until then a page
-reads `MissingService`.
+entry of the same name, kind and response headers, the server resumes sending
+them. Until then a page without the entry reads `MissingService`.
 
 ## Test a pattern locally
 
@@ -387,7 +399,10 @@ cf read "$app/count"
   [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
   until then, and the notice remains. A `VIEW-11` notice names a read that
   scans or searches a collection. A `PLAN-104` notice says which values and
-  grants a guest receives. A replay can return the recorded installation
+  grants a guest receives. A `stored-rows` notice names a field or list that
+  now has `CurrentPrincipal` among its readers. On a read, that is the person
+  who reads, so the rule alone closes neither the rows that are already stored
+  nor a new row. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -398,13 +413,14 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
-- An update can add a public stored column with a literal default, such as
-  `note: Default<string, "">`, to a populated record table. The store reads
+- An update can add a stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The column can be
+  confidential. The store reads
   that default without rewriting existing rows or crediting a writer.
   Changing the default later leaves those values intact. This applies to
   plain scalar columns with inline values when the update only adds
-  columns to that table. A default needing a separate blob or a policy
-  label requires migration for existing rows.
+  columns to that table. A default needing a separate blob, or a field that
+  only certain writers may write, requires migration for existing rows.
 - An update keeps the search index of a `searchText` call that searches the
   same stored fields of the same collection in the same order. The server
   builds the index again when someone next opens or writes to the pattern if
@@ -541,6 +557,17 @@ cf read "$app/count"
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
   `forget SPACE LINEAGE` forgets an unused lineage.
+- `runtime-updates SPACE LINEAGE never-relax` states, as an owner, that no
+  update of the runtime loosens a pattern, for example a label or who may
+  write. A save is then refused if it keeps something that only a newer
+  compiler loosened. Where the server cannot compare the installed source,
+  it checks only the labels of stored rows and reports that limit in the save.
+  If a compile needed for the verdict times out, retry the save.
+  The statement does not hold back a release that a follow
+  installs, because that is the publisher's update. `allow` withdraws the
+  statement. It leaves a statement in the pattern's source as it is. `lineages`
+  shows the statement in the column `neverRelax`. Readers can see the active
+  statements in `~space/runtimeUpdateStatements`.
 - `delete SPACE` requests reviewed deletion of the space.
 
 ## Releases and following
@@ -940,6 +967,11 @@ For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
 hex hash in `endorsed_plans` or approve individual bindings below. A server
 with this flag set and neither kind of approval refuses the action.
+
+A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
+installed pattern again by itself, because the new plan has another hash. A plan
+that this server refuses stays unavailable until an owner saves the pattern
+again. The settings then have to list the new plan's hash.
 
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan

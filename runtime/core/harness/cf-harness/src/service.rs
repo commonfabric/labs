@@ -276,6 +276,9 @@ impl Slot {
 pub struct Service {
     harness: Harness,
     store: Store,
+    /// The home that keeps acquired skills, and the work root whose sessions
+    /// acquired them.
+    skills: (PathBuf, PathBuf),
     retention: Option<crate::configuration::Retention>,
     surfaces: Arc<HeldCaptures>,
     profiles: Arc<NamedProfiles>,
@@ -349,12 +352,14 @@ impl Service {
         let work_root = home.work_root(configuration);
         let store = Store::open(&work_root, store_options)
             .map_err(|error| format!("The store cannot be opened: {error}."))?;
+        let work = work_root.canonicalize().map_err(|e| e.to_string())?;
+        let kept = home.path().canonicalize().map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
         let harness = Harness::new(Setup {
             store: store.clone(),
             providers: Arc::new(ConfiguredProviders {
-                work: work_root.canonicalize().map_err(|e| e.to_string())?,
-                home: home.path().canonicalize().map_err(|e| e.to_string())?,
+                work: work.clone(),
+                home: kept.clone(),
                 scripts: home.skill_scripts()?,
                 destinations: configuration.destinations.clone(),
             }),
@@ -369,6 +374,7 @@ impl Service {
         Ok(Arc::new(Self {
             harness,
             store,
+            skills: (kept, work),
             retention: configuration.retention.clone(),
             surfaces,
             profiles,

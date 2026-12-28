@@ -544,6 +544,11 @@ read or return a short page.
   only the rows entering or changing in a window delta, while engine
   clients continue to receive the cleared base rows of the window for local
   prediction.
+  A bounded event does not load a list merely because its rows refer to
+  instances. If the event has no other reason to read their space, it skips
+  that read too. The server can still load the list where it cannot bound
+  what the event needs. Examples include a rule's event whose argument has an
+  instance, a reviewed writer, and a handler that sends an event.
 - **VIEW-93.** Every `first` response for a maintained subscription (an
   initial `subscribe` without `once` and a slow-session or gap resync,
   CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
@@ -622,7 +627,8 @@ the positions it was computed at, and writes do not touch it.
   to those changes and not to the commits made since. For large keys
   (STORE-76), a seek includes the shared prefix at each range boundary and
   compares the full values from `blobs` within that prefix. Changes outside
-  the seek in the same relation are skipped.
+  the seek in the same relation are skipped. The keys of an index are
+  recorded from the time when its first reader names it (STORE-95).
 - **VIEW-59.** When the change index does not reach back to the view's
   position, the view becomes cold and is read from the index.
 
@@ -660,12 +666,17 @@ computation never receives an unavailable value as if it were data.
   changes nothing, such as a call that only checks its argument, or if it
   contains a `throw`, since the statements after it may then not run. In a
   function that computes one row of a list, its failure makes each field
-  of that row unavailable, and elsewhere the view. A list whose filter, order
-  or number of rows is unavailable has the reason in the place of its rows,
-  and the rest of the view stays. If the viewer may not learn the reason
-  (VIEW-83), the view is unavailable. A fault that no value
-  of the view decides alone, such as exhausted fuel, makes the view
-  unavailable. A handler, an effect, and a rule fail as a whole.
+  of that row unavailable, and elsewhere the view. Where the function
+  gives its values, every one of them shows that no such statement failed,
+  also one that was computed before it. So each takes the branch label
+  from after the last such statement (LABEL-30). The plan decides which
+  statements are such, not what a collection or a variable holds in a run,
+  because that can depend on a private value. A list whose filter, order or
+  number of rows is unavailable has the reason in the place of its rows, and
+  the rest of the view stays. If the viewer may not learn the reason
+  (VIEW-83), the view is unavailable. A fault that no value of the view
+  decides alone, such as exhausted fuel, makes the view unavailable. A
+  handler, an effect, and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
   run, and its result is unavailable. With several such inputs the result
   takes the reason that ranks first: error, obsolete, and refused before
@@ -793,21 +804,32 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose
   access ended between the write and the firing causes a refusal, which is
-  recorded. Where the instance's creator may no longer write to the space or
-  read the instance, an event that would run as the creator is refused at the
+  recorded. An event of an `agent` call that the budget held back (VIEW-69) then
+  reads as an error: `role` where the person may no longer write to the space,
+  `policy` where they may no longer read the instance, and `session` where they
+  still have access and only the session that lent its authority has ended
+  (XSPACE-70). The error has the label of the event, so it tells this to those
+  who may see the event. That also happens when the session of the person's own
+  device ends, because the runtime does not support the event without that
+  session yet. An event of a user-scope call is not refused then. The next act
+  or read of the same person sends it, but not while an open session whose read
+  caused it waits to send it. A page that reads the call meanwhile evaluates it
+  again when the budget renews, so it sends the event if the other session has
+  ended by then. Where the instance's creator may no longer write to the space
+  or read the instance, an event that would run as the creator is refused at the
   next evaluation that a person who may write causes and in which the trigger
   has the event for that person. The call then reads as the error
-  `creator-lost-access`, labeled with the trigger. The error tells whoever
-  reads the call that its creator has lost access. It needs no label for that,
-  because everyone who reads the space may read its member list (SPACE-16). As
-  after every refusal, that key sends nothing more, and events under other keys
-  are sent once the creator has access. An event that runs as the creator does
-  not depend on the act that caused it: where it was held (VIEW-69) and its
-  retry does not send it, or a newer change in another space replaced the one
-  that caused it, the next evaluation of the instance sends it. Where the
-  causing event of a person's firing came from a session with an `acts-for`
-  link, the firing is bound by that chain as the event was (IDENT-14) and
-  records the same delegate (IDENT-16).
+  `creator-lost-access`, labeled with the trigger. The error tells whoever reads
+  the call that its creator has lost access. It needs no label for that, because
+  everyone who reads the space may read its member list (SPACE-16). As after
+  every refusal, that key sends nothing more, and events under other keys are
+  sent once the creator has access. An event that runs as the creator does not
+  depend on the act that caused it: where it was held (VIEW-69) and its retry
+  does not send it, or a newer change in another space replaced the one that
+  caused it, the next evaluation of the instance sends it. Where the causing
+  event of a person's firing came from a session with an `acts-for` link, the
+  firing is bound by that chain as the event was (IDENT-14) and records the same
+  delegate (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -823,8 +845,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   cannot use up the budget of public ones. The budget is checked before the
   handler runs. A firing over budget is held until the budget allows it, and
   its handler does not run meanwhile. Every run is charged, including one
-  that faults or is refused. A held firing is recorded and is visible to
-  whoever installed the rule.
+  that faults or is refused. The refusal of a held firing is charged as a run
+  too, and waits for the budget in the same way. An evaluation charges the
+  firings that are due before the refusals. A held firing is recorded and is
+  visible to whoever installed the rule.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -835,8 +859,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   can load every input is reported on its own. Where a commit of the same space
   asked for the evaluation, the record of that request says that it failed.
   An input that is pending or syncing (VIEW-80), or a wish without a match, is
-  not a failure: the rule waits for it. Where a change of another space asked
-  for the evaluation, a space that the rule or its handler reads and that is
+  not a failure: the rule waits for it. The same holds where the trigger query
+  or the handler reads a home that this server holds and cannot read now,
+  whatever asked for the evaluation. The store keeps that the events are due, as
+  it does for those over a budget (VIEW-69), and the server tries them again
+  when it next tries to open the home. The refusal of a held event does not wait
+  for a home. Where a change of another space asked for
+  the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
   once that space is free. If the changed space has a later change that asks for
   the same evaluation by the time the rule runs, the earlier one no longer sends
@@ -845,15 +874,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   write causes sends what is due, for that person (VIEW-90). So where the later
   change is by somebody who may not write in the space of the rule, the event
   waits for the next change by a person who may. An event of a person that the
-  budget still holds back (VIEW-69) is refused then, unless the later change is
-  by the same person in a session with the same authority. The evaluation for
-  that change sends it. A rule that still has to
-  read the changed space waits too while that space is sealed for a move. If
-  that space leaves the server, the next evaluation with another cause sends
-  what is due. Any other space that is sealed, or that has left the server, is
-  unavailable to the rule, which runs without it: a trigger query that reads
-  that space sends nothing yet, and the event of a handler that reads it fails
-  and is not sent again.
+  budget still holds back (VIEW-69) is not sent any more. It is refused as the
+  budget allows, and its call then reads as the error `unavailable`. A rule that
+  still has to read the changed space waits too while that space is sealed for a
+  move. If that space leaves the server, the next evaluation with another cause
+  sends what is due. Any other space that is sealed, or that has left the
+  server, is unavailable to the rule, which runs without it: a trigger query
+  that reads that space sends nothing yet, and the event of a handler that reads
+  it fails and is not sent again.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
@@ -980,6 +1008,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
 | A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
 | Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
+| Each event loads the rows that refer to another space and reads that space, although its handler reads neither | VIEW-92 | T-VIEW-28 | |
 | A view's work grows with its data until it reaches a bound, and the first report anyone receives is the error every viewer sees | VIEW-11, VIEW-94 | T-VIEW-29 | [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#3-warn-before-a-bound) |
 | An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
@@ -1213,17 +1242,18 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that orders on a viewer-dependent field executes the declared per-member
   read of VIEW-86). Two rows sharing one foreign target keep its demand
   lease open when one row retargets and release the lease once when the
-  second row unloads. While a session streams unsealed micro-frames,
-  maintained subscriptions receive `provisional` deltas on the frame tick
-  while a concurrent `subscribe` with `once` receives only the durable
-  baseline; when writer B seals while writer A's overlay remains open and A
-  then expires (including with a `first` taken between those two steps),
-  subscribers receive B's explicit confirmed delta plus A's remaining
-  overlay and then converge to a fresh `read` at each durable position; a
-  late subscriber and a CONN-18 resynchronized subscriber converge whether
-  `seal` or `reverted` follows; an armed rule over the edited relation
-  fires zero times until the seal arrives; and an unsealed chain whose
-  deadline passes emits a `reverted` delta that restores the durable output.
+  second row unloads. A bounded event that needs neither the list nor the
+  other space reads neither. While a session streams unsealed
+  micro-frames, maintained subscriptions receive `provisional` deltas on the
+  frame tick while a concurrent `subscribe` with `once` receives only the
+  durable baseline; when writer B seals while writer A's overlay remains open
+  and A then expires (including with a `first` taken between those two steps),
+  subscribers receive B's explicit confirmed delta plus A's remaining overlay
+  and then converge to a fresh `read` at each durable position; a late
+  subscriber and a CONN-18 resynchronized subscriber converge whether `seal`
+  or `reverted` follows; an armed rule over the edited relation fires zero
+  times until the seal arrives; and an unsealed chain whose deadline passes
+  emits a `reverted` delta that restores the durable output.
 - **T-VIEW-29. A warning before a bound.** A maintained view whose
   predicate is not a key range walks a relation that grows by generated
   writes. Below the share of VIEW-94 nothing is reported. The first

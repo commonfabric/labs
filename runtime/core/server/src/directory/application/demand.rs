@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    connectors::{Counted, Payer, Rates, Registry, Service, UnsentRequests, note_refusal},
+    connectors::{Charge, Counted, Rates, Registry, Service, UnsentRequests, note_refusal},
     directory::CreationPolicy,
     lifecycle::{chain::Verified, now},
     protocol::{ReasonClass, Unsupported},
@@ -19,7 +19,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, SinkSpec,
-        derived::{Asking, Binding, Demand, DerivedFailure, Site, request_digest},
+        derived::{Asking, Binding, Demand, DerivedFailure, Site, request_digest, request_fuel},
         native, sender_facts,
     },
     requests::{Asked, Classes, Host},
@@ -27,7 +27,7 @@ use commonfabric_core_exec::{
     space_instance::{PrincipalId, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Access, Clearance, Label, LabelDictionary};
+use commonfabric_core_kernel::{Access, Clearance, Label, LabelDictionary, Recipient};
 use commonfabric_core_store::{
     binding::Store,
     daily::DAY_MS,
@@ -64,16 +64,18 @@ pub(crate) struct Askers {
     pub people: Vec<PrincipalId>,
 
     /// For whom the requests count.
-    pub payer: Payer,
+    pub payer: Charge,
 }
 
 impl Askers {
-    /// The people of a session. Their requests count for the first of them.
+    /// Requests count for the person whose event began the chain, or for
+    /// the first reader of the session when a page asks.
     pub(crate) fn of(
         actor: PrincipalId,
         session: Option<&Verified>,
         space: [u8; 32],
         roles: SpaceRoles,
+        began: Option<PrincipalId>,
     ) -> Self {
         let reads = |person| role(person, &roles).is_some_and(Role::can_read);
         let own = reads(actor) && session.is_none_or(|session| session.admits_space(&roles));
@@ -83,15 +85,18 @@ impl Askers {
             .filter(|&person| person != actor && reads(person));
         let people = own.then_some(actor).into_iter().chain(person);
         let people = people.collect::<Vec<_>>();
-        let payer = Payer {
-            person: roles.payer(space, *people.first().unwrap_or(&actor)),
+        let payer = roles.payer(
             space,
-            unattended: false,
-        };
+            began.or_else(|| people.first().copied()).unwrap_or(actor),
+        );
         Self {
             roles,
             people,
-            payer,
+            payer: Charge {
+                person: payer,
+                space,
+                unattended: false,
+            },
         }
     }
 }
@@ -135,10 +140,7 @@ impl<'a> Reader<'a> {
             .peer
             .filter(|peer| peer.session.principal == self.actor)
             .map(|peer| &peer.verified);
-        let mut askers = Askers::of(self.actor, session, space, roles);
-        if let Some(payer) = self.payer {
-            askers.payer.person = askers.roles.payer(space, payer);
-        }
+        let mut askers = Askers::of(self.actor, session, space, roles, self.payer);
         askers.payer.unattended = self.unattended;
         askers
     }
@@ -179,6 +181,7 @@ pub(super) fn resolve(
     let verified = installed.plan.verified();
     let effects = &live.application.effects;
     let (site, service) = find_site(&verified, instance, id, effects).ok()?;
+    let service = service?;
     let budget = &verified.executable().rules[&id].budget;
     let limits = Limit::of(&site, service.spec, budget, effects, unattended);
     let sends = service.spec.repeatable && service.spec.serves(&roles);
@@ -195,19 +198,18 @@ pub(super) fn answered_by(
     Site::answered_by(&installed.plan.verified(), instance, receiver)
 }
 
-/// Finds where a page's requests go. Without a service, nothing names their
-/// answers. An error is what the page shows.
+/// Finds the site that owns a page's answers and the service for new requests.
 fn find_site<'a>(
     verified: &commonfabric_core_exec::VerifiedPlan,
     instance: [u8; 32],
     id: RuleId,
     registry: &'a Registry,
-) -> Result<(Site, Service<'a>), &'static str> {
+) -> Result<(Site, Option<Service<'a>>), &'static str> {
     const UNSUPPORTED: &str = "Unsupported";
     let plan = verified.executable();
     let rule = plan.rules.get(&id).ok_or(UNSUPPORTED)?;
     let def = plan.effects.get(&EffectId(id.0)).ok_or(UNSUPPORTED)?;
-    let service = registry.service(&def.sink).ok_or("MissingService")?;
+    let service = registry.service(&def.sink);
     let name = std::str::from_utf8(def.sink.index_key()).map_err(|_| UNSUPPORTED)?;
     let site = Site::from_plan(verified, instance, id, name).map_err(|_| UNSUPPORTED)?;
     if !matches!(rule.principal, RulePrincipal::InstalledBy)
@@ -313,6 +315,49 @@ impl Subscription {
     }
 }
 
+/// A page saw a different request before dispatch recomputed its inputs.
+/// The delegated reader must still be the sender of the current request.
+#[cfg(test)]
+pub(super) fn check_recomputed_sender(
+    live: &Live,
+    instance: [u8; 32],
+    rule: RuleId,
+    row: [u8; 32],
+    person: PrincipalId,
+) -> HostResult<()> {
+    let peer = live
+        .subscribers
+        .values()
+        .find_map(|s| s.peer.upgrade())
+        .unwrap();
+    let missing = Missing {
+        rule,
+        response: [0; 32],
+        rows: vec![],
+        label: Label::default(),
+        held_until: None,
+    };
+    let calls =
+        Subscription::activation_for(live, instance, None, vec![], &[missing], false, || {
+            live.instance_plan(&peer, instance, None)
+        })
+        .unwrap();
+    let [call] = calls.as_slice() else {
+        panic!("Expected one request")
+    };
+    let reader = Reader::viewer(&peer, 1)?;
+    let mut fuel = u64::MAX;
+    call.arguments(
+        &live.execution(),
+        &reader,
+        &mut LabelDictionary::new(),
+        &mut fuel,
+    )
+    .unwrap();
+    assert_eq!(call.people.borrow().get(&row), Some(&person));
+    Ok(())
+}
+
 /// How many requests of one person something takes in an interval.
 pub(super) struct Limit {
     what: Counted,
@@ -385,7 +430,17 @@ impl Activation {
         // The page does not wait for what the request waits for.
         let before = (worker.busy_sources.take(), worker.blocked.take());
         worker.remote.borrow_mut().request = true;
-        let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
+        let rows = live.projection_of(
+            peer,
+            instance,
+            installed,
+            false,
+            named,
+            &windows,
+            None,
+            true,
+            reader.payer,
+        );
         worker.remote.borrow_mut().request = false;
         worker.blocked.replace(before.1);
         (rows, !worker.busy_sources.replace(before.0).is_empty())
@@ -501,19 +556,22 @@ impl Activation {
                 let payload = fields.get(&0).ok_or(ReasonClass::Invalid)?;
                 let mut request = native::Request::encode(payload, &mut viewer.labels)
                     .ok_or(ReasonClass::Invalid)?;
-                // The commit charges one unit for the row and one for each byte.
-                if request.bytes.len() as u64 >= whole {
+                if request_fuel(&request.bytes) > whole {
                     return Err(ReasonClass::Invalid);
                 }
                 request.label = record.label.clone();
-                let (_, person) = requests
+                let (mut key, person) = requests
                     .ask(self.id, &request, &mut viewer.labels)
                     .map_err(|_| ReasonClass::Policy)?;
                 requests
                     .reserve(&self.limits)
                     .map_err(|_| ReasonClass::Budget)?;
                 let argument = transfer(&record, &viewer.labels, labels)?;
-                self.people.borrow_mut().insert(asked.response, person);
+                // The inputs and the freshness interval may have changed since
+                // the page asked. Dispatch uses this activation's clock.
+                key.freshness_bucket = self.site.freshness_bucket(self.time as u64);
+                let row = key.row_id(&execution.application.identity);
+                self.people.borrow_mut().insert(row, person);
                 Ok(argument)
             };
             match accept() {
@@ -614,6 +672,7 @@ impl Live {
                         Some(request.view),
                         request.params,
                         &missing,
+                        false,
                         || {
                             self.instance_plan(&peer, instance, None)
                                 .filter(|p| p.hash == request.plan)
@@ -754,6 +813,15 @@ impl Live {
             &queued,
             &self.application.effects,
         );
+        let previous = self.application.effects.answers.get(
+            self.core.space_id(),
+            call.id.0,
+            call.site.call_site.0,
+            call.installed.plan.effects[&EffectId(call.id.0)]
+                .sink
+                .index_key(),
+            Some(call.binding.sink_id),
+        );
         let payer = reader.askers(&self.core).payer;
         let people = call.people.take();
         let mut store = self.core.into_store()?;
@@ -797,6 +865,24 @@ impl Live {
                     .is_some()
                 {
                     continue;
+                }
+                // The input can change between reading a page and sending its
+                // request. Check the recomputed value for an answer too.
+                if let Some(dest) = previous {
+                    let old = key
+                        .with_sink(dest.sink, &request.payload_bytes)
+                        .row_id(&self.application.identity);
+                    if self
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.get(relation, &old))?
+                        .is_some_and(|r| {
+                            r.fields.get(&8)
+                                != Some(&commonfabric_core_store::schema::Value::Int(0))
+                        })
+                    {
+                        continue;
+                    }
                 }
                 unanswered.insert(row);
                 keys.push((key, row));
@@ -860,13 +946,14 @@ impl Live {
         for asked in &call.asked {
             let (relation, response) = (call.site.relation, asked.response);
             let mut reader = self.reader.borrow_mut();
+            let key = (response, asked.label.clone());
             if reader.read(|s| s.get(relation, &response))?.is_some() {
-                unsent.remove(&target.instance, &response);
+                unsent.remove(&target.instance, &key);
             } else if settled
                 && !waits.contains(&response)
-                && unsent.insert(target.instance, response)
+                && unsent.insert(target.instance, key.clone())
             {
-                failed.insert(response);
+                failed.insert(key);
             }
         }
         if !failed.is_empty() {
@@ -895,7 +982,13 @@ impl Live {
             && days.any(|limit| full(&limit))
         {
             self.publish_response(target.instance)?;
-            self = self.refresh_unsent(&waits)?;
+            let waiting = call
+                .asked
+                .iter()
+                .filter(|asked| waits.contains(&asked.response))
+                .map(|asked| (asked.response, asked.label.clone()))
+                .collect();
+            self = self.refresh_unsent(&waiting)?;
         }
         let complete = !all_wait && waits.is_empty();
         let later = (!complete).then(|| {
@@ -924,12 +1017,14 @@ fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
 /// Where a rule's requests go.
 struct Route {
     site: Site,
-    sink: SinkSpec,
+    sink: Option<SinkSpec>,
+    service_id: [u8; 32],
+    previous: Option<[u8; 32]>,
 
     /// An error says why no request can be sent now. A page still shows the
     /// stored answers.
-    open: Result<(), &'static str>,
-    limits: Vec<Limit>,
+    open: Result<Vec<Limit>, &'static str>,
+    fuel: u64,
     /// The end of the date or period that the request reads. A view that shows
     /// the response does not declare that input.
     clock: ProviderExpiry,
@@ -943,7 +1038,7 @@ pub(crate) struct Requests {
     askers: Vec<(PrincipalId, Clearance)>,
 
     /// For whom the requests count.
-    payer: Option<Payer>,
+    payer: Option<Charge>,
     /// An error stands for a rule whose answers cannot be named.
     routes: BTreeMap<RuleId, Result<Route, &'static str>>,
     classes: Classes,
@@ -983,24 +1078,43 @@ impl Requests {
                         return Err("Unsupported");
                     }
                     let space = space.as_ref().ok_or("Unsupported")?;
-                    let (roles, payer) = (&space.roles, &space.payer);
                     let (site, service) = find_site(verified, policy.instance, id, effects)?;
-                    let sink = service.spec.clone();
-                    let open = if !sink.repeatable {
-                        let name = &plan.effects[&EffectId(id.0)].sink;
-                        let name = String::from_utf8_lossy(name.index_key());
-                        note_refusal(&name, "a page can only read, with GET");
-                        Err("Destination")
-                    } else if !sink.serves(roles) {
-                        Err("Unsupported")
-                    } else {
-                        Ok(())
+                    let sink = service.map(|s| s.spec.clone());
+                    let current = sink.as_ref().map(|s| s.sink_id);
+                    let previous = effects.answers.get(
+                        space.payer.space,
+                        id.0,
+                        site.call_site.0,
+                        plan.effects[&EffectId(id.0)].sink.index_key(),
+                        current,
+                    );
+                    let service_id = current
+                        .or_else(|| previous.map(|p| p.service))
+                        .ok_or("MissingService")?;
+                    let open = match &sink {
+                        None => Err("MissingService"),
+                        Some(sink) if !sink.repeatable => {
+                            let name = &plan.effects[&EffectId(id.0)].sink;
+                            let name = String::from_utf8_lossy(name.index_key());
+                            note_refusal(&name, "a page can only read, with GET");
+                            Err("Destination")
+                        }
+                        Some(sink) if !sink.serves(&space.roles) => Err("Unsupported"),
+                        Some(sink) => Ok(Limit::of(
+                            &site,
+                            sink,
+                            &rule.budget,
+                            effects,
+                            space.payer.unattended,
+                        )),
                     };
                     Ok(Route {
-                        limits: Limit::of(&site, &sink, &rule.budget, effects, payer.unattended),
                         site,
                         sink,
+                        service_id,
+                        previous: previous.map(|p| p.sink),
                         open,
+                        fuel: rule.budget.fuel,
                         clock: ProviderExpiry::clock(
                             &plan.queries[&rule.query].inputs,
                             policy.time,
@@ -1011,9 +1125,10 @@ impl Requests {
             })
             .collect();
         let askers = space.iter().flat_map(|space| {
-            let facts = |&person| sender_facts(Some(space.payer.space), &space.roles, person);
-            let known = move |person| (*person, caller.clearance().knowing(facts(person)));
-            space.people.iter().map(known)
+            space.people.iter().map(move |&person| {
+                let facts = sender_facts(Some(space.payer.space), &space.roles, person);
+                (person, caller.clearance().knowing(facts))
+            })
         });
         Self {
             time,
@@ -1047,7 +1162,7 @@ impl Requests {
             if let Some(period) = route.site.freshness_period_ms() {
                 expiry.include(bucket_expiry(self.time as u64, period));
             }
-            for limit in &route.limits {
+            for limit in route.open.iter().flatten() {
                 if self.sent(limit.what) >= limit.requests {
                     expiry.include(bucket_expiry(self.time as u64, limit.interval_ms));
                 }
@@ -1071,7 +1186,7 @@ impl Requests {
 
     fn sent(&self, what: Counted) -> u32 {
         let time = self.time as u64;
-        let sent = |payer: Payer| self.rates.sent(what, payer.of(what), time);
+        let sent = |payer: Charge| self.rates.sent(what, payer.of(what), time);
         *self
             .sent
             .borrow_mut()
@@ -1122,14 +1237,19 @@ impl Requests {
         labels: &mut LabelDictionary,
     ) -> Result<(DerivedRequestKey, PrincipalId), &'static str> {
         let route = self.route(rule)?;
-        let recipient = route.sink.recipient;
+        // A removed service has no audience. A reader can still see a stored
+        // answer, and absent refuses to send a new request.
+        let recipient = route
+            .sink
+            .as_ref()
+            .map_or(Recipient::Service, |sink| sink.recipient);
         let mut may_send =
             |asking| labels.may_send(asking, &request.label, recipient) == Ok(Access::Allowed);
         let asker = self.askers.iter().find(|(_, asking)| may_send(asking));
         let (person, _) = asker.ok_or("Denied")?;
         let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
         let class = self.classes.name(shape).ok_or("Denied")?;
-        let key = request.key(&route.site, route.sink.sink_id, class, self.time as u64);
+        let key = request.key(&route.site, route.service_id, class, self.time as u64);
         Ok((key, *person))
     }
 }
@@ -1146,6 +1266,10 @@ impl Host for Requests {
         self.ask(rule, request, labels).map(|(key, _)| key)
     }
 
+    fn previous_sink(&self, rule: RuleId) -> Option<[u8; 32]> {
+        self.route(rule).ok()?.previous
+    }
+
     fn absent(
         &self,
         asked: Asked,
@@ -1153,13 +1277,31 @@ impl Host for Requests {
         labels: &LabelDictionary,
     ) -> Result<(), Cow<'static, str>> {
         let route = self.route(asked.rule)?;
-        route.open?;
+        let limits = route.open.as_ref().map_err(|error| *error)?;
+        // A stored answer takes precedence. Without one, a request that can
+        // never fit needs neither a rate slot nor a remembered failure.
+        if asked.fuel > route.fuel {
+            if self.waits.get() {
+                return Ok(());
+            }
+            crate::connectors::note("A page request exceeds the fuel of its rule".into());
+            return Err("Unsent".into());
+        }
         let over_rate = || match self.waits.get() {
             true => Ok(()),
-            false => Err(self.over(&route.limits)),
+            false => Err(self.over(limits)),
         };
+        let label = labels
+            .resolve(&asked.label)
+            .ok()
+            .and_then(super::bindings::portable)
+            .ok_or("Denied")?;
         let response = *asked.response.as_bytes();
-        let sent = if self.waits.get() || !self.unsent.contains(&self.instance, &response) {
+        let sent = if self.waits.get()
+            || !self
+                .unsent
+                .contains(&self.instance, &(response, label.clone()))
+        {
             Ok(())
         } else {
             Err("Unsent".into())
@@ -1167,12 +1309,6 @@ impl Host for Requests {
         if let Some(missing) = self.missing.borrow().get(&asked.response) {
             return missing.held_until.map_or(sent, |_| over_rate());
         }
-        let label = labels
-            .resolve(&asked.label)
-            .ok()
-            .and_then(super::bindings::portable)
-            .ok_or("Denied")?;
-        let limits = &route.limits;
         if limits.iter().any(|limit| limit.requests == 0) {
             return Err(self.over(limits));
         }
