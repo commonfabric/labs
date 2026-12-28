@@ -609,12 +609,20 @@ impl Machine<'_, '_, '_> {
                                 self.use_read_label(&list.label)?;
                             }
                         }
-                        if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+                        let ty = instruction.result.ok_or_else(Failure::invalid_plan)?;
+                        let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+                            return Err(Failure::invalid_plan());
+                        };
+                        let members = list.for_plan(self.plan, element);
+                        if members.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
                         }
-                        self.charge(list.rows.len() as u64)?;
-                        self.allocate(std::mem::size_of_val(&*list.rows))?;
-                        Value::Array(list.rows.iter().map(|(_, row)| row.clone()).collect())
+                        self.charge(members.len() as u64)?;
+                        self.allocate(
+                            members.len()
+                                * size_of::<(commonfabric_core_ir::identity::Id, Datum)>(),
+                        )?;
+                        Value::Array(members.map(|(_, row)| row).collect())
                     }
                     Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
                     Err(_) if self.environment.partial => return Err(Failure::unavailable()),

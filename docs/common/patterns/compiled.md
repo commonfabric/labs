@@ -590,6 +590,13 @@ that lies in a space the chain already left, is unavailable to its reader. For
 example, when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
+The root of a space and a page with a text editor cannot read an instance of
+another pattern from their own source, such as one that their handler made. The
+same holds for any instance of the space that a handler made of a pattern other
+than the first one in its source, or that stays on an earlier version. Its members
+are unavailable there, while an ordinary page shows them. Save such a pattern as a
+lineage of its own to read it from a root.
+
 ## Choose with a switch
 
 A `switch` can test the tag of a tagged union, a literal union, a string, a
@@ -1798,9 +1805,9 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-`members()` lists who belongs to the space, with the role of each. If everyone
-has a role in the space, one more entry says so. Its `subject` is `undefined`,
-so it matches no person in your own rows. The entries have a fixed order that
+`members()` lists the entries in the space and their roles. A person's entry
+has a `subject` and a group's entry has a `group` string. Only an entry where
+both are `undefined` names everyone. The entries have a fixed order that
 means nothing to a person, with the entry for everyone last. Sort them before
 you show them, for example by role and then by the name that your own rows hold.
 The [Loom](../../../patterns/system/loom/main.tsx) does this for its roster.
