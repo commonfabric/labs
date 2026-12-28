@@ -2,7 +2,9 @@
 
 use super::{
     cross_space_verbs::{refused, reply, sent},
-    instance_bindings::{self, instance, pattern},
+    instance_bindings::{
+        self, bind_input, designate, each_front, instance, pattern, save_as, space_for_root,
+    },
     part_lookups::{Tab, call, times},
     *,
 };
@@ -335,6 +337,106 @@ async fn a_handler_of_a_card_that_finds_another_runs() {
     call(&mut cards.owner, app, "copy", 81, vec![]).await;
     let expected = ["Ada", "Ada", "Grace", "unavailable", "note: "];
     assert_eq!(cards.open(0).await, expected);
+}
+
+/// A page that shows what another card finds, with a text editor if `editing`.
+fn page_of_a_card(editing: bool) -> String {
+    let source = r#"
+import {pattern,UI,type PatternState,type InstanceRef,type Default,type Text} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+export const Page = pattern((s:PatternState<{near:InstanceRef<Card>;body:Default<Text,"">}>)=>({
+    [UI]: <ol>EDITOR<li>{"near "+s.near.finds}</li><li>end</li></ol>
+}));
+"#;
+    let editor = "<li><cf-code-editor $value={s.body}/></li>";
+    source.replace("EDITOR", if editing { editor } else { "" })
+}
+
+/// The home of the page's reader offers the card that the other card finds.
+#[tokio::test]
+async fn a_page_reads_what_a_card_finds_through_the_home() {
+    reads_what_cards_find(false).await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_what_a_card_finds_through_the_home() {
+    reads_what_cards_find(true).await;
+}
+
+async fn reads_what_cards_find(editing: bool) {
+    each_front(|rooted, elsewhere| async move {
+        // The home is the root of its space, so no other page is.
+        if elsewhere || !rooted {
+            reads_what_a_card_finds(editing, rooted, elsewhere).await;
+        }
+    })
+    .await;
+}
+
+/// The page and the card that is found are in the home's space, or the page has a
+/// space of its own and the card is in one of the third person, who later excludes
+/// the reader.
+async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
+    let mut cards = Cards::new(&[]).await;
+    let place = if elsewhere {
+        space_for_root(&mut cards.owner).await
+    } else {
+        cards.spaces[0]
+    };
+    let source = card("c0");
+    let lock = pattern(&mut cards.owner, place, &source, 30).await;
+    let title = |title: &str| Value::text(&title.into());
+    let near = [("title", title("Ada"))];
+    let near = instance(&mut cards.owner, place, &lock, 31, &near).await;
+
+    let mut third = cards.server.connect(3).await;
+    let (found, target, input) = if elsewhere {
+        let bindings = |lock: &PlanLock| {
+            let input = lock.exports.active["input:entry#Page.title"];
+            [(input, title("Grace"))].into()
+        };
+        let modules = [("main.tsx", source.as_str())];
+        let (frame, lock, space) =
+            install_instance_of(&cards.server, 3, 12, "main.tsx", &modules, bindings, false).await;
+        let Value::Bytes(app) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let grant = SpaceVerb::Grant(person(1), Role::Reader);
+        commit_as(&mut third, space, 32, grant, 3).await;
+        let found = (space.0, app.as_slice().try_into().unwrap());
+        (found, space, lock.exports.active["input:entry#Page.title"])
+    } else {
+        let bindings = [("title", title("Grace"))];
+        let found = instance(&mut cards.owner, place, &lock, 32, &bindings).await;
+        (found, place, lock.exports.active["input:entry#Page.title"])
+    };
+    cards.offer(found, 0).await;
+
+    let source = page_of_a_card(editing);
+    let page = save_as(&mut cards.owner, place, &source, 34, rooted).await;
+    let bindings = [("near", Value::Ref(near.1))];
+    let app = instance(&mut cards.owner, place, &page, 35, &bindings).await;
+    if rooted {
+        designate(&mut cards.owner, app).await;
+    }
+    let (mut tab, first) = Tab::open(&cards.server, "the page", app, &page).await;
+    let shows = |render: &[u8], text| (times(render, text), times(render, "end"));
+    assert_eq!(shows(&first, "near Grace"), (1, 1));
+
+    let owner = if elsewhere {
+        &mut third
+    } else {
+        &mut cards.owner
+    };
+    bind_input(owner, target, found.1, input, 36, title("Hopper")).await;
+    tab.follow("the page", vec!["near Hopper"]).await;
+    if elsewhere {
+        commit_as(&mut third, target, 37, SpaceVerb::Revoke(person(1)), 3).await;
+        tab.follow("the page", vec!["near unavailable"]).await;
+        let (_, first) = Tab::open(&cards.server, "the page", app, &page).await;
+        assert_eq!(shows(&first, "near unavailable"), (1, 1));
+        assert_eq!(times(&first, "Hopper"), 0);
+    }
 }
 
 /// While the server cannot open the space of the card that a lookup finds, an event

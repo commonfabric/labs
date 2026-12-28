@@ -391,6 +391,9 @@ export interface RendererOptions {
     subId: number,
   ) => Promise<void>;
 
+  /** Removes a view's refusal before checking visibility at the start of a press. */
+  readonly onPress?: () => void;
+
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
     target: ReviewTarget,
@@ -430,6 +433,12 @@ export interface RendererOptions {
 
 /** The page no longer shows what the person saw when they made a gesture. */
 export const changedReview = { class: "evidence" } as const;
+
+/** A new version of the pattern has no field for a text that a person typed. */
+export const textLost = {
+  class: "handler",
+  detail: "This page was updated. Some of what you typed could not be kept.",
+} as const;
 
 /** A person could not see a part of what a press would have confirmed. */
 export interface UnseenReview {
@@ -507,7 +516,7 @@ export class Renderer {
           event: undefined,
           reason: refusalOf(refusal),
         });
-      });
+      }, options.onPress);
     }
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
