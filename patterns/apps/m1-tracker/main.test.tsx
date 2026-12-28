@@ -27,7 +27,7 @@ export const milestoneAndReaderAccess = test(
       reader.sends(app.setStepStatus, {
         stepId: "s1-08",
         status: "passing-live",
-      }).refused("policy"),
+      }).refused("role"),
       // Owner updates a milestone step and records a live-run scorecard.
       owner.sends(app.setStepStatus, {
         stepId: "s1-08",
@@ -463,9 +463,16 @@ export const browserCreationControlsAndSameTabGuard = test(
         number: 4800,
         label: "Row Runtime Dogfooding",
       }]),
+      owner.sees(field("Item ID or title", app).value, ""),
+      owner.sees(field("Status or priority", app).value, ""),
+      owner.sees(field("Item note", app).value, ""),
       owner.fills(field("Item ID or title", app), "4800"),
       owner.fills(field("Status or priority", app), "Budget headroom OK?"),
       owner.fills(field("Item note", app), "Verify with cf-github-store"),
+      owner.presses(button("Pin topic question", app)),
+      owner.sees(field("Item ID or title", app).value, ""),
+      owner.sees(field("Status or priority", app).value, ""),
+      owner.sees(field("Item note", app).value, ""),
       owner.presses(button("Pin topic question", app)),
       owner.sees(app.topicQuestions, [{
         topicNumber: 4800,
@@ -478,6 +485,10 @@ export const browserCreationControlsAndSameTabGuard = test(
       owner.fills(field("Status or priority", app), "Ready for Watershed"),
       owner.fills(field("Item note", app), "Upgrade root deploy"),
       owner.presses(button("Add decision", app)),
+      owner.sees(field("Item ID or title", app).value, ""),
+      owner.sees(field("Status or priority", app).value, ""),
+      owner.sees(field("Item note", app).value, ""),
+      owner.presses(button("Add decision", app)),
       owner.sees(app.openDecisionCount, 1),
       owner.sees(app.decisions, [{ title: "Ship M1 Tracker v2" }]),
       // 4. Reader cannot mutate via any of the creation verbs.
@@ -485,21 +496,21 @@ export const browserCreationControlsAndSameTabGuard = test(
         pr: "commonfabric/cfs#99999",
         track: "",
         reason: "",
-      }).refused("policy"),
+      }).refused("role"),
       reader.sends(app.addTopic, { number: 9999, label: "No", role: "No" })
-        .refused("policy"),
+        .refused("role"),
       reader.sends(app.addTopicQuestion, {
         topicNumber: 4800,
         question: "No",
         note: "",
-      }).refused("policy"),
+      }).refused("role"),
       reader.sends(app.addDecision, {
         title: "Unauthorized",
         track: "",
         context: "",
         recommendation: "",
         relatedRef: "",
-      }).refused("policy"),
+      }).refused("role"),
     ];
   },
 );

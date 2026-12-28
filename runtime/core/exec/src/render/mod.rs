@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
-use crate::{Datum, Refusal, Value, eval::OutputRow};
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_kernel::TimedLabel;
+
+use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
 /// A mounted instance or the implicit instance of an active region.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -82,6 +85,11 @@ pub enum Change {
         from: Id,
         to: Id,
     },
+    /// Shows why the list has no items, or that it has items again.
+    ListReason {
+        list: ListRef,
+        reason: Option<UnavailableReason>,
+    },
     Refused {
         event: Option<Vec<u8>>,
     },
@@ -123,33 +131,81 @@ pub(crate) struct Node {
     leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Node>)>,
     lists: Vec<Vec<(Id, Node)>>,
+    /// For each of `lists`, why it could not be computed.
+    reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Scene {
     /// Visit the owners in a fresh mount's command order. Lists mount from
-    /// the end so each item can name its already mounted successor.
-    pub(crate) fn visit_owners(self, mut visit: impl FnMut(TemplateId, OutputRow)) {
-        fn walk(node: Node, visit: &mut impl FnMut(TemplateId, OutputRow)) {
+    /// the end so each item can name its already mounted successor. The last
+    /// argument of `visit` holds the labels of what selected the template: the
+    /// rows around it, and the selector of each region that it is in.
+    pub(crate) fn visit_owners(
+        self,
+        plan: &ExecutablePlan,
+        mut visit: impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+    ) {
+        fn walk(
+            node: Node,
+            plan: &ExecutablePlan,
+            selected_by: &mut Vec<TimedLabel>,
+            visit: &mut impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+        ) {
+            let outer = selected_by.len();
+            let def = &plan.templates[&node.template];
+            // The row has the selectors. A scene keeps only shown holes.
+            let label = |selector: &HoleId| {
+                let row = node.row.as_ref()?;
+                let value = row.field(def.holes[selector].field).ok()?;
+                Some(value.label.clone())
+            };
+            let selectors: Vec<_> = region_selectors(&def.root).iter().map(label).collect();
+            let row = node.row.as_ref().map(|row| row.record.label.clone());
             if let Some(row) = node.row {
-                visit(node.template, row);
+                visit(node.template, row, selected_by);
             }
-            for (_, child) in node.regions {
+            selected_by.extend(row);
+            for (selector, (_, child)) in selectors.into_iter().zip(node.regions) {
                 if let Some(child) = child {
-                    walk(child, visit);
+                    let inner = selected_by.len();
+                    selected_by.extend(selector);
+                    walk(child, plan, selected_by, visit);
+                    selected_by.truncate(inner);
                 }
             }
             for list in node.lists {
                 for (_, child) in list.into_iter().rev() {
-                    walk(child, visit);
+                    walk(child, plan, selected_by, visit);
                 }
             }
+            selected_by.truncate(outer);
         }
         if let Some(root) = self.root {
-            walk(root, &mut visit);
+            walk(root, plan, &mut vec![], &mut visit);
         }
     }
+}
+
+/// The selectors of a template's regions, in the order of [`Node::regions`].
+fn region_selectors(root: &TemplateNode) -> Vec<HoleId> {
+    fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
+        match node {
+            TemplateNode::Region { selector, .. } => out.push(*selector),
+            TemplateNode::Element { children, .. }
+            | TemplateNode::Fragment { children }
+            | TemplateNode::Component { children, .. } => {
+                for child in children {
+                    collect(child, out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut selectors = Vec::new();
+    collect(root, &mut selectors);
+    selectors
 }
 
 #[derive(Clone)]
@@ -209,22 +265,7 @@ impl Scene {
                         old.record = Datum::new(Value::Record(fields), new.record.label.clone());
                     }
                 }
-                let mut selectors = Vec::new();
-                fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
-                    match node {
-                        TemplateNode::Region { selector, .. } => out.push(*selector),
-                        TemplateNode::Element { children, .. }
-                        | TemplateNode::Fragment { children }
-                        | TemplateNode::Component { children, .. } => {
-                            for child in children {
-                                collect(child, out)
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                collect(&def.root, &mut selectors);
-                for (index, key) in selectors.iter().enumerate() {
+                for (index, key) in region_selectors(&def.root).iter().enumerate() {
                     if holes.contains(key)
                         && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
                     {
@@ -254,7 +295,8 @@ impl Scene {
     }
 }
 
-type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
+type ReadView<'a> =
+    dyn FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal> + 'a;
 type ShowHole<'a> =
     dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
 
@@ -374,6 +416,7 @@ impl Builder<'_, '_, '_> {
             leaf_cost: leaf.map_or(0, |m| m.leaf_cost),
             regions: Vec::new(),
             lists: Vec::new(),
+            reasons: Vec::new(),
             slots: Vec::new(),
         };
         let targets = &self.targets[&id];
@@ -470,7 +513,10 @@ impl Builder<'_, '_, '_> {
             TemplateNode::List {
                 view, window, item, ..
             } => {
-                let rows = (self.read)(*view, Some(window))?;
+                let (rows, reason) = match (self.read)(*view, Some(window))? {
+                    Ok(rows) => (rows, None),
+                    Err(failure) => (Vec::new(), Some((&failure.reason).into())),
+                };
                 let mut list = Vec::with_capacity(rows.len());
                 let mut seen = crate::Positions::default();
                 let old = previous.and_then(|m| m.lists.get(node.lists.len()));
@@ -492,6 +538,7 @@ impl Builder<'_, '_, '_> {
                     list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
                 }
                 node.lists.push(list);
+                node.reasons.push(reason);
             }
             TemplateNode::Application { sub_plan, bindings } => {
                 let key = (node.template, node.slots.len());
@@ -509,7 +556,9 @@ impl Builder<'_, '_, '_> {
             } => {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
-                    Some(Value::Undefined) | None => None,
+                    // The slot of an instance that the page opens itself is
+                    // empty here (CLIENT-41).
+                    Some(Value::Undefined | Value::Opaque(_)) | None => None,
                     _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));
@@ -746,7 +795,7 @@ mod tests {
                 fixture::VIEW,
                 &[],
                 previous,
-                &mut |_, _| Ok(rows.clone()),
+                &mut |_, _| Ok(Ok(rows.clone())),
                 &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
             )
             .unwrap();

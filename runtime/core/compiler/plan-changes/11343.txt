@@ -1,0 +1,1 @@
+A `map` or `filter` can ask whether a wish has a value.

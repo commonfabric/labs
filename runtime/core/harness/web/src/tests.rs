@@ -1,4 +1,5 @@
 use super::*;
+use commonfabric_core_fetch::{Hold, REDIRECTS, Reply};
 use std::{collections::VecDeque, net::SocketAddr};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -58,24 +59,29 @@ impl Stub {
     }
 }
 
-impl network::Network for Stub {
-    async fn resolve(&self, _: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
-        Ok(self
+impl Network for Stub {
+    fn resolve<'a>(&'a self, _: &'a str, port: u16, _: Hold) -> Reply<'a, Vec<SocketAddr>> {
+        let answers = self
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .expect("unexpected lookup")
+            .expect("unexpected lookup");
+        let addresses = answers
             .iter()
             .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
-            .collect())
+            .collect();
+        Box::pin(async { Ok(addresses) })
     }
-    async fn connect(&self, address: SocketAddr) -> Result<TcpStream, Error> {
+
+    fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream> {
         assert_eq!(address.ip().to_string(), PUBLIC);
         self.sockets.lock().unwrap().push(address);
-        Ok(TcpStream::connect(self.listener.local_addr().unwrap())
-            .await
-            .unwrap())
+        Box::pin(async {
+            Ok(TcpStream::connect(self.listener.local_addr().unwrap())
+                .await
+                .unwrap())
+        })
     }
 }
 
@@ -210,12 +216,30 @@ async fn t_tool_8_rechecks_each_redirect_and_bounds_the_chain() {
         )
         .await
         .unwrap();
+    let rye = "http://bread.example/rye";
+    assert_eq!(
+        out.sources,
+        [SourceRead::page(rye.into(), Digest::of(b"rye"))]
+    );
     assert_eq!(
         out.origin.unwrap().origin,
         IngestSource::UrlFetch {
             url: URL.into(),
-            final_url: "http://bread.example/rye".into()
+            final_url: rye.into()
         }
+    );
+}
+
+#[tokio::test]
+async fn tool_6_a_page_that_answers_with_an_error_is_a_source_too() {
+    let stub = Stub::new(vec![vec![PUBLIC]]).await;
+    let reply = "404 Not Found\r\nContent-Type: text/plain\r\n\r\nNo rye today";
+    let out = stub.serve(&[reply], 100).await.unwrap();
+    assert!(matches!(out.disposition, Disposition::Failed { .. }));
+    assert_eq!(out.view.unwrap().text, [Span::Text("No rye today".into())]);
+    assert_eq!(
+        out.sources,
+        [SourceRead::page(URL.into(), Digest::of(b"No rye today"))]
     );
 }
 

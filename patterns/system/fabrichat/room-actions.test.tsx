@@ -49,7 +49,7 @@ export const join =
       ada.sends(empty.joinAsViewer, undefined),
       ada.sees(empty.participants, []),
       bea.sends(room.joinAsViewer, undefined),
-      reader.sends(room.joinAsViewer, undefined).refused("policy"),
+      reader.sends(room.joinAsViewer, undefined).refused("role"),
       ada.sees(room.participants, []),
       ada.sends(room.joinAsViewer, undefined),
       ada.sees(room.participants, [{ name: "Ada" }]),

@@ -66,6 +66,7 @@ pub(crate) enum Mutation {
         Option<Key>,
         Option<Vec<crate::binding::MigrationImage>>,
     ),
+    // Older logs carry a release link here. Replay needs only the release.
     Succession(Box<[Key; 8]>),
     Save(crate::kept::SaveReceipt),
     Child(Vec<u8>),
@@ -73,6 +74,7 @@ pub(crate) enum Mutation {
     Interface(Key, Key, Vec<u8>, Vec<u32>),
     RemoveInterface(Key, Key),
     ExternalInstance(Key, Key),
+    Lease(PrincipalId, Key, leases::Step, i64),
 }
 
 impl Snapshot<'_> {
@@ -308,7 +310,7 @@ impl Changes {
                         .transpose()?;
                     writer.install_release_schema(&plan, migration.as_ref())?;
                 }
-                Succession(row) => follow::succession::insert(writer.db(), *row)?,
+                Succession(_) => {}
                 Save(row) => row.append(writer)?,
                 Child(bytes) => {
                     writer.install_child(&commonfabric_core_ir::plan::decode_executable(&bytes)?)?
@@ -324,6 +326,7 @@ impl Changes {
                         crate::events::record_limit(writer, batch, through)?;
                     }
                 }
+                Lease(person, id, step, time) => writer.replay_lease(person, id, &step, time)?,
                 ExternalInstance(space, instance) => {
                     writer.bind_external_instance(crate::instances::ExternalInstance {
                         space,

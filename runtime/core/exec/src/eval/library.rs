@@ -1,5 +1,7 @@
 //! Runs the verified bootstrap profile, including ArrayEntries and RecordEntries.
 
+use std::borrow::Cow;
+
 use crate::try_map;
 use crate::{
     Datum, Value,
@@ -15,7 +17,7 @@ use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
     collections::{self, Data, Error},
-    profile::{BootstrapLibraryOp, RegExp, Shape, operation},
+    profile::{Answer, BootstrapLibraryOp, Operand, RegExp, Shape, operation},
     value::ScalarValue,
 };
 
@@ -29,6 +31,16 @@ pub(crate) fn run(
 ) -> Result<Value, RunFault> {
     let op = operation(id.0).ok_or(RunFault::UnknownLibraryOperation)?;
     fuel.charge(1).map_err(fault)?;
+    if op.reads_in_place() {
+        let operands = try_map(args, operand)?;
+        let answer = op.run_in_place(&operands, fuel).map_err(library_fault)?;
+        return Ok(match answer {
+            Answer::Absent => Value::Undefined,
+            Answer::Bool(value) => Value::Bool(value),
+            Answer::Number(value) => number(value),
+            Answer::Text(value) => Value::Text(value),
+        });
+    }
     let (pattern, flags);
     let regex = match regex {
         Some(constant) => {
@@ -46,13 +58,27 @@ pub(crate) fn run(
     };
     let data = try_map(args, to_data)?;
     let found = op.run(data, regex, fuel).map_err(library_fault)?;
-    typed(found, op.result, label)
+    typed(found, op.result, args.first(), label)
+}
+
+fn operand(datum: &Datum) -> Result<Operand<'_>, RunFault> {
+    Ok(match &*datum.value {
+        Value::Number(value) => Operand::Number(f64::from_bits(value.bits())),
+        Value::Text(value) => Operand::Text(Cow::Borrowed(value)),
+        _ => return Err(RunFault::InvalidValue),
+    })
 }
 
 /// Gives a result the representation that its type has in a plan. The
 /// operation library names the parts of a match as JavaScript does, and a plan
-/// numbers them. A value that can be `null` has a tag.
-fn typed(data: Data, shape: Shape, label: &TimedLabel) -> Result<Value, RunFault> {
+/// numbers them. A value that can be `null` has a tag. Every match of a text holds
+/// that text, which is the `input` of the operation.
+fn typed(
+    data: Data,
+    shape: Shape,
+    input: Option<&Datum>,
+    label: &TimedLabel,
+) -> Result<Value, RunFault> {
     let datum = |value| Datum::new(value, label.clone());
     Ok(match (shape, data) {
         (Shape::Nullable(_), Data::Null) => Value::Union {
@@ -61,15 +87,23 @@ fn typed(data: Data, shape: Shape, label: &TimedLabel) -> Result<Value, RunFault
         },
         (Shape::Nullable(shape), data) => Value::Union {
             tag: 1,
-            payload: datum(typed(data, *shape, label)?),
+            payload: datum(typed(data, *shape, input, label)?),
         },
         (Shape::Array(shape), Data::Array(items)) => Value::Array(try_map(items, |item| {
-            typed(item, *shape, label).map(datum)
+            typed(item, *shape, input, label).map(datum)
         })?),
         (Shape::Record(shapes), Data::Record(parts)) => {
             let parts = parts.into_iter().zip(shapes).enumerate();
             Value::Record(crate::table(try_map(parts, |(id, ((_, part), shape))| {
-                Ok::<_, RunFault>((id as u32, datum(typed(part, *shape, label)?)))
+                let part = match (shape, input) {
+                    (Shape::Input, Some(input)) => {
+                        let mut part = datum(Value::Undefined);
+                        part.value = input.value.clone();
+                        part
+                    }
+                    _ => datum(typed(part, *shape, input, label)?),
+                };
+                Ok::<_, RunFault>((id as u32, part))
             })?))
         }
         (Shape::RegExpGroups, Data::Record(groups)) => Value::Record(crate::table(try_map(
@@ -272,7 +306,7 @@ mod tests {
             find(
                 BootstrapLibraryOp::RegExpMatch,
                 "xb",
-                "(?<first>a)?(?<last>b)",
+                "(?<first>a)?(?<input>b)",
                 false
             ),
             Value::Union {

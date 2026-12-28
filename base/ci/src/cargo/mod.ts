@@ -1,6 +1,8 @@
 /** Suites of Rust tests, and what they are built from and need. */
 
 export { cargoCapability } from "./capability.ts";
+export { type CrateReach, crateReach, type Reached } from "./reach.ts";
+export { type SourceReads, sourceReads } from "./reads.ts";
 export { cargoSuite } from "./suite.ts";
 export type {
   CargoBuild,

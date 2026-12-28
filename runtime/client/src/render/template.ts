@@ -75,6 +75,7 @@ interface DisplayTarget {
 interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly displays: readonly DisplayTarget[];
+  readonly cellLinks: readonly Path[];
   readonly spaceActs: readonly Path[];
 
   /** Elements that share a value with the page's URL, with their event. */
@@ -101,6 +102,9 @@ interface Blueprint {
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
+
+  /** Elements whose `aria-busy` the template sets. */
+  readonly busy: readonly Path[];
 
   /** Paths whose static transitions need a preference check on each clone. */
   readonly transitions: readonly Path[];
@@ -149,9 +153,11 @@ export function compileTemplate(
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const busy: Path[] = [];
   const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
+  const cellLinks: Path[] = [];
   const spaceActs: Path[] = [];
   const urlParameters: { path: Path; name: string; change: number }[] = [];
   const rejectedConstants: (string | undefined)[] = [];
@@ -239,6 +245,7 @@ export function compileTemplate(
             `Template tag <${lowerTag}> is outside the HTML render surface`,
           );
         }
+        if (component && lowerTag === "cf-cell-link") cellLinks.push(path);
         if (lowerTag === "cf-space-act") {
           if (!component || node.children.length || node.events.size) {
             throw new TemplateCompileError("Invalid space control");
@@ -411,6 +418,7 @@ export function compileTemplate(
           }
           surface = { pattern, integrity: integrity.trim().split(/\s+/) };
         }
+        if (attributes.has("aria-busy")) busy.push(path);
         for (const [eventType, binding] of node.events) {
           const event = { path, eventType, ...eventInputs(binding) };
           if (binding.target.kind === "Reviewed") {
@@ -436,9 +444,11 @@ export function compileTemplate(
   return {
     tree,
     holes,
+    busy,
     constants: properties,
     guests,
     displays,
+    cellLinks,
     spaceActs,
     urlParameters,
     rejectedConstants,
