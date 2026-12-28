@@ -1301,7 +1301,31 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> Option<bool> {
-        let Some(class) = store.instance_label(instance).ok()? else {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
+    }
+
+    /// Checks the same instance visibility against the snapshot of a writer turn.
+    pub(super) fn sees_in(
+        &self,
+        actor: ActingSession,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
             return Some(true);
         };
         let label = labels.dictionary().resolve(labels.label(class)?).ok()?;

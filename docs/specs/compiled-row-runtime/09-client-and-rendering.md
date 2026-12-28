@@ -63,25 +63,26 @@ dedicated worker.
   positions they are current at; its pending events; the state of each
   mounted view; the session-scope partitions; and the plans it has
   installed, by hash. A mounted view keeps all of this when its connection
-  ends, and continues with it on the next session (CONN-15), so a draft in
-  a session-scope field survives a lost connection for as long as the page
+  ends, and continues with it on the next session (CONN-15), so a draft in a
+  session-scope field survives a lost connection for as long as the page
   stays open. The server evaluates some of the views that read such a field,
-  and a new session starts without its value. The `subscribe` that continues a
-  view therefore carries the values that the tab gave to the session-scope
+  and a new session starts without its value. The `subscribe` that continues
+  a view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
-  evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. It
-  keeps, but does not send, values that are too large for the message, and a
-  value that an event may have replaced, if the event has no outcome yet or
-  ended without the client knowing which value it left. If it leaves out a
-  value, or sends one, the `subscribe` names no positions, because changes
-  alone would not correct a view that shows it. The server
-  drops all values of the message if it does not name the plan, or if
-  one of them is not a value that an edit in that plan could have sent. The
-  fields of an embedded pattern are not carried. A view of a branch does not
-  continue, because its branch ends with the connection. A client that keeps
-  a replica holds the confirmed rows, the plans, the pending events, and the
-  session-scope partitions in it as well, across sessions ([Client replica](30-client-replica.md)).
+  evaluated with them. They carry no labels, so the client leaves out a
+  value whose field does not protect it at least as strictly as its label,
+  or that refers to a row, and forgets it. It keeps, but does not send,
+  values that are too large for the message, and a value that an event may
+  have replaced, if the event has no outcome yet or ended without the client
+  knowing which value it left. If it leaves out a value, or sends one, the
+  `subscribe` names no positions, because changes alone would not correct a
+  view that shows it. The server drops all values of the message if it does
+  not name the plan, or if one of them is not a value that an edit in that
+  plan could have sent. The fields of an embedded pattern are not carried. A
+  view of a branch does not continue, because its branch ends with the
+  connection. A client that keeps a replica holds the confirmed rows, the
+  plans, the pending events, and the session-scope partitions in it as well,
+  across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as
@@ -838,10 +839,28 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
   are sent together in the next event. An unconfirmed edit is a pending
   event like any other (CLIENT-42 to CLIENT-51): it is shown, it is
   confirmed or refused by the server's outcome, and it is never dropped
-  without a report. An editor of an instance that the page shows
-  (CLIENT-41) is read-only and says so: the editor's address names the
-  page's subscription, a view and a hole, but not the instance, so the
-  server could store the change in a field of the page.
+  without a report. An editor addresses its text as a press addresses its
+  handler: by the space and the instance that the core gives for the template
+  on the page, the nested patterns around the template (a template, a row and
+  a slot for each), the plan, the view, the template, its row and the hole,
+  and by a number that the client gives to each editor on its page. So each
+  editor reaches its own field, in a conditional part, in each item of a
+  list, and in each place where the page shows an instance (CLIENT-41). The
+  server serves an address under the checks of the instance that it names.
+  An editor that gets no text from the server shows the text that its host
+  passes, is read-only, and says one of these reasons:
+  - The text is not shown to this person, or it does not exist. The client
+    cannot tell which.
+  - The page has changed and does not have the editor any more.
+  - The editor is in a nested pattern, whose shared text the server cannot
+    serve yet, or on a page that shows a branch or an earlier state.
+  - The session has 1,024 editors of the space open. The editor keeps the text that the
+    server sent last, and says that it shows no later changes.
+  - The server cannot open the text now.
+
+  When the part of
+  the page with an editor closes, the client still sends what the person
+  typed there. It shows a report with the text if the server refuses it.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
   field's changes as edits with their versions and committed `span_token`
   slice coordinates, and not as the whole text
@@ -1090,6 +1109,9 @@ require.
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
 
+  A text editor on the applied list is read-only. It asks for its address
+  and opens its text after the core's first change list. An editor that this
+  list removes asks for nothing.
   Gestures on the applied list enter the core in the order in which the
   person made them. A separate confirmation opens when the turn of its
   gesture comes. Later gestures, such as text typed after it, wait until the
@@ -1218,13 +1240,23 @@ the server and in the browser.
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
   only to a session that may read it.
-  - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
-    if it is a `PerUser` or `PerSession` text field, and their one edit handler
-    writes the text to that same field and does nothing else. Otherwise they
-    stay blank. The compiler refuses such a control if its `value` is a private
-    field of the pattern's state, with or without a literal for an empty one,
-    and none of its conditional handlers meets this rule. It accepts a value
-    that it cannot trace to one field.
+  - `cf-input` and `cf-textarea` show a `value` that not everyone may read
+    only if it is a `PerUser` or `PerSession` text field, and their one edit
+    handler writes the text to that same field and does nothing else.
+    Otherwise they stay blank, and so does such a control while its field
+    holds no text. A literal for an absent text is not shown. The rest of the
+    page stays. The empty value that the server sends for a control with an
+    edit handler keeps the label of the text, so that a session with a limit
+    on its reads gets the same answer with and without a stored text. If a
+    condition chooses the handler, the rule holds for each handler by itself:
+    the control shows the text while its handler is one that edits the field.
+    When two arms edit different fields, the server checks the field of
+    the selected arm before sending the column, even if both fields have
+    the same readers.
+    The compiler refuses such a control if its `value` is a private field of
+    the pattern's state, with or without a literal for an empty one, and none
+    of its conditional handlers meets this rule. It accepts a value that it
+    cannot trace to one field.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.
@@ -2302,7 +2334,11 @@ run in a native application in place of a browser.
   whose role is `reader` opens the editor, is shown both carets, and has
   none. With profile records passed to the editor, each caret shows its
   writer's name, a caret of a person with no record shows none, and each
-  caret has one color in every browser.
+  caret has one color in every browser. Text typed into the editors of the
+  two parts of one condition, of a list item, and of one instance that the
+  page shows in two places reaches its own field, and both places show it.
+  Letters typed just before a part closes are in the field when it opens
+  again.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.
