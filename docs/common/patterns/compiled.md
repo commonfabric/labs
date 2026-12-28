@@ -1648,8 +1648,9 @@ drawn, but its control changes nothing, and no message says so. A part can show
 a stored field that the page passes. Keep the field in the page, and put the
 control that writes it there too, or pass a handler of the page to the part as a
 `Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
-handler that uses such a field. It gives none about a `PerSession` field that the
-page does not pass. A page can also show an
+handler that uses a stored field, whether the page passes it or not, or a list
+or a `Verb` that the page passes. It gives none about a `PerSession` field that
+the page does not pass. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 
