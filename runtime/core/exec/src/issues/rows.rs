@@ -1,5 +1,5 @@
 //! Which rules take the rows of a list one at a time.
-use super::reads::{computes, markers, reachable};
+use super::reads::{computes, markers};
 use commonfabric_core_ir::plan::*;
 
 /// The steps of a trigger query that take each row of a relation on its own.
@@ -111,7 +111,7 @@ fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool
                 if sources.is_empty()
         )
     };
-    for id in reachable(plan, [function])? {
+    for id in plan.reachable([function])? {
         let function = plan.functions.get(id.0 as usize)?;
         for query in &function.effects.reads.queries {
             if sources(plan.queries.get(query)?) {

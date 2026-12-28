@@ -278,7 +278,7 @@ that a reader can skip
 | --- | --- | --- |
 | `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds (for a view that continues, SERVER-18); from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
 | `window` | Client to server | A subscription number and a new cursor and count |
-| `unsubscribe` | Client to server | A subscription number |
+| `unsubscribe` | Client to server | A subscription number. A client that stops waiting for a read of one answer sends it too (VIEW-41) |
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
 | `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
@@ -1028,8 +1028,10 @@ server's durable store (DATA-24).
   control, because they limit the fact that the event happened. A `subscribe`
   that returns session-scope values to the server states the same for them. The
   number of the delivery is valid on its connection only. A client that sends
-  the event again on another one leaves the number out. The server decides
-  nothing with the statement. A statement is a claim of the client: a person
+  the event again on another one leaves the number out. The server checks
+  the stated place against the evidence of a press and resolves each applied
+  pattern in the view of the person who pressed. The limits and provenance
+  are claims of the client. A person
   who states fewer limits gains only what they could do by typing the value
   themselves.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
@@ -1395,6 +1397,9 @@ collaboration were compared against the real-time targets:
   evidence without a fresh gesture by the person.
 - **CLIENT-65.** The shell produces evidence on activation of a control
   drawn from a verified template or on a separate confirmation (CLIENT-90).
+  A press names the subscription and view that drew the control. Within that
+  instance, it names the template, row and slot of each applied pattern from
+  the root to the control, including a pattern passed as a value.
   The browser cancels a direct pointer or Space press when the mounted
   control, owning row or disclosed slice (values, labels and provenance)
   changes between press and activation, even if the original value
