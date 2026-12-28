@@ -7,7 +7,7 @@ use std::{cell::OnceCell, sync::Arc};
 use super::*;
 use crate::{
     cfc,
-    render::{ChildKey, Command, Parent, SlotRef, replaced},
+    render::{ChildKey, Command, Parent, SlotRef, UNAVAILABLE, replaced},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -147,11 +147,12 @@ pub(crate) fn slot_text(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     counters: &mut EvalCounters,
+    fuel: u64,
 ) -> Result<Datum, Refusal> {
     let def = &eval.plan().views[&view];
     let output = eval
         .as_view()
-        .query(def.query, &[], labels, BUDGET, counters)?;
+        .query(def.query, &[], labels, fuel, counters)?;
     let [row] = output.rows.as_slice() else {
         return Err(Refusal::Missing);
     };
@@ -386,14 +387,13 @@ fn hidden_region(
     Ok(false)
 }
 
-/// Shown where a member cannot be drawn.
-const UNAVAILABLE: &str = "This item is not available.";
-
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     id: u32,
     parent: SlotRef,
     instance: Id,
+    /// The nested patterns of `instance` down to this one.
+    path: Vec<Step>,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
     view: ViewId,
@@ -468,6 +468,14 @@ impl Windows {
     }
 }
 
+impl Entry {
+    /// The plan and the handler of a verb that the page passes in.
+    pub fn verb(&self, input: InputId) -> Option<(PlanHash, HandlerId)> {
+        let (_, plan, handler) = *self.verbs.get(&input)?;
+        Some((plan, handler))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Windows {
     /// The evidence of the last paint, and its second.
@@ -480,38 +488,21 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    pub(super) fn event(
+    pub(super) fn occurrence(
         &self,
-        gesture: &Gesture,
-        plans: &PlanMap<PlanHash, SharedPlan>,
-        id: u32,
-    ) -> Option<slots::EventSource> {
-        let (key, node) = self.renderer.mounted(&gesture.instance)?;
+        painted: &InstanceRef,
+        subscription: u32,
+    ) -> Option<slots::Occurrence<'_>> {
+        let (key, node) = self.renderer.mounted(painted)?;
         let entry = self.entries.iter().find(|e| e.id == key)?;
-        let plan = plans.get(&entry.plan)?.verified();
-        let def = &plan.templates[&node.template];
-        let (name, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))?;
-        if *name != gesture.event_type {
-            return None;
-        }
-        let mut binding = binding.clone();
-        let mut target = entry.plan;
-        if let EventBindingTarget::VerbRef {
-            reference: Binding::Input { input },
-        } = binding.target
-        {
-            let (_, host, handler) = *entry.verbs.get(&input)?;
-            target = host;
-            binding.target = EventBindingTarget::Handler { handler };
-        }
-        Some(slots::EventSource {
-            id,
-            plan: entry.plan,
-            instance: entry.instance.as_bytes().to_vec(),
-            world: Default::default(),
-            row: node.row.clone(),
-            binding,
-            projected: Some(target),
+        Some(slots::Occurrence {
+            subscription,
+            instance: entry.instance.as_bytes(),
+            path: &entry.path,
+            plan: node.plan,
+            template: node.template,
+            row: node.row.as_ref(),
+            owner: slots::Owner::Window(entry),
         })
     }
 
@@ -789,6 +780,15 @@ impl Windows {
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
+            let mut path = Vec::new();
+            if let TemplateNode::Application { .. } = site {
+                path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
+                path.push(Step {
+                    template: m.template,
+                    row: m.row,
+                    slot: m.slot,
+                });
+            }
             // A new arm of a region has no element for the old drawing.
             let old_entry = (!replaced(&regions, &parent_slot.instance))
                 .then(|| {
@@ -805,7 +805,11 @@ impl Windows {
             {
                 let entry = old.swap_remove(pos);
                 rendered[index] = Some(self.entries.len());
-                self.entries.push(Entry { verbs, ..entry });
+                self.entries.push(Entry {
+                    verbs,
+                    path,
+                    ..entry
+                });
                 continue;
             }
             let mut image = views::Image::new();
@@ -829,7 +833,15 @@ impl Windows {
             );
             eval.delivered = Some((&delivered, &[]));
             if let Some(field) = scalar {
-                let text = match slot_text(&eval, m.view, field, &root.display, labels, counters) {
+                let text = match slot_text(
+                    &eval,
+                    m.view,
+                    field,
+                    &root.display,
+                    labels,
+                    counters,
+                    BUDGET,
+                ) {
                     Err(Refusal::Refused | Refusal::Missing) => continue,
                     result => result?,
                 };
@@ -891,6 +903,7 @@ impl Windows {
                 id: local,
                 parent: parent_slot,
                 instance: m.instance,
+                path,
                 plan: m.plan,
                 verbs,
                 view: m.view,
@@ -915,6 +928,7 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
+            // The reference that chooses what the place shows, if a row has one.
             let field = match slots.get(place.slot as usize) {
                 Some(TemplateNode::MemberView { member, .. }) => {
                     Some(definition.holes[member].field)

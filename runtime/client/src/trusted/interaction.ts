@@ -21,6 +21,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { editorOccurrence } from "../protocol/collaborative.ts";
 import {
   lockModes,
   writeAdministration,
@@ -917,8 +918,10 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "failed-parts",
   "list-reason",
   "first-view",
+  editorOccurrence,
   "first-drawing",
   "d52",
   compactEvidence,
@@ -928,7 +931,11 @@ export const understoodFeatures = [
 export type Feature = typeof understoodFeatures[number];
 
 /** Features that change what the server sends and that a browser core reads. */
-const coreFeatures: readonly Feature[] = ["mount-reuse", "list-reason"];
+const coreFeatures: readonly Feature[] = [
+  "mount-reuse",
+  "failed-parts",
+  "list-reason",
+];
 
 /**
  * Requires compact reviewed evidence on every signed session (CONN-7). A
@@ -942,7 +949,9 @@ export function interactionFeatures(
 ) {
   const features = core ? [...understands, ...coreFeatures] : understands;
   return {
-    understands: [...new Set([...features, "d52", compactEvidence])],
+    understands: [
+      ...new Set([...features, editorOccurrence, "d52", compactEvidence]),
+    ],
     requires: [...new Set([...requires, compactEvidence])],
   };
 }
