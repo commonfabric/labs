@@ -359,7 +359,7 @@ impl Service {
             timeout: Duration::from_millis(limits.attempt_ms),
             max_response_bytes: limits.max_response_bytes,
         };
-        if self.paid.unwrap_or(self.kind == Kind::Model) {
+        if self.kind == Kind::Model || self.paid == Some(true) {
             registry.set_paid(sink_id);
         }
         let lifetime = Duration::from_millis(limits.request_ms);
@@ -448,6 +448,17 @@ mod tests {
         let error = load(json!({ "one": entry })).err().expect("a refusal");
         let error = error.to_string();
         assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn a_model_always_counts_against_the_daily_limit() {
+        let registry = load(json!({
+            "model": { "kind": "model", "address": "https://models.example/v1/chat/completions",
+                "credential_file": "model.json", "models": ["small"], "paid": false },
+        }))
+        .unwrap();
+        let model = registry.service(&Text::from("model")).unwrap();
+        assert_eq!(registry.daily(&model.spec.sink_id, false), Some(5_000));
     }
 
     #[test]

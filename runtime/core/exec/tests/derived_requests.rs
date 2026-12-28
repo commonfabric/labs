@@ -672,6 +672,20 @@ fn refuses_disabled_and_non_repeatable_sinks_and_what_a_person_may_not_send() {
 }
 
 #[test]
+fn a_waiting_page_request_stops_when_the_service_is_no_longer_repeatable() {
+    let mut f = Fixture::new();
+    f.ask(3, 0, b"x", 0);
+    let id = f.fire(0).outbox[0].idempotency_key;
+    let request = f.outbox.request(id).unwrap().unwrap();
+    f.sinks.get_mut(&SINK).unwrap().repeatable = false;
+    let check = OutboxCheck { sinks: &f.sinks };
+    assert!(matches!(
+        check.verify(f.outbox.store(), &request, 1),
+        Err(Failure::Canceled)
+    ));
+}
+
+#[test]
 fn a_reader_asks_and_the_answer_of_a_sent_request_needs_nobody() {
     let mut f = Fixture::new();
     let reader = PrincipalId([3; 32]);

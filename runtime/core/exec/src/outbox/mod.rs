@@ -362,6 +362,9 @@ impl OutboxCheck<'_> {
             _ => Failure::Destination,
         };
         let sink = senders.sink(&request.sink_id).ok_or(gone)?;
+        if of_page && !sink.repeatable {
+            return Err(gone);
+        }
         // The service may have done what an earlier attempt asked for.
         if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
             return Err(Failure::Destination);

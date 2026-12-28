@@ -4176,11 +4176,10 @@ impl Execution<'_> {
                     let service = self.service(registry, &effect.sink)?;
                     let sink = service.spec;
                     // `Requests::reserve` counts the requests of a page.
-                    if !matches!(input, Input::Demand(..))
-                        && let Some(core) = self.core
-                    {
-                        let roles = SpaceRoles::new(core.store().members());
-                        let space = core.space_id();
+                    if !matches!(input, Input::Demand(..)) {
+                        // A replay has the store and the space, but no live core.
+                        let roles = SpaceRoles::new(self.store.members());
+                        let space = self.application.space_id;
                         let payer = Charge {
                             person: roles.payer(space, self.began.unwrap_or(actor)),
                             space,
@@ -6589,7 +6588,7 @@ impl super::Worker {
                         generation,
                         &message,
                         Disposition::Refused {
-                            reason: call::Reason::new(class),
+                            reason: budget_reason(class, execution.over_day.get()),
                         },
                         false,
                     )),
