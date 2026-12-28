@@ -160,11 +160,11 @@ no second way to write.
   An event whose turn comes while another space that it reads is in use,
   changes during the read, or cannot be read at the moment, is answered
   `busy`. So is an event that finds the queue full (SERVER-23) or too many
-  waiting outside their turn (XSPACE-66), or is over the bound of SERVER-24. The session's later events in the
-  event's own space are then answered `busy` too, until the session sends the
-  event again, and for at most five seconds after its latest `busy`. Those that
-  it sent before the event keep their place. Merges and events on a branch do
-  not take turns in this order.
+  waiting outside their turn (XSPACE-66), or is over the bound of SERVER-24.
+  The session's later events in the event's own space are then answered `busy`
+  too, until the session sends the event again, and for at most five seconds
+  after its latest `busy`. Those that it sent before the event keep their
+  place. Merges and events on a branch do not take turns in this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
   SERVER-2 or the first large event behind small ones (STORE-94), admitting or
   deferring an `event` that carries a `sealed_burst` as an atomic two-event pair

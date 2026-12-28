@@ -573,6 +573,50 @@ fn once_asks_for_the_export_of_its_verb() {
 }
 
 #[test]
+fn once_names_the_field_of_another_instance_that_it_cannot_read() {
+    for (field, event, named) in [
+        (
+            "source: InstanceRef<Source>",
+            "{ text: s.source.title }",
+            "`source.title`",
+        ),
+        (
+            r#"near: Wish<InstanceRef<Source>, "space", "near">"#,
+            "isReady(s.near) ? { text: s.near.title } : undefined",
+            "`near.title`",
+        ),
+        (
+            r#"draft: PerSession<Default<string, "">>"#,
+            "{ text: s.draft }",
+            "session",
+        ),
+    ] {
+        let source = r#"import { handler, isReady, once, pattern, type Default, type InstanceRef, type PatternState, type PerSession, type Wish } from "@commonfabric/pattern-language";
+interface Source { title: string }
+interface State { saved: Default<string, "">; FIELD }
+const save = handler<{ text: string }, State>(({ text }, s) => { s.saved = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const sent = once(save(s), EVENT);
+    return { save: save(s), waits: sent.pending };
+});"#
+            .replace("FIELD", field)
+            .replace("EVENT", event);
+        let mut imported = request("export { Work as default } from './other.tsx';");
+        imported.modules.insert("other.tsx".into(), source.clone());
+        for req in [request(&source), imported] {
+            let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+                panic!("accepted {event}")
+            };
+            let [error] = errors.as_slice() else {
+                panic!("{errors:?}")
+            };
+            assert_eq!((error.rule.as_str(), error.line), ("LANG-136", 6));
+            assert!(error.message.contains(named), "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn issue_in_ui_has_an_independent_trigger() {
     let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
 interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
