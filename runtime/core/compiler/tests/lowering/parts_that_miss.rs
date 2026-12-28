@@ -50,8 +50,8 @@ fn notices(elements: &str) -> Vec<(String, String)> {
     notices
         .inspect(|d| assert_eq!(d.severity, Severity::Notice))
         .map(|d| {
-            let line = page.lines().nth(d.line as usize - 1).unwrap();
-            let at = &line[d.column as usize - 1..];
+            let line = page.lines().nth(d.line - 1).unwrap();
+            let at = &line[d.column - 1..];
             let end = at.find([' ', '/', '>']).unwrap();
             (d.message, at[..end].into())
         })
