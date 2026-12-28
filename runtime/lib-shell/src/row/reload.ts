@@ -230,6 +230,7 @@ export class RowSession {
   >();
   #wake?: () => void;
   #paused = false;
+  #leaving = false;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -320,6 +321,14 @@ export class RowSession {
   /** Whether the session has stopped taking actions. */
   get paused() {
     return this.#paused;
+  }
+
+  /**
+   * Whether the page is being replaced, after the unconfirmed actions were
+   * stored or the person chose to go on without them.
+   */
+  get leaving() {
+    return this.#leaving;
   }
 
   /** Registers the mounted view's settlement check while receipts are pending. */
@@ -618,12 +627,16 @@ export class RowSession {
       );
       await storeThenReload(
         this.#store,
-        () => this.#peer.replace(build),
+        () => {
+          this.#leaving = true;
+          this.#peer.replace(build);
+        },
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
       return true;
     } catch (error) {
       this.#paused = false;
+      this.#leaving = false;
       throw error;
     }
   }

@@ -1765,6 +1765,9 @@ describe("Compiled-row shell", () => {
         test.submit();
         await test.original.end(update);
         expect(test.snapshots).toEqual([]);
+        // Nothing is stored, so the page may not go without a question yet.
+        expect(test.original.paused).toBe(true);
+        expect(test.original.leaving).toBe(false);
         expect(test.prompts[0].actions).toEqual(
           test.events.map(({ clientEventId, space, instance }, i) => ({
             clientEventId,
@@ -1774,6 +1777,7 @@ describe("Compiled-row shell", () => {
           })),
         );
         test.prompts[0].proceed();
+        expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();
         expect(test.snapshots).toHaveLength(1);
       },
@@ -1787,7 +1791,9 @@ describe("Compiled-row shell", () => {
     expect(await test.original.end({ kind: "closing", reason: "authority" }))
       .toBe(false);
     expect(test.snapshots).toEqual([]);
+    expect(test.original.leaving).toBe(false);
     expect(await test.original.reload()).toBe(true);
+    expect(test.original.leaving).toBe(true);
     expect(test.snapshots).toHaveLength(1);
     expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
       test.events.map(encodeMessage),

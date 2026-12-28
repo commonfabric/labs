@@ -549,9 +549,18 @@ async function browserRuntime(
     if (current || hasPendingInvitation()) {
       action(document.body, "Reconnect", async () => {
         // The next page sends the actions that still wait on this one.
-        if (!current || !session?.pending.length || !await session.reload()) {
-          location.reload();
+        if (!current || !session?.pending.length) return location.reload();
+        let replaced;
+        try {
+          replaced = await session.reload();
+        } catch (cause) {
+          throw new Error(
+            (cause instanceof Error ? cause.message : "Action failed") +
+              " To open the page without these changes, reload it in the browser.",
+            { cause },
+          );
         }
+        if (!replaced) location.reload();
       });
     } else {
       document.body.append(
