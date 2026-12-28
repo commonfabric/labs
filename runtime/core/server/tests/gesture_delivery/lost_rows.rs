@@ -480,11 +480,48 @@ async fn a_field_shows_its_row_again_after_an_undo() {
     }
 }
 
+/// A person types at the start of the text of an instance, which has had `base`
+/// edits.
+async fn types(app: &Harness, plan: &CompiledPlan, instance: [u8; 32], base: u64, typed: &str) {
+    use commonfabric_core_abi::collaborative::{EDIT, Editor, Occurrence, Submission};
+    let shown = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
+    assert_eq!(
+        commonfabric_core_ir::plan::executable_hash(&shown)
+            .unwrap()
+            .0,
+        plan.plan_hash
+    );
+    let hash = plan.plan_hash;
+    let (template, hole, _) = shown.shared_editors().next().unwrap();
+    let edit = Submission {
+        editor: Editor {
+            sub_id: 1,
+            view: shown.templates[&template].view.0,
+            hole: hole.0,
+            at: Some(Occurrence {
+                space: installed::id(7),
+                instance,
+                path: vec![],
+                plan: hash,
+                template: template.0,
+                row: None,
+                mount: 1,
+            }),
+        },
+        base,
+        changes: vec![commonfabric_core_ir::collaborative::Change {
+            from: 0,
+            to: 0,
+            insert: typed.encode_utf16().collect(),
+        }],
+    };
+    owner_sends(app, &instance, EDIT, Some(hash), edit.encode().unwrap()).await;
+}
+
 /// The text and the field are in one row. A person types while the field names a
 /// removed row, and the field names it again after the undo.
 #[tokio::test]
 async fn typing_keeps_the_field_beside_the_text() {
-    use commonfabric_core_abi::collaborative::{EDIT, Editor, Occurrence, Submission};
     let page = Page {
         list: SHARED,
         field: "text: Default<Text, \"\">; chosen?: PerSpace<Note>",
@@ -501,39 +538,8 @@ async fn typing_keeps_the_field_beside_the_text() {
         }
         let drop = fire(&mut app, 0, "Drop").await.submission.event.unwrap();
         let (space, mut app) = again(app, plan.clone()).await;
-        let shown = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
-        assert_eq!(
-            commonfabric_core_ir::plan::executable_hash(&shown)
-                .unwrap()
-                .0,
-            plan.plan_hash
-        );
-        let hash = plan.plan_hash;
-        let (template, hole, _) = shown.shared_editors().next().unwrap();
         let instance = drop.instance.as_slice().try_into().unwrap();
-        let edit = Submission {
-            editor: Editor {
-                sub_id: 1,
-                view: shown.templates[&template].view.0,
-                hole: hole.0,
-                at: Some(Occurrence {
-                    space: installed::id(7),
-                    instance,
-                    path: vec![],
-                    plan: hash,
-                    template: template.0,
-                    row: None,
-                    mount: 1,
-                }),
-            },
-            base: 0,
-            changes: vec![commonfabric_core_ir::collaborative::Change {
-                from: 0,
-                to: 0,
-                insert: "typed".encode_utf16().collect(),
-            }],
-        };
-        owner_sends(&app, &instance, EDIT, Some(hash), edit.encode().unwrap()).await;
+        types(&app, &plan, instance, 0, "typed").await;
         for (undone, chosen) in [(false, "none"), (true, "one")] {
             if undone {
                 undo(&app, &space, &drop.client_event_id).await;
@@ -543,6 +549,44 @@ async fn typing_keeps_the_field_beside_the_text() {
                 sees(&app, person, "h3", &["5"], served);
                 sees(&app, person, "b", &[chosen], served);
             }
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The text and a position in it are in one row. The position moves with each edit
+/// before it, by a handler or by a person who types. A later handler reads it there.
+#[tokio::test]
+async fn a_position_beside_its_text_moves_with_each_edit() {
+    let page = Page {
+        list: SHARED,
+        field: "text: Default<Text, \"abcdef\">; mark?: TextRange; read: Default<number, 0>",
+        choose: "s.mark = s.text.range(2, 4);",
+        using: r#"s.read = s.mark?.from ?? 0; s.text.applyChanges([{ from: 0, to: 0, insert: "!!" }]);"#,
+        body: r#"<cf-code-editor $value={s.text} /><h3>{s.read}</h3>
+          <b>{s.mark === undefined ? "none" : s.text.slice(s.mark.from, s.mark.to)}</b>"#,
+    };
+    for (source, served) in page.sources().into_iter().zip(["engine", "directory"]) {
+        let plan = compile(&source.replacen("import {", "import { type Text, type TextRange,", 1));
+        let mut app = Harness::everyone_writes(plan.clone(), &[1, 2]).await;
+        for step in ["one", "Choose"] {
+            fire(&mut app, 0, step).await;
+        }
+        let used = fire(&mut app, 0, "Use").await.submission.event.unwrap();
+        let instance = used.instance.as_slice().try_into().unwrap();
+        for person in [0, 1] {
+            app.reload(person).await;
+            sees(&app, person, "b", &["cd"], served);
+            sees(&app, person, "h3", &["2"], served);
+        }
+        types(&app, &plan, instance, 1, "typed").await;
+        app.reload(0).await;
+        sees(&app, 0, "b", &["cd"], served);
+        fire(&mut app, 0, "Use").await;
+        let (_, app) = again(app, plan).await;
+        for person in [0, 1] {
+            sees(&app, person, "b", &["cd"], served);
+            sees(&app, person, "h3", &["9"], served);
         }
         app.shutdown().await;
     }
