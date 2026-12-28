@@ -30,7 +30,7 @@ impl Holds {
         let plan = verified.executable();
         // A checked destination can share its source with another view.
         // A finished window alone would leave the source in that other copy.
-        if demand::checked_destinations(plan)
+        if plan.checked_destinations()
             || plan.templates.iter().any(|(&id, t)| {
                 t.has_reviewed_event()
                     || t.holes.values().any(|h| match &h.sink {

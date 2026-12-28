@@ -318,7 +318,6 @@ impl<'a> Lower<'a, '_> {
                 },
                 bindings,
                 element: None,
-                stored: vec![],
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -571,6 +570,7 @@ impl<'a> Lower<'a, '_> {
             .map_err(|_| f.fail("missing application site"))?;
         let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
         let stored = self.stored_fields(f, &app, &args);
+        let own = self.own_fields(&app, &args);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -774,6 +774,8 @@ impl<'a> Lower<'a, '_> {
         } else {
             SubPlanMode::Once
         };
+        let mut passed = bindings.values();
+        let gets_list = passed.any(|passed| matches!(passed, Capture::Collection { .. }));
         // A once-only site's columns are in scope on its template, while
         // a per-row site's query supplies its binding scope directly.
         let defaults = if p.item {
@@ -788,12 +790,35 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: defaults,
                 mode,
-                element: Some((f.file.clone(), span)),
-                stored,
+                element: Some(DrawnPart {
+                    file: f.file.clone(),
+                    span,
+                    stored,
+                    own,
+                    gets_list,
+                }),
             },
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// The `PerSession` fields of a drawn pattern that the page does not pass.
+    fn own_fields(
+        &self,
+        app: &Application,
+        args: &[(String, ArgumentValue<'a>)],
+    ) -> Vec<(String, InputId)> {
+        let own = app.inputs.iter().filter(|(name, field)| {
+            schema::scope(field) == Ok(Scope::PerSession)
+                && args.iter().all(|(arg, _)| arg != *name)
+        });
+        let exports = &self.lock.exports.active;
+        own.filter_map(|(name, _)| {
+            let id = exports.get(&format!("input:{}.{name}", app.target))?;
+            Some((name.clone(), InputId(*id)))
+        })
+        .collect()
     }
 
     /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):

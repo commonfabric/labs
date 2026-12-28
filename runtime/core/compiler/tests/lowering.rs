@@ -16370,5 +16370,7 @@ mod statements;
 
 #[path = "lowering/part_handlers.rs"]
 mod part_handlers;
+#[path = "lowering/parts_that_miss.rs"]
+mod parts_that_miss;
 #[path = "lowering/tab_lists.rs"]
 mod tab_lists;
