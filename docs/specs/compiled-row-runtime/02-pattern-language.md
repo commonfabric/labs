@@ -2212,7 +2212,7 @@ with the fixtures that the compiler refuses.
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
-| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
+| Dates | The context's coarse time and its day in UTC, `Date.now()` in a handler (the event's whole seconds times 1,000), `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now` outside handlers, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
@@ -2232,7 +2232,7 @@ Each exclusion has a replacement in the language or outside it.
 | Excluded | Why | What replaces it |
 | --- | --- | --- |
 | `async`, `await`, promises, timers | A function has run completely when its event ends, and a derived value has no time | An effect request and its response as a later event; a rule; a time bucket from the context |
-| `Date.now()`, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
+| `Date.now()` outside handlers, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
 | `try`, `catch`, `finally` | A refusal ends its event | `throw` to refuse; an explicit test before the operation that could fail |
 | `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance; a pattern reference (LANG-86) |
 | Classes with fields, inheritance, getters, setters, `this` | State is rows, and every value has a layout | Interfaces, records, and functions |

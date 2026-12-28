@@ -87,6 +87,8 @@ pub struct Observations {
     pub instances: PlanTable<(RowKey, FieldId), Id>,
     /// Whether the run read who belongs to its own space.
     pub people: bool,
+    /// Whether the handler read the event clock on the path it took.
+    pub time: bool,
     /// Whether the run read anything else that its own space stores. Every
     /// read counts, except those that the machine knows to be something else.
     pub stored: bool,
@@ -131,6 +133,7 @@ impl Observations {
         }
         self.instances.extend(other.instances);
         self.people |= other.people;
+        self.time |= other.time;
         self.stored |= other.stored;
         other.allocations
     }
