@@ -115,6 +115,7 @@ impl SubscriptionManager {
             refused: false,
         };
         let delivery = refresh(
+            id,
             &mut self.renderer,
             &mut entry,
             evaluator,
@@ -172,7 +173,7 @@ impl SubscriptionManager {
             evaluator.query_bindings = query_bindings;
             evaluator.audit = audit;
             evaluator.policies = policies.or(Some(&world.policies));
-            let delivery = refresh(&mut renderer, &mut entry, &evaluator, &mut frame)?;
+            let delivery = refresh(id, &mut renderer, &mut entry, &evaluator, &mut frame)?;
             pending.insert(id, (entry, delivery));
         }
         self.renderer = renderer;
@@ -260,7 +261,7 @@ impl BrowserMounts {
         if let Some(scene) = scene {
             entry.mounted = self
                 .renderer
-                .render(entry.mounted.as_deref(), scene, &mut batch)?
+                .render(id, entry.mounted.as_deref(), scene, &mut batch)?
                 .map(Rc::new);
             entry.refused = false;
         } else {
@@ -392,6 +393,35 @@ struct Frame<'a> {
     fuel: u64,
     shared: Vec<Computation>,
     releasing: bool,
+    missing_member: bool,
+}
+
+/// A provider may have other views that need the instance even when
+/// this one can draw from the plan alone (CLIENT-41).
+fn needs_member(plan: &ExecutablePlan, view: &ViewDef) -> bool {
+    let mut pending = vec![view];
+    let mut seen = PlanKeys::new();
+    while let Some(view) = pending.pop() {
+        for dependency in &view.inputs {
+            match dependency {
+                ViewInput::View { view } if seen.insert(*view) => pending.push(&plan.views[view]),
+                ViewInput::Relation { .. }
+                | ViewInput::ThroughField { .. }
+                | ViewInput::Override { .. }
+                | ViewInput::NextExpiry { .. }
+                | ViewInput::Members { .. } => return true,
+                ViewInput::Binding { input }
+                | ViewInput::BindingRelation { input, .. }
+                | ViewInput::MirrorPosition { input }
+                    if plan.inputs[input].wish.is_none() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 impl<'a> Frame<'a> {
@@ -402,6 +432,7 @@ impl<'a> Frame<'a> {
             fuel,
             shared: Vec::new(),
             releasing: false,
+            missing_member: false,
         }
     }
 
@@ -487,6 +518,11 @@ impl<'a> Frame<'a> {
         args: &[Datum],
         display: &Clearance,
     ) -> Result<(), Refusal> {
+        // Check each view as the template selects it. A member's
+        // adapter can select a list or a region with its own inputs.
+        if self.missing_member && needs_member(evaluator.plan(), view) {
+            return Err(Refusal::Missing);
+        }
         let label = evaluator.view_label(&view.label, view.query, args, self.labels)?;
         if self.allowed(evaluator.session.clearance(), display, &label)? {
             Ok(())
@@ -602,6 +638,7 @@ impl<'a> Frame<'a> {
 }
 
 fn refresh(
+    id: u32,
     renderer: &mut Renderer,
     entry: &mut Entry,
     evaluator: &Evaluator<'_>,
@@ -612,7 +649,7 @@ fn refresh(
     match evaluate(evaluator, request, frame, entry.mounted.as_ref()) {
         Ok((rows, scene)) => {
             delivery.deltas = diff_rows(&entry.rows, &rows)?;
-            renderer.diff(&mut entry.mounted, scene, &mut delivery.render)?;
+            renderer.diff(id, &mut entry.mounted, scene, &mut delivery.render)?;
             entry.rows = rows;
             entry.refused = false;
         }
@@ -666,6 +703,19 @@ pub(crate) fn compose(
     budget: u64,
 ) -> Result<render::Scene, Refusal> {
     compose_from(evaluator, request, labels, counters, budget, None)
+}
+
+pub(crate) fn compose_slot(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+    budget: u64,
+    missing_member: bool,
+) -> Result<render::Scene, Refusal> {
+    let mut frame = Frame::new(labels, counters, budget);
+    frame.missing_member = missing_member;
+    evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
 pub(crate) fn compose_from(

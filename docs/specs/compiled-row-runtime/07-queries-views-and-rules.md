@@ -452,7 +452,14 @@ A view is in one of three states.
   and departure and by nothing else.
 - **VIEW-41.** A subscription ends when its session unsubscribes or ends
   (`unsubscribe` in [Core execution](04-core-execution.md)). A session that
-  disconnects without unsubscribing is ended by the host.
+  disconnects without unsubscribing is ended by the host. The host also
+  ends an evaluation that only this subscription waits for, because it
+  holds the space's turn and a save would wait for it. It then sends
+  nothing, keeps nothing that the evaluation read, and gives back its
+  budget. The evaluation notices this where it reads from the store, so one
+  that finds its rows in memory runs to its end. The host never ends a save or
+  a rule early, nor the opening of another space that the view reads, and a
+  slow evaluation that somebody waits for runs to its end.
 - **VIEW-42.** A relation with no maintained view, no derived relation, and
   no rule costs a write nothing beyond its row.
 - **VIEW-43.** Parked views are kept in a cache bounded in bytes, and the
@@ -849,6 +856,26 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   too, and waits for the budget in the same way. An evaluation charges the
   firings that are due before the refusals. A held firing is recorded and is
   visible to whoever installed the rule.
+- **VIEW-112.** The events of issues (VIEW-90) are sent in rounds, so that a
+  long list does not keep the other users of its space waiting. A round has the
+  turn of its space and can take other turns that its rules need (SERVER-62).
+  A rule sends at most one allowance (VIEW-69) for each
+  label class in a round, also where the round lasts longer than the interval.
+  A round that a commit or a read asks for sends all of that. Nobody waits for a
+  round that a change in another space causes, or that sends held events. Such a
+  round checks between events how long it has spent sending them. Its budget
+  is four times the time of its other work, such as trigger queries, with a
+  minimum of 50 milliseconds and a maximum of 500 milliseconds. A rule in an
+  instance that the round reaches can send one event even after that budget.
+  The next round starts with the first instance that the last one skipped.
+  The spaces are free between rounds for at least as long as the evaluation.
+  After a change in another space, an event that runs as a person does not wait
+  for another round, because a later change would refuse it (VIEW-95). An event
+  that an earlier change left can make one due that runs as a person. That one
+  runs as the person who made the last change.
+  If the server stops between two rounds, it sends the rest after its start, and
+  no event twice. The rest of the events that a read asked for is sent when the
+  person reads again.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -899,11 +926,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   page leaves out such a row (LABEL-40). Every other row sends its event all the
   same, in a first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget, and all rows together have the
-  fuel of eight, so that one evaluation takes less than the second after which
-  held events are tried again. The rows of a collection with more than eight
-  rows divide this equally. The common rows, whose existence everyone who may
-  read the collection may know, divide it among themselves and are evaluated
-  first. For any other row, the share counts the common rows and those with the
+  fuel of eight, so that the time of one evaluation has a limit. The rows of a
+  collection with more than eight rows divide this equally. The common rows,
+  whose existence everyone who may read the collection may know, divide it among
+  themselves and are evaluated first. For any other row, the share counts the common rows and those with the
   same readers. So neither the number nor the cost of rows with fewer readers
   decides whether a common row sends its event. Rows with different readers can
   together ask for more than the common rows have left. The last of them then
@@ -962,6 +988,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 
 | Failure | Prevented by | Found by | Evidence |
 | --- | --- | --- | --- |
+| A slow read goes on after its reader has left, and every save of the space waits for it | VIEW-41 | T-VIEW-31 | |
 | A window over the rows that hold one value of a field reads every row with that value and sorts them, so its time grows with the rows of that value | PLAN-101, STORE-6, VIEW-14 | T-VIEW-26 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The newest row of each group is computed by grouping every row of the relation at each read | VIEW-88, VIEW-89, LANG-128 | T-VIEW-26 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The compiler accepts an aggregate that feeds a window, the aggregate publishes nothing downstream, and the view returns no rows | VIEW-9, VIEW-30 | T-VIEW-4 | B-089 |
@@ -998,6 +1025,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
+| A change in another space makes a long list send its events, and neither space answers anybody until the last one is sent | VIEW-112 | T-VIEW-32 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
@@ -1056,6 +1084,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   state is built. A commit that changes the view then evaluates it once
   for both viewers, by count. One hundred connected displays with
   different ceilings add no viewer class.
+- **T-VIEW-31. A reader that leaves.** A session leaves while its view is
+  evaluated, at each statement of the evaluation in turn. No message is
+  sent and no subscription is kept, and the next read of the view gives
+  every row, also of a view over three spaces. A save that waits for the turn
+  then commits, and a second session gets the whole view. The rules that wait
+  in a space run whole when a view opens it whose session leaves.
 - **T-VIEW-9. Deltas.** A subscriber that applies every delta holds what a
   fresh read returns, after each event of T-VIEW-1's sequences. Bytes sent
   for a one-row change do not grow with the window's count or the
@@ -1278,6 +1312,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
   index, the array or another list, sends all of its events or none, each with
   the label of the whole list.
+- **T-VIEW-32. Rounds of events.** A change in another space makes two instances
+  send an event for each of their rows, and a round sends only one. After every
+  round both spaces answer, and neither instance waits for the other one to
+  finish. The server stops between two rounds. After its next start every row has
+  sent its event once. A commit whose events take longer than the interval sends
+  one allowance, and the events that it leaves are sent in rounds too.
 
 ## Interfaces to other modules
 

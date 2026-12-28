@@ -122,8 +122,11 @@ enum CreateResult {
 ### Members and roles
 
 - **SPACE-9.** A space's _member relation_ holds its members. Each entry has
-  a subject, which is one principal or `everyone`, and one role. A subject
-  has at most one entry. The relation is the access-control list of
+  one subject and one role. A subject is a principal, `everyone`, or a group.
+  A group names the members of a space at or above a role, or a list in
+  an instance. Servers read group entries in the relation and its journal.
+  Such an entry gives nobody a role. A subject has at most one entry.
+  The relation is the access-control list of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation): it is part of
   the monotone plane, and no recovery, undo, restore, or upgrade reverts it.
   An entry has an identifier, 16 bytes that the core mints when the entry is
@@ -134,20 +137,24 @@ enum CreateResult {
 
   | Role | Admits |
   | --- | --- |
-  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and rows whose label names it, and nothing else |
+  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and, by address, individual rows whose label names it and permits the read |
   | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
   | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
   A role admits a message. It never decides a read or a write that labels
-  decide.
+  decide. A label that names a principal gives that principal no role.
+  Losing the last role closes access to a private note even for its named
+  reader. The role check adds nothing to the label of a copy in another
+  space, which has its own role check.
 - **SPACE-11.** A principal's role in a space is the greater of the role in
   its own entry and the role in the `everyone` entry. A principal with
   neither has no role, and every message it sends that names the space
   gets the refusal a missing space gets
-  ([DATA-61](05-data-model.md#references)), except a redemption and a
-  preview of an invitation
-  ([SHARE-8](23-sharing-and-invitations.md#redemption)). `everyone` covers
+  ([DATA-61](05-data-model.md#references)), except for redemption,
+  an invitation preview ([SHARE-8](23-sharing-and-invitations.md#redemption))
+  and a read of a publication for `everyone`
+  ([FOLLOW-2](25-releases-and-following.md#publishing)). `everyone` covers
   every authenticated principal, holds at most `writer`, and never holds
   `owner`.
 - **SPACE-12.** Wherever a module of this specification says "the space's
@@ -185,7 +192,12 @@ enum CreateResult {
 
 ```rust
 // Shown for illustration only.
-enum Subject { Principal(PrincipalId), Everyone }
+enum Subject { Principal(PrincipalId), Everyone, Group(Group) }
+enum Group {
+    Members { space: SpaceId, at_least: Role },
+    List { space: SpaceId, instance: InstanceId, side: Side, list: FieldId },
+}
+enum Side { Input, State, Output }
 enum Role { Sender, Reader, Writer, Owner }
 
 struct Member { subject: Subject, role: Role, changed_at: Position }
@@ -235,8 +247,8 @@ struct MembershipChange {
 
   | Verb | Arguments | Effect |
   | --- | --- | --- |
-  | `grant` | Subject, role | Sets the subject's entry to the role, adding the entry when there is none |
-  | `revoke` | Subject | Removes the subject's entry |
+  | `grant` | Principal or `everyone`, role | Sets the subject's entry to the role, adding the entry when there is none |
+  | `revoke` | Principal or `everyone` | Removes the subject's entry |
   | `leave` | None | Removes the acting principal's own entry |
   | `delete` | The space's identifier | Ends the space (SPACE-22) |
 
@@ -426,7 +438,7 @@ struct MembershipChange {
   `writer` writes. After `leave` it still writes, and its own entry is
   gone. `everyone` is refused the `owner` role. In two worlds that differ
   only in whether a space exists, a principal with no role receives equal
-  bytes for every message kind.
+  bytes for every message kind outside the exceptions in SPACE-11.
 - **T-SPACE-4. No role from outside the relation.** The operator's
   principal, a principal the configuration names for any purpose, and a
   session authenticated with a retained copy of the key that names a

@@ -42,6 +42,9 @@ mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
+    /// The public identifier of the connection that owns these subscriptions.
+    fn session_id(&self) -> [u8; 32];
+
     /// Whether an external read has lost the recipient of this session.
     fn departed(&self) -> bool;
 
@@ -50,6 +53,11 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// After how many milliseconds an event that needs `space` can be sent
     /// again, or `None` if this host cannot serve the space.
     fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
+    /// After how many milliseconds to open a view again that shows nothing now,
+    /// because another space that it reads is in use. `None` if no such space
+    /// can be read here later. The view may not need all of these spaces, so
+    /// the first that returns counts.
+    fn opens_in_ms(&self) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
     /// The address of an instance that the page shows, wherever it is stored.
@@ -262,7 +270,7 @@ pub struct BrowserBindings {
     opening_actor: Option<PrincipalId>,
     directory_instances: Option<BTreeSet<Id>>,
     removed_instances: BTreeSet<Id>,
-    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
+    programs: provider::Programs,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     /// The field of each instance that says who has a role, here or in an instance
     /// that takes it from there.
@@ -502,6 +510,18 @@ pub(crate) fn state_id(
 }
 
 impl BrowserBindings {
+    // A page can receive both a direct projection and a composed window.
+    // Both deliveries extend the same connection's label dictionary.
+    fn browser(&self, actor: ActingSession) -> BrowserSession {
+        match self.directory_links.get(&actor.id) {
+            Some(links) => BrowserSession {
+                id: links.session_id().to_vec(),
+                principal: subject(actor.principal),
+            },
+            None => browser(&self.connections, actor),
+        }
+    }
+
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
             effects: Default::default(),
@@ -817,7 +837,7 @@ impl BrowserBindings {
             policy.access.facts.push(fact.clone());
             policy.access.display.push(fact);
         }
-        let parts = || self.assets.parts(plan).lookups;
+        let parts = || self.assets.parts(plan).every();
         self.roots.read_facts(actor, plan, parts, &mut policy);
         Ok(Some(policy))
     }
@@ -1173,7 +1193,6 @@ impl BrowserBindings {
                 &fields,
                 &request.message.session_values,
                 labels.dictionary(),
-                false,
             );
             let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
                 return decline(ReasonClass::Invalid);
@@ -1237,13 +1256,14 @@ impl BrowserBindings {
         let direct = self.compose_inputs(
             &mut guard,
             actor,
-            &browser(&self.connections, actor),
+            &self.browser(actor),
             &policy,
             labels,
             columns::Source::Overlay(overlay),
             &|id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
+            None,
             None,
             &trail,
         )?;
@@ -1254,7 +1274,7 @@ impl BrowserBindings {
             plan,
             self.roots.access(actor),
             &policy,
-            &browser(&self.connections, actor),
+            &self.browser(actor),
             projection,
             labels,
             columns::Source::Overlay(overlay),
@@ -1265,8 +1285,7 @@ impl BrowserBindings {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (mut session, viewer) =
-            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        let (mut session, viewer) = checked(policy.session(&self.browser(actor), 0, dictionary))?;
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
             session.bind_owner(subject(directory.creator).as_str().into());
         }
@@ -1820,9 +1839,7 @@ impl BrowserBindings {
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
-            hash,
             &policy,
-            &request.held_plan_hashes,
             &request.session_values,
             read.labels.dictionary(),
         );
@@ -1843,7 +1860,7 @@ impl BrowserBindings {
                 }
             }
         }
-        let session = browser(&self.connections, actor);
+        let session = self.browser(actor);
         let store = read.sequencer.store();
         let labels = &*read.labels;
         let mut required = BTreeSet::new();
@@ -2961,6 +2978,7 @@ impl Bindings for BrowserBindings {
             self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
         )?;
         self.promote_instances(image, store, policy.instance)?;
+        self.promote_neighbors(image, store, &demand)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty()
@@ -3212,7 +3230,7 @@ impl Bindings for BrowserBindings {
             None,
         )?;
         let labels = &mut projection.dictionary;
-        let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
+        let (session, _) = checked(policy.session(&self.browser(actor), 0, labels))?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         // An argument can name a row of a list that the event states.
@@ -3440,10 +3458,16 @@ impl Bindings for BrowserBindings {
                 {
                     self.peers.remove(&actor.id);
                 }
-                let wish = error.downcast_ref::<roots::WishRefused>();
                 // The client asks again for a page that shows nothing before a
-                // space has opened again.
-                if let Some(retry_after_ms) = wish.and_then(|wish| wish.waits) {
+                // space has opened again, or while one is in use (CLIENT-25). A
+                // wish does not read through the links.
+                let waits = match error.downcast_ref::<roots::WishRefused>() {
+                    Some(wish) => wish.waits,
+                    None => {
+                        (self.directory_links.get(&actor.id)).and_then(|links| links.opens_in_ms())
+                    }
+                };
+                if let Some(retry_after_ms) = waits {
                     return Ok(ViewReply::Refusal(Refusal::Busy { retry_after_ms }));
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);

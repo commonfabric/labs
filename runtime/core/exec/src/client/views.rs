@@ -1016,27 +1016,37 @@ pub(super) fn support_row(
         if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
         }
-        if plan.interface.field_scopes.contains_key(&address)
-            && !evaluator.world.scoped_fields.contains(&address)
-        {
-            return Err(Refusal::Refused);
-        }
         let ty = &column.ty;
-        let mut value = crate::cfc::project_field(
+        let loaded = !plan.interface.field_scopes.contains_key(&address)
+            || evaluator.world.scoped_fields.contains(&address);
+        let value = match crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
             target.fields.get(&field),
             labels,
-        )?;
-        for c in clearances {
-            if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+        ) {
+            Ok(value) if loaded => {
+                let mut admitted = true;
+                for c in clearances {
+                    admitted &=
+                        crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)?;
+                }
+                admitted.then_some(value)
             }
-        }
-        if crate::cfc::lost(plan, address, Some(&value)) {
-            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
-        }
+            Ok(_) | Err(Refusal::Refused) => None,
+            Err(error) => return Err(error),
+        };
+        let value = match value {
+            Some(value) if crate::cfc::lost(plan, address, Some(&value)) => {
+                Datum::new(Value::Reason(UnavailableReason::Error), value.label)
+            }
+            Some(value) => value,
+            None if selected.is_some() => return Err(Refusal::Refused),
+            // Only what reads the field goes without it. Leaving the field out would
+            // say that an optional value is absent.
+            None => Datum::new(Value::Reason(UnavailableReason::Error), existence.clone()),
+        };
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
     Ok(Row {
@@ -2062,11 +2072,7 @@ pub(super) fn overlay(
     // browser cannot replay its writes. A synthesized default is not a draft.
     let edited: PlanSet<_> = local
         .iter()
-        .filter(|state| {
-            state.space == request.space
-                && state.instance == request.instance
-                && state.plan == request.plan
-        })
+        .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),

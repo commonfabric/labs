@@ -3,9 +3,10 @@
 use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
+    client::Step,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
-    subs::{Subscription, compose},
+    subs::{Subscription, compose_slot},
 };
 use commonfabric_core_kernel::LabelDictionary;
 
@@ -42,6 +43,11 @@ pub struct ChildSnapshot<'a> {
 
 /// Resolves instance identities and the reader's declared minimum text.
 pub trait Snapshot {
+    /// Whether the snapshot supplies the instance behind a member view.
+    fn has_member(&self, _instance: Id) -> bool {
+        true
+    }
+
     fn child(
         &self,
         key: &ChildKey,
@@ -78,6 +84,7 @@ pub enum Command {
         template: TemplateId,
         parent: SlotRef,
         key: ChildKey,
+        step: Option<crate::client::Step>,
     },
     Minimum {
         parent: SlotRef,
@@ -99,6 +106,7 @@ pub(crate) const UNAVAILABLE: &str = "This item is not available.";
 struct Child {
     /// A child that cannot be drawn has none.
     key: Option<ChildKey>,
+    path: Vec<Step>,
     root: Option<Rc<Mounted>>,
     minimum: Option<Datum>,
 }
@@ -172,6 +180,7 @@ impl Composition {
             evaluator,
             request,
             inputs: &PlanTable::new(),
+            path: &[],
         };
         let root = if let Some(mounted) = mounted {
             frame.renderer.reserve_below(mounted.first_child);
@@ -204,14 +213,17 @@ impl Composition {
         &self,
         painted: &InstanceRef,
     ) -> Option<(&ChildKey, PlanHash, TemplateId, Option<&OutputRow>)> {
+        let (key, _, node) = self.mounted_path(painted)?;
+        Some((key, node.plan, node.template, node.row.as_ref()))
+    }
+
+    pub(crate) fn mounted_path(
+        &self,
+        painted: &InstanceRef,
+    ) -> Option<(&ChildKey, &[Step], &Mounted)> {
         self.children.values().find_map(|child| {
             let node = child.root.as_ref()?.find(painted)?;
-            Some((
-                child.key.as_ref()?,
-                node.plan,
-                node.template,
-                node.row.as_ref(),
-            ))
+            Some((child.key.as_ref()?, child.path.as_slice(), node))
         })
     }
 }
@@ -222,6 +234,7 @@ struct Source<'a> {
     evaluator: &'a Evaluator<'a>,
     request: &'a Subscription,
     inputs: &'a PlanTable<InputId, Datum>,
+    path: &'a [Step],
 }
 
 struct Frame<'a> {
@@ -253,12 +266,21 @@ impl<'a> Frame<'a> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel);
+        let missing = matches!(parent, Some((_, ChildKey::Member { instance, .. }))
+            if !self.snapshot.has_member(*instance));
+        let scene = compose_slot(
+            evaluator,
+            request,
+            self.labels,
+            self.counters,
+            self.fuel,
+            missing,
+        );
         // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
         let scene = scene?;
         let mut batch = RenderBatch::default();
-        let root = self.renderer.render(previous, scene, &mut batch)?;
+        let root = self.renderer.render(0, previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
         for change in batch.changes {
             self.remember_region(&change);
@@ -269,13 +291,14 @@ impl<'a> Frame<'a> {
                         instance,
                         plan,
                         template,
-                        parent: Parent::Root,
+                        parent: Parent::Root(_),
                     },
                 ) => Command::MountSlot {
                     instance,
                     plan,
                     template,
                     parent: slot.clone(),
+                    step: source.path.last().copied(),
                     key: key.clone(),
                 },
                 (_, change) => Command::Render(change),
@@ -314,7 +337,7 @@ impl<'a> Frame<'a> {
                 instance: owner.instance.clone(),
                 slot,
             };
-            self.slot(source, address, node, owner.row.as_ref(), depth + 1)
+            self.slot(source, address, node, owner, depth + 1)
         })
     }
 
@@ -326,11 +349,11 @@ impl<'a> Frame<'a> {
         source: Source<'_>,
         address: SlotRef,
         slot: &Slot,
-        row: Option<&OutputRow>,
+        owner: &Mounted,
         depth: usize,
     ) -> Result<(), Refusal> {
         let (commands, children) = (self.output.commands.len(), self.children.len());
-        match self.draw(source, address.clone(), slot, row, depth) {
+        match self.draw(source, address.clone(), slot, owner, depth) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) => {}
             result => return result,
         }
@@ -356,6 +379,7 @@ impl<'a> Frame<'a> {
         }
         let failed = Child {
             key: None,
+            path: Vec::new(),
             root: None,
             minimum: Some(text),
         };
@@ -376,13 +400,15 @@ impl<'a> Frame<'a> {
         source: Source<'_>,
         address: SlotRef,
         slot: &Slot,
-        row: Option<&OutputRow>,
+        owner: &Mounted,
         depth: usize,
     ) -> Result<(), Refusal> {
         let Source {
             evaluator, request, ..
         } = source;
         self.charge(1)?;
+        let row = owner.row.as_ref();
+        let mut path = Vec::new();
         let old = self.old(&address);
         let mut inputs = PlanTable::new();
         let key = match slot {
@@ -553,7 +579,19 @@ impl<'a> Frame<'a> {
                 }
             }
         };
-        let same = old.filter(|old| old.key.as_ref() == Some(&key));
+        // Static views can have no row. There is then no row to
+        // address, but the view still draws its local controls.
+        if matches!(key, ChildKey::Application { .. })
+            && let Some(row) = row
+        {
+            path.extend_from_slice(source.path);
+            path.push(Step {
+                template: owner.template,
+                row: row.id,
+                slot: address.slot,
+            });
+        }
+        let same = old.filter(|old| old.key.as_ref() == Some(&key) && old.path == path);
         let (mut root, mut minimum) = (None, None);
         if let ChildKey::Member {
             interface,
@@ -684,6 +722,7 @@ impl<'a> Frame<'a> {
             } else {
                 root = self.paint(
                     Source {
+                        path: &path,
                         evaluator: &eval,
                         request: &sub,
                         inputs: &inputs,
@@ -695,7 +734,15 @@ impl<'a> Frame<'a> {
             }
         }
         let key = Some(key);
-        self.children.push((address, Child { key, root, minimum }));
+        self.children.push((
+            address,
+            Child {
+                key,
+                root,
+                minimum,
+                path,
+            },
+        ));
         Ok(())
     }
 

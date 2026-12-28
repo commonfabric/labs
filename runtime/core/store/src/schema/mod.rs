@@ -24,7 +24,7 @@ use commonfabric_core_oplib::text::Text;
 use serde::{Deserialize, Serialize};
 
 /// Durable codes in increasing order of authority (SPACE-10).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
 pub enum Role {

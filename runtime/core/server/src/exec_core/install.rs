@@ -819,7 +819,6 @@ impl BrowserBindings {
         }
         self.reference_consumers.clear();
         let mut role_fields = BTreeSet::new();
-        self.programs.clear();
         let identity = store.space_identity()?;
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
@@ -880,7 +879,7 @@ impl BrowserBindings {
                 Err(binding::Error::Format(_)) => Default::default(),
                 Err(e) => return Err(e.into()),
             };
-            let lock = match locks.entry(lineage) {
+            let lock = match locks.entry(instance.plan) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
@@ -941,23 +940,29 @@ impl BrowserBindings {
             .values()
             .filter_map(|s| s.selection.directory.as_ref())
             .flat_map(|d| {
-                d.instances()
+                let bound = d.instances();
+                bound
                     .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
+                    .chain([d.plan])
             })
             .collect::<BTreeSet<_>>();
+        let mut current = BTreeMap::new();
         for hash in plans {
-            if let Some(asset) = self.assets.root(hash)
-                && let Some(lock) =
-                    space.instance_lock(asset.installed.verified().header.lineage, hash)?
-                && let Some(program) = crate::directory::application::Program::installed(
-                    self.assets.clone(),
-                    hash,
-                    &lock,
-                )
-            {
-                self.programs.insert(hash, program);
+            let Some(asset) = self.assets.root(hash) else {
+                continue;
+            };
+            let lineage = asset.installed.verified().header.lineage;
+            // A lineage without a running version has no lock of its own, but its
+            // plan can have one.
+            let lock = match locks.get(&hash).cloned().flatten() {
+                Some(lock) => Some(lock),
+                None => space.instance_lock(lineage, hash)?.map(Into::into),
+            };
+            if let Some(lock) = lock {
+                current.insert(hash, lock);
             }
         }
+        self.programs.replace(&self.assets, current);
         Ok(())
     }
 
@@ -1715,6 +1720,57 @@ pub(crate) fn initial_state(
 mod storage_tests {
     use super::*;
     use crate::persistence::{decode, encode};
+
+    #[test]
+    fn imports_notice_new_providers_at_the_same_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("providers")).unwrap();
+        store.prepare_instances().unwrap();
+        let root = fixture::fixture();
+        let mut provider = root.clone();
+        provider.header.lineage = LineageId([42; 32]);
+        let hash = executable_hash(&root).unwrap();
+        let plan = executable_hash(&provider).unwrap();
+        let lineage = provider.header.lineage;
+        store.install_plan(&root).unwrap();
+        store.install_plan(&provider).unwrap();
+        let plans = SpacePlans::default();
+        let first = plans.imports(&store, hash).unwrap();
+        assert!(first.registered.is_empty());
+        store.take_work();
+        assert!(plans.imports(&store, hash).unwrap().registered.is_empty());
+        assert_eq!(store.take_work().rows_read, 1);
+        let position = store.plan_cache_position().unwrap();
+        let record = Installation {
+            owner: [41; 32],
+            imports: vec![],
+            bindings: Default::default(),
+            rows: vec![],
+            members: Default::default(),
+            relations: Default::default(),
+        };
+        store
+            .record_installation(lineage, &encode(&record).unwrap())
+            .unwrap();
+        store
+            .write(|w| {
+                w.install_root_candidate(Instance {
+                    id: Id::from_bytes(record.owner),
+                    plan,
+                    lineage,
+                    owner: None,
+                })
+            })
+            .unwrap();
+        assert_eq!(store.plan_cache_position().unwrap(), position);
+        assert!(
+            plans
+                .imports(&store, hash)
+                .unwrap()
+                .registered
+                .contains(&plan)
+        );
+    }
 
     #[test]
     fn installation_round_trip() {
