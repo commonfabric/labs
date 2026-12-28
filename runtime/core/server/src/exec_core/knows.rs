@@ -6,6 +6,7 @@ use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::cell::RefCell;
 
 type Classes<'a> = Box<dyn Fn(u32) -> HostResult<Label> + 'a>;
+type Restrict<'a> = &'a dyn Fn(&mut World, &mut LabelDictionary) -> Option<()>;
 
 /// Answers for one person at one position of the space. A row can be in the scope
 /// of the person and have a label on its existence that they may not read. A
@@ -15,7 +16,7 @@ pub(crate) struct Knows<'a> {
     policy: &'a BrowserPolicy,
     pub principal: PrincipalId,
     classes: Classes<'a>,
-    restrict: Option<&'a dyn Fn(&mut World, &mut LabelDictionary) -> Option<()>>,
+    restrict: Option<Restrict<'a>>,
     state: RefCell<Option<State>>,
     /// The answers for each list and each label of a row's existence.
     answers: RefCell<BTreeMap<(RelationId, u32), bool>>,
@@ -56,10 +57,7 @@ impl<'a> Knows<'a> {
     }
 
     /// Adds the readers that the owner of a lent list has for it.
-    pub fn restricted(
-        mut self,
-        restrict: &'a dyn Fn(&mut World, &mut LabelDictionary) -> Option<()>,
-    ) -> Self {
+    pub fn restricted(mut self, restrict: Restrict<'a>) -> Self {
         self.restrict = Some(restrict);
         self
     }
