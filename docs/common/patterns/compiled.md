@@ -1218,7 +1218,7 @@ none. State `model` only if the pattern needs that model.
 | `Timeout` | The service did not answer in time |
 | `Closed`, `Connector` | The service could not be reached, or it failed |
 | `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
-| `Unknown` | The server stopped before the answer arrived, or it failed twice while it stored the answer. It does not ask again |
+| `Unknown` | The server stopped before the answer arrived and cannot ask this service again. Or the server received an answer but failed twice while it tried to store it |
 
 Not every model can answer a `generateObject`. For example, on December 24,
 2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
