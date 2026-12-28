@@ -110,6 +110,8 @@ pub(crate) struct Target {
     pub native: bool,
     pub local: bool,
     pub style: bool,
+    /// The value is the text in a text field, which a person can edit.
+    pub entered: bool,
 }
 
 impl Target {
@@ -206,6 +208,19 @@ impl Target {
     }
 }
 
+/// The names under which the events of a text field send the text in it. The
+/// field takes that text from its property `value`.
+pub(crate) fn text_payloads(tag: &Text) -> Option<&'static [&'static [u8]]> {
+    match tag.index_key() {
+        b"input" | b"textarea" => Some(&[b"value"]),
+        // `detail` wraps the same text in a record.
+        b"cf-input" | b"cf-textarea" => Some(&[b"value", b"detail"]),
+        b"cf-message-input" => Some(&[b"message"]),
+        b"cf-submit-input" => Some(&[b"text", b"value", b"detail"]),
+        _ => None,
+    }
+}
+
 /// Whether a hole only names an instance to show. The value of a hole that is
 /// also written to the document has to pass the check of that place.
 fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
@@ -251,6 +266,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
         let native = node.uses_native_properties();
         for (name, attribute) in attributes {
             if let Some(hole) = attribute.hole() {
+                let entered = text_payloads(tag).is_some() && name.index_key() == b"value";
                 let tag = tag.index_key();
                 let ordinary = commonfabric_core_verify::safe_property(name);
                 let name = name.index_key();
@@ -271,6 +287,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     target.text_value &= text_value;
                     target.native |= native;
                     target.local &= local;
+                    target.entered |= entered;
                 } else {
                     targets.insert(
                         hole,
@@ -279,6 +296,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                             native,
                             local,
                             style,
+                            entered,
                         },
                     );
                 }

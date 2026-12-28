@@ -597,6 +597,7 @@ async fn undo(app: &Harness, instance: &[u8; 32], event: &[u8]) {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     owner
         .send(Message::Binary(undo.encode().unwrap().into()))

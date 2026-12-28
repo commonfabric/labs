@@ -708,8 +708,8 @@ instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
 The instance can use any pattern that exports the declared fields. Its controls
-work as on its own page, except for shared editors and `PerSession` fields
-([their limits](#choose-the-lifetime-and-the-readers)).
+work as on its own page, with limits on `PerSession` fields and shared editors
+([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
 If the instance was removed, its pattern has no `[UI]`, the reader has no access
 to it, or its view fails, its place shows "This item is not available." and the
@@ -1323,9 +1323,25 @@ with a value that not everybody may read, or stores a reference to a row of the
 list. Store the texts and numbers of the row instead. If a handler reads a
 stored value as well, as in `s.count = s.count + 1`, the page can lose what the
 handler changes in the list. Change the list in a handler that reads no stored
-value. A page cannot show a `PerSession` list of objects yet: in a view it has
-no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
-field.
+value.
+
+A view shows such a list with `map`, `filter` and `length`, as it shows a stored
+one. Only the browser holds the rows of the tab. An expression that also needs
+stored values the browser lacks, such as
+`s.lines.length + s.topics.length` or
+`s.lines.map((line) => s.topics.find((topic) => topic.title === line.text))`,
+finds the list of the tab empty. For example, `s.count + s.lines.length`
+includes the lines only if the browser has the stored field `count`. Write two
+expressions, as in
+`{s.lines.length} lines and {s.topics.length} topics`, or copy the stored texts
+into the row when a handler adds it. The list is empty too in a row that a view
+draws for a stored one, and in an embedded pattern that gets it as an input. An
+embedded pattern can show a `PerSession` list of its own. In a view that also
+reads stored rows, a list with one row that cannot be computed shows no rows,
+and `isUnavailable` does not report it. The compiler has a notice (CLIENT-142)
+for a list drawn from both kinds of rows and for a list that an embedded pattern
+gets as an input, and not for the other cases. For all of them, keep the list in
+a `PerUser` field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
@@ -1581,14 +1597,23 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
-**Browser limitation for shared editors in a shown instance.**
+**Shared editors in a shown instance.**
 A page can show another instance whose view has a
 [shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
-`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
-cannot change it there, and the editor says so. The address of an editor does
-not name an instance, so the server could store the change in a field of the
-page. Give the instance a page of its own, and link to it, so that people can
-edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+`<cf-code-editor $value={note.body} />`. When the server offers
+`editor-occurrence`, a person can edit text in the shown instance's own view,
+including its conditions and lists. The instance saves the text. Without that
+offer, the shown editor is read-only. Open the instance's own page if its
+main template has an editor for the field.
+
+An editor in a pattern that the view applies stays read-only. The server
+cannot yet open that text by its path. Put the editor in the view itself,
+or show an instance that has it.
+
+One session can have 1,024 editors open in each space. An editor past that
+number shows the text that was there when it opened, does not show later
+changes, is read-only, and says why. For a page that shows more notes than that,
+show the text of each note as plain text and link to the note's own page.
 
 **Browser limitation for tab fields in a shown instance.**
 The `PerSession` fields of an instance do not work where a page shows it from a
