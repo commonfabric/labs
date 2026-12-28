@@ -7,13 +7,18 @@
 
 use crate::{
     HostResult,
+    directory::application::owner_readers,
     exec_core::{cursor, lookups::Parts},
     http::PlanAssets,
 };
 use axum::body::Bytes;
-use commonfabric_core_exec::{eval::indexed::SortedWindow, space_instance::PrivatePlan};
+use commonfabric_core_exec::{
+    eval::indexed::SortedWindow,
+    space_instance::{PrivatePlan, outdated},
+};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, SubPlanTarget, WishSource, WishSpec, decode_executable,
+    executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -66,10 +71,12 @@ impl PlanAsset {
         self.installed.verified()
     }
 
-    /// The wishes of the plan and of its parts.
+    /// The wishes of the plan, of its parts, and of the instances that their
+    /// handlers make.
     pub(crate) fn wishes(&self) -> impl Iterator<Item = &WishSpec> {
         let own = self.inputs.values().filter_map(|input| input.wish.as_ref());
-        own.chain(self.parts.lookups.iter().map(|lookup| &lookup.wish))
+        let others = self.parts.lookups.iter().chain(&self.parts.made);
+        own.chain(others.map(|lookup| &lookup.wish))
     }
 
     /// Whether the plan or a part of it looks up something in the viewer's home.
@@ -203,8 +210,16 @@ impl VerifiedPlans {
     }
 }
 
-/// The generation, the batch and the changes of other connections.
-type Position = (u64, u64, i64);
+/// The durable position and the local transactions of the connection
+/// that read it. SQLite's data version only covers other connections.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Position {
+    generation: u64,
+    batch: u64,
+    data: i64,
+    connection: u64,
+    epoch: u64,
+}
 
 /// What the store says about roots and their imports at one position.
 #[derive(Default)]
@@ -233,7 +248,15 @@ pub(crate) struct SpacePlans {
     /// Plans that this build cannot run. The hash of a plan fixes that,
     /// because it covers the hashes of the imports.
     refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
+    /// Running plans that lack a fix for installed patterns.
+    pub(crate) unfixed: BTreeSet<PlanHash>,
+    /// Only a refused or outdated import also requires replacing its parent.
+    used_unfixed: RefCell<BTreeSet<PlanHash>>,
+    /// Refused and outdated plans that the server has not looked at yet.
+    unreplaced: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
+    /// Rules that were looked up in earlier versions of a list's owner.
+    owners: RefCell<BTreeMap<owner_readers::Key, Arc<owner_readers::Rules>>>,
 }
 
 impl SpacePlans {
@@ -266,12 +289,31 @@ impl SpacePlans {
     }
 
     pub(crate) fn keep(&self, hash: PlanHash, plan: PlanAsset) -> Arc<PlanAsset> {
+        if outdated(&plan) {
+            self.unreplaced.borrow_mut().insert(hash);
+        } else if self.unfixed.contains(&hash) {
+            self.used_unfixed.borrow_mut().insert(hash);
+        }
         let plan = Arc::new(plan);
         self.server.keep(self.space, hash, plan.clone());
         let mut used = self.used.borrow_mut();
         used.retain(|_, plan| plan.strong_count() > 0);
         used.insert(hash, Arc::downgrade(&plan));
         plan
+    }
+
+    /// Returns the rules for `key`, and finds them the first time.
+    pub(crate) fn owner_rules<E>(
+        &self,
+        key: owner_readers::Key,
+        find: impl FnOnce() -> Result<owner_readers::Rules, E>,
+    ) -> Result<Arc<owner_readers::Rules>, E> {
+        if let Some(rules) = self.owners.borrow().get(&key) {
+            return Ok(rules.clone());
+        }
+        let rules = Arc::new(find()?);
+        self.owners.borrow_mut().insert(key, rules.clone());
+        Ok(rules)
     }
 
     /// Returns why this build cannot run a plan that the space has tried.
@@ -292,9 +334,45 @@ impl SpacePlans {
     /// Names the plan and the check in the server's log, once for each space.
     fn refuse_for(&self, hash: PlanHash, reason: PlanRejection, cause: impl std::fmt::Display) {
         if self.refused.borrow_mut().insert(hash, reason).is_none() {
+            self.unreplaced.borrow_mut().insert(hash);
             let plan = format!("Plan {} refused", crate::auth::hex(&hash.0));
             crate::auth::log_error(&plan, cause);
         }
+    }
+
+    pub(crate) fn has_unreplaced(&self) -> bool {
+        !self.unreplaced.borrow().is_empty() || !self.used_unfixed.borrow().is_empty()
+    }
+
+    /// Returns the plans used since the last call that lack a listed fix.
+    pub(crate) fn take_unfixed(&self) -> BTreeSet<PlanHash> {
+        self.used_unfixed.take()
+    }
+
+    /// Returns the plans refused or found outdated since the last call.
+    pub(crate) fn take_unreplaced(&self) -> BTreeSet<PlanHash> {
+        self.unreplaced.take()
+    }
+
+    /// Whether the plan `root` is in `plans` or links a plan that is.
+    pub(crate) fn reaches(&self, root: PlanHash, plans: &BTreeSet<PlanHash>) -> bool {
+        let mut pending = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(hash) = pending.pop() {
+            if plans.contains(&hash) {
+                return true;
+            }
+            if seen.insert(hash)
+                && let Some(plan) = self.held(hash)
+            {
+                for part in plan.sub_plans.values() {
+                    if let SubPlanTarget::Plan { hash } = part.target {
+                        pending.push(hash);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
@@ -418,7 +496,15 @@ impl SpacePlans {
 
     /// Returns a root with its imports and the configured providers.
     pub(crate) fn imports(&self, store: &Store, root: PlanHash) -> HostResult<Arc<PlanAssets>> {
-        let position = store.plan_cache_position()?;
+        let (generation, batch, data) = store.plan_cache_position()?;
+        let (connection, epoch) = store.plan_cache_epoch();
+        let position = Position {
+            generation,
+            batch,
+            data,
+            connection,
+            epoch,
+        };
         let mut roots = self.roots.borrow_mut();
         if roots.position != Some(position) {
             *roots = Roots {
@@ -479,13 +565,16 @@ impl SpacePlans {
 
     /// Moves what is known of the store past a batch that leaves the
     /// installations as they are.
-    pub(crate) fn advance(&self, generation: u64, batch: u64) {
-        let position = &mut self.roots.borrow_mut().position;
-        if let Some((known, last, _)) = position
-            && *known == generation
-            && last.checked_add(1) == Some(batch)
+    pub(crate) fn advance(&self, store: &Store, generation: u64, batch: u64) {
+        let (connection, epoch) = store.plan_cache_epoch();
+        if let Some(last) = &mut self.roots.borrow_mut().position
+            && last.connection == connection
+            && last.generation == generation
+            && last.batch.checked_add(1) == Some(batch)
+            && last.epoch.checked_add(2) == Some(epoch)
         {
-            *last = batch;
+            last.batch = batch;
+            last.epoch = epoch;
         }
     }
 

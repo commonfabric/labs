@@ -9,6 +9,8 @@
 //!   request brings one back.
 //! - The images one viewer has of a space all come from the newest epoch and
 //!   generation that viewer was shown.
+//! - An instance that a viewer reads at several depths has one image, as long as
+//!   the levels that are left at each depth do not change it (XSPACE-59).
 
 use super::super::stream::MAX_WATCHES;
 use crate::directory::remote::{Cut, ExportImage, ImageKey, RemoteLookup};
@@ -209,12 +211,41 @@ impl Cache {
         }
     }
 
+    /// The key whose answer counts for `key`. A viewer who reads an instance at
+    /// several depths has one image of it. A depth has an image of its own if the
+    /// levels that are left there change what the image holds. A refusal does not
+    /// depend on the depth.
+    fn shared(&self, key: &ImageKey, now: Instant) -> ImageKey {
+        if self.entries.contains_key(key) {
+            return key.clone();
+        }
+        let (mut fit, mut arriving) = (None, None);
+        let mut unfit = false;
+        for (other, entry) in self.entries.range(key.below(0)..=key.below(u8::MAX)) {
+            match &entry.answer {
+                Answer::Ready { image, until, .. } if now < *until => {
+                    match image.answers(other.open_levels, key.open_levels) {
+                        true => fit = Some(other),
+                        false => unfit = true,
+                    }
+                }
+                Answer::Refused { until } if now < *until => return other.clone(),
+                _ if entry.stream.is_some() => arriving = Some(other),
+                _ => (),
+            }
+        }
+        // After one image that does not fit, the next one is less likely to.
+        let arriving = arriving.filter(|_| !unfit);
+        fit.or(arriving).unwrap_or(key).clone()
+    }
+
     /// Returns what is held for `key`. Showing an image whose stream has ended
     /// starts another, so that the image does not lapse while it is shown.
     pub fn get(&mut self, key: &ImageKey, now: Instant) -> (RemoteLookup, Option<Start>) {
         if !askable(key) {
             return (RemoteLookup::Unavailable, None);
         }
+        let key = &self.shared(key, now);
         let Some(entry) = self.entries.get_mut(key) else {
             // Nothing can be asked for a viewer without evidence (XSPACE-17).
             let known = self.evidence(&viewer(key)).is_some();
@@ -251,6 +282,7 @@ impl Cache {
         if !askable(key) || self.evidence(&viewer(key)).is_none() {
             return None;
         }
+        let key = &self.shared(key, now);
         if !self.entries.contains_key(key) {
             if !self.make_room(viewer(key), now) {
                 // The bound only limits which views hear of free room.

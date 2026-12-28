@@ -59,6 +59,13 @@ export interface Runtime {
   };
   display(state: RowLocation): void;
   listen(session: RowSession): () => void;
+
+  /**
+   * Whether the page opens by itself on another connection, after its first
+   * start has failed with `error`.
+   */
+  recovers?(error: unknown): boolean;
+
   /** The number of mounted views, which give up their subscriptions at the end. */
   views?(): number;
 }
@@ -144,6 +151,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
   try {
     await session.boot();
   } catch (error) {
+    if (runtime.recovers?.(error)) return session;
     // Enrollment can open a socket before the primary takes ownership.
     // Once connected, the primary handles transport loss during recovery.
     if (!connected) close();
