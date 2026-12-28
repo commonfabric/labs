@@ -692,6 +692,10 @@ after the first ([VIEW-87](07-queries-views-and-rules.md)).
   a check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
   another space, for a reference in a row, or for a save on a branch.
+  A binding stays stored after one of its two instances is removed, because a
+  branch from before the removal still shows that instance. An upgrade does
+  not check the binding of a removed consumer. For a removed provider, it
+  checks only that a consumer that is left keeps the input.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
