@@ -1272,13 +1272,16 @@ impl BrowserBindings {
             };
             let Some(input) = self.editor_input(
                 actor,
-                submission.editor,
+                &submission.editor,
                 verified.hash(),
                 &request.target.instance,
             ) else {
                 return decline(ReasonClass::NotFound);
             };
-            if !self.roots.can_read(actor) {
+            let snapshot = overlay.durable_snapshot();
+            let instance = Id::from_bytes(policy.instance);
+            if !self.roots.can_read(actor) || !self.roots.sees_in(actor, snapshot, labels, instance)
+            {
                 return decline(ReasonClass::NotFound);
             }
             if policy
@@ -3024,7 +3027,16 @@ impl Bindings for BrowserBindings {
                     demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
                 )?;
                 rule.handler
-            } else if is_refresh(&event.message) || event.message.handler == EDIT {
+            } else if event.message.handler == EDIT {
+                // An editor can write to an instance that no subscription on
+                // this writer has loaded.
+                let state = &self.installations[&event.target.instance];
+                let inputs = state.inputs.values().map(|field| field.relation);
+                let loaded = &self.publication.dependencies;
+                world::promote(loaded, image, store, plan, inputs.collect())?;
+                self.promote_instances(image, store, event.target.instance)?;
+                continue;
+            } else if is_refresh(&event.message) {
                 continue;
             } else {
                 let handler = HandlerId(event.target.handler);
@@ -3195,9 +3207,22 @@ impl Bindings for BrowserBindings {
         let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
+        // An argument can name a row of a list that the event states.
+        let public = labels.public();
+        let lists = commonfabric_core_abi::Core::tab_values(
+            &message.session_values,
+            &public,
+            &Default::default(),
+        )
+        .map(|values| values.lists)
+        .unwrap_or_default();
+        let mut stated = std::borrow::Cow::Borrowed(&projection.world);
+        if !lists.is_empty() {
+            client::tab_lists::state_lists(stated.to_mut(), &lists, &session, &public);
+        }
         let evaluator = Evaluator::new(
             &verified,
-            &projection.world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,

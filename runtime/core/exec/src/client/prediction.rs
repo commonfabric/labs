@@ -474,6 +474,12 @@ pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
     })
 }
 
+/// A shifted loop can no longer supply a provisional row to the next press.
+pub(super) enum Replayed {
+    Applied(crate::runtime::Run),
+    Shifted(crate::runtime::Run),
+}
+
 impl Pending {
     /// Replays at the original event time with the current authenticated clearance.
     pub(super) fn replay(
@@ -483,8 +489,8 @@ impl Pending {
         labels: &mut LabelDictionary,
         mut revisions: Option<&mut Revisions>,
         failed: &mut PlanSet<Vec<u8>>,
-    ) -> Option<crate::runtime::Run> {
-        if self.dependencies.iter().any(|id| failed.contains(id)) {
+    ) -> Option<Replayed> {
+        if self.withdrawn || self.dependencies.iter().any(|id| failed.contains(id)) {
             failed.insert(self.id.clone());
             return None;
         }
@@ -524,7 +530,7 @@ impl Pending {
             .retain(|edit| !self.superseded(edit, replay.local));
         if self.shifted(&run, replay.local) {
             failed.insert(self.id.clone());
-            return None;
+            return Some(Replayed::Shifted(run));
         }
         if let Some(changes) = &mut revisions {
             for entry in &run.changes {
@@ -552,10 +558,37 @@ impl Pending {
                 *after = world.rows.get(key).cloned();
             }
         }
-        Some(run)
+        Some(Replayed::Applied(run))
     }
 
-    pub(super) fn record(&mut self, run: Option<crate::runtime::Run>) {
+    pub(super) fn record(&mut self, plan: &ExecutablePlan, replay: Option<Replayed>) {
+        if self.withdrawn {
+            return;
+        }
+        let run = match replay {
+            Some(Replayed::Applied(run)) => Some(run),
+            Some(Replayed::Shifted(run)) => {
+                self.varied
+                    .get_or_insert_with(PlanSet::new)
+                    .extend(matching::created_ids(plan, &self.edits));
+                self.edits = run.changes;
+                self.withdrawn = true;
+                self.handler = None;
+                self.confirmed_mixed = None;
+                self.allocations.clear();
+                return;
+            }
+            None => None,
+        };
+        let varied = match &run {
+            Some(run) => !matching::same_rows(plan, &self.edits, &run.changes),
+            None => matching::creates(plan, &self.edits),
+        };
+        if varied {
+            self.varied
+                .get_or_insert_with(PlanSet::new)
+                .extend(matching::created_ids(plan, &self.edits));
+        }
         if let Some(run) = run {
             self.edits = run.changes;
             self.allocations = run.observations.allocations;
@@ -693,6 +726,9 @@ pub(super) fn visible_edits(
 ) -> Result<Vec<Staged>, Refusal> {
     let mut edits = Vec::new();
     for event in pending.iter().filter(|event| same_target(request, event)) {
+        if event.withdrawn {
+            continue;
+        }
         let current = replayed.get(&event.ordinal).unwrap_or(&event.edits);
         for edit in current {
             let presence = matches!(&edit.change, RowChange::Set(key, field, _)
