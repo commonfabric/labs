@@ -2393,10 +2393,14 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
             (oracle::Destination::Field(RECORDS, KEY), write),
         ]
         .into(),
-        context: [(
-            ContextValue::Principal,
-            oracle::Datum::new(oracle::Value::Principal("requester".into()), public.clone()),
-        )]
+        context: [
+            (
+                ContextValue::Principal,
+                oracle::Value::Principal("requester".into()),
+            ),
+            (ContextValue::Time, oracle::Value::Time(0)),
+        ]
+        .map(|(key, value)| (key, oracle::Datum::new(value, public.clone())))
         .into(),
         ..Default::default()
     };

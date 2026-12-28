@@ -53,14 +53,15 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef,
-    RelationId, decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
+    CodecError, ExecutablePlan, FieldId, LineageId, MAX_HEADER_BYTES, PlanHash, PolicyDef,
+    PolicyId, RelationDef, RelationId, decode_hashed_executable, encode_executable,
+    executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -84,7 +85,7 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
+pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::SourceInstall;
 
@@ -100,36 +101,17 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// The longest WAL that this store writes: the largest commit starting just
-/// below high water.
-const WRITTEN_PAGES: u64 = 2 * COMMIT_PAGES as u64;
+/// A transaction that finds this many pages in the WAL waits until they are
+/// copied. The host starts no large commit above half of it (`log_is_full`), so
+/// that the other half has room for small commits while the WAL is copied.
+const HIGH_WATER_PAGES: u32 = 2 * COMMIT_PAGES as u32;
 
-/// The longest WAL that recovery accepts. It is longer than `WRITTEN_PAGES`, so
-/// that a store also opens after a server with a higher high water.
-pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
+/// Recovery must accept the largest commit starting just below high water.
+pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 
-/// The WAL sizes, in pages, that decide when a write transaction checkpoints.
-#[derive(Clone, Copy)]
-struct WalLimits {
-    /// A transaction that leaves this many frames asks for a passive checkpoint.
-    checkpoint: u32,
-    /// A transaction that finds this many pages waits for the WAL to drain.
-    high_water: u32,
-}
-
-impl WalLimits {
-    const ORDINARY: Self = Self {
-        checkpoint: CHECKPOINT_PAGES,
-        high_water: BACKPRESSURE_PAGES,
-    };
-    /// A single bulk event can cross the ordinary checkpoint threshold many
-    /// times. These limits leave room for a full commit while the
-    /// checkpointer drains the preceding frames on its own connection.
-    const BULK: Self = Self {
-        checkpoint: COMMIT_PAGES as u32 * 2 / 3,
-        high_water: COMMIT_PAGES as u32,
-    };
-}
+/// A bulk transaction asks for a passive checkpoint when it leaves this many
+/// frames. One event of an import can pass `CHECKPOINT_PAGES` many times.
+const BULK_CHECKPOINT_PAGES: u32 = COMMIT_PAGES as u32 * 2 / 3;
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -338,7 +320,10 @@ impl Catalog {
                         db.batch(&ddl)?;
                     }
                 }
-                Some(_) => migrate(db, self, key, plan, &schema, retirement, visibility)?,
+                Some(old) => {
+                    crate::sequencer::forget_redefined_indexes(db, key, old, &schema)?;
+                    migrate(db, self, key, plan, &schema, retirement, visibility)?;
+                }
             }
             cover_windows()?;
             db.execute(
@@ -540,6 +525,11 @@ struct Undecoded {
     error: CodecError,
 }
 
+/// The index `plans_header` holds both columns. SQLite computes the header from
+/// the executable for every writer, also for one that does not know the index.
+const PLAN_HEADERS: &str = "SELECT hash, substr(executable, 1, 79) FROM plans";
+const _: () = assert!(MAX_HEADER_BYTES == 79);
+
 /// Reads the hash and executable at the start of a plan catalog row.
 fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
     let key = PlanHash(row.get(0)?);
@@ -607,11 +597,8 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
-    idle_reader: RefCell<Option<Reader>>,
+    idle_reader: RefCell<Option<Box<Reader>>>,
     idle_projections: RefCell<Vec<Store>>,
-    /// The lineage of each retained plan, and whether this build decodes the
-    /// plan. The hash of a plan fixes both.
-    lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -666,8 +653,8 @@ fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_GATES: Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
-    Mutex::new(BTreeMap::new());
+static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// Pauses the running server's space until the test releases maintenance.
 #[cfg(feature = "test-support")]
@@ -729,7 +716,6 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
-            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
@@ -845,7 +831,6 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
-            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
@@ -915,7 +900,23 @@ impl Store {
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
             checkpointer.truncate()?;
         }
-        Self::initialize(db, page_size, validate)
+        let head = Self::initialize(db, page_size, validate)?;
+        // An existing catalog can need more frames than a metadata batch.
+        // Keep parked readers on their snapshots while SQLite builds the index.
+        if !plan_headers_ready(db)? {
+            match bounded_transaction(db, page_size, COMMIT_PAGES, |db| {
+                db.batch(crate::schema::PLAN_HEADER_INDEX)
+            }) {
+                Ok(()) => {}
+                // The catalog only grows. Read headers from the table rather
+                // than repeat a failed bulk build each time the space opens.
+                Err(Error::WalBudgetExceeded) => transaction(db, page_size, |db| {
+                    db.batch("INSERT INTO meta (k, v) VALUES ('plans_header_too_large', X'01')")
+                })?,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(head)
     }
 
     fn initialize(
@@ -960,6 +961,7 @@ impl Store {
                 .query("SELECT 1 FROM plans LIMIT 1", [], |_| Ok(()))?
                 .is_empty()
             {
+                db.batch(crate::schema::PLAN_HEADER_INDEX)?;
                 db.execute(
                     "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
                     [],
@@ -1134,45 +1136,44 @@ impl Store {
         )
     }
 
-    /// Names each retained plan and its lineage. A plan is decoded, and its
-    /// hash checked, only the first time that this store names it. The plans
-    /// that this build cannot decode come last, without those whose header it
-    /// cannot decode either.
+    /// Names each retained plan and the lineage in its header, in the order of
+    /// their hashes. This finds plans without reading them. A caller that
+    /// decides something by a lineage needs another record of it, or the
+    /// checked plan. A plan whose header this build cannot decode is left out.
     pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
-        let hashes = self
-            .db
-            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))?;
-        let mut lineages = self.lineages.lock().expect("plan lineages");
-        let mut retained = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let (lineage, decodes) = match lineages.get(&hash) {
-                Some(&known) => known,
-                None => {
-                    let plans = self.db.query(
-                        "SELECT hash, executable FROM plans WHERE hash = ?",
-                        [hash.0],
-                        |row| Ok(retained_plan_row(row)),
-                    )?;
-                    let plan = plans.into_iter().next();
-                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
-                    let known = match plan {
-                        Ok(plan) => (plan.header.lineage, true),
-                        Err(plan) => match plan.lineage {
-                            Some(lineage) => (lineage, false),
-                            None => continue,
-                        },
-                    };
-                    lineages.insert(hash, known);
-                    known
-                }
-            };
-            retained.push((!decodes, hash, lineage));
+        let mut lineages = Vec::new();
+        for (hash, header) in self.db.query(PLAN_HEADERS, [], |row| {
+            Ok((PlanHash(row.get(0)?), row.get::<_, Vec<u8>>(1)?))
+        })? {
+            match executable_lineage(&header) {
+                Ok(lineage) => lineages.push((hash, lineage)),
+                Err(_) => drop(self.retained_plan(hash)?),
+            }
         }
-        retained.sort_by_key(|(undecoded, ..)| *undecoded);
-        Ok(retained
-            .into_iter()
-            .map(|(_, hash, lineage)| (hash, lineage))
-            .collect())
+        lineages.sort_unstable_by_key(|(hash, _)| *hash);
+        Ok(lineages)
+    }
+
+    /// Returns the first of `plans` that this build can decode, or the first
+    /// one if it can decode none. The bytes of each plan that this reads must
+    /// match its hash.
+    pub fn first_decodable(&self, plans: &[PlanHash]) -> Result<Option<PlanHash>> {
+        for &hash in plans {
+            if self.retained_plan(hash)?.is_ok() {
+                return Ok(Some(hash));
+            }
+        }
+        Ok(plans.first().copied())
+    }
+
+    fn retained_plan(&self, hash: PlanHash) -> Result<Retained> {
+        let plans = self.db.query(
+            "SELECT hash, executable FROM plans WHERE hash = ?",
+            [hash.0],
+            |row| Ok(retained_plan_row(row)),
+        )?;
+        let plan = plans.into_iter().next();
+        Ok(plan.ok_or(Error::Format("Missing retained plan"))??.1)
     }
 
     /// Names the lineages that have an installation descriptor.
@@ -1296,9 +1297,7 @@ impl Store {
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        // A step at the ordinary limits would wait for the WAL of a
-        // preceding bulk commit to drain.
-        let result = self.transact_limited(frames, WalLimits::BULK, |db, catalog| {
+        let result = self.transact_limited(frames, BULK_CHECKPOINT_PAGES, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
@@ -1621,7 +1620,7 @@ impl Store {
     ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
-            None => self.reader()?,
+            None => Box::new(self.reader()?),
         };
         let value = reader.read(query)?;
         // A vector scan can enable mapping on this connection. Release the
@@ -1819,26 +1818,58 @@ impl Store {
         Ok(())
     }
 
-    fn wal_at_high_water(&self) -> Result<bool> {
+    fn wal_needs_drain(&self) -> Result<bool> {
         Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size, BACKPRESSURE_PAGES))
     }
 
-    fn reset_wal(&self) -> Result<()> {
+    /// Whether a large commit should wait until the log is copied into the
+    /// database file. Smaller commits still have room in the log.
+    pub fn log_is_full(&self) -> Result<bool> {
+        let full = wal_high_water_bytes(self.page_size, COMMIT_PAGES as u32);
+        Ok(self.checkpointer.is_some() && self.wal_bytes()? >= full)
+    }
+
+    /// Whether the log is being copied on another connection.
+    pub fn is_copying_log(&self) -> bool {
+        self.checkpointer
+            .as_ref()
+            .is_some_and(Checkpointer::is_running)
+    }
+
+    /// Copies the log into the database file on another connection, while
+    /// reads and commits go on. When that has ended, calls `copied` with whether
+    /// almost nothing is left to copy. If a copy is already running, waits for
+    /// that one, which can leave out the last commits, and says `false`.
+    /// `copied` is dropped if the copy panics.
+    pub fn copy_log(&self, copied: impl FnOnce(bool) + Send + 'static) -> Result<()> {
+        self.checkpointer()?.passive_then(copied);
+        Ok(())
+    }
+
+    /// Copies the rest of the log and empties it. Reads wait meanwhile.
+    pub fn reset_wal(&self) -> Result<()> {
         let _pause = self.readers.pause()?;
         self.checkpointer()?.truncate()
     }
 
-    /// Commits bulk transactions until the next one would drain the WAL.
+    /// Keeps passive copies of the log from starting until the result drops.
     #[cfg(feature = "test-support")]
-    pub fn fill_wal_for_test(&mut self) -> Result<()> {
+    pub fn hold_log_copies_for_test(&self) -> Result<checkpoint::HeldCheckpoints> {
+        Ok(self.checkpointer()?.hold())
+    }
+
+    /// Commits bulk transactions until the WAL has at least `pages`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fill_wal_for_test(&mut self, pages: u32) -> Result<()> {
         let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
+        let full = wal_high_water_bytes(self.page_size, pages);
         // A snapshot keeps the WAL from restarting between the transactions.
         // SQLite writes no page whose content stays the same.
         self.reader()?.read(|snapshot| {
             snapshot
                 .db
                 .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
-            for _ in 0..2 {
+            while self.wal_bytes()? < full {
                 self.transact_bounded(COMMIT_PAGES, |db, _| {
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
@@ -1847,10 +1878,7 @@ impl Store {
                 })?;
             }
             Ok(())
-        })?;
-        let full = wal_high_water_bytes(self.page_size, WalLimits::BULK.high_water);
-        assert!(self.wal_bytes()? >= full);
-        Ok(())
+        })
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
@@ -1862,23 +1890,25 @@ impl Store {
         frames: i32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
-        let limits = if frames == COMMIT_PAGES {
-            WalLimits::BULK
+        let checkpoint = if frames == COMMIT_PAGES {
+            BULK_CHECKPOINT_PAGES
         } else {
-            WalLimits::ORDINARY
+            CHECKPOINT_PAGES
         };
-        self.transact_limited(frames, limits, f)
+        self.transact_limited(frames, checkpoint, f)
     }
 
+    /// Asks for a passive checkpoint if the transaction leaves `checkpoint`
+    /// frames or more.
     fn transact_limited<T>(
         &mut self,
         frames: i32,
-        limits: WalLimits,
+        checkpoint: u32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
         self.check_copies()?;
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
+        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, HIGH_WATER_PAGES) {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
@@ -1890,9 +1920,9 @@ impl Store {
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
         }
-        if probe::take_wal_frames() >= limits.checkpoint {
+        if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
-                .as_mut()
+                .as_ref()
                 .expect("writer connection")
                 .passive();
         }
@@ -1942,9 +1972,8 @@ impl Store {
                 readers: self.readers.clone(),
                 // Open both connections before dispatch so reader exhaustion
                 // can fall back to the space thread.
-                idle_reader: RefCell::new(Some(self.reader()?)),
+                idle_reader: RefCell::new(Some(Box::new(self.reader()?))),
                 idle_projections: RefCell::default(),
-                lineages: self.lineages.clone(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
@@ -2036,7 +2065,7 @@ fn page_size(db: &Database) -> Result<u64> {
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + WRITTEN_PAGES * (page_size + WAL_FRAME_HEADER)
+    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
 }
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
@@ -2051,7 +2080,18 @@ fn writable_metadata(db: &Database) -> Result<bool> {
         [],
         |_| Ok(()),
     )?;
-    Ok(!indexed.is_empty() && current_metadata(db)?)
+    Ok(!indexed.is_empty() && current_metadata(db)? && plan_headers_ready(db)?)
+}
+
+/// Whether the store has built its header index or recorded that it cannot fit.
+fn plan_headers_ready(db: &Database) -> Result<bool> {
+    let ready = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='plans_header'
+         UNION ALL SELECT 1 FROM meta WHERE k='plans_header_too_large'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!ready.is_empty())
 }
 
 /// Legacy sparse heads can write a verified position during validation.
@@ -2475,6 +2515,14 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// The identity that the names of this space's rows come from, as in
+    /// [`Store::space_identity`].
+    pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
+        Ok(commonfabric_core_ir::identity::SpaceIdentity::new(
+            &self.db.identity()?.instance_id,
+        ))
+    }
+
     /// Attributes work from an auxiliary read connection to this snapshot's reader.
     pub fn add_work(&self, work: Work) {
         self.db.add_work(work);
@@ -2968,6 +3016,42 @@ impl Writer<'_> {
         Ok(!ready)
     }
 
+    /// Assigns missing numbers in identifier order to at most `rows` rows
+    /// after `after`. Returns the last identifier examined, even if that row
+    /// already had a number or `space` excluded its user or session partition.
+    pub fn number_text_rows(
+        &self,
+        relation: RelationKey,
+        after: &[u8],
+        space: bool,
+        rows: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let own = if space { "AND part = 0" } else { "" };
+        self.write_op(|db| {
+            let sql = format!(
+                "SELECT max(id) FROM (SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT ?)"
+            );
+            let last = db.query(&sql, params![after, rows], |r| {
+                r.get::<_, Option<Vec<u8>>>(0)
+            })?;
+            let Some(last) = last.into_iter().flatten().next() else {
+                return Ok(None);
+            };
+            db.execute(
+                &format!(
+                    "INSERT INTO search_rows(relation,id)
+                     SELECT ?1, id FROM {table} AS t WHERE id > ?2 AND id <= ?3 {own}
+                       AND NOT EXISTS (
+                         SELECT 1 FROM search_rows WHERE relation = ?1 AND id = t.id)
+                     ORDER BY id"
+                ),
+                params![relation.relation.0, after, last],
+            )?;
+            Ok(Some(last))
+        })
+    }
+
     pub fn publish_text_site(&self, index: crate::search::Index, definition: &[u8]) -> Result<()> {
         self.finish_text_rebuild(index)?;
         self.write_op(|db| {
@@ -3197,6 +3281,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn the_headers_of_the_plans_come_from_their_index() {
+        let store = Store::open_in_memory().unwrap();
+        let explain = |form: &str, column| {
+            let sql = format!("{form} {PLAN_HEADERS}");
+            let rows = store.db.query(&sql, [], |row| row.get::<_, String>(column));
+            rows.unwrap()
+        };
+        assert_eq!(
+            explain("EXPLAIN QUERY PLAN", 3),
+            ["SCAN plans USING INDEX plans_header"]
+        );
+        let computed = explain("EXPLAIN", 1)
+            .into_iter()
+            .filter(|step| step.contains("Func"))
+            .collect::<Vec<_>>();
+        assert!(
+            computed.is_empty(),
+            "substr runs in the query: {computed:?}"
+        );
+    }
 
     #[test]
     fn memory_uses_the_deployment_schema_with_an_in_memory_pager() {
@@ -3830,17 +3936,6 @@ mod tests {
         store.park().unwrap();
     }
 
-    fn cross_high_water(store: &mut Store) {
-        for position in 1..=WAL_PAGE_BOUND {
-            assert!(!store.wal_at_high_water().unwrap());
-            write_position(store, position).unwrap();
-            if store.wal_at_high_water().unwrap() {
-                return;
-            }
-        }
-        panic!("WAL did not cross high water with readers holding snapshots");
-    }
-
     #[test]
     fn t_store_8_drains_readers_that_overlap_the_high_water_crossing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3868,7 +3963,7 @@ mod tests {
             for _ in 0..2 {
                 ready.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            cross_high_water(&mut store);
+            store.fill_wal_for_test(HIGH_WATER_PAGES).unwrap();
             let before = store.wal_bytes().unwrap();
             write_position(&mut store, 9000).unwrap();
             assert!(store.wal_bytes().unwrap() < before);
@@ -3887,7 +3982,7 @@ mod tests {
         let mut stuck = store.reader().unwrap();
         stuck
             .read(|snapshot| {
-                cross_high_water(&mut store);
+                store.fill_wal_for_test(HIGH_WATER_PAGES)?;
                 let start = Instant::now();
                 let result = write_position(&mut store, 9000);
                 assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
