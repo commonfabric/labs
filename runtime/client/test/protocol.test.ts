@@ -631,6 +631,8 @@ describe("CLIENT-7", () => {
       sessionValues: Uint8Array.of(0, 0xff),
     };
     expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+    const stated = { ...message, provenance: new Uint8Array(16) };
+    expect(decodeClientMessage(encodeMessage(stated))).toEqual(stated);
   });
 });
 
@@ -763,6 +765,7 @@ describe("browserCoreCodec.encodeGesture", () => {
   const gesture = (payload: Record<string, unknown>) =>
     ({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},

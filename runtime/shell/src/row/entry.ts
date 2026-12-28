@@ -23,8 +23,15 @@ import {
   spaceDigest,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
-import { newestBuild, type SignedDescription } from "@commonfabric/client";
-import { parseAddressStrict } from "@commonfabric/client/address";
+import {
+  newestBuild,
+  type SignedDescription,
+  type ViewSubscription,
+} from "@commonfabric/client";
+import {
+  formatAddress,
+  parseAddressStrict,
+} from "@commonfabric/client/address";
 import { binaryRecords, holdsWrites } from "@commonfabric/client/host";
 import {
   type Bytes,
@@ -297,6 +304,42 @@ export function identityConnections<
   }
 
   return { connect, retire };
+}
+
+type SendProposal = (
+  address: string,
+  instance: string,
+  planHash: string,
+  input: Readonly<Record<string, unknown>>,
+) => Promise<void>;
+
+/** A proposal must resolve to the instance of the subscription that showed it. */
+export function spaceActFor(
+  address: string,
+  page: Pick<ViewSubscription, "instance" | "branch">,
+  send: SendProposal,
+  onError: (error: unknown) => void,
+) {
+  if (!page.instance || page.branch !== undefined) return;
+  return async (
+    input: Readonly<Record<string, unknown>>,
+    planHash: string,
+    view: Pick<ViewSubscription, "subId" | "space" | "instance" | "branch">,
+    pageSubId: number,
+  ) => {
+    if (!view.instance || view.branch !== undefined) return;
+    try {
+      const origin = view.subId === pageSubId ? address : formatAddress({
+        authority: parseAddressStrict(address).authority,
+        space: didFromDigest(Uint8Array.fromHex(view.space)),
+        entity: { kind: "row", id: Uint8Array.fromHex(view.instance) },
+        tokens: [],
+      });
+      await send(origin, view.instance, planHash, input);
+    } catch (error) {
+      onError(error);
+    }
+  };
 }
 
 /** Only a direct pattern route can run ahead of Home on this identity. */
@@ -868,6 +911,16 @@ async function browserRuntime(
             [...inlinePatterns.values()].map((p) => p.whenSettled()),
           );
         };
+        const propose: SendProposal = (address, instance, plan, input) =>
+          proposeSpaceAct(
+            device,
+            connect,
+            address,
+            instance,
+            plan,
+            input,
+            server.identity,
+          );
         const viewCallbacks = (
           showTitle?: (value: string | undefined) => void,
         ) => ({
@@ -910,24 +963,9 @@ async function browserRuntime(
               session,
               primary,
               report,
-              current.embed || self !== top || !sub.instance ||
-                sub.branch !== undefined
+              current.embed || self !== top
                 ? undefined
-                : async (input, planHash) => {
-                  try {
-                    await proposeSpaceAct(
-                      device,
-                      connect,
-                      current.address,
-                      sub.instance!,
-                      planHash,
-                      input,
-                      server.identity,
-                    );
-                  } catch (error) {
-                    report(error);
-                  }
-                },
+                : spaceActFor(current.address, sub, propose, report),
               {
                 urlParameters: sub.branch === undefined
                   ? urlParameters
@@ -1040,23 +1078,9 @@ async function browserRuntime(
               session,
               primary,
               report,
-              current.embed || self !== top || !sub.instance
+              current.embed || self !== top
                 ? undefined
-                : async (input, planHash) => {
-                  try {
-                    await proposeSpaceAct(
-                      device,
-                      connect,
-                      address,
-                      sub.instance!,
-                      planHash,
-                      input,
-                      server.identity,
-                    );
-                  } catch (error) {
-                    report(error);
-                  }
-                },
+                : spaceActFor(address, sub, propose, report),
               {
                 ...viewCallbacks(),
                 onWithdrawn() {

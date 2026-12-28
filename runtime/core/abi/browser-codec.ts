@@ -90,11 +90,17 @@ function rowId(read: FrameReader): string {
 function parent(read: FrameReader): MountParent {
   switch (read.u8()) {
     case 0:
-      return { kind: "root" };
+      return { kind: "root", subId: read.u32() };
     case 1:
       return { kind: "list-item", list: listRef(read) };
     case 2:
       return { kind: "slot", instance: instance(read), slot: read.u32() };
+    case 3: {
+      const owner = instance(read);
+      const slot = read.u32();
+      const step = { template: read.u32(), row: rowId(read), slot };
+      return { kind: "slot", instance: owner, slot, step };
+    }
     default:
       throw new TypeError("Invalid parent tag");
   }
@@ -290,13 +296,6 @@ function change(read: FrameReader): Change {
         instance: instance(read),
         slot: read.u32(),
         text: optional(read, () => read.text()),
-      };
-    case 10:
-      return {
-        kind: "SlotError",
-        instance: instance(read),
-        slot: read.u32(),
-        reason: "error",
       };
     case 11:
       return {
@@ -688,6 +687,35 @@ export const browserCoreCodec: HostCoreCodec = {
     gestures(write, event.payload ?? {}, writeValue);
     write.u32(behind);
     return write.finish();
+  },
+
+  encodeLocate(painted): Bytes {
+    const write = new FrameWriter();
+    write.u64(0xffff_ffff_ffff_fffdn);
+    write.list(painted, (instance) => writeInstance(write, instance));
+    return write.finish();
+  },
+
+  decodeLocate(payload) {
+    const read = new FrameReader(payload, "payload");
+    const places = read.list(() =>
+      optional(read, () => ({
+        subId: read.u32(),
+        space: read.identifier(),
+        instance: read.identifier(true),
+        path: read.list(() => ({
+          template: read.u32(),
+          row: rowId(read),
+          slot: read.u32(),
+        })),
+        planHash: rowId(read),
+        view: read.u32(),
+        template: read.u32(),
+        row: optional(read, () => rowId(read)),
+      }))
+    );
+    read.end();
+    return places;
   },
 
   decodeSubmit(payload: Bytes): SubmitResult {

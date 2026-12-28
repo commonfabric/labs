@@ -19,6 +19,16 @@ pub(super) use style::TOTAL_WORK as STYLE_WORK;
 const COLLECTION_MUTATION: &str =
     "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
 
+/// The rule for what a page shows of a list of the tab.
+const TAB_LIST: &str = "CLIENT-142";
+
+/// Says when a place in a view cannot show the list `name` of the tab.
+fn empty_tab_list(name: &str) -> String {
+    format!(
+        "When the server computes this part of the view, it shows no rows of the `PerSession` list `{name}` because only the browser has them. Keep the list in a `PerUser` field instead."
+    )
+}
+
 pub(super) enum ComputedBound {
     Query(QueryArgument, Option<Parameter>, Trace),
     Snapshot(&'static str),
@@ -3239,7 +3249,9 @@ impl<'a> Lower<'a, '_> {
                 .nodes
                 .iter()
                 .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
-                && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
+                && commonfabric_core_verify::row_lookup(&self.plan, query)
+                    .and_then(|read| read.declares_read(&self.plan, query))
+                    .is_none()
             {
                 self.notice(
                     file,

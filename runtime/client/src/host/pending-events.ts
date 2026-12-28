@@ -9,6 +9,7 @@ import {
   type EventMessage,
   type EventOutcome,
   type SettledState,
+  withoutDelivery,
 } from "../protocol/mod.ts";
 
 /**
@@ -101,8 +102,11 @@ interface Pending {
 
 /** Encoded event and retry state. */
 interface Transmission {
-  /** Canonical event bytes reused across sends. */
-  readonly bytes: Bytes;
+  /**
+   * Canonical event bytes reused across sends. On another connection, they name
+   * no delivery.
+   */
+  bytes: Bytes;
 
   /** Whether the current send pass has transmitted the event. */
   sent: boolean;
@@ -231,7 +235,8 @@ export class PendingEvents {
 
   /**
    * Imports an exact wire image, including fields unknown to this build. The
-   * event keeps its place among those of its space.
+   * event keeps its place among those of its space. The delivery
+   * it names belongs to an earlier connection.
    */
   restore(action: UnconfirmedAction & { held?: true }, bytes: Bytes): void {
     const event = decodeClientMessage(bytes);
@@ -247,7 +252,13 @@ export class PendingEvents {
       action.sentGeneration !== undefined &&
       (typeof action.sentGeneration !== "bigint" || action.sentGeneration < 0n)
     ) throw new TypeError("Invalid sent generation");
-    this.#add(0, event, bytes, action.label, action.sentGeneration);
+    this.#add(
+      0,
+      event,
+      withoutDelivery(bytes),
+      action.label,
+      action.sentGeneration,
+    );
     if (
       action.held || event.evidence !== undefined ||
       event.instance.length === 64
@@ -503,6 +514,7 @@ export class PendingEvents {
     for (const { transmission } of this.#events.values()) {
       if (!transmission) continue;
       transmission.sent = false;
+      transmission.bytes = withoutDelivery(transmission.bytes);
       transmission.retryAt = undefined;
     }
   }

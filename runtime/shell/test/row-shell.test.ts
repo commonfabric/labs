@@ -9,6 +9,7 @@ import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  didFromDigest,
   DirectoryBusy,
   hostChannel,
   hostProofBytes,
@@ -51,6 +52,7 @@ import {
   openingAddress,
   sendRowAction,
   showEnd,
+  spaceActFor,
   startRowShell,
 } from "../src/row/entry.ts";
 import {
@@ -1315,6 +1317,68 @@ describe("keepTab()", () => {
     expect(consumeDeviceLinkFragment().kind).not.toBe("absent");
     expect(page.location.hash).toBe("");
     expect(history.state).toEqual(state);
+  });
+});
+
+describe("spaceActFor()", () => {
+  const page = { subId: 1, space: "11".repeat(32), instance: "22".repeat(32) };
+  const part = { subId: 2, space: "33".repeat(32), instance: "44".repeat(32) };
+  const address = "cf://shell.invalid/" +
+    didFromDigest(Uint8Array.fromHex(page.space)) + "/~root/value";
+
+  it("preserves the page export and addresses a part by its own space and instance", async () => {
+    const sent: unknown[] = [];
+    const errors: unknown[] = [];
+    const propose = spaceActFor(address, page, (...args) => {
+      sent.push(args);
+      return Promise.resolve();
+    }, (error) => errors.push(error));
+    const input = { verb: "invite" };
+    // The connection assigned this page a different subscription at mount.
+    await propose!(input, "page plan", { ...page, subId: 7 }, 7);
+    await propose!(input, "part plan", part, 7);
+    const space = didFromDigest(Uint8Array.fromHex(part.space));
+    expect(sent).toEqual([
+      [address, page.instance, "page plan", input],
+      [
+        "cf://shell.invalid/" + space + "/cfrow1:" + part.instance,
+        part.instance,
+        "part plan",
+        input,
+      ],
+    ]);
+    expect(errors).toEqual([]);
+  });
+
+  it("skips views without an instance and views on a branch", async () => {
+    const send = () => {
+      throw new Error("Unexpected proposal");
+    };
+    const fail = (error: unknown) => {
+      throw error;
+    };
+    expect(spaceActFor(address, { ...page, branch: 1n }, send, fail))
+      .toBeUndefined();
+    expect(spaceActFor(address, {}, send, fail)).toBeUndefined();
+    const propose = spaceActFor(address, page, send, fail);
+    await propose!({}, "plan", { ...part, branch: 0n }, 7);
+    await propose!({}, "plan", { ...part, instance: undefined }, 7);
+  });
+
+  it("reports a failed proposal and an invalid part address", async () => {
+    const errors: unknown[] = [];
+    const lost = new Error("Connection closed");
+    const propose = spaceActFor(
+      address,
+      page,
+      () => Promise.reject(lost),
+      (error) => errors.push(error),
+    );
+    await propose!({}, "plan", part, 7);
+    await propose!({}, "plan", { ...part, instance: "ff" }, 7);
+    expect(errors[0]).toBe(lost);
+    expect(errors[1]).toBeInstanceOf(Error);
+    expect(errors).toHaveLength(2);
   });
 });
 
