@@ -23,12 +23,14 @@ the guide.
   it. It drops an author even when both labels are equal.
 - `observe` joins readers and keeps the integrity of the value. `declare` is the
   same for a label that comes from the plan. They differ for `TransformedBy`.
-- `depend`, `computed` and `passed_on` are the operations of [Target](#target).
-  The machine and the queries collect what led to a result with them.
+- `depend` adds a `TimedLabel` to an `Observed` set of dependencies and returns
+  `Result<(), KernelFault>`.
+- `computed` gives a new value the label of its dependencies. `passed_on`
+  gives an unchanged value a label based on its sources and what led to it.
+  Both produce a `TimedLabel`. See [Target](#target).
 
-The first three take and return `TimedLabel`, so each other call site decides
-again whether it passes a value on. Paths below are in `runtime/core/`; "keeps" and "drops" refer
-to who wrote the value.
+Paths below are in `runtime/core/`. "Keeps" and "drops" refer to who wrote
+the value.
 
 | Where | Function | Integrity | Should be |
 | --- | --- | --- | --- |
@@ -147,9 +149,9 @@ four functions for nested values.
 
 ## Changes
 
-2. **Values from other instances, and choices in a query.** Starts when
-   [#11066](https://github.com/commonfabric/labs/pull/11066) has landed. Replace
-   its label code and `without_authorship` by `passed_on`. Convert the rows
+2. **Values from other instances, and choices in a query.** Replace the label
+   code for reads from other instances and `without_authorship` with
+   `passed_on`. Convert the rows
    "pass on" of the table outside `state.rs`. `passed_on` is used only if the
    result has the same stored encoding as its source. A record that
    `canonical_distinct` rebuilds is a new record; its fields keep theirs. Remove
