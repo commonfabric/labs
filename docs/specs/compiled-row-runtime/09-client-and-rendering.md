@@ -630,16 +630,25 @@ instance of the sub-pattern's template per item.
   reader's minimum interface of DATA-45. A linked web member selects
   `[UI.web]` when present. Its private adapter supplies the row declared
   by the member contract and mounts the presentation with its own fields.
-  The adapter is not a public `[UI]` export.
+  The adapter is not a public `[UI]` export. Where the browser lacks the
+  instance, it can still draw a view that needs none of its fields, even if
+  another view of the plan uses them.
   An instance or a sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
   viewer affects only its own place. The rest of the page is drawn, and the
   place shows a short text. The text is the same whether an instance is missing,
   refused or failed, and the surrounding pattern cannot read it. A page cannot
-  draw a sub-pattern with a stored field of its own yet (DATA-36). A browser that
+  draw a sub-pattern with a stored field of its own yet (DATA-36). A session
+  field can appear beside the instances the page shows. The server draws its
+  declared initial value when the page supplies none. A browser that
   draws the parts itself also cannot draw one with a handler that writes a stored
   field that the page passes to it (LANG-59). An output of a sub-pattern that
   the page reads as a value shows nothing where the sub-pattern cannot be drawn
-  (LANG-92). In the browser all parts share the page's budget, so reaching a
+  (LANG-92). If a sub-pattern gets a row, and the person may not read a field of
+  it, the field lacks required integrity, or it is a person's own and not loaded,
+  only that field is withheld. A sub-pattern that does not read the field is drawn.
+  The browser gets no value and no reference of the field. It learns that the field
+  is unavailable, so that an optional one does not read as absent.
+  In the browser all parts share the page's budget, so reaching a
   limit there refuses the page. The server gives each part a limit of its own,
   and a part that reaches it loses only its place. The server's log names the
   plan and view that contain a sub-pattern it could not draw. A stored reference to a
@@ -2714,6 +2723,10 @@ run in a native application in place of a browser.
   these sub-patterns show the text of CLIENT-41. The page follows a change of its
   own state. The same holds if the page can show instances, where the server
   draws the parts, except that the sub-pattern with the button is drawn there.
+  A sub-pattern also gets a row with a field that only one person may read.
+  Another person sees what the sub-pattern shows of the other fields. One that
+  reads the field loses only its place. The row that this person gets stays the
+  same for a new value of the field.
 
 ## Interfaces to other modules
 
