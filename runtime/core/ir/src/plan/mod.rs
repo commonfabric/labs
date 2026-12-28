@@ -897,6 +897,9 @@ pub struct InterfaceDef {
     /// The text fields in which a press on a control leaves its evidence
     /// (LABEL-129).
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
+    /// The source states that a runtime update never loosens this pattern
+    /// (LIFE-91).
+    pub never_relax: bool,
 }
 
 impl MinimumInterface {
@@ -943,6 +946,31 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// Every shared editor, by the template and the hole of its value, with the
+    /// input that it edits.
+    pub fn shared_editors(&self) -> impl Iterator<Item = (TemplateId, HoleId, InputId)> {
+        let main = (self.interface.text_editors.iter())
+            .filter_map(|(view, holes)| Some((self.views.get(view)?.template?, holes)));
+        let parts = self.interface.region_editors.iter();
+        main.chain(parts.map(|(&template, holes)| (template, holes)))
+            .flat_map(|(template, holes)| holes.iter().map(move |(&h, &i)| (template, h, i)))
+    }
+
+    /// The input that the shared editor at one hole of a template edits.
+    pub fn shared_editor(&self, template: TemplateId, hole: HoleId) -> Option<InputId> {
+        let holes = match self.interface.region_editors.get(&template) {
+            Some(holes) => holes,
+            None => {
+                let view = self.templates.get(&template)?.view;
+                if self.views.get(&view)?.template != Some(template) {
+                    return None;
+                }
+                self.interface.text_editors.get(&view)?
+            }
+        };
+        holes.get(&hole).copied()
+    }
+
     /// Whether a value of the type can itself be a text.
     pub fn is_text(&self, ty: TypeId) -> bool {
         let mut seen = PlanKeys::new();
@@ -1174,6 +1202,9 @@ impl Wire for InterfaceDef {
             self.verb_arguments.write(writer)?;
             self.member_arguments.write(writer)?;
         }
+        if self.never_relax {
+            writer.tag(0xee)?;
+        }
         Ok(())
     }
 
@@ -1336,6 +1367,10 @@ impl Wire for InterfaceDef {
             if interface.verb_arguments.is_empty() && interface.member_arguments.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xee) {
+            reader.tag()?;
+            interface.never_relax = true;
         }
         Ok(interface)
     }

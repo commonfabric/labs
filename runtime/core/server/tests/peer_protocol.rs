@@ -178,6 +178,7 @@ impl Host {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         let mut socket = socket::authenticate(self.addr, DEPLOYMENT, OWNER).await;
         let bytes = event.encode().unwrap();
@@ -508,6 +509,7 @@ async fn an_owner_reads_as_a_reader_and_cannot_write() {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     })
     .encode()
     .unwrap();

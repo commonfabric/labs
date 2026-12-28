@@ -717,6 +717,7 @@ mod durable {
             evidence: None,
             admitted_at_ms: 12,
             random_seed: [1; 32],
+            provenance: None,
         };
         let mut refresh = None;
         let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(

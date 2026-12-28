@@ -168,7 +168,7 @@ describe("cargo", () => {
       }
       expect(reached("testgen/README.md")).toEqual([]);
 
-      const verify = ["compare", "static_derivations", "succession", "upgrade"]
+      const verify = ["compare", "static_derivations", "upgrade"]
         .map((name) => program(`verify/tests/${name}.rs`));
       expect(reached("verify/src/plan.rs")).toEqual(
         expect.arrayContaining(verify),
