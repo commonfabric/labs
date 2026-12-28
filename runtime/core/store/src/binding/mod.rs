@@ -597,7 +597,7 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
-    idle_reader: RefCell<Option<Reader>>,
+    idle_reader: RefCell<Option<Box<Reader>>>,
     idle_projections: RefCell<Vec<Store>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
@@ -1620,7 +1620,7 @@ impl Store {
     ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
-            None => self.reader()?,
+            None => Box::new(self.reader()?),
         };
         let value = reader.read(query)?;
         // A vector scan can enable mapping on this connection. Release the
@@ -1972,7 +1972,7 @@ impl Store {
                 readers: self.readers.clone(),
                 // Open both connections before dispatch so reader exhaustion
                 // can fall back to the space thread.
-                idle_reader: RefCell::new(Some(self.reader()?)),
+                idle_reader: RefCell::new(Some(Box::new(self.reader()?))),
                 idle_projections: RefCell::default(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
