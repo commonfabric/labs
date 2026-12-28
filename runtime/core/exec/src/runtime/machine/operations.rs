@@ -618,8 +618,11 @@ impl Machine<'_, '_, '_> {
                             return Err(Failure::limit());
                         }
                         self.charge(members.len() as u64)?;
-                        self.allocate(std::mem::size_of_val(members))?;
-                        Value::Array(members.iter().map(|(_, row)| row.clone()).collect())
+                        self.allocate(
+                            members.len()
+                                * size_of::<(commonfabric_core_ir::identity::Id, Datum)>(),
+                        )?;
+                        Value::Array(members.map(|(_, row)| row).collect())
                     }
                     Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
                     Err(_) if self.environment.partial => return Err(Failure::unavailable()),

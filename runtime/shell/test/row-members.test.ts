@@ -152,6 +152,9 @@ async function review(
       details,
       order,
       output: nodes.filter((n) => n.tag === "output").map((n) => n.textContent),
+      groups: nodes.filter((n) =>
+        n.tag === "p" && n.textContent === "Group"
+      ).length,
       members: nodes.filter((n) => n.tag === "span").map((n) => n.textContent),
     };
   } finally {
@@ -258,6 +261,7 @@ describe("membersPanel()", () => {
   it("reviews the first personal grant after read-only group entries", async () => {
     const grants = [[1, 1, 34], [2, 1, 70], [1, 1]];
     const shown = await review("Revoke", "empty", 3, grants);
+    expect(shown.groups).toBe(2);
     expect(shown.details).toContain(principal);
     expect(shown.details).toContain("Remove membership");
   });

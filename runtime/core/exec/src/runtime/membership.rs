@@ -87,41 +87,38 @@ pub(crate) fn role_value(role: Role) -> Value {
     })
 }
 
-type MemberRows = Vec<(Id, Datum)>;
-
 #[derive(Clone)]
 pub struct MemberSnapshot {
     pub label: TimedLabel,
     pub rows: Rc<[(Id, Datum)]>,
-    two_columns: Rc<std::cell::OnceCell<MemberRows>>,
+    group_count: usize,
 }
 
 impl MemberSnapshot {
-    /// Member columns follow name order. A two-column plan uses 0 for role
-    /// and 1 for subject. It must never see a group as `everyone`.
-    pub(crate) fn for_plan(&self, plan: &ExecutablePlan, row: TypeId) -> &[(Id, Datum)] {
+    /// Groups sort first. Skip them in constant time for a two-column plan.
+    /// The caller can check and charge the length before projecting any row.
+    pub(crate) fn for_plan(
+        &self,
+        plan: &ExecutablePlan,
+        row: TypeId,
+    ) -> impl ExactSizeIterator<Item = (Id, Datum)> {
         let groups = match &plan.types[row.0 as usize] {
             TypeDef::Record { fields } => fields.len() == 3,
             TypeDef::Row { fields } => fields.len() == 3,
             _ => false,
         };
-        if groups {
-            return &self.rows;
-        }
-        self.two_columns.get_or_init(|| {
-            self.rows
-                .iter()
-                .filter_map(|(id, row)| {
-                    let Value::Record(fields) = &*row.value else {
-                        return None;
-                    };
-                    if fields.contains_key(&0) {
-                        return None;
-                    }
-                    let pair = fields.iter().map(|(k, v)| (k - 1, v.clone())).collect();
-                    Some((*id, Datum::new(Value::Record(pair), row.label.clone())))
-                })
-                .collect()
+        let start = if groups { 0 } else { self.group_count };
+        self.rows[start..].iter().map(move |(id, row)| {
+            if groups {
+                return (*id, row.clone());
+            }
+            // Columns follow name order. Without group, role and subject
+            // move from 1 and 2 to 0 and 1.
+            let Value::Record(fields) = &*row.value else {
+                unreachable!()
+            };
+            let pair = fields.iter().map(|(k, v)| (k - 1, v.clone())).collect();
+            (*id, Datum::new(Value::Record(pair), row.label.clone()))
         })
     }
 
@@ -132,6 +129,7 @@ impl MemberSnapshot {
         let datum = |v| Datum::new(v, label.clone());
         let mut entries: Vec<_> = entries.iter().collect();
         entries.sort_unstable_by_key(|entry| &entry.subject);
+        let mut group_count = 0;
         let rows = entries
             .into_iter()
             .map(|entry| {
@@ -147,6 +145,7 @@ impl MemberSnapshot {
                         );
                     }
                     MemberSubject::Group(name) => {
+                        group_count += 1;
                         fields.insert(0, datum(Value::Text(name.clone())));
                     }
                     MemberSubject::Everyone => {}
@@ -157,7 +156,7 @@ impl MemberSnapshot {
         Self {
             label,
             rows,
-            two_columns: Default::default(),
+            group_count,
         }
     }
 }

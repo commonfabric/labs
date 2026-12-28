@@ -1565,12 +1565,12 @@ impl Read<'_, '_> {
                 let members = list.for_plan(self.evaluator.plan(), node.row_type);
                 self.charge(members.len())?;
                 let mut rows = vec![];
-                for (i, (id, row)) in members.iter().enumerate() {
+                for (i, (id, record)) in members.enumerate() {
                     self.push_row(
                         &mut rows,
                         OutputRow {
-                            id: *id,
-                            record: row.clone(),
+                            id,
+                            record,
                             order: ordinal(i),
                         },
                     )?;

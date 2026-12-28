@@ -303,7 +303,7 @@ export async function membersPanel(
     }
     const name = membershipSubject(subject.value);
     if (name === undefined) {
-      panel.append(element("p", "Group · " + roles[role.value]));
+      panel.append(element("p", "Group"));
       continue;
     }
     const label = name === "everyone" ? "Everyone" : name;

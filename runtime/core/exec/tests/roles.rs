@@ -166,7 +166,7 @@ fn only_a_plan_with_a_group_column_gets_group_entries() {
 
     // The fixture exports `people: members().map(m => m.role)` with the
     // two-column record. Its plan bytes exercise the reader and verifier.
-    let two = include_bytes!("fixtures/two-column-members.plan");
+    let two = include_bytes!("fixtures/two-column-members.bin");
     let three = compiler::compile(
         r#"
 import {members,pattern,type PatternState} from "@commonfabric/pattern-language";
