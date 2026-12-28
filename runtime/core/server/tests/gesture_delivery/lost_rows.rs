@@ -3,6 +3,7 @@
 
 use super::*;
 use commonfabric_core_exec::space_instance::reserved_instance;
+use commonfabric_core_ir::plan::{Scope, TypeDef, decode_executable};
 use commonfabric_core_server::protocol::{FirstMessage, Positions};
 use commonfabric_core_store::binding::Store;
 
@@ -88,7 +89,7 @@ fn optional(page: &Page) -> [CompiledPlan; 2] {
 }
 
 fn gesture(step: &str) -> Gesture<'_> {
-    if ["Drop", "Choose", "More", "Use", "Edit"].contains(&step) {
+    if ["Drop", "Choose", "More", "Use", "Edit", "Write", "Share"].contains(&step) {
         click(step)
     } else {
         on("cf-input", "cf-input", json!({ "value": step }))
@@ -877,6 +878,213 @@ async fn a_tab_does_not_learn_what_a_private_list_names() {
             );
             sees(&app, 0, "b", &["none"], &when);
             app.shutdown().await;
+        }
+    }
+}
+
+/// Each person can read only the notes that they wrote.
+const OWN_NOTES: &str = r#"
+import {
+  type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, generateText,
+  handler, listWithSkip, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Own = readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}];
+interface Note { text: string }
+interface Pick { word: string; note: Note }
+interface Half {
+  word: string;
+  note: Confidential<Note, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: OWNER;
+  }]>;
+}
+interface State {
+  halves: Default<Half[], []>;
+  notes: AllowListingSkip<Confidential<Default<Note[], []>, Own>>;
+  picks: AllowListingSkip<Confidential<Default<Pick[], []>, Own>>;
+  pair?: PerSession<Confidential<Pick, Own>>;
+  lines: PerSession<Confidential<Default<Pick[], []>, Own>>;
+}
+const write = handler<{ text: Confidential<string, Own> }, State>(({ text }, s) => {
+  s.notes.push({ text });
+});
+const name = handler<{ note: Note; word: Confidential<string, Own> }, State>(({ note, word }, s) => {
+  s.picks.push({ word, note });
+});
+const share = handler<{ note: Note }, State>(({ note }, s) => { s.picks.push({ word: "shared", note }); });
+const half = handler<{ note: Note }, State>(({ note }, s) => {
+  s.halves.push({ word: "half", note });
+});
+const drop = handler<{ note: Note }, State>(({ note }, s) => { s.notes.remove(note); });
+const choose = handler<{ note: Note }, State>(({ note }, s) => { CHOOSE });
+const use = handler<void, State>((_, s) => { USE });
+export default pattern((s: PatternState<State>) => {
+  const named = name(s); const shared = share(s); const halved = half(s); const dropped = drop(s); const chosen = choose(s);
+  const send = write(s);
+  return { [UI]: <main>
+    <button onClick={() => send({ text: "milk" })}>Write</button>
+    <button onClick={use(s)}>Use</button>
+    {listWithSkip(s.notes).map((note) => <p>
+      <button onClick={() => named({ note, word: "named" })}>Name</button>
+      <button onClick={() => shared({ note })}>Share</button>
+      <button onClick={() => halved({ note })}>Half</button>
+      <button onClick={() => dropped({ note })}>Drop</button>
+      <button onClick={() => chosen({ note })}>Choose</button>
+    </p>)}
+    {listWithSkip(s.picks).map((pick) => <em>{pick.word}</em>)}
+    {s.halves.map((half) => <em>{half.word}</em>)}
+    ANSWER
+  </main> };
+});"#;
+
+/// The note that a message names: a tag, the list, and the identifier.
+fn named_note(message: &Submission) -> Vec<u8> {
+    let arguments = &message.event.as_ref().unwrap().arguments;
+    arguments[arguments.len() - 37..].to_vec()
+}
+
+/// What a tab states for its only list if that has one line: the note, and the word
+/// if the handler reads it.
+fn line(plan: &CompiledPlan, note: &[u8], word: bool) -> Vec<u8> {
+    let plan = decode_executable(&plan.plan_bytes).unwrap();
+    let mut lists = (plan.relations.iter())
+        .filter(|(_, list)| list.scope == Scope::PerSession && list.fields.len() == 2);
+    let (relation, list) = lists.next().unwrap();
+    let mut bytes = vec![];
+    for number in [0, 1, relation.0, 1] {
+        bytes.extend(u32::to_le_bytes(number));
+    }
+    bytes.extend([5; 32]);
+    bytes.extend((1 + u32::from(word)).to_le_bytes());
+    for (field, column) in &list.fields {
+        let names = matches!(
+            plan.types[column.ty.ty.0 as usize],
+            TypeDef::Reference { .. }
+        );
+        if names || word {
+            bytes.extend(field.0.to_le_bytes());
+            bytes.extend(if names {
+                note
+            } else {
+                &[4, 1, 0, 0, 0, b'w', 0]
+            });
+        }
+    }
+    bytes
+}
+
+/// The page as a new session of the second person gets it. Positions and
+/// identifiers differ between sessions.
+async fn new_page(app: &Harness) -> FirstMessage {
+    let mut first = app.first(2).await;
+    first.positions = Positions::default();
+    first.dictionaries.identifiers.fill(0);
+    first
+}
+
+/// A tab can state any reference, in a field and in a list. A note that somebody
+/// else removed or that never was gets the answer of a note that is there and that
+/// the person may not read. A stored value that names the note counts only for who
+/// can read that value. The note that the person has shows that the message carries
+/// the reference.
+#[tokio::test]
+async fn a_tab_gets_one_answer_for_a_hidden_and_for_an_absent_row() {
+    const STORES: &str = "s.picks.push({ word: held.word, note: held.note });";
+    const READS: &str = "s.notes.push({ text: `${held.word}${held.note === undefined}` });";
+    const COMPARES: &str =
+        r#"s.notes.push({ text: s.notes.includes(held.note) ? "one" : "none" });"#;
+    let answer = r#"<h2>{generateText({ prompt: "" }).result ?? "idle"}</h2>"#;
+    let owner = format!("{:?}", socket::key(1).did().to_string());
+    // The button of the first person that stores a value which names the note, and
+    // how many of their stored rows the second person sees then.
+    let forms = [
+        (STORES, "", 0),
+        (STORES, "Name", 0),
+        (STORES, "Half", 1),
+        (STORES, "Share", 1),
+        (READS, "Name", 0),
+        (READS, "Half", 1),
+        (COMPARES, "Name", 0),
+        (COMPARES, "Half", 1),
+    ];
+    for (choose, held) in [
+        (r#"s.pair = { word: "pair", note };"#, "s.pair"),
+        (
+            r#"s.lines.push({ word: "line", note });"#,
+            "s.lines.at(0)",
+        ),
+    ] {
+        for (using, naming, seen) in forms {
+            let using = format!("const held = {held}; if (held !== undefined) {{ {using} }}");
+            let source = OWN_NOTES.replace("CHOOSE", choose).replace("USE", &using);
+            let source = source.replace("OWNER", &owner);
+            for (answer, server) in [("", "engine"), (answer, "directory")] {
+                let when = format!("{server}, {using}, {naming:?}");
+                let plan = compile(&source.replace("ANSWER", answer));
+                let mut app = Harness::everyone_writes(plan.clone(), &[1, 2]).await;
+                // The first person keeps a note, whatever happens to the other.
+                for person in [0, 0, 1] {
+                    fire(&mut app, person, "Write").await;
+                }
+                if !naming.is_empty() {
+                    let named = app.fire(0, click(naming).nth(0)).await.outcome;
+                    assert!(matches!(named, Some(Outcome::Committed { .. })), "{when}");
+                    assert_eq!(texts(app.view(0), "em").len(), 1, "{when}");
+                }
+                assert_eq!(texts(app.view(1), "em").len(), seen, "{when}");
+                let mine = named_note(&fire(&mut app, 1, "Share").await.submission);
+                app.fire(1, gesture("Choose")).await;
+                // This message waits until the note is to go.
+                let drop = app.submit(0, click("Drop").nth(0));
+                let theirs = named_note(&drop);
+                let mut never = theirs.clone();
+                never[36] ^= 1;
+                let mut drop = Some(drop);
+                let mut answers = vec![];
+                for (row, note) in [
+                    ("there", &theirs),
+                    ("never", &never),
+                    ("removed", &theirs),
+                    ("own", &mine),
+                ] {
+                    if row == "removed" {
+                        let before = new_page(&app).await;
+                        let dropped = app.settle(drop.take().unwrap()).await.outcome;
+                        assert!(matches!(dropped, Some(Outcome::Committed { .. })), "{when}");
+                        assert_eq!(new_page(&app).await, before, "{when}");
+                    }
+                    let mut sent = app.submit(1, gesture("Use"));
+                    let values = &mut sent.event.as_mut().unwrap().session_values;
+                    if held == "s.pair" {
+                        let at = values.windows(37).position(|part| part == mine).unwrap();
+                        values[at..at + 37].copy_from_slice(note);
+                    } else {
+                        // The page leaves out a list with a private reference.
+                        assert!(values.is_empty());
+                        *values = line(&plan, note, using.contains("held.word"));
+                    }
+                    let before = texts(app.view(1), "p").len();
+                    let refused = match app.settle(sent).await.outcome.unwrap() {
+                        Outcome::Refused { reason } => Some(reason),
+                        _ => None,
+                    };
+                    answers.push((refused, texts(app.view(1), "p").len() - before));
+                }
+                let [there, never, removed, own] = &answers[..] else {
+                    unreachable!()
+                };
+                assert_eq!(there, removed, "{when}");
+                // The second person can read the reference in a shared row.
+                if naming != "Share" {
+                    assert_eq!(there, never, "{when}");
+                }
+                assert_eq!(own.0, None, "{when}");
+                if using.contains(STORES) {
+                    assert_ne!(never, own, "{when}");
+                }
+                app.shutdown().await;
+            }
         }
     }
 }
