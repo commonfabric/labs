@@ -7,7 +7,12 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { HOUR_MS, queryResult, report } from "../test/router-usage-reports.ts";
+import {
+  ceilingLine,
+  HOUR_MS,
+  queryResult,
+  report,
+} from "../test/router-usage-reports.ts";
 import type { Ctx, Tile } from "../types.ts";
 import { createRouterUsage } from "./router-usage.ts";
 
@@ -65,19 +70,74 @@ describe("router usage tile", () => {
 
   it("is gray while no report has come", async () => {
     const tile = createRouterUsage(() => NOW);
+    expect(tile.routes![0].live).toBe(true);
     expect((await pageOf(tile)).html).toContain("has not read any usage");
     expect(await tile.collect(context(TABLES))).toMatchObject({
       status: "unknown",
       sub: "no report in 72 hours",
       href: "/router-usage",
     });
-    expect((await pageOf(tile)).html).toContain("No router sent");
+    expect((await pageOf(tile)).html).toContain(
+      "no report in 72 hours in p.x_usage.reports",
+    );
   });
 
-  it("fails when a table cannot be read", async () => {
+  it("fails when a table cannot be read, and its page says so", async () => {
+    const tile = createRouterUsage(() => NOW);
+    answers.x_usage = () =>
+      queryResult([report(HOST, HOUR, "space", "requests")]);
+    answers.y_usage = answers.x_usage;
+    await tile.collect(context(TABLES));
+    expect((await pageOf(tile)).html).not.toContain("cannot be read");
+
     answers.x_usage = () => new Response("", { status: 403 });
+    await expect(tile.collect(context(TABLES))).rejects.toThrow("HTTP 403");
+    const { html } = await pageOf(tile);
+    expect(html).toContain("cannot be read since");
+    expect(html).toContain(HOST);
+
+    answers.x_usage = answers.y_usage;
+    await tile.collect(context(TABLES));
+    expect((await pageOf(tile)).html).not.toContain("cannot be read");
+  });
+
+  it("does not take a missing access token for a missing table", async () => {
+    globalThis.fetch = () => Promise.resolve(new Response("", { status: 404 }));
     await expect(createRouterUsage(() => NOW).collect(context(TABLES)))
-      .rejects.toThrow("HTTP 403");
+      .rejects.toThrow("metadata token failed");
+  });
+
+  it("is gray when one deployment has no report", async () => {
+    answers.x_usage = () =>
+      queryResult([report(HOST, HOUR, "space", "requests")]);
+    const missing = {
+      status: "unknown",
+      value: "report missing",
+      sub: "1 without one in 72 hours",
+    };
+    for (
+      const answer of [
+        () => new Response("", { status: 404 }),
+        () => queryResult([]),
+        () => queryResult([ceilingLine("memory-router-y-b", 0, 0)]),
+      ]
+    ) {
+      answers.y_usage = answer;
+      const tile = createRouterUsage(() => NOW);
+      expect(await tile.collect(context(TABLES))).toMatchObject(missing);
+      expect((await pageOf(tile)).html).toContain("in p.y_usage.reports");
+    }
+  });
+
+  it("is red for a passed ceiling before the first report", async () => {
+    answers.x_usage = () =>
+      queryResult([ceilingLine(HOST, HOUR + HOUR_MS, NOW)]);
+    expect(await createRouterUsage(() => NOW).collect(context(TABLES)))
+      .toMatchObject({
+        status: "bad",
+        value: "past a limit",
+        sub: "no report in 72 hours",
+      });
   });
 
   it("shows the last hour of every table together", async () => {
@@ -108,16 +168,38 @@ describe("router usage tile", () => {
       "https://bigquery.googleapis.com/bigquery/v2/projects/p/queries",
     ]);
     expect(queries[0].query).toContain("FROM `p.x_usage.reports`");
+    expect(queries[0].query).toContain("INTERVAL 72 HOUR");
+    expect(queries[0].query).toContain("TO_JSON_STRING(labels)");
+    expect(queries[0].query).toMatch(/ORDER BY timestamp$/);
 
     const { status, html } = await pageOf(tile);
     expect(status).toBe(200);
     expect(html).toContain("<h2>memory-router-x</h2>");
     expect(html).toContain("<h2>memory-router-y</h2>");
-    expect(html).toContain("Nothing is near a limit");
+    expect(html).toContain("No limit was passed");
     expect(html).toContain("to clients: 3.0 GB");
   });
 
-  it("is orange near a limit and red past one", async () => {
+  it("draws the bytes of each hour", async () => {
+    answers.y_usage = () =>
+      queryResult([
+        report("memory-router-y-bbbb", HOUR, "principal", "requests"),
+      ]);
+    const drawn = async (max: number) => {
+      answers.x_usage = () =>
+        queryResult([
+          report(HOST, HOUR - HOUR_MS, "everything", "bytes-to-client"),
+          report(HOST, HOUR, "everything", "bytes-to-client", { max }),
+        ]);
+      const tile = createRouterUsage(() => NOW);
+      return (await tile.collect(context(TABLES))).extra;
+    };
+    expect(await drawn(9)).not.toBe(await drawn(1));
+  });
+
+  it("is orange near a limit or with faulty reports, and red past one", async () => {
+    answers.y_usage = () =>
+      queryResult([report("memory-router-y-bbbb", HOUR, "space", "requests")]);
     const view = (numbers: Record<string, unknown>) => {
       answers.x_usage = () =>
         queryResult([report(HOST, HOUR, "principal", "requests", numbers)]);
@@ -130,6 +212,14 @@ describe("router usage tile", () => {
     });
     expect(await view({ max: 101, ceiling: 100, past_ceiling: 1 }))
       .toMatchObject({ status: "bad", value: "past a limit" });
+    expect(await view({ max: null })).toMatchObject({
+      status: "warn",
+      value: "needs a look",
+    });
+    expect(await view({ uncounted: 1 })).toMatchObject({
+      status: "warn",
+      value: "needs a look",
+    });
     expect(await view({ max: 1 })).toMatchObject({
       status: "good",
       value: "1 client",

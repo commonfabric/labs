@@ -53,25 +53,50 @@ export function bqRows(json: unknown): string[][] {
   return (j.rows ?? []).map((r) => (r.f ?? []).map((c) => (c.v == null ? "" : String(c.v))));
 }
 
-// Run one standard-SQL query in `project` and return its rows. Uses the
-// synchronous jobs.query endpoint with a server-side wait, so there is no client
-// polling loop; a query that outlives the wait surfaces as an error and the
-// caller retries on its next refresh.
+/** A request that BigQuery answered with something other than success. */
+export class BigQueryError extends Error {
+  constructor(readonly status: number) {
+    super(`bigquery query failed: HTTP ${status}`);
+    this.name = "BigQueryError";
+  }
+}
+
+// Run one standard-SQL query in `project` and return its rows, from every page
+// of the answer. Uses the synchronous jobs.query endpoint with a server-side
+// wait, so there is no client polling loop; a query that outlives the wait
+// surfaces as an error and the caller retries on its next refresh.
 export async function bigQuery(
   project: string,
   sql: string,
   env: (k: string) => string | undefined,
 ): Promise<string[][]> {
   const token = await accessToken(env);
-  const res = await fetch(
-    `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(project)}/queries`,
-    {
-      method: "POST",
+  const queries =
+    `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(project)}/queries`;
+  const ask = async (url: string, init: RequestInit) => {
+    const res = await fetch(url, {
+      ...init,
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ query: sql, useLegacySql: false, timeoutMs: 25_000 }),
       signal: AbortSignal.timeout(30_000),
-    },
-  );
-  if (!res.ok) throw new Error(`bigquery query failed: HTTP ${res.status}`);
-  return bqRows(await res.json());
+    });
+    if (!res.ok) throw new BigQueryError(res.status);
+    return await res.json() as {
+      pageToken?: string;
+      jobReference?: { jobId?: string; location?: string };
+    };
+  };
+  let page = await ask(queries, {
+    method: "POST",
+    body: JSON.stringify({ query: sql, useLegacySql: false, timeoutMs: 25_000 }),
+  });
+  const { jobId, location } = page.jobReference ?? {};
+  const pages = [bqRows(page)];
+  while (page.pageToken) {
+    if (!jobId) throw new Error("bigquery returned a further page without its job");
+    const next = new URLSearchParams({ pageToken: page.pageToken });
+    if (location) next.set("location", location);
+    page = await ask(`${queries}/${encodeURIComponent(jobId)}?${next}`, { method: "GET" });
+    pages.push(bqRows(page));
+  }
+  return pages.flat();
 }

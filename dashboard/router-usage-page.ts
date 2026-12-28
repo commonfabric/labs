@@ -11,12 +11,14 @@ import { maxOf } from "@commonfabric/collections/math";
 import { ROUTER_USAGE_HOURS } from "./config.ts";
 import type { LivePageContent } from "./live-page.ts";
 import {
+  type AllUsage,
   type Deployment,
+  type Finding,
+  FINDING_STATUS,
   findings,
   humanBytes,
   lastWritten,
   type Router,
-  type RouterUsage,
   type Totals,
   totals,
 } from "./router-usage.ts";
@@ -26,9 +28,9 @@ import {
   escapeHtml,
   groupDigits,
   STATUS_DOT,
-  worstStatus,
 } from "./tile-render-values.ts";
 import { themedChartSeries } from "./theme.ts";
+import type { Status } from "./types.ts";
 
 /** Where the page lives, and what the tile links to. */
 export const ROUTER_USAGE_PATH = "/router-usage";
@@ -98,16 +100,21 @@ const CHARTS: Chart[] = [
 const utc = (time: number) =>
   new Date(time).toISOString().slice(0, 16).replace("T", " ");
 
+/** Says so when less than the whole hour was counted. */
+const counted = ({ covered }: Totals) =>
+  covered >= 3600 ? "" : `, ${Math.floor(covered / 60)} minutes counted`;
+
 const WIDTH = 320;
 const HEIGHT = 90;
 
 /** One chart of `hours`, over the `ROUTER_USAGE_HOURS` that end at `end`. */
 function chart(
   { title, show, lines }: Chart,
-  hours: readonly Totals[],
+  reported: readonly Totals[],
   end: number,
 ): string {
   const start = end - ROUTER_USAGE_HOURS * HOUR_MS;
+  const hours = reported.filter(({ hour }) => hour >= start);
   const highest = maxOf([
     0,
     ...hours.flatMap((hour) => lines.map((line) => line.value(hour))),
@@ -135,7 +142,7 @@ function chart(
   const columns = hours.map((hour) =>
     `<rect x="${x(hour).toFixed(1)}" y="0" width="${
       step.toFixed(1)
-    }" height="${HEIGHT}"><title>${utc(hour.hour)} UTC\n${
+    }" height="${HEIGHT}"><title>${utc(hour.hour)} UTC${counted(hour)}\n${
       lines.map((line) => `${line.label}: ${show(line.value(hour))}`).join("\n")
     }</title></rect>`
   );
@@ -167,16 +174,18 @@ function router(one: Router, now: number, end: number): string {
     : `last report ${compactSpan(now - last.written)} ago, on the hour from ${
       utc(last.hour)
     } UTC${last.settings === undefined ? "" : `, settings ${last.settings}`}`;
-  return `<h3>${escapeHtml(one.name)}<small>${
-    escapeHtml(about)
-  }</small></h3>${charts([one], end)}`;
+  return `<h3>${escapeHtml(one.name)}<small>${escapeHtml(about)}</small></h3>${
+    charts([one], end)
+  }`;
 }
 
 function deployment(one: Deployment, now: number, end: number): string {
   return `<section><h2>${escapeHtml(one.name)}</h2>
     <h3>all routers<small>bytes, requests, clients, keys and addresses are added up; the other numbers are the highest of any router</small></h3>
     ${charts(one.routers, end)}
-    ${one.routers.map((member) => router(member, now, end)).join("")}</section>`;
+    ${
+    one.routers.map((member) => router(member, now, end)).join("")
+  }</section>`;
 }
 
 const STYLES = `
@@ -207,43 +216,76 @@ const WHO = `<div class="note">The reports name nobody. The journal of the
   says how to read both. Hours are in UTC. A router that is idle reports its
   last hour late, so a gap or an old report is no fault by itself.</div>`;
 
-/** The page for `usage`, or for no collection yet, as it stands at `now`. */
+/** A dashboard that cannot read the reports: since when, and why. */
+export interface ReadFailure {
+  since: number;
+  reason: string;
+}
+
+const item = (status: Status, text: string) =>
+  `<li><span class="dot ${STATUS_DOT[status]}"></span>${escapeHtml(text)}</li>`;
+
+const itemFor = ({ kind, what, router, hour }: Finding) =>
+  item(
+    FINDING_STATUS[kind],
+    router === undefined || hour === undefined
+      ? what
+      : `${router}, hour from ${utc(hour)} UTC: ${what}`,
+  );
+
+/** The page for `usage`, or for no reading yet, as it stands at `now`. */
 export function routerUsagePage(
-  usage: RouterUsage | undefined,
+  usage: AllUsage | undefined,
   now: number,
+  failure?: ReadFailure,
 ): LivePageContent {
   const title = "Router usage";
-  const written = usage && lastWritten(usage);
-  if (usage === undefined || written === undefined) {
-    const why = usage === undefined
-      ? "The dashboard has not read any usage report yet."
-      : `No router sent a usage report in the last ${ROUTER_USAGE_HOURS} hours.`;
-    return {
-      title,
-      styles: STYLES,
-      body: `<p class="empty">${why}</p>${WHO}`,
-    };
+  const failed = failure === undefined ? "" : item(
+    "unknown",
+    `The reports cannot be read since ${utc(failure.since)} UTC: ` +
+      `${failure.reason}. This page shows what was read before.`,
+  );
+  if (usage === undefined) {
+    const why = failed ||
+      item("unknown", "The dashboard has not read any usage report yet.");
+    const body = `<ul class="found">${why}</ul>${WHO}`;
+    return { title, styles: STYLES, status: "unknown", body };
   }
   const found = findings(usage, now);
   const end = Math.ceil(now / HOUR_MS) * HOUR_MS;
-  const list = found.length === 0
-    ? `<li><span class="dot ${STATUS_DOT.good}"></span>Nothing is near a limit or past one in the last reports.</li>`
-    : found.map(({ router, hour, status, what }) =>
-      `<li><span class="dot ${STATUS_DOT[status]}"></span>${
-        escapeHtml(`${router}, hour from ${utc(hour)} UTC: ${what}`)
-      }</li>`
-    ).join("");
-  const damaged = usage.damaged === 0
+  const list = found.length > 0
+    ? found.map(itemFor).join("")
+    : item("good", "No limit was passed in the reports of the last two hours.");
+  const ceilings =
+    usage.deployments.some(({ routers }) =>
+        routers.some(({ hours }) =>
+          hours.some((hour) =>
+            [...hour.usage.values()].some(({ ceiling }) =>
+              ceiling !== undefined
+            )
+          )
+        )
+      )
+      ? ""
+      : `<p class="note">No report gives a ceiling, so nothing here says what is near one.</p>`;
+  const damaged = usage.damaged.length === 0
     ? ""
-    : `<p class="note">${usage.damaged} damaged lines were left out.</p>`;
+    : `<p class="note">Damaged lines that were left out: ${usage.damaged.length}.</p>`;
+  const written = lastWritten(usage);
   return {
     title,
     styles: STYLES,
-    head: `the last ${ROUTER_USAGE_HOURS} hours · last report ${
-      compactSpan(now - written)
-    } ago`,
-    status: worstStatus(found.map(({ status }) => status)),
-    body: `<ul class="found">${list}</ul>${damaged}${
+    head: `the last ${ROUTER_USAGE_HOURS} hours · ${
+      written === undefined
+        ? "no report"
+        : `last report ${compactSpan(now - written)} ago`
+    }`,
+    status: failure
+      ? "unknown"
+      : found.length > 0
+      ? FINDING_STATUS[found[0].kind]
+      : "good",
+    body: `<ul class="found">${failed}${list}</ul>${ceilings}${damaged}${
       usage.deployments.map((one) => deployment(one, now, end)).join("")
     }${WHO}`,
   };

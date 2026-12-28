@@ -6,7 +6,7 @@
 
 import { assertEquals, assertRejects } from "@std/assert";
 import { encodeBase64 } from "@std/encoding/base64";
-import { bigQuery, METADATA_TOKEN_URL } from "./gcp.ts";
+import { bigQuery, BigQueryError, METADATA_TOKEN_URL } from "./gcp.ts";
 import { test } from "@commonfabric/test-support/test";
 
 // One request as the code issued it, normalized through Request so headers and
@@ -138,6 +138,41 @@ test("bigQuery: the query is standard SQL and the response grid is flattened", a
   // Legacy SQL parses the same text differently; the queries are written as standard SQL.
   assertEquals(JSON.parse(query.body), { query: "SELECT cost FROM t", useLegacySql: false, timeoutMs: 25_000 });
   assertEquals(result, [["1", ""], ["2", "b"]]);
+});
+
+test("bigQuery: the rows of every page are returned, asked for by the job's name", async () => {
+  const page = (row: string, pageToken?: string) =>
+    json({
+      jobComplete: true,
+      jobReference: { jobId: "job/1", location: "US" },
+      pageToken,
+      rows: [{ f: [{ v: row }] }],
+    });
+  const { calls, result } = await withFetch(
+    (_c, i) => [json({ access_token: "t" }), page("1", "a&b"), page("2", "c"), page("3")][i],
+    () => bigQuery("p", "SELECT 1", noEnv),
+  );
+  assertEquals(result, [["1"], ["2"], ["3"]]);
+  assertEquals(calls.slice(2).map(({ method, url }) => [method, url]), [
+    ["GET", "https://bigquery.googleapis.com/bigquery/v2/projects/p/queries/job%2F1?pageToken=a%26b&location=US"],
+    ["GET", "https://bigquery.googleapis.com/bigquery/v2/projects/p/queries/job%2F1?pageToken=c&location=US"],
+  ]);
+});
+
+test("bigQuery: a further page that cannot be asked for, or fails, is an error", async () => {
+  const first = { jobComplete: true, pageToken: "a", rows: [] };
+  const run = (...answers: Response[]) =>
+    withFetch(
+      (_c, i) => i === 0 ? json({ access_token: "t" }) : answers[i - 1],
+      () => bigQuery("p", "SELECT 1", noEnv),
+    );
+  const nameless = await assertRejects(() => run(json(first)), Error);
+  assertEquals(nameless.message, "bigquery returned a further page without its job");
+  const failed = await assertRejects(
+    () => run(json({ ...first, jobReference: { jobId: "j" } }), json({}, 500)),
+    BigQueryError,
+  );
+  assertEquals(failed.status, 500);
 });
 
 test("token exchange rejected: the status is reported, not swallowed into a token", async () => {

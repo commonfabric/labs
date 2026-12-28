@@ -47,10 +47,23 @@ export function report(
   });
 }
 
-/** What `jobs.query` answers with `rows`, given oldest first. */
+/** A line that says everything together passed the ceiling on requests. */
+export function ceilingLine(host: string, hour: number, written: number): Row {
+  return line(host, written, {
+    event: "memory-router-usage-ceiling",
+    hour: hour / 1000,
+    scope: "everything",
+    scope_hash: null,
+    resource: "requests",
+    ceiling: 5,
+    used: 6,
+  });
+}
+
+/** What `jobs.query` answers with `rows`. */
 export function queryResult(rows: readonly Row[]): Response {
   return Response.json({
     jobComplete: true,
-    rows: rows.toReversed().map((row) => ({ f: row.map((v) => ({ v })) })),
+    rows: rows.map((row) => ({ f: row.map((v) => ({ v })) })),
   });
 }
