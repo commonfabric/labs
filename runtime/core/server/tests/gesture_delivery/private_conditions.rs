@@ -714,8 +714,9 @@ async fn a_tab_leaves_out_an_element_in_a_row_that_its_own_private_value_brings(
 async fn a_tab_leaves_out_an_element_that_its_own_private_list_brings() {
     let answer = r#"<h2>{generateText({ prompt: "" }).result ?? "idle"}</h2>"#;
     let many = "box.many > 0 && <p>ELEMENT</p>";
-    // The compiler refuses these rows for a private list.
-    let rows = "s.notes.map((note) => <p>{note.text}ELEMENT</p>)";
+    // The compiler refuses these rows for a private list. They read nothing that
+    // the space stores, because the server computes such rows without the list.
+    let rows = "s.notes.map((note) => <p><Plain /></p>)";
     let lists = ["Private<Default<Note[], []>>", "Default<Note[], []>"];
     for (condition, list, there) in [
         (many, lists[0], false),
