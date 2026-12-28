@@ -2115,20 +2115,56 @@ mod tests {
         );
     }
 
+    fn refused_request(sub: u32, reason: u8, detail: &[u8]) -> Vec<u8> {
+        let mut request = b"CRAB\x01\x06".to_vec();
+        request.extend((21 + detail.len() as u32).to_le_bytes());
+        request.extend(1u64.to_le_bytes());
+        request.extend(sub.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(reason);
+        request.extend(detail);
+        request.extend([0; 4]);
+        request
+    }
+
     /// A mounted view can be refused at a limit, or for a plan that the server
     /// cannot run. The host says which.
     #[test]
-    fn a_refusal_with_a_reason_removes_the_view() {
-        for (reason, detail) in [(4, vec![1, 0, 0, 0, 1, 0, 0, 0, 0]), (5, vec![])] {
-            let mut request = b"CRAB\x01\x06".to_vec();
-            request.extend((21 + detail.len() as u32).to_le_bytes());
-            request.extend(1u64.to_le_bytes());
-            request.extend([7, 0, 0, 0, 1, 0, 0, 0, reason]);
-            request.extend(&detail);
-            request.extend([0; 4]);
-            let reply = Core::default().deliver(&request);
+    fn accepts_each_refusal_reason() {
+        let limit = [1, 0, 0, 0, 1, 0, 0, 0, 0];
+        let retry = 250u32.to_le_bytes();
+        for (sub, reason, detail) in [
+            (7, 0, &[][..]),
+            (7, 1, &retry),
+            (0, 2, &[]),
+            (7, 3, &[]),
+            (7, 4, &limit),
+            (7, 5, &[]),
+        ] {
+            let reply = Core::default().deliver(&refused_request(sub, reason, detail));
             assert_eq!(reply, b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0");
         }
+    }
+
+    #[test]
+    fn a_malformed_refusal_leaves_the_delivery_number_free() {
+        let mut core = Core::default();
+        // A busy reply carries its delay. A limit carries its kind and value.
+        // The two missing-target codes belong to different requests.
+        for (sub, code, detail) in [
+            (7, 1, &[0; 3][..]),
+            (7, 2, &[]),
+            (0, 3, &[]),
+            (7, 4, &[0; 8]),
+            (7, 6, &[]),
+        ] {
+            let reply = core.deliver(&refused_request(sub, code, detail));
+            assert_eq!(reply[5], 1, "subscription {sub}, reason {code}");
+        }
+        let mut missing = refused_request(7, 5, &[]);
+        missing[22..26].fill(0);
+        assert_eq!(core.deliver(&missing)[5], 1);
+        assert_eq!(core.deliver(&refused_request(7, 5, &[]))[5], 0);
     }
 
     #[test]
