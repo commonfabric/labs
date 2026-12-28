@@ -212,6 +212,15 @@ pub enum Audience {
     Everyone,
 }
 
+/// What a runtime update may do to a pattern.
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum RuntimeUpdates {
+    /// Withdraw an owner's statement. One in the pattern's source stays.
+    Allow,
+    /// It may not make a label, a writer list or a check less strict.
+    NeverRelax,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Mode {
     Auto,
@@ -585,6 +594,12 @@ pub enum Command {
     },
     /// Remove an instance
     Remove { space: String, instance: String },
+    /// State whether an update of the runtime may loosen a pattern
+    RuntimeUpdates {
+        space: String,
+        lineage: String,
+        setting: RuntimeUpdates,
+    },
     /// Forget a lineage with no remaining instances
     Forget { space: String, lineage: String },
     /// Read the lineage catalog

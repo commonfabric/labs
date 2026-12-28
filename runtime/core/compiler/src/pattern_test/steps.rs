@@ -336,7 +336,8 @@ impl Context<'_> {
             op @ ("sends" | "reviews" | "presses") => {
                 let press = op == "presses" || (op == "reviews" && c.arguments.len() == 4);
                 let reviewed = op == "reviews";
-                let count = if press { 1 } else { 2 };
+                let placed = op == "presses" && c.arguments.len() == 2;
+                let count = if press && !placed { 1 } else { 2 };
                 let args = m.args(c, count + if reviewed { 3 } else { 0 })?;
                 let review = if reviewed {
                     let Expression::ArrayExpression(tags) = args[count + 2].without_parentheses()
@@ -397,24 +398,29 @@ impl Context<'_> {
                 };
                 if press {
                     let control = self.control(args[0])?;
+                    let at = placed.then(|| self.place(args[1])).transpose()?;
                     if reviewed && control.role != "button" {
                         return Err(m.error(args[0].span(), "review a button by name"));
                     }
                     if !reviewed && chain.is_none() {
-                        return Ok(Action::Activate(actor, control, Activation::Press));
+                        return Ok(Action::Activate(actor, control, Activation::Press(at)));
                     }
                     // A send to [UI] carries a selector. The runner obtains
                     // both the handler and its arguments from the projection.
+                    let mut selector = Map::from([
+                        ("role".into(), Expr::String(control.role)),
+                        ("name".into(), Expr::String(control.name)),
+                    ]);
+                    for (name, value) in ["x", "y"].into_iter().zip(at.into_iter().flatten()) {
+                        selector.insert(name.into(), Expr::Number(Number::new(value)));
+                    }
                     return Ok(Action::Send(
                         actor,
                         Export {
                             instance: control.instance,
                             name: "[UI]".into(),
                         },
-                        Expr::Record(Map::from([
-                            ("role".into(), Expr::String(control.role)),
-                            ("name".into(), Expr::String(control.name)),
-                        ])),
+                        Expr::Record(selector),
                         outcome,
                         review,
                     ));
@@ -575,6 +581,34 @@ impl Context<'_> {
             Some(Expr::Record(fields)),
             self.expected(expected, &shape)?,
         )))
+    }
+
+    /// The place in `{ at: [0.25, 0.8] }`.
+    fn place(&self, e: &Expression) -> Result<[f64; 2]> {
+        let bad = || {
+            let message = "write the place as `{ at: [0.25, 0.8] }`, each from 0 to 1";
+            self.module.error(e.span(), message)
+        };
+        let Expression::ObjectExpression(options) = e else {
+            return Err(bad());
+        };
+        let [ObjectPropertyKind::ObjectProperty(at)] = options.properties.as_slice() else {
+            return Err(bad());
+        };
+        let Expression::ArrayExpression(place) = &at.value else {
+            return Err(bad());
+        };
+        if at.key.static_name().as_deref() != Some("at") || place.elements.len() != 2 {
+            return Err(bad());
+        }
+        let mut found = [0.0; 2];
+        for (found, element) in found.iter_mut().zip(&place.elements) {
+            *found = match element.as_expression() {
+                Some(Expression::NumericLiteral(n)) if (0.0..=1.0).contains(&n.value) => n.value,
+                _ => return Err(bad()),
+            };
+        }
+        Ok(found)
     }
 
     fn control(&self, e: &Expression) -> Result<Control> {

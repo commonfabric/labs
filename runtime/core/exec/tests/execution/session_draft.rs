@@ -10,7 +10,10 @@ use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
-fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
+pub(super) fn mount_draft(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> (BrowserCore, u32) {
     let (first, _) = draft(source, prepare);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
@@ -26,11 +29,19 @@ fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (Brow
     (core, instance)
 }
 
-fn draft(
+pub(super) fn draft(
     source: &str,
     prepare: impl FnOnce(&mut ExecutablePlan),
 ) -> (First, Box<commonfabric_core_compiler::CompiledPlan>) {
     let compiled = compile_pattern(source);
+    (page(&compiled, prepare), compiled)
+}
+
+/// Delivers the list view of a compiled pattern without any stored row.
+pub(super) fn page(
+    compiled: &commonfabric_core_compiler::CompiledPlan,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> First {
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
     prepare(&mut plan);
     let lock = &compiled.updated_lock;
@@ -65,7 +76,7 @@ fn draft(
             }
         }
     }
-    (first, compiled)
+    first
 }
 
 fn submit_draft(source: &str) -> Result<Submission, Refusal> {
@@ -73,7 +84,7 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     core.submit_with(typed(instance, "Milk"), 2., Ok)
 }
 
-fn typed(instance: u32, text: &str) -> Gesture {
+pub(super) fn typed(instance: u32, text: &str) -> Gesture {
     let value = Literal::String { value: text.into() };
     Gesture {
         event_type: "cf-input".into(),

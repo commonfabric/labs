@@ -508,6 +508,10 @@ impl Snapshot<'_> {
             schema.value_columns().join(", ")
         );
 
+        let mut deliver = |rows| {
+            super::unwanted::check()?;
+            consume(rows)
+        };
         let mut ranges = Vec::<Vec<RawRow>>::new();
         self.db.scan(&select, params_from_iter(owner), |raw| {
             if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
@@ -536,6 +540,7 @@ impl Snapshot<'_> {
         let mut last = HashMap::new();
         let mut addresses = Vec::with_capacity(ranges.len());
         for (i, part) in ranges.iter().enumerate() {
+            super::unwanted::check()?;
             let mut keys = Vec::new();
             for row in part {
                 row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
@@ -562,7 +567,7 @@ impl Snapshot<'_> {
                 .enumerate()
             {
                 if tasks.len() == width {
-                    consume(
+                    deliver(
                         tasks
                             .pop_front()
                             .unwrap()
@@ -570,6 +575,8 @@ impl Snapshot<'_> {
                             .map_err(|_| Error::Format("Row decoder failed"))??,
                     )?;
                 }
+                // Rows without external values are decoded without a statement.
+                super::unwanted::check()?;
                 let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
                 for (hash, _) in &values {
                     if last[hash] == i {
@@ -581,10 +588,12 @@ impl Snapshot<'_> {
                     let decoded = part
                         .into_iter()
                         .map(|row| {
+                            super::unwanted::check()?;
                             *attempted += 1;
                             row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    super::unwanted::check()?;
                     if let Some(visit) = parallel {
                         visit(ScanBatch::Rows(&decoded));
                     }
@@ -595,21 +604,25 @@ impl Snapshot<'_> {
                     if let Some(visit) = inline {
                         visit(ScanBatch::Rows(&decoded));
                     }
-                    consume(decoded)?;
+                    deliver(decoded)?;
                     continue;
                 }
                 if i + 1 == count {
                     let last = decode();
                     for task in tasks {
-                        consume(
+                        deliver(
                             task.join()
                                 .map_err(|_| Error::Format("Row decoder failed"))??,
                         )?;
                     }
-                    consume(last?)?;
+                    deliver(last?)?;
                     break;
                 }
-                tasks.push_back(std::thread::Builder::new().spawn_scoped(scope, decode)?);
+                let asked = super::unwanted::asked();
+                tasks.push_back(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || asked.during(decode))?,
+                );
             }
             Ok(())
         });

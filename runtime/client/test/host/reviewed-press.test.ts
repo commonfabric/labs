@@ -404,7 +404,7 @@ async function page(
     kind: "Mount",
     instance: 1,
     templateKey: key(1, plan),
-    parent: { kind: "root" },
+    parent: { kind: "root", subId: 1 },
   };
   let templates = screen;
   let changes: Change[] = [
@@ -505,6 +505,7 @@ async function page(
         const event: EventMessage = {
           kind: "event",
           clientEventId: eventId(events + 1),
+          statement: new Uint8Array(25),
           space: elsewhere ? row : plan,
           instance: row,
           handler: 1,
@@ -531,6 +532,8 @@ async function page(
         taken.push(payload?.value ?? payload?.message ?? "press");
         return none;
       },
+      encodeLocate: () => none,
+      decodeLocate: () => [],
       decodeSubmit: batch,
       decodeChanges: batch,
       encodeDelivery: (bytes) => bytes,
@@ -761,6 +764,7 @@ async function page(
     unrelated() {
       host.submit({
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "click",
         handles: {},
@@ -1540,6 +1544,7 @@ describe("a press on a reviewed control", () => {
     f.addRow("Bob");
     f.host.submit({
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "click",
       handles: {},
@@ -1581,6 +1586,19 @@ describe("a press on a reviewed control", () => {
     expect([...f.made]).toEqual([[eventId(1), 1000], [eventId(2), 1000]]);
   });
 
+  for (const confirmed of [false, true]) {
+    const how = confirmed ? "with" : "without";
+    it(`names the delivery that the person saw, ${how} a confirmation`, async () => {
+      await using f = await page([0], "input", { confirmed });
+      const pressed = f.press();
+      // The page shows the second delivery before the press is sent.
+      f.deliver({ 1: "$11" });
+      await pressed;
+      const statement = f.sent[0].statement!.slice();
+      expect(new DataView(statement.buffer).getBigUint64(0, true)).toBe(1n);
+    });
+  }
+
   describe("on the server's drawing", () => {
     const pages = {
       "a button": { press: "press", options: {} },
@@ -1602,6 +1620,8 @@ describe("a press on a reviewed control", () => {
         await f.render();
         expect(f.taken).toEqual([press]);
         expect(f.sent).toHaveLength(1);
+        const statement = f.sent[0].statement!.slice();
+        expect(new DataView(statement.buffer).getBigUint64(0, true)).toBe(1n);
         f.expectSigned(f.sent[0], { 1: "$10" });
         expect(f.refusals).toEqual([]);
       });
