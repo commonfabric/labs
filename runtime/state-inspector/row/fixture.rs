@@ -343,7 +343,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rusqlite::params![lineage.0, link.row, rmp_serde::to_vec(&link)?],
     )?;
     let binding = outbox::Binding {
-        grant: [5; 32],
         idempotent: true,
         response_label: Label::default(),
         instance: *id.as_bytes(),
