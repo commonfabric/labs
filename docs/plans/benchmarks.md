@@ -152,8 +152,9 @@ After a failed comparison, the workflow does these steps:
    published, and not for every commit. When it cannot narrow the range further,
    for example because the time for the search has run out, the run's summary
    says why and gives the range that remains. When one commit is left, it times
-   that commit and the version before it once more. If the commit did not add at
-   least half of the slowdown, it is not confirmed, and the whole range remains.
+   that commit and the version before it once more. The commit is confirmed when
+   the version before it is fast, the commit is slow, and it adds at least half
+   of the slowdown. Otherwise the whole range remains.
 3. It comments on the pull request that merged as that commit. The comment names
    the action, the timings before and after, the limit and the run, and says
    what the author can do. When more than one commit is left, or the one commit
