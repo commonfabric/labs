@@ -61,7 +61,7 @@ const causeSchema = z.object({
     z.object({ sha: commit, author: z.string(), title: z.string() }),
   ).min(1),
 
-  /** Why more than one commit is left, when the search stopped early. */
+  /** Why the cause is not known to be one commit, if it is not. */
   unresolved: z.string().optional(),
 });
 
@@ -144,7 +144,9 @@ function causeText(cause: Slowdown["cause"]) {
   const last = commits[commits.length - 1].sha;
   return [
     commits.length === 1
-      ? "The first version over the limit is this commit:"
+      ? unresolved === undefined
+        ? "The first version over the limit is this commit:"
+        : `The cause can be this commit. ${literal(unresolved)}`
       : `The cause is one of the ${commits.length} commits in ` +
         `[${after.slice(0, 12)}...${last.slice(0, 12)}]` +
         `(${REPOSITORY}/compare/${after}...${last}). ` +

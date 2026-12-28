@@ -145,11 +145,12 @@ describe("benchmark-comment", () => {
           slowdown("Glaze", ["b", "c"], "The time ran out."),
           slowdown("Fry"),
           slowdown("Knead", ["d"]),
+          slowdown("Proof", ["b"], "It was fast later."),
         ),
       );
       expect(pulls.held).toEqual([]);
       expect(reports).toEqual([
-        'No single commit is known to have slowed "Glaze", "Fry".',
+        'No single commit is known to have slowed "Glaze", "Fry", "Proof".',
         `No pull request merged as ${sha("d")}, which slowed "Knead".`,
       ]);
     });
@@ -164,6 +165,14 @@ describe("benchmark-comment", () => {
       expect(text).toContain("The time ran out.");
       expect(text).toContain("Change b, by Ada");
       expect(text).toContain("Change c, by Ada");
+    });
+
+    it("says when the only possible commit was not confirmed", () => {
+      const text = summaryOf(
+        findingWith(slowdown("Glaze", ["b"], "It was fast later.")),
+      );
+      expect(text).toContain("can be this commit. It was fast later.");
+      expect(text).not.toContain("The first version over the limit");
     });
 
     it("lists the commits once for the actions that share them", () => {

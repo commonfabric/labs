@@ -7,7 +7,7 @@
 import { cpus } from "@node/os";
 import { fromFileUrl, join, resolve } from "@std/path";
 
-import { type Cause, findCause } from "./bench-cause.ts";
+import { type Cause, findCause, type Timer } from "./bench-cause.ts";
 
 /** What one run of a benchmark measured. */
 export interface Run {
@@ -563,7 +563,9 @@ export async function guard(benchmark: Benchmark, options: Options) {
 
     const started = Date.now();
     let longest = benchmark.versionMinutes * 60_000;
-    const timed = new Map<string, Promise<{ runs: Run[]; beside: Run[] }>>();
+    type Timed = Map<string, Promise<{ runs: Run[]; beside: Run[] }>>;
+    // The actions share timings. Those that confirm a cause are taken anew.
+    const searched: Timed = new Map(), checked: Timed = new Map();
     const time = async (sha: string) => {
       const begun = Date.now();
       await run(old, "git", ["checkout", "--force", "--detach", sha]);
@@ -581,6 +583,16 @@ export async function guard(benchmark: Benchmark, options: Options) {
       }
       return { runs, beside };
     };
+    const timer = (timed: Timed, change: Change): Timer => ({
+      isSlow: async (sha) => {
+        if (!timed.has(sha)) timed.set(sha, time(sha));
+        const { runs, beside } = await timed.get(sha)!;
+        return hasSlowdown(benchmark, change, runs, beside);
+      },
+      hasTime: (sha) =>
+        timed.has(sha) ||
+        Date.now() - started + longest <= options.searchMinutes * 60_000,
+    });
     const passed = options.passed &&
       await lastRelated(root, options.passed, paths);
     for (const change of slow) {
@@ -592,14 +604,8 @@ export async function guard(benchmark: Benchmark, options: Options) {
             commits: commits.map(({ sha }) => sha),
             ...(passed && { passed }),
           },
-          async (sha) => {
-            if (!timed.has(sha)) timed.set(sha, time(sha));
-            const { runs, beside } = await timed.get(sha)!;
-            return hasSlowdown(benchmark, change, runs, beside);
-          },
-          (sha) =>
-            timed.has(sha) ||
-            Date.now() - started + longest <= options.searchMinutes * 60_000,
+          timer(searched, change),
+          timer(checked, change),
         ),
       );
       await write();
