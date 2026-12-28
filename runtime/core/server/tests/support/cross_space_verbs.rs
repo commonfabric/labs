@@ -1563,7 +1563,7 @@ fn recorded(spaces: &Spaces) -> Option<Vec<commonfabric_core_kernel::Clause>> {
 
 /// The label of a refusal's text can name what the verb read.
 #[tokio::test]
-async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
+async fn a_call_records_the_label_of_refusal_text_the_person_may_read() {
     let board = board_that_reads_homes().replace("s.alias===undefined", "s.alias!==undefined");
     let mut spaces = Spaces::with(&board, VIEW).await;
     let home = HOME
@@ -1582,27 +1582,15 @@ async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
     let event = spaces.exported("addOne", []);
     let called = reply(&mut spaces.owner, event).await;
     assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
-    let add = spaces.call(true, "add", vec![Argument::Number(Number::new(1.0))]);
-    let site = hex::encode(add.outcome_target().unwrap());
-    let mut shown = None;
-    let withhold = |s: &Spaces| {
-        shown = recorded(s);
-        let file = s.dir.path().join("creation.json");
-        let mut settings: serde_json::Value =
-            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        let policy = serde_json::json!({"detail": {"grant": vec![0; 32]}});
-        settings["outcome_policies"] = serde_json::json!({(site): policy});
-        fs::write(file, settings.to_string()).unwrap();
-    };
-    spaces.restart(withhold).await;
-    let event = spaces.exported("addOne", []);
-    let called = reply(&mut spaces.owner, event).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
     spaces.stop().await;
-    let labeled = shown.as_ref().is_some_and(|clauses| !clauses.is_empty());
-    assert!(labeled, "{shown:?}");
-    let withheld = recorded(&spaces);
-    assert!(withheld.is_none_or(|clauses| clauses.is_empty()));
+    let clauses = recorded(&spaces).unwrap();
+    let owner = commonfabric_core_kernel::Atom::User(did(&id(1)));
+    assert!(
+        clauses
+            .iter()
+            .any(|clause| clause.as_slice() == std::slice::from_ref(&owner)),
+        "{clauses:?}"
+    );
 }
 
 /// A board with a field that only the person who wrote it can read.

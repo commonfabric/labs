@@ -1056,6 +1056,7 @@ pub(crate) fn captured_world(
         issue_instance: parent.issue_instance,
         unread_states: parent.unread_states.clone(),
         issues: None,
+        lent: Default::default(),
         requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),

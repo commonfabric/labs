@@ -54,9 +54,14 @@ fn member_copy(frame: &Frame<'_>) -> bool {
 }
 
 impl Machine<'_, '_, '_> {
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
-        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+        self.constant_of(self.plan, id)
+    }
+
+    /// Reads a constant of `plan`, which can be the plan of another instance.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn constant_of(&mut self, plan: &ExecutablePlan, id: ConstantId) -> Step<Datum> {
+        let Some(Constant::Value { value, .. }) = plan.constants.get(id.0 as usize) else {
             return Err(Failure::invalid_plan());
         };
         let mut root = Some((value, 0));
@@ -1552,7 +1557,10 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Value> {
         use crate::{
-            outbox::native::{self, Request},
+            outbox::{
+                derived::request_fuel,
+                native::{self, Request},
+            },
             requests::{Asked, Reply},
         };
         use commonfabric_core_ir::identity::Id;
@@ -1611,6 +1619,7 @@ impl Machine<'_, '_, '_> {
                 Ok(key) => {
                     let asked = Asked {
                         rule,
+                        fuel: request_fuel(&request.bytes),
                         response: Id::from_bytes(key.row_id(self.environment.identity)),
                         key,
                         rows: selected,
@@ -1624,7 +1633,21 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
-                    if let Some(row) = self.environment.world.rows.get(&stored) {
+                    let rows = &self.environment.world.rows;
+                    let current = rows.get(&stored);
+                    let answer = current.or_else(|| {
+                        let sink = host.previous_sink(rule)?;
+                        let previous = key.with_sink(sink, &request.bytes);
+                        let stored = crate::RowKey {
+                            relation: RelationId(rule.0),
+                            id: Id::from_bytes(previous.row_id(self.environment.identity)),
+                        };
+                        if self.trace_reads {
+                            self.overlay.reads.rows.insert(stored.clone());
+                        }
+                        rows.get(&stored)
+                    });
+                    let reply = if let Some(row) = answer {
                         self.operand(&row.existence)?;
                         for field in row.fields.values() {
                             self.operand(&field.label)?;
@@ -1639,6 +1662,14 @@ impl Machine<'_, '_, '_> {
                         let reply = request
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
+                        Some(reply)
+                    } else {
+                        None
+                    };
+                    // Only settled answers survive a change of destination.
+                    if let Some(reply) = reply
+                        && (current.is_some() || !matches!(reply, Reply::Pending))
+                    {
                         if !matches!(reply, Reply::Settled(Ok(_))) {
                             host.unsettled(asked, matches!(reply, Reply::Pending));
                         }

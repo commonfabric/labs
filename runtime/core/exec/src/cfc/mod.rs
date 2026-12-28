@@ -133,8 +133,13 @@ impl Session {
     }
 
     pub(crate) fn owns(&self, required: &Text) -> bool {
+        self.acts_for(self.owner.as_ref(), required)
+    }
+
+    /// Whether this person is `required`, and `owner` is as well.
+    pub(crate) fn acts_for(&self, owner: Option<&Text>, required: &Text) -> bool {
         !required.index_key().is_empty()
-            && self.owner.as_ref() == Some(required)
+            && owner == Some(required)
             && matches!(&*self.principal.value, Value::Principal(actor) if actor == required)
     }
 
