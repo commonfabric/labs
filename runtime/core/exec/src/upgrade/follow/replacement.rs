@@ -27,7 +27,6 @@ pub struct Replacement<'a> {
     actor: PrincipalId,
     target: Target,
     ingress: Digest,
-    evidence: Evidence,
 }
 
 impl Publication {
@@ -97,19 +96,6 @@ impl Publication {
             }
             _ => return None,
         };
-        // RULING-PENDING(LABEL-97). The kernel gates use of this link
-        // independently of the paired sink and verb decisions below.
-        let evidence = Evidence::Replacement {
-            link: SuccessionLink {
-                issuer: entry.publisher,
-                lineage: entry.lineage,
-                from_plan: old.hash().0,
-                to_plan: next.hash().0,
-            },
-            source_space: entry.source,
-            installed: Some(installation(follow, at.space)),
-            replacement_lineage: *lineage,
-        };
         Some(Replacement {
             old,
             next,
@@ -117,7 +103,6 @@ impl Publication {
             verbs,
             follow,
             actor,
-            evidence,
             target: Target {
                 lineage: *lineage,
                 source_space: *source,
@@ -148,9 +133,6 @@ impl Replacement<'_> {
     }
     pub fn settings(&self) -> Settings {
         self.follow.settings
-    }
-    pub fn evidence(&self) -> Evidence {
-        self.evidence
     }
 
     /// Returns only the additional bindings. Conflicting concrete sinks

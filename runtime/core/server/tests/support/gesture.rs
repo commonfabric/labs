@@ -25,6 +25,7 @@ use commonfabric_core_compiler::{
     isolated::{read_frame, write_frame},
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
+use commonfabric_core_protocol::{statement::Provenance, wire::Reader};
 use commonfabric_core_server::{HostResult, protocol::*};
 use commonfabric_core_store::{
     binding::Store,
@@ -97,9 +98,7 @@ pub struct Element {
 
 /// Whether the bytes of a message contain a text.
 pub fn carries(message: &ServerMessage, text: &str) -> bool {
-    let bytes = message.encode().unwrap();
-    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    bytes.windows(text.len()).any(|part| part == text)
+    holds(&message.encode().unwrap(), text)
 }
 
 /// A snapshot in DOM order, including any refusal in this render batch.
@@ -242,6 +241,16 @@ struct Viewer {
     held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
+    /// What the server sent since the page opened.
+    received: Vec<u8>,
+    /// What the core told the renderer since `commands_hold` last asked.
+    commands: Vec<u8>,
+}
+
+/// Whether `bytes` contain `text` in the encoding of rows and commands.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(text.len()).any(|part| part == text)
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -279,12 +288,15 @@ impl Viewer {
             positions: first.positions,
             held: vec![],
             delivered: 0,
+            received: vec![],
+            commands: vec![],
         };
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
+        self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
         let bytes = self.renderer.read();
         if bytes.is_empty() {
@@ -301,6 +313,7 @@ impl Viewer {
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
         let mut bytes = message.encode().unwrap();
+        self.received.extend(&bytes);
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
         let reply = self.core.deliver(&bytes);
@@ -315,15 +328,25 @@ impl Viewer {
     }
 
     /// Returns the values that the core gives for the control `request`.
-    fn tab_values(&mut self, request: &[u8]) -> Option<Vec<u8>> {
+    fn tab_values(&mut self, request: &[u8]) -> Option<(Vec<u8>, ReadOptions)> {
         let reply = self.core.deliver(request);
         match success(&reply) {
             [] => None,
-            // A count of one, the subscription's number, and a blob.
+            // The first blob holds the values. The second states their origin.
             edits => {
-                assert_eq!(edits[..4], 1u32.to_le_bytes());
-                assert_eq!(edits[4..8], self.subscription.to_le_bytes());
-                Some(edits[12..].to_vec())
+                let mut read = Reader::payload(edits);
+                assert_eq!(read.u32().unwrap(), 1);
+                assert_eq!(read.u32().unwrap(), self.subscription);
+                let length = read.u32().unwrap() as usize;
+                let values = read.take(length).unwrap().to_vec();
+                let length = read.u32().unwrap() as usize;
+                let origin = Provenance::decode(read.take(length).unwrap()).unwrap();
+                read.finish().unwrap();
+                let options = ReadOptions {
+                    provenance: (!values.is_empty()).then_some(origin),
+                    ..Default::default()
+                };
+                Some((values, options))
             }
         }
     }
@@ -729,11 +752,16 @@ impl Harness {
                 request.extend(viewer.subscription.to_le_bytes());
                 viewer.tab_values(&request)
             } else {
-                let values = self.resumed_values(index);
+                let values = self.resumed(index);
                 self.connect(index).await;
                 values
             };
-            brought.push(values.clone().unwrap_or_default());
+            brought.push(
+                values
+                    .as_ref()
+                    .map(|(values, _)| values.clone())
+                    .unwrap_or_default(),
+            );
             self.subscribe(index, held.clone(), values, None, !connected)
                 .await;
         }
@@ -904,7 +932,13 @@ impl Harness {
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
             viewer.send(ClientMessage::Event(event.clone())).await;
-            let frame = viewer.frame().await;
+            // Changes of other people can come before the answer.
+            let frame = loop {
+                let frame = viewer.frame().await;
+                if !frame.outcomes.is_empty() {
+                    break frame;
+                }
+            };
             let [receipt] = frame.outcomes.as_slice() else {
                 panic!("Expected one settlement, got {:?}", frame.outcomes)
             };
@@ -940,6 +974,10 @@ impl Harness {
     /// reads no value of its own.
     #[allow(dead_code)]
     pub fn resumed_values(&mut self, index: usize) -> Option<Vec<u8>> {
+        self.resumed(index).map(|(values, _)| values)
+    }
+
+    fn resumed(&mut self, index: usize) -> Option<(Vec<u8>, ReadOptions)> {
         self.viewers[index].tab_values(b"CRAB\x01\x47\0\0\0\0")
     }
 
@@ -1003,7 +1041,7 @@ impl Harness {
     /// Continues the same page and names the plans that it holds.
     #[allow(dead_code)]
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
-        let values = self.resumed_values(index);
+        let values = self.resumed(index);
         let current = values.is_none().then_some(self.viewers[index].positions);
         self.connect(index).await;
         self.subscribe(index, plans, values, current, true).await
@@ -1014,7 +1052,14 @@ impl Harness {
     pub async fn reconnect_stating(&mut self, index: usize, values: Vec<u8>) {
         let held = self.viewers[index].held.clone();
         self.connect(index).await;
-        self.subscribe(index, held, Some(values), None, true).await;
+        self.subscribe(
+            index,
+            held,
+            Some((values, ReadOptions::default())),
+            None,
+            true,
+        )
+        .await;
     }
 
     /// Replaces the connection of a page.
@@ -1035,12 +1080,13 @@ impl Harness {
         &mut self,
         index: usize,
         plans: Vec<[u8; 32]>,
-        values: Option<Vec<u8>>,
+        values: Option<(Vec<u8>, ReadOptions)>,
         positions: Option<Positions>,
         fresh: bool,
     ) -> ServerMessage {
         let viewer = &mut self.viewers[index];
         viewer.request += 1;
+        let (session_values, options) = values.unwrap_or_default();
         let request = SubscribeMessage {
             sub_id: viewer.subscription,
             request_id: viewer.request,
@@ -1055,9 +1101,14 @@ impl Harness {
             held_plan_hashes: plans,
             positions,
             include_changes: false,
-            session_values: values.unwrap_or_default(),
+            session_values,
         };
-        viewer.send(ClientMessage::Subscribe(request)).await;
+        let bytes = request.encode_read(&options).unwrap();
+        viewer
+            .socket
+            .send(Message::Binary(bytes.into()))
+            .await
+            .unwrap();
         let message = receive(&mut viewer.socket).await;
         let mode = match &message {
             ServerMessage::First(first) => {
@@ -1085,6 +1136,18 @@ impl Harness {
     pub async fn first(&self, signer: u8) -> FirstMessage {
         let page = connect_view(self.addr, SPACE, self.hash, signer, false, self.root);
         page.await.1
+    }
+
+    /// Whether the server sent `text` to an open page.
+    #[allow(dead_code)]
+    pub fn received(&self, index: usize, text: &str) -> bool {
+        holds(&self.viewers[index].received, text)
+    }
+
+    /// Whether the core told the renderer `text` since the last call.
+    #[allow(dead_code)]
+    pub fn commands_hold(&mut self, index: usize, text: &str) -> bool {
+        holds(&std::mem::take(&mut self.viewers[index].commands), text)
     }
 
     /// Waits until the server ends a page's connection. Before that, the page

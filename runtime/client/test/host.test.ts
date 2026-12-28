@@ -418,6 +418,8 @@ function fixture(
       writer.u32(behind);
       return writer.finish();
     },
+    encodeLocate: () => success(),
+    decodeLocate: () => [],
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
     encodeDelivery(bytes, _ordinal, mode) {
@@ -442,6 +444,8 @@ function fixture(
         for (const [subId, values] of tabs) {
           writer.u32(subId);
           writer.blob(values);
+          // Stands for what the core states about the origin of the values.
+          writer.blob(new Uint8Array(16).fill(subId));
         }
         return writer.finish();
       }
@@ -944,13 +948,14 @@ describe("host", () => {
       f.transport.setConnected(true);
       return f.transport.subscriptions().slice(before);
     };
-    expect(reconnect().map((s) => s.sessionValues)).toEqual([
-      values,
-      undefined,
-    ]);
+    const provenance = new Uint8Array(16).fill(1);
+    const resumed = reconnect();
+    expect(resumed.map((s) => s.sessionValues)).toEqual([values, undefined]);
+    expect(resumed.map((s) => s.provenance)).toEqual([provenance, undefined]);
     // This connection drops too, before the server has answered.
     const [again, other] = reconnect();
     expect(again!.sessionValues).toEqual(values);
+    expect(again!.provenance).toEqual(provenance);
     f.transport.receive(first(again!, 1n));
     f.transport.receive(first(other!, 2n));
     f.resumed.clear();
@@ -963,6 +968,7 @@ describe("host", () => {
     f.resumed.set(1, new Uint8Array());
     const [withheld, unchanged] = reconnect();
     expect(withheld!.positions).toBeUndefined();
+    expect(withheld!.provenance).toBeUndefined();
     expect(unchanged!.positions).toBeDefined();
     f.resumed.clear();
     const [unanswered] = reconnect();
@@ -1936,6 +1942,38 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("states which delivery the page showed when the person made an event", () => {
+      const f = fixture();
+      f.show();
+      const press = (name: string) => {
+        const statement = new Uint8Array(25);
+        f.submit({ event: { ...event(name), statement }, changes: [] });
+      };
+      const numbers = (from: number) =>
+        f.transport.events().slice(from).map(({ statement }) =>
+          new DataView(statement!.slice().buffer).getBigUint64(0, true)
+        );
+      press("first");
+      f.transport.receive(frame(2n, [], [{
+        subId: 1,
+        positions: { space: 11n },
+        delta: empty,
+      }]));
+      // The core has the second delivery, and the page does not show it yet.
+      press("unpainted");
+      f.scheduler.paint();
+      f.transport.receive(frame(3n));
+      f.scheduler.paint();
+      // The third delivery had nothing for this view.
+      press("painted");
+      expect(numbers(0)).toEqual([1n, 1n, 2n]);
+      f.transport.setConnected(false);
+      press("offline");
+      f.transport.setConnected(true);
+      expect(numbers(3)).toEqual([0n, 0n, 0n, 0n]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("paints a stream as text inside the server frame batch", () => {
       const f = fixture();
       f.show();
@@ -2098,12 +2136,14 @@ describe("host", () => {
       f.scheduler.advance(10);
       again = f.transport.subscriptions().slice(4);
       expect(again.map((s) => s.sessionValues)).toEqual([Uint8Array.of(2)]);
+      expect(again[0]!.provenance).toEqual(new Uint8Array(16).fill(1));
 
       // A press has sent the text, so the old one must not come back.
       busy(6n, 1, again[0]!.requestId);
       f.resumed.clear();
       f.scheduler.advance(10);
       again = f.transport.subscriptions().slice(5);
+      expect(again[0]!.provenance).toBeUndefined();
       expect(again.map((s) => [s.sessionValues, s.positions]))
         .toEqual([[undefined, undefined]]);
 
@@ -3554,6 +3594,45 @@ describe("host", () => {
       await closed;
       expect(f.releases).toBe(1);
       expect(f.scheduler.timers.size).toBe(0);
+    });
+
+    it("counts editor packets only against the shared byte limit", async () => {
+      const packet = (seq: bigint) => ({
+        kind: "editors" as const,
+        seq,
+        updates: [{
+          editors: [{
+            subId: 1,
+            view: 2,
+            hole: 3,
+            at: {
+              space: "a1".repeat(32),
+              instance: "a2".repeat(32),
+              path: [],
+              planHash: "a3".repeat(32),
+              template: 4,
+              mount: 5,
+            },
+          }],
+          update: { kind: "snapshot" as const, version: 4n, text: "Milk" },
+        }],
+      });
+      const limit = 257 * encodeMessage(packet(3n)).length +
+        encodeMessage(frame(260n)).length;
+      const f = fixture(undefined, { maxQueuedDeliveryBytes: limit });
+      f.show();
+      const stalled = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => stalled.promise);
+      f.transport.receive(frame(2n));
+      for (let seq = 3n; seq < 260n; seq++) f.transport.receive(packet(seq));
+      f.transport.receive(frame(260n));
+      expect(f.errors).toEqual([]);
+      f.transport.receive(packet(261n));
+      expect(f.errors).toEqual([
+        new Error("Row client delivery backlog exceeded"),
+      ]);
+      await f.host.close();
+      stalled.resolve(success());
     });
 
     it("closes on delivery byte overflow while a core call is stalled", async () => {

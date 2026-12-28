@@ -85,7 +85,6 @@ enum Tag {
     Rekey = 7,
     Refused = 8,
     Minimum = 9,
-    SlotError = 10,
     Threw = 11,
     Outdated = 12,
     Baseline = 13,
@@ -121,11 +120,6 @@ pub(super) fn commands(
                 write.bytes(&plan.0)?;
                 write.u32(template.0)?;
                 write.byte(2)?;
-                instance(write, &parent.instance)?;
-                write.u32(parent.slot)?;
-            }
-            Command::SlotError { parent } => {
-                write.byte(Tag::SlotError as u8)?;
                 instance(write, &parent.instance)?;
                 write.u32(parent.slot)?;
             }

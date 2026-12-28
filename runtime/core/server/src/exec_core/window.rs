@@ -619,6 +619,7 @@ impl DeliveryKind {
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
         let view = ViewId(request.view);
+        let shared_editors = plan.shared_editors().next().is_some();
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
         // contract, including child plans and subsequent provider changes.
@@ -633,7 +634,7 @@ impl DeliveryKind {
                 && cursor::mounted(plan, view, false)
                     .is_some_and(|(mounted, _)| mounted.iter().any(|&id| needs_responses(plan, id)))
         {
-            return if plan.interface.text_editors.is_empty() {
+            return if !shared_editors {
                 Self::Demand
             } else {
                 Self::Session
@@ -641,14 +642,14 @@ impl DeliveryKind {
         }
         // An entry template can bind several independent lists to the
         // viewer's controls. Keep session and provider state on its usual
-        // route, and require an index window for every collection it reads.
-        // An index window cannot resolve what a part looks up.
+        // route, and require a window or an equality range for every list
+        // it reads. An index cannot resolve what a part looks up.
         let single = plan.relations.len() == 1;
         if part_lookups.is_empty()
             && (single
                 || root
                     && plan.rules.is_empty()
-                    && plan.interface.text_editors.is_empty()
+                    && !shared_editors
                     && plan.interface.reviewed_writers.is_empty()
                     && cursor::session_independent(plan))
             && plan
@@ -667,10 +668,10 @@ impl DeliveryKind {
             && named.window_relations().next().is_some()
             && (single || !inputs.provider && named.independent_windows())
         {
-            // A configured root gets the public singleton rows used for
-            // prediction from its queue. Directory instances keep their
-            // windowed projection under the same delivery contract.
-            if !single && !inputs.predicted.is_empty() {
+            // The queue restores each viewer's fields and labels on a
+            // configured root and supplies singleton rows for prediction.
+            // Directory instances restore those fields after selection.
+            if !plan.interface.field_scopes.is_empty() || !single && !inputs.predicted.is_empty() {
                 return Self::Directory;
             }
             return Self::Indexed;
@@ -691,9 +692,7 @@ impl DeliveryKind {
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
-        if (member_view || instance || plan.reads_member_exports())
-            && plan.interface.text_editors.is_empty()
-        {
+        if (member_view || instance || plan.reads_member_exports()) && !shared_editors {
             Self::Directory
         } else {
             Self::Session

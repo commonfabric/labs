@@ -2076,6 +2076,87 @@ async fn public_profile_with_confidential_session_draft() {
     public_profile("PerSession").await;
 }
 
+/// A session that may read public data only gets the same bytes before and
+/// after a person stores a private text that a control of the page shows.
+#[tokio::test]
+async fn a_limited_session_cannot_tell_whether_a_private_text_is_stored() {
+    for scope in ["PerUser", "PerSession"] {
+        for value in ["s.draft", "s.draft ?? ''"] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), 99).await;
+            let source = r#"
+import {pattern, handler, type PatternState, type Confidential, type CurrentPrincipal, type SCOPE, UI}
+    from '@commonfabric/pattern-language';
+type State = {draft: SCOPE<Confidential<string, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]> | undefined>};
+const edit = handler<{detail: {value: string}},State>(({detail},s)=>{s.draft=detail.value;});
+const write = handler<void,State>((_,s)=>{s.draft="unpublished";});
+export const Profile = pattern((s: PatternState<State>) => ({
+    write: write(s), [UI]: <cf-input value={VALUE} oncf-input={edit(s)} />
+}));
+"#
+            .replace("SCOPE", scope)
+            .replace("VALUE", value);
+            let (frame, lock, space) =
+                instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+                    Default::default()
+                })
+                .await;
+            let Value::Bytes(instance) = result(&frame) else {
+                panic!("{frame:?}")
+            };
+            let app = (id(10), instance.as_slice().try_into().unwrap());
+            let view = lock.views.active["entry#Profile.[UI]"];
+            let limit = Scope {
+                reads: Some(vec![]),
+                ..Scope::ALL
+            };
+            let (mut limited, welcome) = server
+                .scoped(1, vec![], Some(limit.encode().unwrap()))
+                .await;
+            assert!(matches!(welcome, Control::Welcome { .. }));
+            let mut full = server.connect(1).await;
+            // Data of a space that not everyone may read is outside the limit.
+            let open = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+            commit(&mut full, space, 4, open).await;
+            let before = read_bytes(&mut limited, app, view, vec![], None).await;
+            // Each session has a `PerSession` text of its own.
+            invoke_unit(&mut full, app, "write", 5).await;
+            let verb = unit_event(&mut limited, app, "write", 6).await;
+            let written = invoke(&mut limited, verb).await;
+            assert!(matches!(
+                &written.replies[0].kind,
+                Outcome::Receipt(outcome)
+                    if matches!(outcome.disposition, Disposition::Committed { .. })
+            ));
+            let after = read_bytes(&mut limited, app, view, vec![], None).await;
+            // The two answers differ in their place in the connection, and in
+            // the positions, which count the writes.
+            let answer = |bytes: &[u8]| {
+                let mut message = ServerMessage::decode(bytes).unwrap();
+                match &mut message {
+                    ServerMessage::First(first) => {
+                        first.seq = 1;
+                        first.positions = Default::default();
+                    }
+                    ServerMessage::Refusal(refusal) => refusal.seq = 1,
+                    _ => panic!("{message:?}"),
+                }
+                message.encode().unwrap()
+            };
+            assert_eq!(answer(&before), answer(&after), "{scope} {value}");
+            assert!(!contains_value(&after, Value::text(&"unpublished".into())));
+            // The control reads the field, which comes beside the rows of the view.
+            // The tab keeps a `PerSession` text, and the server has none to send.
+            let own = read_bytes(&mut full, app, view, vec![], None).await;
+            let text = Value::text(&"unpublished".into());
+            assert_eq!(contains_value(&own, text), scope == "PerUser", "{value}");
+            server.stop().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn confidential_drafts_follow_the_authenticated_user() {
     let dir = tempfile::tempdir().unwrap();
@@ -3041,8 +3122,13 @@ export const Page = pattern((s: PatternState<State>) => {
         let mut reader = server.connect(1).await;
         let rows = rows(&mut reader, app, view, scope).await;
         // No payer is configured for the model.
-        assert_value(&rows, Value::Text("MissingPayer".into()));
+        assert_value(&rows, Value::Text("MissingService".into()));
     }
+    server.stop().await;
+    // From its next start on, the space opens with this instance as its root.
+    let server = Server::start(dir.path(), 99).await;
+    let rows = rows(&mut server.connect(1).await, app, view, None).await;
+    assert_value(&rows, Value::Text("MissingService".into()));
     server.stop().await;
 }
 
@@ -3644,27 +3730,40 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
         + (principalOf(s.either, "authored-for") === viewer ? " either-for" : "")
 }));
 "#;
-    for (record, by_delegate) in [(false, "claims"), (true, "claims direct-for either-for")] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("creation.json"),
-            serde_json::json!({
-                "creators": {key(1).did().as_str(): 2},
-                "record_delegate_authors": record,
-            })
-            .to_string(),
-        )
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (id(10), instance.as_slice().try_into().unwrap());
+    let start = now() / 1000 * 1000;
+    let mut owner = server.connect(1).await;
+    let mut bea = server.connect(2).await;
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
+    let write = described
+        .exports
+        .iter()
+        .find(|e| e.name == "write")
         .unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
-        let Value::Bytes(instance) = result(&frame) else {
-            panic!("{frame:?}")
-        };
-        let app: Space = (id(10), instance.as_slice().try_into().unwrap());
-        let start = now() / 1000 * 1000;
+    let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &write.event else {
+        panic!("{write:?}")
+    };
+    let text = fields[0].id;
+    let view = lock.views.active["entry#Page.claims"];
+    let by_person = "claims direct-by direct-for either-by either-for";
+    let by_delegate = "claims direct-for either-for";
+    for (person, agent) in [(1, 3), (2, 4)] {
         let link = Delegation::issue(
-            &key(1),
-            key(3).did().clone(),
+            &key(person),
+            key(agent).did().clone(),
             Some(key(99).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
@@ -3672,35 +3771,23 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
             Some(start + 55000),
         )
         .unwrap();
-        let mut owner = server.connect(1).await;
-        let (mut delegate, control) = server.open(3, vec![link.encode().unwrap()]).await;
+        let (mut delegate, control) = server.open(agent, vec![link.encode().unwrap()]).await;
         assert!(matches!(control, Control::Welcome { .. }));
-        let describe = Describe {
-            space: app.0,
-            instance: app.1,
-            request_id: 1,
-        }
-        .encode()
-        .unwrap();
-        let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
-        let write = described
-            .exports
-            .iter()
-            .find(|e| e.name == "write")
-            .unwrap();
-        let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &write.event else {
-            panic!("{write:?}")
-        };
-        let text = fields[0].id;
-        let view = lock.views.active["entry#Page.claims"];
-        let by_person = "claims direct-by direct-for either-by either-for";
-        // The person can replace what a delegate wrote, and the reverse.
         for (nonce, delegated, expected) in [
             (20, false, by_person),
             (21, true, by_delegate),
             (22, false, by_person),
         ] {
-            let socket = if delegated { &mut delegate } else { &mut owner };
+            let (writer, other) = if person == 1 {
+                (&mut owner, &mut bea)
+            } else {
+                (&mut bea, &mut owner)
+            };
+            let socket = if delegated {
+                &mut delegate
+            } else {
+                &mut *writer
+            };
             let mut message = unit_event(socket, app, "write", nonce).await;
             message.arguments = arguments(&[(text, Value::text(&"words".into()))].into()).unwrap();
             let frame = invoke(socket, message).await;
@@ -3709,13 +3796,17 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
                 "{frame:?}"
             );
             assert_value(
-                &rows(&mut owner, app, view, None).await,
+                &rows(writer, app, view, None).await,
                 Value::text(&expected.into()),
             );
+            assert_value(
+                &rows(other, app, view, None).await,
+                Value::text(&"claims".into()),
+            );
         }
-        drop((owner, delegate));
-        server.stop().await;
     }
+    drop((owner, bea));
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -5184,19 +5275,16 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         .id;
     assert!(me.windows(16).any(|v| v == entry));
     store.park().unwrap();
-    let server = Binary::launch(
-        dir.path(),
-        json!({"outcome_policies":{(hex::encode(site)):{"detail":{"grant":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}}),
-    );
+    let server = Binary::launch(dir.path(), json!({}));
     let mut sender = server.socket(2).await;
     assert_eq!(rows(&mut sender, target, 1, None).await, me);
     let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
     assert!(matches!(
         settled.state,
         SettledState::Found(call::Outcome {
-            observation: None,
+            observation: Some(_),
             disposition: Disposition::Committed {
-                result: Shown::Withheld,
+                result: Shown::Value(Value::Unit),
                 ..
             },
             ..
@@ -6646,6 +6734,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/failed_parts.rs"]
+mod failed_parts;
 #[path = "support/given_records.rs"]
 mod given_records;
 #[path = "support/instance_bindings.rs"]
@@ -6656,6 +6746,10 @@ mod linked_notes;
 mod list_orders;
 #[path = "support/list_positions.rs"]
 mod list_positions;
+
+#[path = "support/lent_lists.rs"]
+mod lent_lists;
+
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/older_fields.rs"]

@@ -239,10 +239,10 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 - [ ] Replace the [temporary self-declaration policy](../development/EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
       when the server can enforce the agreed trust policy for installed
-      plans and their successors. Strict mode checks exact plan hashes and
-      explicit bindings. Track succession under LABEL-97 separately.
-      Check a confirmed FabriChat send and
-      reload on Watershed without a per-build configuration change.
+      plans. Strict mode accepts an explicitly listed plan hash or a
+      matching binding.
+      Check a confirmed FabriChat send and reload on Watershed without a
+      per-build configuration change.
 - [ ] Specify explicit declassification through a trusted action with
       self-certification initially. Bind the reviewed value, source version,
       issuer, session and destination audience to one gesture. Refuse replay
@@ -260,9 +260,8 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       ceilings, protected writes and the eleven browser suites. Record an
       equivalent test or an explicit gap for each.
 - [ ] Resolve pending rulings in batches. Run `deno task check-ruling-markers`
-      and review the decisions alongside the tests. The checkpoint has 235
-      sites across 70 requirements. Include successor trust and follow
-      policy before enabling new defaults.
+      and review the decisions alongside the tests. Include follow policy
+      before enabling new defaults.
 - [ ] Verify Rust harness parity for browsing release rules, signed-in
       reads and job-started runs (#10528, #10554, #10569). Check the Home
       activity key and defaults (#10507) and the Message@1 tag reservation
