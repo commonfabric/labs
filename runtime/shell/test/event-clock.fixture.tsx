@@ -35,7 +35,7 @@ export default pattern((s: PatternState<State>) => ({
       <button type="button" onClick={start(s)}>Start</button>
       <button type="button" onClick={add(s)}>Add</button>
       <button type="button" onClick={early(s)}>Early entry</button>
-      <output>{s.start}</output>
+      <i>{s.start}</i>
       {s.notes.toSorted((a, b) => a.at - b.at).map((note) => (
         <p>{note.title} {note.at}</p>
       ))}

@@ -3178,11 +3178,11 @@ it("uses the browser clock until a timestamped row commits or is refused", () =>
       page.getByRole("button", { name, exact: true }).click();
     await click("Start");
     await settled(page);
-    const start = Number(await page.locator("main output").innerText());
+    const start = Number(await page.locator("main i").innerText());
     const marker = `Marker ${start - 1000}`;
     const now = start - 3000;
     await page.clock.setFixedTime(now);
-    const notes = page.locator("main p");
+    const notes = page.getByRole("paragraph");
     await hold(() => click("Add"), async () => {
       await page.getByText(`Note ${now}`, { exact: true }).waitFor();
       expect(await notes.allTextContents()).toEqual([`Note ${now}`, marker]);
@@ -3193,7 +3193,7 @@ it("uses the browser clock until a timestamped row commits or is refused", () =>
     await hold(() => click("Early entry"), async () => {
       await page.getByText(`Early ${now}`, { exact: true }).waitFor();
     });
-    await page.getByText("Too late", { exact: true }).waitFor();
+    expect(await page.getByRole("alert").innerText()).toBe("Too late");
     expect(await notes.allTextContents()).toEqual(confirmed);
   }));
 
