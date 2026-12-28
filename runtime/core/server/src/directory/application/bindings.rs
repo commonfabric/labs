@@ -283,8 +283,8 @@ fn slots(
         for hash in assets.part_hashes([installed.hash]).ok()? {
             let part = assets.entries.get(&hash)?.installed.verified();
             named |= names(&part);
-            needs_window |=
-                hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&part);
+            needs_window |= hash != installed.hash
+                && crate::exec_core::demand::needs_mounted_window(assets, &installed.plan, &part);
         }
         let keep_field = assets.entries.get(&installed.hash)?.parts.keep_field;
         if named && keep_field && !needs_window {
@@ -323,7 +323,9 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     let mut plans = vec![];
     for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
-        if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
+        if hash != installed.hash
+            && crate::exec_core::demand::needs_mounted_window(assets, &installed.plan, &child)
+        {
             return Some(true);
         }
         plans.push(child.executable());

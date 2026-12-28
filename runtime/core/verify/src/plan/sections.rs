@@ -2282,11 +2282,8 @@ impl Schema<'_> {
                         template.holes.get(&hole).ok_or(UnknownHole(hole))?;
                     }
                     require(
-                        effects.effects.is_empty()
-                            && effects.sends.is_empty()
-                            && effects.creates_instances.is_empty()
-                            && !effects.context.contains(&ContextValue::Random)
-                            && !effects.context.contains(&ContextValue::Time),
+                        source != EventSource::File
+                            && crate::predictable(self.plan, id, |n| self.charge(n).is_ok()),
                         EventPrediction,
                     )?;
                 }

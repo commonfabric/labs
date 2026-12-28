@@ -660,6 +660,61 @@ export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s
 }
 
 #[test]
+fn a_press_can_predict_a_row_edit_using_the_event_clock() {
+    let source = r#"
+import { handler, pattern, type Default, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Item { count: number }
+interface State { items: Default<Item[], []> }
+const change = handler<{item: Item}, State>(({item}, s, ctx) => { CHANGE });
+export default pattern((s: PatternState<State>) => {
+  const update = change(s);
+  return { [UI]: <div>{s.items.map(item =>
+    <button onClick={() => update({item})}>{item.count}</button>)}</div> };
+});
+"#;
+    for (change, local) in [
+        (
+            "if (s.items.includes(item)) item.count = item.count + 1;",
+            true,
+        ),
+        ("s.items.push({count: item.count});", true),
+        ("if (s.items.includes(item)) s.items.remove(item);", true),
+        ("item.count = s.items.length;", false),
+        ("item.count = ctx.time;", true),
+        ("s.items.push({count: Date.now()});", true),
+        ("item.count = ctx.utcDay;", true),
+        ("item.count = Date.now() + ctx.random();", false),
+        ("item.count = ctx.random();", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("CHANGE", change)));
+        let events = predictions(&plan);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            matches!(events[0], Prediction::Predict { .. }),
+            local,
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn a_write_through_a_bound_input_respects_the_columns_policy() {
+    let source = r#"
+import {handler, pattern, type Confidential, type Default, type MaxConfidentiality, type PatternState, UI} from '@commonfabric/pattern-language';
+type Alice = readonly [{type:'https://commonfabric.org/cfc/atom/User'; subject:'alice'}];
+type State = { size: POLICY<Default<number, 1>, Alice> };
+const change = handler<void, State>((_, s) => { s.size = 2; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <button onClick={change(s)}>{s.size}</button>
+}));
+"#;
+    for policy in ["Confidential", "MaxConfidentiality"] {
+        let (_, plan) = accepted(&request(&source.replace("POLICY", policy)));
+        assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly], "{policy}");
+    }
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -1462,7 +1517,23 @@ export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI
 <button onClick={()=>add(s)({title:"Two"})}>Add</button>
 <Controls lamp={s.lamp} add={add(s)}/>
 </div>}));"#;
-    assert_eq!(notices(source), [at(6), at(7), at(8), at(11)]);
+    assert_eq!(notices(source), [at(7), at(8)]);
+    // The same handler, passed to a child and bound directly, now reads
+    // the whole list. Both buttons wait for the server.
+    let counted = source.replace("s.items.push", "if(s.items.length===0)s.items.push");
+    assert_eq!(notices(&counted), [at(6), at(7), at(8), at(11)]);
+
+    // Only a direct child can use the root's handler for a verb with no data.
+    let direct = r#"import {UI,pattern,handler,type PatternState,type Default,type Verb} from '@commonfabric/pattern-language';
+type State={n:Default<number,0>};
+const next=handler<void,State>((_,s)=>{s.n=s.n+1;});
+export const Button=pattern((s:PatternState<{next:Verb<void>}>)=>({[UI]:<button onClick={()=>s.next()}>Next</button>}));
+export const Panel=pattern((s:PatternState<State>)=>({[UI]:<Button next={next(s)}/>}));"#;
+    assert_eq!(notices(direct), []);
+    let nested = format!(
+        "{direct}\nexport const App=pattern((s:PatternState<State>)=>({{[UI]:<Panel n={{s.n}}/>}}));"
+    );
+    assert_eq!(notices(&nested), [at(4), ("DATA-36".to_string(), 6)]);
 }
 
 #[test]
@@ -1473,7 +1544,7 @@ fn output_derivations_do_not_export_unrelated_template_columns() {
         "<div>",
         r#"<div><button onClick={() => add(s)({title:"New"})}>Add</button>"#,
     )));
-    assert!(list.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
+    assert!(!list.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
     for output in p.interface.outputs.values() {
         let commonfabric_core_ir::plan::TypeDef::Row { fields } =
             &p.types[output.row_type.0 as usize]
