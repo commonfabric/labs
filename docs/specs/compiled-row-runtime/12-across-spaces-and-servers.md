@@ -56,8 +56,10 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-5.** The grant is evaluated at each read against the granting
   space's current durable state
   ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
-- **XSPACE-6.** Every row that leaves a space passes the grant check and the
-  delivery check for the requesting viewer. This holds on every path: the
+- **XSPACE-6.** The source space checks the requesting viewer's role
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) even when
+  the viewer reads through a reference on a page elsewhere. Each row also
+  passes the grant and delivery checks for that viewer. This covers the
   first rows, the target rows of a join, and the changes sent after a
   cursor.
 - **XSPACE-7.** The part of a query that runs against another space is a
@@ -121,7 +123,26 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting.
+  once, without recursion or waiting. The same number limits how many
+  instances and sub-patterns one read has open inside each other, below its
+  page or below an instance that its event names. Each of them counts as one,
+  whether the read draws it or takes a value from it, and whether it is in the
+  same space, in another space or on another server. A sub-pattern that the
+  browser draws from the rows of its page opens no read. The limit protects the
+  stack of the thread that evaluates, because every level uses part of it. A
+  reference, a wish or a part that closes a cycle or goes past the limit is
+  unavailable to its reader in the same way, and what surrounds it stays. Where
+  an instance takes some of its fields from another one that the limit leaves
+  out, only these fields are unavailable.
+  A read can use the result for an instance again on every path that would
+  give the same result. A cycle or the number of levels that are left can make
+  results differ. A read does not follow the references of an instance to
+  others in its space if the values that its reader takes do not depend on
+  them. A read follows at most 16,384 references of instances other than its
+  page, also counting those that lead to a result it uses again. A reference
+  beyond that is unavailable with reason `Error`. A read that uses results
+  again shows at least what it would show without that, with the same values.
+  How much more it shows is not promised.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -149,7 +170,9 @@ cross-space queries (D51).
      past `watermark.source_batch`).
   3. If `durable_row_changed` holds and `watermark.source_batch <
      source.history_floor` (STORE-64, STORE-67, checked independently of
-     `upstream_transient_dirty`), if an upstream `TransientExportDelta`
+     `upstream_transient_dirty`), if `durable_row_changed` holds and a bound
+     index was named only after the watermark or not at all (STORE-95), if an
+     upstream `TransientExportDelta`
      carries a full export refresh, or if `clock_changed` crosses a date- or
      time-bucket boundary (VIEW-31) that the `expiry` index alone does not
      enumerate, refresh the export from the source's complete current wave
@@ -314,10 +337,12 @@ over authenticated peer connections as follows:
   that space wait behind it and keep their order. When an answer arrives,
   the event is admitted again and runs from the start under the same event
   identifier. An event asks at most three times and waits at most five
-  seconds in all. A session has at most eight such events in a space, and a
-  space has at most sixty-four. Past any of these bounds, or when the peer
-  cannot be reached, the event is refused as unavailable with nothing
-  recorded, and the client can send the same event again. A refusal by the
+  seconds in all. Past these bounds, or when the peer cannot be reached, the
+  event is refused as unavailable with nothing recorded, and the client can
+  send the same event again. Both bounds begin again after a wait for the log
+  (STORE-94), because a copy can expire meanwhile. A session has at most eight
+  events that wait in a space, and a space has at most sixty-four. The next one
+  is answered `busy` (SERVER-21). A refusal by the
   other server reads as `NotFound` (XSPACE-56). A handler can store, pass,
   and compare a reference to the instance. It is refused as unavailable,
   again with nothing recorded, when it reads a value of the instance,
@@ -336,10 +361,126 @@ over authenticated peer connections as follows:
   space, the source generation (STORE-70), the source position, and an
   ordinal, so a redelivery within the same generation returns the recorded
   outcome while a space restored to a higher generation delivers a fresh
-  action. The source records the outcome when it arrives.
+  action. A call that already waits when its space is restored keeps the
+  generation it was recorded in, so it is still the same action. The source
+  records the outcome when it arrives.
 - **XSPACE-11.** A rule for who may write is implemented once, in the
   kernel, and every path calls it. What an empty list of writers means is
   stated by the specification and not by a caller.
+- **XSPACE-67.** A handler or a control calls a verb of an instance in
+  another space as it calls one in its own space. The view holds a
+  reference to the instance and an interface that names the verb. The same
+  event can change the person's own session state. The runtime does not
+  support a write, an effect, or a second call in it yet.
+  1. The event passes the checks of the calling space. A control needs only a
+     person who can read the page if its handler can change nothing there except
+     session state and does not require the owner (SHARE-22). The event's record
+     holds the call and no outcome, so the client sees the event as admitted
+     (CALL-18).
+  2. The called space finds the verb through the caller's interface, as a
+     reference in one space does, and checks the acting person's current role
+     and access. The person who made the pattern gives the call no authority.
+     The call counts against the rate of SERVER-24 there. One over it waits for
+     the next second, and is refused as `budget` if that has no room either. A
+     call whose verb reads a third space waits while that space is in use.
+  3. The calling space records the outcome in the batch that removes the
+     call, and answers the sessions that wait for it.
+  4. The evidence of a reviewed press covers the calling verb and does not go
+     with the call. While the call waits, no other event can use that evidence.
+     The batch of step 3 consumes it if the call committed, as LABEL-77 says.
+     After a refusal or a fault the person can use it again, and after an
+     outcome that does not say whether the verb ran, nobody can.
+
+  One person's calls from one space to another run in the order they were
+  made. They do not wait for the calls of another person or to another space,
+  except while a space that failed is opened again.
+- **XSPACE-68.** Labels go with a call, and the rules of one space apply to
+  them in the other.
+  1. Data of the calling space goes with its label. Data that has none gets the
+     label of its space (SPACE-10). The label of a session's own input is the
+     one that its event gives it. The event of a page holds values without
+     their origin, so the server reads the origin from the verified plan. A
+     value that a control, or a field of the session, can take from stored data
+     has the label of the calling space. So has one that it can take from
+     another instance than the called one, because which instance a view names
+     is data of its space. A form that the server does not model counts as
+     stored data. An event names its handler and not the control that sent it,
+     so the plan's answer covers all controls that send to the handler. A
+     constant has no label, also if stored data decides which control the page
+     shows. A constant that a handler stores in the session can have one,
+     because it tells what decided that the handler stores it. Where this also
+     decided whether the handler made a call, the call has already shown it to
+     the called instance. So neither which instance that is nor what it exports
+     adds a label then. A session can keep what it copied from an instance
+     after the view names another one. So such a copy counts as stored data if
+     a handler of the view, or an instance around it, can change which instance
+     that is.
+
+     The label that a stored value or an export declares does not reach the
+     event of a page that shows it. That is so for every event of a page, and
+     also inside one space. Nor does the event of a page say which instance a
+     value came from if the view has named another one since the page showed
+     it, or if somebody has replaced it with `bind`. The runtime does not support
+     this yet.
+  2. The field that receives a value decides whether it admits the label, as
+     for any other write. A field without declared confidentiality admits
+     public data. Data of a space that everyone can read is public.
+  3. What the calling handler read before it made the call labels the call,
+     and so labels everything that the called handler writes.
+  4. A value that the called instance exports has the label of the called
+     space while the view holds it. It returns without that label, because the
+     called space gives it the same one. A label that the export declares
+     stays.
+  5. The reference that names the called instance adds no label. Whether
+     another reference is set, and which instance it names, is data of the
+     calling space.
+
+  No other clause is removed because a call crosses. That takes a declared
+  release, as within one space. Integrity crosses too (XSPACE-42).
+- **XSPACE-69.** The called space learns who acted, with which session key,
+  when, which verb, and the argument. Its retry key is a digest that includes
+  a random value, so it does not name the calling space or its position. The
+  caller learns whether the call committed, or the class of the refusal. The
+  called space's refusal text stays there. The label of the result goes to the
+  calling space only if the called space shows the person the result. The
+  called space keeps its retry record for the retry window (STORE-17). It
+  looks for that record before it looks for the verb, so a call that committed
+  is reported as committed after its instance was upgraded or removed. A call
+  that arrives after the window, or after the called space was deleted, is
+  refused as `expired`. The class then says that the outcome is not known,
+  because an earlier delivery can have run.
+- **XSPACE-70.** The called space checks a delegated or narrowed session as it
+  checks one that calls the verb directly: which spaces, role and verbs its
+  grant covers, and whether the grant still holds. The runtime does not store
+  the grant. If the session ends, the server restarts, or the calling space is
+  opened again after a failure, before the call runs, the call is refused as
+  `unavailable`. What the call changed can make an event of a rule due, in the
+  called space or in another one. An event that runs as the creator of its
+  instance does not depend on that session (VIEW-90). An event that has the
+  principal of the person, as that of an `agent` call has, has the limits of the
+  same session. As after a direct call, it runs only while that session is open
+  if its rule reads the exports of another instance, or if the session has a
+  delegation chain and was still open when the call ran. The runtime does not
+  support such an event without the session yet. A session that has all of the
+  person's access adds no limit to a call. The call then depends on the person's
+  access when it runs, and not on that session or its key.
+
+  The runtime does not support these calls yet, and refuses them with a class
+  the person is shown: one from a rule, a response, a branch or a replayed
+  event, or from an event with a paired edit; one that is not its handler's
+  only change; an argument that holds a reference, a file, an opaque value, a
+  vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
+  into a further space; and a space that this server does not hold. A called
+  verb can send one event to another instance of its space, if that is its only
+  change and the receiver has no effects. The runtime does not pass on a label
+  with such an event yet, so it refuses the call if its argument, or what decided
+  it, is not public. For example, data that the calling space has stored has the
+  readers of that space. As after a direct call, a called verb can read the
+  exports of other instances, create an instance, and store a pattern with
+  arguments.
+  A call waits without an outcome while the called space cannot run it, or if
+  that space leaves this server after the call is recorded. A call to an
+  instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
@@ -356,7 +497,8 @@ commits, and they run one after the other.
   another space, or another server, before the batch is durable.
 - **XSPACE-13.** A crash between the two commits leaves A's row for the
   event with no recorded outcome. When A is opened it delivers the event
-  again under the same retry key, and B runs it once (XSPACE-10).
+  again under the same retry key, and B runs it once (XSPACE-10). A delivery
+  that stopped because B could not be opened starts again when B is opened.
 - **XSPACE-14.** No batch reads state of another space that is not
   durable, and no batch depends on a batch that is not durable. Recovery
   therefore never discards a durable batch, and a space is recovered from
@@ -414,6 +556,12 @@ agreement between the two clocks, and a slow answer only shortens the time. All
 images on one stream take the cut of its latest confirmation. A lapsed or
 refused image is removed, and the views that used it are computed again. Only
 display uses an image. No commit depends on one, so these reads need no fence.
+
+A view follows a space that moves. When a server gives up a space or opens one,
+it computes the views that read the space again, through an image or in place.
+While the space is closed for a move, those views keep what they show. A view
+that wishes for its viewer's home keeps its value while the home is on another
+server, because a wish reads the home only in place.
 
 ### Mirrors and leases
 
@@ -516,12 +664,36 @@ being current, such as a grant not having been revoked.
 
 An exported view has a _contract_: its fields by permanent identifier, with
 their types and whether each may be empty; what identifies a row; its
-parameters and their types; its order; its row mode; and the labels its
-fields may carry.
+parameters and their types; its row mode; and the labels its fields may
+carry. A row has the identity of the stored row that it comes from, or a key
+that an operator computes. An upgrade keeps which of the two it is, and for
+a key also the operator, its site and the type of the key. How the key is
+computed and the order of the rows are not part of the contract. The label
+of each column is. Where it names the stored fields that the column is read
+from, a list that reads other fields does not fit. An element of a computed
+list is a value. A consumer that keeps one keeps a copy. At the
+same site a group or distinct value keeps its identity if its key stays the
+same, even if the calculation changes (DATA-41). A new key gives a new
+element. A union can also give a row a new identity for each occurrence
+after the first ([VIEW-87](07-queries-views-and-rules.md)).
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding.
+  consumer's plan expects fails the binding. The order of an exported list
+  is not part of the contract. An upgrade may change it, and a consumer that
+  needs an order sorts the rows itself. If a provider passes on the
+  exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
+  the space, or that the check cannot follow for another reason, an upgrade
+  is checked against what the provider declares for that input. A verb whose
+  arguments fit at an upgrade by their numbers alone, and not by name
+  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of
+  that verb has the outcome `plan-changed` until one of the two plans has the
+  names of the other. A call has the same outcome wherever its verb no longer
+  takes its arguments or returns what the caller expects. A caller without the
+  role for the verb gets the same refusal as before the upgrade. The save, and
+  a check of it, have a notice for each binding of an input in the same space,
+  which names both patterns and the verb. There is no notice for a caller in
+  another space, for a reference in a row, or for a save on a branch.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -532,6 +704,13 @@ fields may carry.
   record with the same field types in the same positions. That check does
   not tell a tuple from a record: a plan whose only records are tuples
   states no field names.
+
+  The arguments of a verb are matched by name at each call as well. A plan
+  states the names for each verb that it exports and for each verb of an
+  interface that it requires or provides. An optional argument that the caller
+  does not name arrives without a value. A plan without these names comes from
+  an earlier compiler. Its arguments are matched by their numbers, which follow
+  the order of the names in that plan.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.
@@ -657,8 +836,10 @@ Label identifiers are local to a space
   or changes what identifies a row, fails the binding. Replacing a field
   of an exported record with another of the same type and position fails
   it too, and a save that would do so is refused with the name of a consumer
-  bound in the provider's space. A foreign left join distinguishes no match
-  from a match whose field is empty.
+  bound in the provider's space. An upgrade that changes the order of a view
+  is installed, and an open page of a consumer then shows each row once, in
+  the new order. A foreign left join distinguishes no match from a match
+  whose field is empty.
 - **T-XSPACE-3. Field labels.** A row with one field written by one author
   with verified integrity and another field written by a second author
   without it is read through a companion. The first field is shown and the
@@ -677,8 +858,11 @@ Label identifiers are local to a space
 - **T-XSPACE-6. One commit path.** A cross-space event is refused when the same
   write sent by a session in the target space would be refused. After a
   kill between the source's commit and delivery, the event is delivered
-  once and has one outcome. A cycle of rules between two spaces stops at
-  the hop bound with an outcome.
+  once and has one outcome. The same holds for a call that a person's button
+  makes, and for a failure in either space at each step. Data stored
+  beside the view crosses with its label, and a field that does not admit the
+  label refuses the call. A cycle of rules between two spaces stops at the hop
+  bound with an outcome.
 - **T-XSPACE-7. Leases.** A lease request by a server for a principal other
   than the grant's grantee, for an export the grant does not name, and with
   a ceiling wider than the grant's, are each refused, and the reading server

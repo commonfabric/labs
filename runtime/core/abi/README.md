@@ -86,12 +86,13 @@ search and vector, boolean, JSON, array, map, set, and record. The string family
 exposes `compare`, `concat`, and `length`. Comparison returns an exact integer
 in the range −1 to 1. The numeric family exposes `add`, `subtract`, `multiply`,
 `divide`, `remainder`, `exp`, `log`, `log2`, `log10`, and `power`. The remaining
-families use the operation names from `oplib`. The reply includes the fuel used
-as `u64`, then one result value. A call allows 64 arguments and at most
-33,554,432 fuel units. Decoding charges a shared 8 MiB storage budget before
-allocating text or collection entries. Each value slot costs 64 bytes, and each
-record entry costs another 64 bytes for its key and key index. Strings cost two
-bytes per code unit, charged twice for record keys.
+families use the operation names from `oplib`. The `input` of a regexp match is
+`Unit`, because the caller has the text. The reply includes the fuel used as
+`u64`, then one result value. A call allows 64 arguments and at most 33,554,432
+fuel units. Decoding charges a shared 8 MiB storage budget before allocating
+text or collection entries. Each value slot costs 64 bytes, and each record
+entry costs another 64 bytes for its key and key index. Strings cost two bytes
+per code unit, charged twice for record keys.
 
 | Tag | Value   | Payload                                                           |
 | --- | ------- | ----------------------------------------------------------------- |
@@ -158,22 +159,30 @@ message has one encoding. A reader refuses a message with an unknown tag below
 are little-endian. A digest, a space, an instance and a row each take 32 bytes.
 A _cut_ is an epoch, a generation and a position, each a u64.
 
-| Kind | Message    | Tags                                                                                                                                                           |
-| ---- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 96   | `Open`     | 1 space, 2 expected epoch, 3 visited spaces, then 4 forwarded session or 5 signed read proof                                                                   |
-| 97   | `Watch`    | 1 watch ID, 2 instance, 3 export names, 4 last cut (optional), 5 argument digest and bytes (optional)                                                          |
-| 98   | `Renew`    | 1 sequence number                                                                                                                                              |
-| 99   | `Unwatch`  | 1 watch ID                                                                                                                                                     |
-| 100  | `Plan`     | 1 plan digest                                                                                                                                                  |
-| 112  | `Image`    | 1 watch ID, 2 cut, 3 plan digest, 4 role (1, reader), 5 audience label, 6 existence label, 7 fields, 8 pending exports, 9 deeper sources, 10 derivation height |
-| 113  | `PlanData` | 1 plan digest, 2 canonical executable                                                                                                                          |
-| 114  | `Renewed`  | 1 sequence number, 2 cut                                                                                                                                       |
-| 115  | `Refused`  | 1 watch ID (absent when the whole stream is refused)                                                                                                           |
-| 116  | `Ended`    | 1 reason, 2 current epoch (optional, for reason 5)                                                                                                             |
+| Kind | Message    | Tags                                                                                                                                                                   |
+| ---- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 96   | `Open`     | 1 space, 2 expected epoch, 3 visited spaces, then 4 forwarded session or 5 signed read proof                                                                           |
+| 97   | `Watch`    | 1 watch ID, 2 instance, 3 export names, 4 last cut (optional), 5 argument digest and bytes (optional), 128 open levels (optional, a byte)                              |
+| 98   | `Renew`    | 1 sequence number                                                                                                                                                      |
+| 99   | `Unwatch`  | 1 watch ID                                                                                                                                                             |
+| 100  | `Plan`     | 1 plan digest                                                                                                                                                          |
+| 112  | `Image`    | 1 watch ID, 2 cut, 3 plan digest, 4 role (1, reader), 5 audience label, 6 existence label, 7 fields, 8 pending exports, 9 deeper sources, 10 levels below the instance |
+| 113  | `PlanData` | 1 plan digest, 2 canonical executable                                                                                                                                  |
+| 114  | `Renewed`  | 1 sequence number, 2 cut                                                                                                                                               |
+| 115  | `Refused`  | 1 watch ID (absent when the whole stream is refused)                                                                                                                   |
+| 116  | `Ended`    | 1 reason, 2 current epoch (optional, for reason 5)                                                                                                                     |
 
 A request takes at most 128 KiB and an image at most 256 KiB. `Open` carries at
 most 16 visited spaces, and refuses a path that repeats a space or contains the
 one it opens. The decoder checks plan and argument bytes against their digests.
+
+`Watch` says how many instances the reader has open above the watched one, each
+inside or behind the other. The source opens at most what is left of the limit
+of
+[XSPACE-59](../../../docs/specs/compiled-row-runtime/12-across-spaces-and-servers.md),
+and an image says how many it opened below the instance. A source that does not
+know tag 128 counts one for each visited space. The reader uses such an image as
+well, because it does not evaluate it.
 
 The server in this repository refuses a signed read proof and a watch with
 arguments. Both have an encoding only.
@@ -185,10 +194,10 @@ Then come the labels, of which a failed value has exactly one, and the
 references.
 
 A pending export has a reason: 0 while a deeper source has not supplied its
-value, 1 when it is unavailable, and 2 when the instance inherits it from
-another plan and needs a watch of its own. The reasons in `Ended` are 0 moving,
-1 parking, 2 closing, 3 evidence expired or revoked, 4 over budget, and 5
-another epoch.
+value, 1 when it is unavailable, and 2 when it needs a watch of its own, because
+the instance inherits it from another plan than the image's or through inputs
+with another label. The reasons in `Ended` are 0 moving, 1 parking, 2 closing, 3
+evidence expired or revoked, 4 over budget, and 5 another epoch.
 
 ## Browser exports
 

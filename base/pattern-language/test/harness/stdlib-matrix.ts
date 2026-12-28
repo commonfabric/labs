@@ -729,10 +729,168 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     '({ int: Number.parseInt("12px", 10), float: Number.parseFloat("2.5em"), hex: (255).toString(16) })',
     { int: 12, float: 2.5, hex: "ff" },
   ),
+  "a call without the last arguments": admitted(
+    `type Note = { text: string; at?: number };
+    function pad(text: string, width = 3, fill?: string): string { return text + (fill ?? "-").repeat(width); }
+    const cut = (text: string, end: number = text.length, last: string | null = "!") => text.slice(0, end) + (last === null ? "?" : last);
+    function note(text: string, { at = 7 }: Note = { text: "", at: 8 }, kind: "a" | "b" = "a"): string { return text + String(at) + kind; }
+    function first(list: string[], other = list[0] ?? "none", twice = other + other): string { return twice; }
+    export function probe() {
+      const width: number | undefined = [4, undefined].find((n) => n === undefined);
+      return [
+        pad("a"), pad("b", 1), pad("c", undefined, "."), pad("d", 2, undefined), pad("e", width), pad(pad("f", 1), 1),
+        cut("text"), cut("text", 2), cut("text", undefined, null), cut("text", 1, "."),
+        note("n"), note("n", { text: "t" }), note("n", { text: "t", at: 1 }, "b"), note("n", undefined, "b"),
+        first([]), first(["x"]), first(["x"], "y"), first(["x"], undefined, "z"),
+      ];
+    }`,
+    [
+      "a---",
+      "b-",
+      "c...",
+      "d--",
+      "e---",
+      "f--",
+      "text!",
+      "te!",
+      "text?",
+      "t.",
+      "n8a",
+      "n7a",
+      "n1b",
+      "n8b",
+      "nonenone",
+      "xx",
+      "yy",
+      "z",
+    ],
+  ),
+  "an argument without the optional fields": admitted(
+    `type Item = { name?: string; size: number; tags?: string[] };
+    type Shape = { kind: "dot"; label?: string } | { kind: "line"; from: Item; to?: Item };
+    function describe({ name, size }: Item) { return (name ?? "none") + String(size); }
+    function both(first: Item, second: Item | null, last?: Item) {
+      return describe(first) + (second ? describe(second) : "-") + (last?.name ?? "+");
+    }
+    function draw(shape: Shape) {
+      if (shape.kind === "dot") return "dot " + (shape.label ?? "none");
+      return describe(shape.from) + (shape.to ? describe(shape.to) : "open");
+    }
+    function pair([left, right]: [string | undefined, Item]) { return (left ?? "-") + describe(right); }
+    export function probe() {
+      const bare = { size: 2 }, more = { size: 3, color: "red" };
+      return [
+        describe({ size: 1 }), describe(bare), describe(more), describe({ name: "a", size: 4 }),
+        both(bare, null), both({ size: 1 }, bare, { size: 5 }), both(bare, { name: "b", size: 6 }, { name: "c", size: 7 }),
+        draw({ kind: "dot" }), draw({ kind: "line", from: bare }), draw({ kind: "line", from: { size: 8 }, to: bare }),
+        pair([undefined, { size: 9 }]), pair(["x", bare]),
+        ...[bare, { size: 10 }].map(describe), ...[1, 2].map((size) => describe(size > 1 ? { size } : { name: "d", size })),
+      ];
+    }`,
+    [
+      "none1",
+      "none2",
+      "none3",
+      "a4",
+      "none2-+",
+      "none1none2+",
+      "none2b6c",
+      "dot none",
+      "none2open",
+      "none8none2",
+      "-none9",
+      "xnone2",
+      "none2",
+      "none10",
+      "d1",
+      "none2",
+    ],
+  ),
+  "an optional field through a choice, a list and a second function": admitted(
+    `type Item = { size: number; name?: string };
+    const named = (item: Item) => item.name ?? "none";
+    const again = (item: { size: number }) => named(item);
+    const either = (item?: Item) => { const plain = { size: 0 }; return item ?? plain; };
+    const or = (item?: Item) => { const plain = { size: 0 }; return item || plain; };
+    const chosen = (item: Item, first: boolean) => { const plain = { size: 0 }; return first ? item : plain; };
+    function early(item: Item, first: boolean) { const plain = { size: 0 }; if (first) return item; return plain; }
+    export function probe() {
+      const item: Item = { size: 1, name: "a" }, plain = { size: 2 }, list = [plain, item, plain];
+      const typed: Item[] = [item, plain];
+      return [
+        named(either(item)), named(either()), named(or(item)), named(or()),
+        named(chosen(item, true)), named(chosen(item, false)), named(early(item, true)), named(early(item, false)),
+        list.map(named).join(), again(item), again({ size: 3 }), again(plain),
+        [undefined, item].map((one: Item = { size: 4 }) => named(one) + String(one.size)).join(),
+        typed.map(({ name = "x", size }) => name + String(size)).join(),
+        [plain.size > 2 ? 1 : undefined, 5].map((n = 9) => n).join(),
+      ];
+    }`,
+    [
+      "a",
+      "none",
+      "a",
+      "none",
+      "a",
+      "none",
+      "a",
+      "none",
+      "none,a,none",
+      "a",
+      "none",
+      "none",
+      "none4,a1",
+      "a1,x2",
+      "9,5",
+    ],
+  ),
+  "a record keeps the fields that its type leaves out": admitted(
+    `type Item = { size: number; name?: string };
+    const named = (item: Item) => item.name ?? "none";
+    const mark = (item: { size: number }) => ({ ...item, done: true });
+    const same = (item: { size: number }) => item;
+    const first = (item: Item = { size: 0 }) => named(item);
+    const other = (item?: Item) => named(item ?? { size: 0 });
+    const others = (item: { size: number; done?: boolean }) => { const { done, ...rest } = item; return { done, ...rest }; };
+    export function probe() {
+      const item: Item = { size: 1, name: "a" }, wide = { size: 2, name: "b", color: "red" };
+      const copy: { size: number } = { ...item };
+      const list = [{ size: 3 }, { ...item, size: 4 }];
+      return [
+        named(mark(item)), named(mark({ size: 5 })), named(same(item)), named(copy),
+        first(wide), first([wide].find((one) => one.size > 2)), other(wide), other(),
+        named(others(item)), list.map(named).join(), [item].map((one: { size: number }) => named(one)).join(),
+      ];
+    }`,
+    ["a", "none", "a", "a", "b", "none", "b", "none", "a", "none,a", "a"],
+  ),
+  "the default of a field is a text": admitted(
+    `const kind = (n: number, options = { mode: n > 1 ? "many" : "one" }) => options.mode;
+    export function probe() { return [kind(1), kind(2), kind(2, { mode: "none" })]; }`,
+    ["one", "many", "none"],
+  ),
+  "a call without a needed argument": rejected(
+    "function pad(text: string, width = 3): string { return text.repeat(width); } export function probe() { return pad(); }",
+  ),
   "nested calls of one helper": admitted(
     `function twice(n: number) { return n * 2; }
     export function probe() { return twice(twice(twice(1)) + twice(1)); }`,
     12,
+  ),
+  "functions that end with a change": admitted(
+    `const add = (list: number[], n: number) => list.push(n);
+    const note = (seen: Set<number>, n: number) => seen.add(n);
+    const both = (list: number[], seen: Set<number>, n: number) => {
+      note(seen, n);
+      return add(list, n);
+    };
+    export function probe() {
+      const list = [3], seen = new Set<number>();
+      const length = both(list, seen, 4);
+      both(list, seen, 4);
+      return { length, list, seen: seen.size };
+    }`,
+    { length: 2, list: [3, 4, 4], seen: 1 },
   ),
   "array index": expression(
     "[value[1] ?? 0, value[5] ?? 0]",
@@ -742,6 +900,45 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "array index assignment": admitted(
     "export function probe() { const value = [3, 4]; value[1] = 5; return value; }",
     [3, 5],
+  ),
+  "two names of one array": admitted(
+    `function drop(list: number[]) { list.pop(); list[0] = 5; }
+    export function probe() {
+      const list = [3, 1, 2], same = list, copy = [...list], held = { list, other: [list] };
+      same.push(4);
+      if (list.length > 3) same.sort((a, b) => b - a);
+      for (const inner of held.other) inner.unshift(copy.length);
+      drop(held.list);
+      copy[0] = 9;
+      return { list, same, copy, held: held.list, taken: list.splice(1, 1) };
+    }`,
+    {
+      list: [5, 3, 2],
+      same: [5, 3, 2],
+      copy: [9, 1, 2],
+      held: [5, 3, 2],
+      taken: [4],
+    },
+  ),
+  "an array of the state and one of an event": stepped(
+    `
+      import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+      interface State { stored: Default<number[], []>; seen: Default<number[], []> }
+      const set = handler<{ list: number[] }, State>(({ list }, state) => { state.stored = list; });
+      const change = handler<{ list: number[] }, State>(({ list }, state) => {
+        const sent = list.slice(), stored = state.stored.slice(), kept = [...stored];
+        state.stored = kept;
+        sent.pop();
+        stored.reverse();
+        kept.push(100);
+        state.seen = [...list, ...sent, ...state.stored, ...stored];
+      });
+      export default pattern((state: PatternState<State>) => ({
+        stored: state.stored, seen: state.seen, set: set(state), change: change(state),
+      }));
+    `,
+    "ada.sends(app.set, { list: [1, 2] }), ada.sends(app.change, { list: [7, 8] }), ada.sees(app.stored, [1, 2]), " +
+      "ada.sees(app.seen, [7, 8, 7, 1, 2, 2, 1])",
   ),
   "array destructuring": expression(
     "[first ?? 0, rest.length]",
@@ -759,8 +956,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'const value = { n: 2, text: "a" };',
   ),
   "rest of a record": expression(
-    "[n, rest.text]",
-    [2, "a"],
+    "[String(n), rest.text]",
+    ["2", "a"],
     'const value = { n: 2, text: "a" }; const { n, ...rest } = value;',
   ),
   "map and set iteration": expression(
@@ -798,6 +995,35 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     const edit = handler<number, State>((value, state) => { const row = state.rows.at(0); if (row) row.n = value; });
     export default pattern((state: PatternState<State>) => ({ values: state.rows.map((row) => row.n), add: add(state), edit: edit(state) }));`,
     `ada.sends(app.add, 2), ada.sends(app.add, 3), ada.sends(app.edit, 7), ada.sees(app.values, [7, 3])`,
+    { inputs: "{ rows: [] }" },
+  ),
+  "a patch of the state and of a row": stepped(
+    `import { type Collection, type Default, handler, pattern, type PatternState } from "${authoring}";
+    interface Row { a: string; b: string; note?: string }
+    interface State { rows: Collection<Row>; edits: Default<number, 0>; last: Default<string, ""> }
+    const add = handler<{ a: string; b: string }, State>((row, state) => { state.rows.push(row); });
+    const swap = handler<void, State>((_, state) => {
+      const row = state.rows.at(0);
+      if (row) Object.assign(row, { a: row.b, b: row.a });
+    });
+    const edit = handler<{ a?: string; note?: string }, State>((patch, state) => {
+      const row = state.rows.at(0);
+      if (row) Object.assign(row, { b: "kept", ...patch });
+      Object.assign(state, { edits: state.edits + 1, last: patch.note ?? "none" });
+    });
+    const clear = handler<void, State>((_, state) => {
+      const row = state.rows.at(0);
+      if (row) Object.assign(row, { note: undefined });
+    });
+    export default pattern((state: PatternState<State>) => ({
+      rows: state.rows.map((row) => row.a + row.b + (row.note ?? "-")),
+      edits: state.edits, last: state.last,
+      add: add(state), swap: swap(state), edit: edit(state), clear: clear(state),
+    }));`,
+    `ada.sends(app.add, { a: "1", b: "2" }), ada.sends(app.swap, undefined), ada.sees(app.rows, ["21-"]),
+    ada.sends(app.edit, { note: "n" }), ada.sees(app.rows, ["2keptn"]), ada.sees(app.last, "n"),
+    ada.sends(app.edit, { a: "x" }), ada.sees(app.rows, ["xkeptn"]), ada.sees(app.last, "none"),
+    ada.sends(app.clear, undefined), ada.sees(app.rows, ["xkept-"]), ada.sees(app.edits, 2)`,
     { inputs: "{ rows: [] }" },
   ),
   "unknown array method": rejected(

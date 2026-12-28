@@ -178,7 +178,7 @@ the shell serves the same build and holds no key of the person.
 | Show other people's pointers, a drag in progress, and who has a view open | LANG-130, CLIENT-94, CLIENT-95, SERVER-59 | A pattern declares a presence field, each session publishes its own value with no transaction, and an entry is gone when its session is. |
 | Edit one text with other people | CLIENT-82, CLIENT-85 | An editor is sent edits with their versions and maps them over its own, and carets are presence that is never stored. |
 | Embed the shell in another application | IDENT-22, CONN-20 | The host serves a build it verified from the manifest, and it acts only through a delegation to a key it made. |
-| Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-98 to CLIENT-101 | The frame has no network access, is given one snapshot and then changes of the values and rows its contract names, and sends events to the verbs it was passed, each with an outcome. |
+| Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-98 to CLIENT-101 | The frame sends no request and receives nothing from the network, is given one snapshot and then changes of the values and rows its contract names, and sends events to the verbs it was passed, each with an outcome. |
 | Tell a guest who is looking and who is in the space | LANG-135, CLIENT-103 | Each is given only where the pattern's contract asks for it, as profile records in which a principal is an opaque handle. |
 | Ship pictures, fonts, sounds, and WebAssembly with a guest | PLAN-104, CLIENT-104, CLIENT-105 | The files are bytes of the bundle, covered by the plan's hash, fetched by the client, and handed to the frame with no request leaving it. |
 | Tell a deleted space from one the person may not open | Not served | SPACE-23 and ADDR-15 return one refusal for both, to every principal. |
@@ -275,7 +275,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Have a root follow a newer version with no save by an owner | FOLLOW-9, FOLLOW-10, FOLLOW-21, FOLLOW-27 | An owner records a follow of the root's lineage once, from any session of theirs or through an agent, and the server installs each later release of its publisher as that owner. |
 | Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-33, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach, and the difference of each release installed. |
 | Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
-| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
+| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the verbs in delegations and the owners' statements of the first. A service is found by its name. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
 | Carry a suggested profile and picture in an invitation | Not served | SHARE-3 limits display text to a note and optional space and inviter names. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |
@@ -366,6 +366,7 @@ deployment.
 | Configure, stop, and restart a server | SERVER-42, SERVER-45, CONN-17 | Configuration is one file with overrides from the environment, a shutdown loses no acknowledged event, and sessions receive `closing` with `restart`. |
 | Back up and restore one space | SERVER-43, SERVER-46, SERVER-48, SERVER-49 | A space is one file, a restore raises its generation, and the restore journal brings back what the file must not forget. |
 | Upload a file or an image into a space | EFFECT-57, EFFECT-58, CLIENT-92 | The host uploads the bytes with the session's token and is given a receipt, and an event carries the receipt to a verb that stores the reference in a row. |
+| Add a picture by its web address | EFFECT-76, CLIENT-92 | The server downloads the picture and stores it as an upload of the person who gave the address. No pattern can supply the address, and no other member's browser requests it. |
 | Accept a webhook or an ingest channel's append from a caller with a bearer secret | Not served | Every event comes from an authenticated session (SERVER-13), and the endpoint that would turn a secret into a call by a service's principal holding the `sender` role (SHARE-14) is not specified. |
 | Connect an account by OAuth and keep its token | Not served | EFFECT-3 leaves credentials with the server host, and no module says how a person connects an account or where the host keeps the token. |
 | Call a model or a web tool outside any pattern | Not served | A request leaves only from a committed outbox row (EFFECT-8). |
@@ -404,7 +405,7 @@ is undecided.
 | Ask the person whose data is shared again when the audience grows | CFS and Loom | SPACE-18, and the ruling "Adding a member as a release" in module 21. |
 | Copy a person's root key to each device | Weaver | IDENT-10. Replacing a lost root key is an open question of module 22. |
 | Accept a webhook or an ingest channel's append | Services outside a space | No requirement defines an endpoint for a caller with a bearer secret. Which endpoints the server serves at its first release is an open question of module 11. |
-| Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. Binding a sink is an open question of module 10. |
+| Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. A service has one account, that of the deployment. |
 | Call a model or a web tool outside any pattern | Services outside a space | EFFECT-8. |
 | Send telemetry from a client | Services outside a space | No message carries it. |
 | Route by a space identifier a proxy reads, and move a space | Services outside a space | CONN-12, and open in module 11 as "Which server holds a space". |

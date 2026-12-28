@@ -196,7 +196,7 @@ impl<'a> Lower<'a, '_> {
             date.result.clone().into(),
             crate::types::Effect::PURE,
         );
-        let inner = self.helper_frame(&caller, &key, span)?;
+        let inner = self.helper_frame(&caller, &key, span, &signature)?;
         let value = self
             .invoke_helper(&mut caller, inner, key, body, values, &signature)?
             .ok_or_else(|| f.fail("missing date result"))?;

@@ -6,7 +6,6 @@
 
 use super::*;
 
-const MAX_PATHS: usize = 16;
 const MAX_ITERATIONS: usize = 8;
 
 impl Walk<'_> {
@@ -282,7 +281,7 @@ impl Walk<'_> {
                         self.block(file, yes, vec![])?;
                         self.block(file, no, vec![])?;
                     }
-                    Op::Each { body, .. } | Op::Loop { body, .. } => {
+                    Op::Each { body, .. } | Op::Loop { body, .. } | Op::Switch { body } => {
                         self.block(file, body, vec![])?;
                     }
                     _ => (),
@@ -338,6 +337,20 @@ impl Walk<'_> {
                     }
                 }
                 Op::Each { .. } | Op::Loop { .. } => paths = self.iterations(file, step, paths)?,
+                Op::Switch { body } => {
+                    paths = self.block(file, body, paths)?;
+                    for path in &mut paths {
+                        let result = match path.transfer {
+                            Some(Transfer::Return) => Some(path.pop(file, span)?),
+                            _ => None,
+                        };
+                        path.pop(file, span)?;
+                        path.stack.extend(result);
+                        if matches!(path.transfer, Some(Transfer::Break)) {
+                            path.transfer = None;
+                        }
+                    }
+                }
                 Op::Invoke { summary, arguments } => {
                     paths = self.invoke(file, span, summary, arguments, paths)?
                 }

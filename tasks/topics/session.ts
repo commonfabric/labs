@@ -144,10 +144,18 @@ export class Session implements AsyncDisposable {
     });
   }
 
-  #send(value: unknown) {
-    return this.#input.write(
-      new TextEncoder().encode(JSON.stringify(value) + "\n"),
-    );
+  async #send(value: unknown) {
+    try {
+      await this.#input.write(
+        new TextEncoder().encode(JSON.stringify(value) + "\n"),
+      );
+    } catch (error) {
+      // cf reads no more input because it is ending. `#receive()` fails the
+      // requests with its reason once its output ends.
+      if (!(error instanceof Deno.errors.BrokenPipe)) {
+        this.#fail(error as Error);
+      }
+    }
   }
 
   #stream(request: Record<string, unknown>, signal?: AbortSignal) {
@@ -155,7 +163,7 @@ export class Session implements AsyncDisposable {
     const cancel = () => {
       signal?.removeEventListener("abort", abort);
       if (this.#queues.delete(id) && request.op === "follow") {
-        this.#send({ op: "cancel", id }).catch((error) => this.#fail(error));
+        this.#send({ op: "cancel", id });
       }
     };
     const abort = () => {
@@ -168,7 +176,7 @@ export class Session implements AsyncDisposable {
         if (signal?.aborted) return controller.close();
         this.#queues.set(id, controller);
         signal?.addEventListener("abort", abort, { once: true });
-        this.#send({ ...request, id }).catch((error) => this.#fail(error));
+        this.#send({ ...request, id });
       },
       cancel,
     });

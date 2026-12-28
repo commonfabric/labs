@@ -26,6 +26,10 @@ pub const RESULT_SCHEMA_HEADING: &str = "Result schema (JSON):";
 /// something, where the profile states no number (AGENT-15).
 pub const DEFAULT_OWED_REMINDERS: u32 = 2;
 
+/// How many child runs of a run go on at the same time, where the profile
+/// states no number (AGENT-13).
+pub const DEFAULT_CHILD_RUNS_AT_ONCE: NonZeroU32 = NonZeroU32::new(4).unwrap();
+
 /// The fields of a profile that may repeat, which the capability description
 /// lists (RUN-2, AH-CAP-2).
 pub const REPEATABLE_PROFILE_FIELDS: &[&str] = &[
@@ -544,6 +548,10 @@ pub struct Profile<S = SecretValue> {
     /// with the class `timeout` (TOOL-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_ms: Option<u64>,
+    /// How many child runs that only read may go on at the same time.
+    /// Where the field is absent, four may (AGENT-13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_runs_at_once: Option<NonZeroU32>,
 }
 
 /// A profile as a snapshot holds it: the profile a session was accepted
@@ -608,6 +616,7 @@ impl<S> Profile<S> {
             attachments: self.attachments,
             idle_ms: self.idle_ms,
             pending_ms: self.pending_ms,
+            child_runs_at_once: self.child_runs_at_once,
         }
     }
 }

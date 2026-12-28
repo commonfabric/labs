@@ -569,6 +569,7 @@ fn event_admission_checks_each_principal_in_the_installed_handler_arguments() {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         r.event_arguments(&store, &ids, &event).map(|_| ())
     };
@@ -616,6 +617,7 @@ fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
             session_values: Default::default(),
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments,
             dependencies: vec![],
         })
@@ -863,6 +865,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     assert!(matches!(
         ServerMessage::decode(&exchange(&mut outsider, sub.encode().unwrap()).await),
@@ -896,6 +899,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&commonfabric_core_server::protocol::ReadOptions {
             once: true,

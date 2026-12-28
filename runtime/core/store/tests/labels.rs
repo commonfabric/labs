@@ -14,14 +14,14 @@ use commonfabric_core_ir::plan::{
     RelationId, RelationSource, RowKind, Scope, StorageClass, Text, TypeDef, TypeId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, DeclaredPolicy, DerivedIntegrity, ExchangeUnit, ExternalIngest, FactoredLabel,
-    FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation, IntegrityPattern, Label,
-    LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment, can_write, check_flows,
-    make_principal,
+    Atom, Clearance, CommandCapture, DeclaredPolicy, DerivedIntegrity, ExchangeUnit,
+    ExternalIngest, FactoredLabel, FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation,
+    IntegrityPattern, Label, LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment,
+    can_write, check_flows, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
-    binding::{ReferenceLabels, Row, RowLabels, Store},
+    binding::{Reader, ReferenceLabels, Row, RowLabels, Store},
     labels::{ConsumedClaim, Error, Exchange, Grant, LabelPosition, LabelStore},
     schema::{Index, RelationKey, Value},
 };
@@ -658,6 +658,100 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
 }
 
+/// The author of a value does not matter. A class that the table does not have
+/// is not public.
+#[test]
+fn a_class_is_public_if_it_restricts_no_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("public")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut private_by = private("alice");
+    private_by.integrity.push(authored("alice"));
+    let expiring = Label {
+        confidentiality: vec![vec![Atom::Expires(20)]],
+        ..Default::default()
+    };
+    let by = Label {
+        integrity: vec![authored("alice")],
+        ..Default::default()
+    };
+    let shapes = [Label::default(), by, private("alice"), private_by, expiring];
+    let classes = labels
+        .write(&mut store, |tx| {
+            shapes
+                .map(|label| tx.intern_class(label))
+                .into_iter()
+                .collect()
+        })
+        .unwrap();
+    let public = |id: &LabelClassId| labels.is_public(*id);
+    let classes: Vec<LabelClassId> = classes;
+    let unknown = classes.iter().max().unwrap() + 1;
+    assert_eq!(
+        classes.iter().map(public).collect::<Vec<_>>(),
+        [true, true, false, false, false]
+    );
+    assert!(!public(&unknown));
+}
+
+#[test]
+fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dictionary");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(private("owner")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let load = |reader: &mut commonfabric_core_store::binding::Reader| {
+        reader.read(|s| Ok(LabelStore::load(s))).unwrap()
+    };
+    let mut first = load(&mut reader).unwrap();
+    let cold = reader.take_work().rows_read;
+    let staged = first
+        .stage_class(&private("transient").try_into().unwrap())
+        .unwrap();
+    let again = load(&mut reader).unwrap();
+    assert_eq!(again.class_shape(class), labels.class_shape(class));
+    assert!(!again.is_public(class));
+    assert!(again.class_shape(staged).is_none());
+    assert_ne!(first.label(class), again.label(class));
+    let warm = reader.take_work().rows_read;
+    assert!(warm < cold && warm <= 2, "{warm} of {cold}");
+    let other = Connection::open(path).unwrap();
+    other
+        .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
+        .unwrap();
+    assert!(matches!(load(&mut reader), Err(Error::Decode(_))));
+}
+
+#[test]
+fn a_large_dictionary_reads_its_classes_once_per_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("many")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let last = labels
+        .write(&mut store, |tx| {
+            for i in 0..512 {
+                tx.intern_class(private(&format!("owner-{i}")))?;
+            }
+            tx.intern_class(private("last"))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    for attempt in 0..3 {
+        let (loaded, rows) = load(&mut reader);
+        assert_eq!(loaded.class_shape(last), labels.class_shape(last));
+        assert!(!loaded.is_public(last));
+        if attempt == 0 {
+            assert!(rows >= 1024);
+        } else {
+            assert!(rows <= 2, "{rows}");
+        }
+    }
+}
+
 /// A projection looks classes up in the table while the store adds others.
 #[test]
 fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
@@ -680,6 +774,150 @@ fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
         assert_eq!(after.get(shape(id)), Some(&id));
         assert_eq!(labels.find_class(shape(id)), Some(id));
     }
+}
+
+fn factored_private(name: &str) -> FactoredLabel {
+    FactoredLabel::try_from(private(name)).unwrap()
+}
+
+/// Loads the labels on one reader connection. Gives them with the rows read.
+fn load(reader: &mut Reader) -> (LabelStore, u64) {
+    reader.take_work();
+    let mut loaded = None;
+    reader
+        .read(|snapshot| {
+            loaded = Some(LabelStore::load(snapshot));
+            Ok(())
+        })
+        .unwrap();
+    (loaded.unwrap().unwrap(), reader.take_work().rows_read)
+}
+
+#[test]
+fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut again = vec![];
+    for classes in [3, 60] {
+        let path = directory.path().join(classes.to_string());
+        let mut store = Store::open(path).unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        labels
+            .write(&mut store, |tx| {
+                for n in 0..classes {
+                    tx.intern_class(private(&n.to_string()))?;
+                }
+                tx.record_policy((LINEAGE, PolicyId(0)), policy(Some("owner")))
+            })
+            .unwrap();
+        let mut reader = store.reader().unwrap();
+        let (_, first) = load(&mut reader);
+        assert!(first > classes, "{first}");
+        let (_, second) = load(&mut reader);
+
+        let (class, id) = labels
+            .write(&mut store, |tx| {
+                let id = tx.intern_class(private("new"))?;
+                tx.record_policy((LINEAGE, PolicyId(1)), policy(None))?;
+                tx.record_grant(grant(1, "release", "alice", Some(30)))?;
+                Ok((factored_private("new"), id))
+            })
+            .unwrap();
+        let (current, third) = load(&mut reader);
+        assert_eq!(current.position(), labels.position());
+        assert_eq!(*current.shapes(), *labels.shapes());
+        assert_eq!(current.find_class(&class), Some(id));
+        assert_eq!(current.class_shape(id), labels.class_shape(id));
+        assert_eq!(load(&mut reader).0.shapes(), current.shapes());
+        again.push((second, third));
+    }
+    // What a later load reads does not grow with the table.
+    assert_eq!(again[0], again[1]);
+}
+
+#[test]
+fn a_reader_keeps_no_class_that_was_rolled_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("space")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| tx.intern_class(private("first")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let mut lost = None;
+    let error = labels.write::<()>(&mut store, |tx| {
+        let id = tx.intern_class(private("lost"))?;
+        // The reader loads while the transaction is open.
+        assert_eq!(load(&mut reader).0.class_shape(id), None);
+        lost = Some(id);
+        Err(Error::Write("rolled back"))
+    });
+    assert!(error.is_err());
+    // A class that a request adds for itself is not stored either.
+    load(&mut reader)
+        .0
+        .stage_class(&factored_private("lost"))
+        .unwrap();
+    // The other class takes the number of the first.
+    let mut labels = LabelStore::open(&store).unwrap();
+    let kept = labels
+        .write(&mut store, |tx| tx.intern_class(private("kept")))
+        .unwrap();
+    assert_eq!(Some(kept), lost);
+    for current in [LabelStore::open(&store).unwrap(), load(&mut reader).0] {
+        assert_eq!(current.class_shape(kept), labels.class_shape(kept));
+        assert_eq!(current.find_class(&factored_private("lost")), None);
+    }
+}
+
+#[test]
+fn a_reader_drops_its_label_records_after_a_restore() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let [ada, bob, eve] = ["ada", "bob", "eve"].map(|name| {
+        labels
+            .write(&mut store, |tx| tx.intern_class(private(name)))
+            .unwrap()
+    });
+    let mut reader = store.reader().unwrap();
+    let (before, _) = load(&mut reader);
+
+    // A table with as many records as before, but others: only the generation
+    // of the database tells the two apart.
+    let db = Connection::open(&path).unwrap();
+    let record = |id: LabelClassId| {
+        db.query_row("SELECT class FROM label_dict WHERE id = ?", [id], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+    };
+    let records = [(bob, record(eve)), (eve, record(bob))];
+    db.execute("DELETE FROM label_dict WHERE id >= ?", [bob])
+        .unwrap();
+    for (id, class) in records {
+        db.execute(
+            "INSERT INTO label_dict (id, class) VALUES (?, ?)",
+            params![id, class],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO meta VALUES ('generation', ?)",
+        [1_u64.to_le_bytes()],
+    )
+    .unwrap();
+    let (after, _) = load(&mut reader);
+    for (id, former) in [(ada, ada), (bob, eve), (eve, bob)] {
+        assert_eq!(after.class_shape(id), before.class_shape(former));
+    }
+
+    // A shorter table.
+    db.execute("DELETE FROM label_dict WHERE id = ?", [eve])
+        .unwrap();
+    let (after, _) = load(&mut reader);
+    assert_eq!(after.class_shape(eve), None);
+    assert_eq!(after.class_shape(bob), before.class_shape(eve));
 }
 
 #[test]
@@ -1035,6 +1273,47 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
         assert!(error.detail.as_deref().unwrap().contains(detail), "{error}");
         assert_eq!(error.offset, offset, "{error}");
     }
+}
+
+/// LABEL-129. A server that cannot read these bytes cannot open the space, so
+/// their form may not change.
+#[test]
+fn the_stored_evidence_of_a_press_keeps_its_bytes() {
+    let claim = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+        kernel_name: "kernel".into(),
+        subject: "did:ada".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [2; 32],
+    }));
+    // The version of the record, the kind of atom, and a map in MessagePack.
+    let mut bytes = b"\x01\x01\x81\xb1prompt_slot_bound\x85".to_vec();
+    bytes.extend(b"\xabkernel_name\xa6kernel\xa7subject\xa7did:ada");
+    bytes.extend(b"\xa7surface\xa6bakery\xa8event_id\xa2e1");
+    bytes.extend(b"\xacvalue_digest\xdc\x00\x20");
+    bytes.extend([2; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("press");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let label = Label {
+        confidentiality: vec![],
+        integrity: vec![claim.clone()],
+    };
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap();
+    let stored: Vec<u8> = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT atom FROM label_atoms", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, bytes);
+    drop((labels, store));
+    let store = Store::open(&path).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let label = labels.label(class).unwrap();
+    let shape = labels.dictionary().resolve(label).unwrap();
+    assert_eq!(shape.integrity(), [claim]);
 }
 
 #[test]

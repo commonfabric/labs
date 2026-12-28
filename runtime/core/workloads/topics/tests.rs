@@ -514,7 +514,7 @@ fn t_view_74_activity_window_counts_are_independent_of_unrelated_history() {
         "{results:?}"
     );
     // Rewriting the window can move its last row across one leaf boundary.
-    for same_size in results.chunks_exact(3) {
+    for same_size in results.as_chunks::<3>().0 {
         assert!(
             same_size
                 .iter()

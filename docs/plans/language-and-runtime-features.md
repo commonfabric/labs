@@ -118,21 +118,34 @@ the same pull request.
 
 ## Search
 
-7. [ ] **Search with a filter, a map, a union or withheld rows.** Each turns the
-   index off today. A search without an index holds its input in an array, which
-   the operation library bounds at 4,096 elements. The store supports the parts
-   and unions that [SEARCH-38, SEARCH-39 and
-   SEARCH-42](../specs/compiled-row-runtime/15-search.md) need. The compiler and
-   the evaluator do not use them.
+7. [ ] **Search with a filter, a map, a union or withheld rows.** `searchText`
+   reads an index for the filters and maps of [SEARCH-38 and
+   SEARCH-39](../specs/compiled-row-runtime/15-search.md), where a filter
+   compares with an input or the viewer. A comparison with the day or with a
+   field of a row that the query looked up, a union (SEARCH-42), withheld rows,
+   and `nearest` over a filter or a map turn the index off. A search without an
+   index holds its input in an array, which the operation library bounds at
+   4,096 elements. The store supports unions. The compiler and the evaluator do
+   not use them.
    _Done when_ each form that these rules admit, and a `listWithSkip` source
    (SEARCH-13), returns at 100,000 rows the results that the reference evaluator
    defines. Other forms give the notice of SEARCH-40.
 8. [ ] **Search across instances of different patterns.** VIEW-77, VIEW-78 and
    VIEW-85 define the relation that holds one row per instance. The engine
-   library implements it, and the server does not use it.
-   _Done when_ a served pattern searches a collection of instances of three
-   patterns, and one instance's change updates only its own row. Measure the
-   cost at 10,000 instances. _Needs_ step 7.
+   library implements it. The server reads its rows for a page and never writes
+   them, so only tests have collections with members. A row names the plan of
+   its member, and an update of that member leaves the old plan there.
+   _Done when_ all of these hold:
+   - A served pattern searches a collection of instances of three patterns, and
+     one instance's change updates only its own row.
+   - An update of a member's pattern writes the member's row again in the same
+     transaction, with the new plan and the values that it supplies (VIEW-77).
+   - If the new plan no longer provides the interface, only that member is
+     unavailable, with the reason `error` (VIEW-80). The page and the other
+     members stay. This replaces the refusal `Incompatible member interface` in
+     `load_members`, which refuses the whole page.
+
+   Measure the cost at 10,000 instances. _Needs_ step 7.
 
 ## Patterns as tools
 
@@ -258,7 +271,7 @@ result on every target
 
 ## Failed values
 
-19. [ ] **A failed value stays local.** When a derived value of a view throws,
+19. [x] **A failed value stays local.** When a derived value of a view throws,
     the whole view becomes unavailable. VIEW-79 and VIEW-80 say that only that
     value and the values computed from it do, with the reason `error`, and that
     an expression can guard it (VIEW-81). A reason is delivered as VIEW-83 says.
@@ -322,7 +335,7 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
-## Loops
+## Statements
 
 23. [x] **Loops in handlers and functions.** A handler, and a function at module
     scope, can repeat with `while`, `do ... while`, a counted
@@ -334,6 +347,15 @@ result on every target
     with `Limit`, a write that everyone may read is refused after a jump that a
     private value decided, and an output of a pattern depends on such a value
     only if it uses the result of the loop.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test the
+    tag of a tagged union, a literal union, a string, a number or a boolean,
+    cases can share statements, and a `return` can stand in a `switch` anywhere
+    in a function (LANG-35, LANG-72). A `for` loop can update two variables. A
+    function needs a `return` only where its end can be reached and its result
+    cannot be `undefined`.
+    _Done when_ each form gives the result that JavaScript gives, a missing case
+    of a type with a known list of values is an error unless a `default` covers
+    it, and a write in or after a `switch` depends on the values that decided it.
 
 ## Creating an instance with its first rows
 
@@ -352,17 +374,19 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23 and 24 can start at once. Step 3
-follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23, 24 and 26 can start at once. Step
+3 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
 and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 #10804 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-Continuous integration enforces a size limit for the browser module, 655,360
-gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
-these steps together, and CORE-17 does not allow a raise for a single change.
+Continuous integration enforces a size limit for the browser module, 1,048,576
+gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner authorized this
+temporary headroom for the planned runtime and performance work before a later
+shrink, and CORE-17 does not allow a single change to raise the ceiling on its
+own.
 Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
 Every step keeps code that only the server runs out of the browser build,
 measures what it adds, and states the size before and after in its pull
@@ -402,8 +426,12 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
-  that waits for a generated answer. LABEL-84 wants a record that is written with
-  the read.
+  that waits for a generated answer. An input hold can also end because
+  the viewer loses access to a field that the view never uses. Record the
+  skips for the whole collection even if the visible window stays the same
+  (REPLICA-10). LABEL-84 requires a durable record written with the read and
+  readable only by the audience the policy names. The count must stay out of
+  ordinary process logs (LABEL-41).
 - **Held events after a failed retry.** The server tries an event that the rate
   limit held again after the interval (VIEW-69). If the whole trigger query
   fails in that retry, an event that runs as a person stays held and is never

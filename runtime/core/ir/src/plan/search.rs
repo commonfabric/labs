@@ -1,5 +1,6 @@
-//! Recognizes the text searches that a posting index over stored columns can
-//! answer, and the compiler's map over their rank entries. Verification
+//! Recognizes the text searches that a posting index over the stored, filtered
+//! or mapped rows of a collection can answer, and the compiler's map over their
+//! rank entries. Verification
 //! establishes types, but a custom function with the same signature can change
 //! the score, span coordinates, filtering or order.
 
@@ -235,26 +236,97 @@ pub struct StoredTextSearch<'a> {
     pub ranked: bool,
 }
 
+/// A text search over the rows that filters and maps of one stored relation
+/// give (SEARCH-38, SEARCH-39). What a posting index for it holds follows from
+/// its functions as well as from the rows.
+#[derive(Clone, Debug)]
+pub struct ComputedTextSearch<'a> {
+    pub relation: RelationId,
+    /// Gives the searched texts of a row.
+    pub key: FunctionId,
+    /// Admits a row, before any comparison.
+    pub filter: Option<FunctionId>,
+    /// Each comparison of the filter: the row's side and the parameter.
+    pub parts: Vec<(FunctionId, &'a QueryArgument)>,
+    /// Gives the row of a hit.
+    pub project: Option<FunctionId>,
+    pub spec: &'a SearchSpec,
+    pub target: &'a QueryArgument,
+}
+
 impl ExecutablePlan {
-    /// Recognizes a text search that one stored scan feeds and nothing else
-    /// reads around. Any other search runs on the recomputing evaluator.
-    pub fn stored_text_search<'a>(&'a self, query: &'a QueryDef) -> Option<StoredTextSearch<'a>> {
-        let plan = self;
+    /// The relation and the operator of a search that reads one stored scan,
+    /// where nothing else reads that scan.
+    fn scanned_search<'a>(&self, query: &'a QueryDef) -> Option<(RelationId, &'a Operator)> {
         let [scan, search, ..] = query.nodes.as_slice() else {
             return None;
         };
         let Operator::Scan { relation } = scan.operator else {
             return None;
         };
-        let def = &plan.relations[&relation];
-        if def.scope != Scope::PerSpace
-            || query.row_set_mode != RowSetMode::Strict
-            || !query.guards.is_empty()
-            || query.nodes[2..].iter().any(|n| n.operator.reads(NodeId(0)))
-        {
+        let only = self.relations[&relation].scope == Scope::PerSpace
+            && query.row_set_mode == RowSetMode::Strict
+            && query.guards.is_empty()
+            && !query.nodes[2..].iter().any(|n| n.operator.reads(NodeId(0)));
+        only.then_some((relation, &search.operator))
+    }
+
+    /// Recognizes a text search over filtered or mapped rows of a stored
+    /// collection that a posting index can answer. The caller checks that the
+    /// functions read only a row.
+    pub fn computed_text_search<'a>(
+        &'a self,
+        query: &'a QueryDef,
+    ) -> Option<ComputedTextSearch<'a>> {
+        let (relation, search) = self.scanned_search(query)?;
+        if self.relations[&relation].source != RelationSource::Stored {
             return None;
         }
-        let (fields, spec, target, ranked) = match &search.operator {
+        let Operator::IndexedSearch {
+            sources,
+            target,
+            function,
+            ..
+        } = search
+        else {
+            return None;
+        };
+        let [source] = sources.as_slice() else {
+            return None;
+        };
+        let IndexDef::Search {
+            key,
+            filter,
+            parts,
+            spec,
+            ..
+        } = &self.relations[&relation].indexes[&source.index]
+        else {
+            return None;
+        };
+        if !matches!(spec, SearchSpec::Text { .. }) || canonical(self, *function, None)? != spec {
+            return None;
+        }
+        Some(ComputedTextSearch {
+            relation,
+            key: *key,
+            filter: *filter,
+            parts: parts.iter().copied().zip(&source.parts).collect(),
+            project: source.project,
+            spec,
+            target,
+        })
+    }
+
+    /// Recognizes a text search over columns as they are stored, that one scan
+    /// feeds and nothing else reads around. A search that neither this nor
+    /// [`Self::computed_text_search`] recognizes runs on the recomputing
+    /// evaluator.
+    pub fn stored_text_search<'a>(&'a self, query: &'a QueryDef) -> Option<StoredTextSearch<'a>> {
+        let plan = self;
+        let (relation, search) = plan.scanned_search(query)?;
+        let def = &plan.relations[&relation];
+        let (fields, spec, target, ranked) = match search {
             Operator::TextSearch {
                 index,
                 text,

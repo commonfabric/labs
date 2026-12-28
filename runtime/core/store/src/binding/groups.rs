@@ -64,6 +64,7 @@ impl Groups<'_> {
             return Ok(false);
         }
         for class in classes {
+            super::unwanted::check()?;
             let probe = Window {
                 index,
                 class,
@@ -90,6 +91,7 @@ impl Groups<'_> {
         range: Range<'_>,
         mut visit: impl FnMut(Entry) -> Result<bool>,
     ) -> Result<()> {
+        super::unwanted::check()?;
         let schema = snapshot.catalog.schema(self.relation)?;
         let table = schema.table(self.relation);
         let grouped = &index_name(self.grouped);
@@ -157,7 +159,10 @@ impl Groups<'_> {
                     filter.push_str(&format!(" AND {g}>?"));
                     parameters.push(Sql::Blob(key.to_vec()));
                 }
-                suffix.push_str(" LIMIT 1");
+                suffix = format!(
+                    " ORDER BY {} LIMIT 1",
+                    schema.order_present(order, false, 0)
+                );
             }
         }
         let sql = format!(

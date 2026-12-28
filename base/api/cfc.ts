@@ -1040,7 +1040,9 @@ export type RepresentsCurrentUser<T> = Cfc<T, {
  * label is authority, not intent: it shows that a run acting for the principal
  * wrote or created the value, not that they asked for it. Where the position
  * also requires a gesture, as `TrustedActionWrite` does, a write to it came
- * under one.
+ * under one. It does not show who first wrote the words: a person who stores a
+ * copy of another person's text is the author of the copy. A pattern that
+ * quotes keeps a reference to the original, whose own label names its author.
  */
 export type AuthoredByCurrentUser<T> = Cfc<T, {
   addIntegrity: readonly [{

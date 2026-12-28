@@ -40,6 +40,18 @@ const CONNECTING = `#!/bin/sh
 exec tail -f /dev/null
 `;
 
+/**
+ * Stands in for cf when it ends. It answers one request once it reads no more
+ * input, and keeps its output open until something is written to `end`.
+ */
+const ENDING = `#!/bin/sh
+read -r line
+exec 0<&-
+mkfifo "$CF_LABS_ROOT/end"
+echo '{"id":1,"reply":{"status":"first"}}'
+read -r line < "$CF_LABS_ROOT/end"
+`;
+
 describe("Session", () => {
   let root: string;
   let board: Board;
@@ -127,6 +139,19 @@ describe("Session", () => {
       "Cannot reach the board's server (Connection reset).",
     );
     await expect(session.read("detail")).rejects.toBe(lost);
+    await session[Symbol.asyncDispose]();
+  });
+
+  it("gives the reason cf ended when a request can no longer be written", async () => {
+    const session = await open(ENDING);
+    await session.read("detail");
+    const refused = session.read("detail").catch((error) => error);
+    await Deno.writeTextFile(join(root, "end"), "\n");
+    const error = await refused;
+    expect(error).toBeInstanceOf(CfFailure);
+    expect(error.message).toBe(
+      "Cannot reach the board's server (The cf session ended).",
+    );
     await session[Symbol.asyncDispose]();
   });
 

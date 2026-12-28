@@ -157,11 +157,15 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     else {
         panic!("the child can write when the public guard is false");
     };
+    // The page draws a part whose handler writes its fields.
+    let (of_page, diagnostics): (Vec<_>, Vec<_>) =
+        diagnostics.into_iter().partition(|d| d.rule == "DATA-36");
+    assert_eq!(of_page.len(), 1);
     // The write can be refused, and the browser cannot predict the event.
     let mut rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
     rules.sort();
     assert_eq!(rules, ["CLIENT-50", "D18"]);
-    assert!(plan.diagnostics.is_empty());
+    assert_eq!(plan.diagnostics, of_page);
     for notice in &diagnostics {
         assert_eq!(notice.severity, Severity::Notice);
         assert!(plan.links[0].diagnostics.contains(notice));
@@ -468,11 +472,21 @@ fn calls_use_their_own_arguments_and_alias_writes_invalidate_guards() {
     }
 }
 
+/// A case that equals `true` says that its field is true. One that equals
+/// `false` says the opposite.
+#[test]
+fn a_case_remembers_a_field_only_in_a_switch_on_true() {
+    for (value, expected) in [("true", Outcome::Allowed), ("false", Outcome::Mixed)] {
+        let r = report(&format!(
+            "let n=0; switch({value}){{case s.gate: n=s.secret; break; default:}} if(s.gate){{}}else{{s.visible=n;}}"
+        ));
+        assert_eq!(r.writes[0].outcome, expected, "{value}");
+    }
+}
+
 #[test]
 fn an_unsupported_sibling_can_leave_a_checked_body_to_explain() {
-    let mut req = request(
-        "switch(s.gate ? 'on' as const : 'off' as const){case 'on':return;case 'off':return;}",
-    );
+    let mut req = request("let count=0;const all=[count++];");
     let source = req.modules.get_mut("main.tsx").unwrap();
     *source=source.replace("export const App","const save=handler<void,State>((_,s)=>{s.visible=s.gate?s.secret:1;});export const App")
         .replace("copy:copy(s)","copy:copy(s),save:save(s)");

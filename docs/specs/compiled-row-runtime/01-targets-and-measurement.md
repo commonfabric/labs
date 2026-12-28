@@ -169,7 +169,7 @@ control (TGT-16).
 | Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, ordered by a field of the interface | 0.1 ms | 0.4 ms |
 | Wake that board from parked on disk, and return its first window | 15 ms | 40 ms |
 | One event that changes a topic's title, through the durable commit, with the board's order updated | 1.5 ms | 4.0 ms |
-| Adding a topic of a plan the space does not hold, where the process holds the verified plan by its hash, through the shape check and the durable commit | 2.0 ms | 5.0 ms |
+| Adding a topic of a plan that no topic of the board uses yet, where the space holds the verified plan by its hash, through the shape check and the durable commit | 2.0 ms | 5.0 ms |
 | Shared edit of a topic of a plan the second viewer's client does not hold, from the author's gesture to the second viewer seeing the board's row change | 100 ms | 250 ms |
 
 Conditions:

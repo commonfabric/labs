@@ -134,6 +134,7 @@ impl Service {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let socket = self.socket(viewer).await;
         socket
@@ -172,6 +173,7 @@ impl Service {
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: [(
                 0,
                 Datum::new(

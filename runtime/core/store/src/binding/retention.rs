@@ -45,8 +45,9 @@ impl Store {
             ));
         }
         self.ensure_writable_connection()?;
+        self.readers.require_no_long_read()?;
         self.merge_pending_text_indexes(false)?;
-        let _pause = self.readers.pause()?;
+        let _pause = self.readers.pause_briefly()?;
         let (history_floor, retry_pending, mut cleanup_pending) = self.maintenance(|db| {
             let cutoff = i128::from(policy.now_ms) - i128::from(policy.retry_window_ms);
             let (floor, retry_pending) =
@@ -115,7 +116,8 @@ impl Store {
     // Readers are already paused. Each bounded commit uses the same WAL
     // guard as a batch, with a synchronous checkpoint at the final barrier.
     fn maintenance<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
-        if self.wal_at_high_water()? {
+        self.check_copies()?;
+        if self.wal_needs_drain()? {
             self.truncate_wal()?;
         }
         bounded_transaction(&self.db, self.page_size, COMMIT_PAGES, f)
@@ -149,7 +151,7 @@ fn check_replay(db: &Database) -> Result<()> {
     let mut unsupported = Vec::new();
     let mut overflow = false;
     super::visit_retained_plans(db, |hash, plan| {
-        if !plan.header.execution_profile.is_supported() {
+        if !plan.is_ok_and(|plan| plan.header.execution_profile.is_supported()) {
             if unsupported.len() < LIMIT {
                 unsupported.push(hash.0);
             } else {
@@ -169,7 +171,8 @@ fn check_replay(db: &Database) -> Result<()> {
         let mut found = false;
         db.scan(sql, [hash], |row| {
             if overflow {
-                check_profile(&super::retained_plan_row(row)?.1)?;
+                let plan = super::retained_plan_row(row)?.1;
+                check_profile(&plan.map_err(|plan| Error::Plan(plan.error))?)?;
             } else if unsupported.binary_search(&hash).is_ok() {
                 return Err(UNSUPPORTED_PROFILE);
             }

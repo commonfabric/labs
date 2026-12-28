@@ -149,6 +149,7 @@ impl Server {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let first = exchange(&mut s, request.encode().unwrap()).await;
         assert!(matches!(
@@ -640,6 +641,7 @@ fn t_call_3_browser_gesture_and_provisional_owner_match_row_client() {
         session_values: vec![],
         dependencies: vec![vec![0x42]],
         evidence: None,
+        statement: vec![],
     };
     use commonfabric_core_ir::bundle::content_hash;
     assert_eq!(

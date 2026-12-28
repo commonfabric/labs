@@ -84,6 +84,10 @@ pub struct Document<'a> {
     pub contribution: LabelClassId,
     pub equality: &'a [u8],
     pub fields: &'a [Text],
+    /// Keys under which a search finds the class of the values that placed
+    /// this row in its part, or that left it out of every part. A strict
+    /// search reads them for the rows that it does not rank.
+    pub tested: &'a [(Vec<u8>, LabelClassId)],
 }
 
 /// A union input in collection order. The equality key binds its filter.

@@ -13,8 +13,13 @@ import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
 import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
+import { decodeOutcomeQuery } from "../protocol/codec.ts";
 import { encodePresence } from "../protocol/presence.ts";
-import { bindSigningSocket, WebSocketRowTransport } from "../host/transport.ts";
+import {
+  bindSigningSocket,
+  holdsWrites,
+  WebSocketRowTransport,
+} from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -25,10 +30,11 @@ import {
   encodeDescription,
   encodeMessage,
   encodeResolution,
+  eventProvenance,
   FrameWriter,
 } from "../protocol/mod.ts";
 import { decodeSigned, spaceDigest, verify } from "../trusted/interaction.ts";
-import { RowDriver } from "./mod.ts";
+import { DirectoryBusy, RowDriver, RowUnavailable } from "./mod.ts";
 
 /** Writes the add verb's single integer field in event-record order. */
 function argumentsForAdd() {
@@ -113,12 +119,18 @@ async function runServer(
 }
 
 /** Opens the principal's own space on a device socket. */
-function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
+function signedDirectory(
+  socket: WebSocket,
+  key: SigningKey,
+  shared = false,
+  offers?: readonly string[],
+) {
   const binding = { sessionSlot: 0, sessionAnchor: new Uint8Array(32) };
   bindSigningSocket(
     socket,
     {
       kind: "welcome",
+      offers,
       principal: key.did,
       expires: 60000n,
       renewalNonce: new Uint8Array(16),
@@ -141,7 +153,7 @@ function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
 }
 
 /** Lets a test choose the delivery order across two spaces on one session. */
-function directoryPair(shared = false) {
+function directoryPair(shared = false, offers?: readonly string[]) {
   const sent: Bytes[] = [];
   const socket = Object.assign(new EventTarget(), {
     url: "wss://home.test/ws",
@@ -160,6 +172,7 @@ function directoryPair(shared = false) {
     socket,
     key,
     shared,
+    offers,
   );
   socket.addEventListener("close", (event) => socket.onclose?.(event));
   socket.addEventListener("message", (event) => socket.onmessage?.(event));
@@ -299,7 +312,11 @@ describe("EngineSession", () => {
             .toBeUndefined();
         }
         expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
-        const first = engine!.takeFirst(ui, () => {})!;
+        // The opening view carries its changes, which a page draws at once.
+        const first = engine!.takeFirst(
+          { ...ui, includeChanges: true },
+          () => {},
+        )!;
         expect((await first.screen).requestId).toBe(first.view.nextRequest());
         expect(sent).toHaveLength(0);
         expect(engine!.nextRequest()).toBe(4);
@@ -353,6 +370,32 @@ describe("EngineSession", () => {
     expect(sent).toHaveLength(0);
     expect(engine!.nextRequest()).toBe(4);
     await home.close();
+  });
+
+  it("tells an instance that cannot run from one that does not exist", async () => {
+    const instance = "22".repeat(32);
+    for (const code of ["not-found", "unavailable"] as const) {
+      const { home, sent, deliver } = directoryPair();
+      const description = home.describe(instance);
+      const { requestId } = decodeDescription(sent[0]);
+      const view = home.read(2, { instance });
+      const subscription = decodeClientMessage(sent[1]);
+      if (subscription.kind !== "subscribe") throw new Error("Unexpected kind");
+      const refusal = { kind: "refusal", reason: "refused", code } as const;
+      deliver(encodeMessage({ ...refusal, seq: 1n, subId: 0, requestId }));
+      deliver(encodeMessage({
+        ...refusal,
+        seq: 2n,
+        subId: subscription.subId,
+        requestId: subscription.requestId,
+      }));
+      for (const read of [description, view]) {
+        const error = await read.catch((error) => error);
+        expect(error).toBeInstanceOf(RowUnavailable);
+        expect(error.code).toBe(code === "unavailable" ? code : undefined);
+      }
+      await home.close();
+    }
   });
 
   it("keeps the wire sequence and replacement mode across directory reads", async () => {
@@ -560,6 +603,110 @@ describe("EngineSession", () => {
     transport.close();
     await first.home.close();
     await next.home.close();
+  });
+
+  it("holds an event until it knows the key of the event's space", async () => {
+    const { home, engine, sent, deliver, socket, targetKey } = directoryPair(
+      true,
+    );
+    const transport = new WebSocketRowTransport();
+    transport.connect(socket, engine!.mount());
+    transport.listen({
+      connected() {},
+      receive() {},
+      fail(error) {
+        throw error;
+      },
+    });
+    const space = parseDid(targetKey.did)!.toHex();
+    const event = home.event(1, empty, undefined, {
+      instance: sub.instance,
+      planHash: plan,
+    });
+    expect(transport.send(encodeMessage({ ...event, space }))).toBe(true);
+    expect(transport.send(encodeMessage({
+      ...event,
+      space,
+      clientEventId: "ab".repeat(32),
+    }))).toBe(true);
+    // Only the question for the key has left the page.
+    expect([sent.length, holdsWrites(socket)]).toEqual([1, true]);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: decodeResolution(sent[0]).requestId,
+      seq: 1n,
+      spaceKey: targetKey.publicKey,
+      result: { kind: "notFound" },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect([sent.length, holdsWrites(socket)]).toEqual([3, false]);
+    transport.close();
+    await home.close();
+  });
+
+  it("names the limit that an opening view reached", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const opening = engine!.mount();
+    const ready = opening.open({ ...sub, subId: opening.subId });
+    const request = decodeClientMessage(sent[0]);
+    if (request.kind !== "subscribe") throw new Error("Expected subscribe");
+    deliver(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId: opening.subId,
+      requestId: request.requestId,
+      reason: "refused",
+      code: "budget",
+      bound: { limit: "rows", value: 65_536n },
+    }));
+    await expect(ready).rejects.toThrow("reached the limit “rows” (65536)");
+    await home.close();
+  });
+
+  it("hands shared texts to each view that shows one of them", async () => {
+    const { target, engine, deliver } = directoryPair(true);
+    const views = [0, 1, 2].map(() => {
+      const view = engine!.mount();
+      const received: Bytes[] = [];
+      view.listen((bytes) => received.push(bytes));
+      return { view, received };
+    });
+    const editor = (view: number, mount: number) => ({
+      subId: views[view].view.subId,
+      view: 1,
+      hole: 0,
+      at: {
+        space: sub.space,
+        instance: sub.instance,
+        path: [],
+        planHash: plan,
+        template: 0,
+        mount,
+      },
+    });
+    const texts = (seq: bigint) =>
+      encodeMessage({
+        kind: "editors",
+        seq,
+        updates: [
+          {
+            update: { kind: "snapshot", version: 0n, text: "Milk" },
+            editors: [editor(0, 1), editor(1, 1)],
+          },
+          {
+            update: { kind: "presence", admitted: true, peers: [] },
+            editors: [editor(0, 1), editor(0, 2)],
+          },
+        ],
+      });
+    deliver(texts(1n));
+    expect(views.map(({ received }) => received))
+      .toEqual([[texts(1n)], [texts(1n)], []]);
+    // A text for a view that is gone reaches the others.
+    views[0].view.close();
+    deliver(texts(2n));
+    expect(views.map(({ received }) => received.length)).toEqual([1, 2, 0]);
+    await target.close();
   });
 
   it("isolates presence from opening and failed views", async () => {
@@ -794,6 +941,39 @@ describe("RowDriver", () => {
         await target.close();
       });
 
+      for (const offered of [false, true]) {
+        const action = offered ? "signs" : "omits";
+        it(`${action} the statement when the server ${offered ? "offers" : "lacks"} event provenance`, async () => {
+          const { home, sent, deliver } = directoryPair(
+            false,
+            offered ? [eventProvenance] : [],
+          );
+          const clientEventId = "ac".repeat(32);
+          const empty = new Uint8Array();
+          const event = home.event(1, empty, clientEventId, {
+            instance: "11".repeat(32),
+            planHash: "22".repeat(32),
+          });
+          const statement = new Uint8Array(25);
+          const receipt = home.invoke({ ...event, statement });
+          const signed = decodeSigned(sent[0]);
+          expect(signed.kind === "event" && signed.statement).toEqual(
+            offered ? statement : undefined,
+          );
+          deliver(encodeMessage({
+            kind: "frame",
+            seq: 1n,
+            plans: empty,
+            identifiers: empty,
+            labels: empty,
+            deltas: [],
+            outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+          }));
+          await receipt;
+          await home.close();
+        });
+      }
+
       it("reserves a receipt ID across spaces only until settlement", async () => {
         const { home, target, targetKey, sent, deliver } = directoryPair();
         target.bindSpaceKey(targetKey.publicKey);
@@ -852,9 +1032,187 @@ describe("RowDriver", () => {
     });
   });
 
+  describe("requests that the server puts off or refuses", () => {
+    const instance = "11".repeat(32);
+    const empty = new Uint8Array();
+    const requests: [string, (driver: RowDriver) => Promise<unknown>][] = [
+      ["resolve()", (driver) => driver.resolve("cf://home.test")],
+      ["describe()", (driver) => driver.describe(instance)],
+      ["source()", (driver) => driver.source("22".repeat(32))],
+      ["read()", (driver) => driver.read(2, { instance })],
+      ["follow()", (driver) => driver.follow(instance, 17).next()],
+    ];
+
+    /** Returns the IDs by which the server answers a request. */
+    function ids(bytes: Bytes) {
+      if (bytes[5] === 20) return { ...decodeResolution(bytes), subId: 0 };
+      if (bytes[5] === 22) return { ...decodeDescription(bytes), subId: 0 };
+      const request = decodeClientMessage(bytes);
+      if (request.kind === "subscribe") return request;
+      if (request.kind !== "source") throw new Error("Unexpected request");
+      return { ...request, subId: 0 };
+    }
+
+    for (const [name, ask] of requests) {
+      it(`${name} throws \`DirectoryBusy\` or \`RowUnavailable\``, async () => {
+        const { home, sent, deliver } = directoryPair();
+        const busy = expect(ask(home)).rejects.toBeInstanceOf(DirectoryBusy);
+        deliver(encodeMessage({
+          kind: "refusal",
+          seq: 1n,
+          subId: ids(sent[0]).subId,
+          requestId: ids(sent[0]).requestId,
+          reason: "busy",
+          retryAfterMs: 250,
+        }));
+        await busy;
+        const refused = expect(ask(home)).rejects.toBeInstanceOf(
+          RowUnavailable,
+        );
+        deliver(encodeMessage({
+          kind: "refusal",
+          seq: 2n,
+          subId: ids(sent[1]).subId,
+          requestId: ids(sent[1]).requestId,
+          reason: "refused",
+        }));
+        await refused;
+        await home.close();
+      });
+    }
+
+    it("follow() throws `DirectoryBusy` when an answered view ends", async () => {
+      const { home, sent, deliver } = directoryPair();
+      const views = home.follow(instance, 17);
+      const first = views.next();
+      const { subId, requestId } = ids(sent[0]);
+      deliver(encodeMessage({
+        kind: "first",
+        seq: 1n,
+        subId,
+        requestId,
+        positions: { generation: 1n, space: 1n },
+        rows: empty,
+        plans: empty,
+        identifiers: empty,
+        supportRows: empty,
+        labels: empty,
+      }));
+      expect((await first).value).toMatchObject({ message: { seq: 1n } });
+      const ended = expect(views.next()).rejects.toBeInstanceOf(DirectoryBusy);
+      // The refusal of a window request does not end the view.
+      const moved = home.window(subId, { count: 2, cursor: empty });
+      const window = decodeClientMessage(sent[1]);
+      if (window.kind !== "window") throw new Error("Expected a window");
+      deliver(encodeMessage({
+        kind: "refusal",
+        seq: 2n,
+        subId,
+        requestId: window.requestId,
+        reason: "refused",
+      }));
+      expect((await moved).kind).toBe("refusal");
+      deliver(encodeMessage({
+        kind: "refusal",
+        seq: 3n,
+        subId,
+        requestId,
+        reason: "busy",
+        retryAfterMs: 250,
+      }));
+      await ended;
+      await home.close();
+    });
+  });
+
   // The package's read-only test task has no loopback or fixture permissions.
   const ignore =
     Deno.permissions.querySync({ name: "net" }).state !== "granted";
+  it("asks for an outcome again when the server is busy", {
+    ignore,
+  }, async () => {
+    const lookups: number[] = [];
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => {
+          const { requestId } = decodeOutcomeQuery(new Uint8Array(data));
+          lookups.push(requestId);
+          const refusal = {
+            kind: "refusal",
+            seq: BigInt(lookups.length),
+            subId: 0,
+            requestId,
+          } as const;
+          socket.send(encodeMessage(
+            lookups.length === 1
+              ? { ...refusal, reason: "busy", retryAfterMs: 1 }
+              : { ...refusal, reason: "refused", code: "not-found" },
+          ));
+        };
+        return response;
+      },
+    );
+    const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve) => socket.onopen = () => resolve());
+    const { driver } = signedDirectory(socket, new SigningKey());
+    try {
+      const event = driver.event(5, new Uint8Array(), undefined, {
+        instance: "02".repeat(32),
+      });
+      expect(await driver.queryOutcome(event)).toEqual({
+        kind: "rejected",
+        reason: { class: "not-found" },
+      });
+      expect(lookups.length).toBe(2);
+      expect(lookups[1]).toBeGreaterThan(lookups[0]);
+    } finally {
+      await driver.close();
+      await server.shutdown();
+    }
+  });
+
+  it("stops waiting to look up an outcome when the session ends", {
+    ignore,
+  }, async () => {
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => {
+          const { requestId } = decodeOutcomeQuery(new Uint8Array(data));
+          socket.send(encodeMessage({
+            kind: "refusal",
+            seq: 1n,
+            subId: 0,
+            requestId,
+            reason: "busy",
+            retryAfterMs: 2 ** 31 - 1,
+          }));
+          socket.close();
+        };
+        return response;
+      },
+    );
+    const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve) => socket.onopen = () => resolve());
+    const { driver } = signedDirectory(socket, new SigningKey());
+    try {
+      const event = driver.event(5, new Uint8Array(), undefined, {
+        instance: "02".repeat(32),
+      });
+      await expect(driver.queryOutcome(event)).rejects.toThrow();
+    } finally {
+      await driver.close();
+      await server.shutdown();
+    }
+  });
+
   it("routes every branch request without narrowing its unsigned ID", {
     ignore,
   }, async () => {

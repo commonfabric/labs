@@ -38,7 +38,8 @@ struct Tree {
     active: Vec<Rc<Context>>,
 }
 
-struct Context {
+pub(super) struct Context {
+    pub(super) view: ViewId,
     key: ChildKey,
     hash: PlanHash,
     instance: Vec<u8>,
@@ -65,8 +66,72 @@ impl QueryBindings for Context {
     }
 }
 
+/// Where a painted template is. A press on the template and a text editor in it
+/// take the instance and the plan that they address from here.
+pub(super) struct Occurrence<'a> {
+    /// The subscription that shows it.
+    pub subscription: u32,
+    pub instance: &'a [u8],
+    /// The nested patterns of the instance around it, from the outside.
+    pub path: &'a [Step],
+    pub plan: PlanHash,
+    pub template: TemplateId,
+    /// The list item that it shows.
+    pub row: Option<&'a OutputRow>,
+    pub owner: Owner<'a>,
+}
+
+/// What has painted a template.
+pub(super) enum Owner<'a> {
+    /// The subscription, from its own plan.
+    Page,
+    /// The server, in a slot of the page.
+    Window(&'a projected::Entry),
+    /// The browser, in a slot of the page.
+    Child(&'a Context),
+}
+
+impl Occurrence<'_> {
+    /// Finds the event binding of a gesture on a template in a slot.
+    pub fn event(
+        &self,
+        gesture: &Gesture,
+        plans: &PlanMap<PlanHash, SharedPlan>,
+    ) -> Option<EventSource> {
+        let hash = self.plan;
+        let plan = plans.get(&hash)?.verified();
+        let def = &plan.templates[&self.template];
+        let (_, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))
+            .filter(|(name, _)| **name == gesture.event_type)?;
+        let mut binding = binding.clone();
+        let (world, projected) = match self.owner {
+            Owner::Page => return None,
+            Owner::Child(context) => (context.world.clone(), None),
+            Owner::Window(entry) => {
+                let mut target = hash;
+                if let EventBindingTarget::VerbRef {
+                    reference: Binding::Input { input },
+                } = binding.target
+                {
+                    let (host, handler) = entry.verb(input)?;
+                    target = host;
+                    binding.target = EventBindingTarget::Handler { handler };
+                }
+                (Default::default(), Some(target))
+            }
+        };
+        Some(EventSource {
+            plan: hash,
+            instance: self.instance.to_vec(),
+            world,
+            row: self.row.cloned(),
+            binding,
+            projected,
+        })
+    }
+}
+
 pub(super) struct EventSource {
-    pub id: u32,
     pub plan: PlanHash,
     pub instance: Vec<u8>,
     pub world: World,
@@ -77,7 +142,7 @@ pub(super) struct EventSource {
 
 // An independently installed child sends its session inputs to the same
 // durable instance that receives its events. Local mounts own their own rows.
-fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
+pub(super) fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
     *policy.targets.get(&plan).unwrap_or(&mount).as_bytes()
 }
 
@@ -117,6 +182,23 @@ pub(super) fn explicit(instance: &mut InstanceRef) -> &mut u32 {
 
 pub(super) const CHILD: u32 = 1 << 31;
 
+impl Tree {
+    /// The number that the renderer of a child gave to a painted template.
+    fn local(&self, painted: &InstanceRef) -> Option<InstanceRef> {
+        let mut painted = painted.clone();
+        let target = explicit(&mut painted);
+        *target = *self.ids.iter().find(|(_, global)| *global == target)?.0;
+        Some(painted)
+    }
+}
+
+#[cfg(test)]
+impl Trees {
+    pub fn windows_of(&self, id: u32) -> &projected::Windows {
+        self.trees[&id].windows.as_ref().unwrap()
+    }
+}
+
 impl Trees {
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
@@ -136,47 +218,64 @@ impl Trees {
         self.trees.remove(&id);
     }
 
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn event(
-        &self,
-        gesture: &mut Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Result<EventSource, Refusal> {
-        let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = 'resolve: {
-            for (&id, tree) in &self.trees {
-                for (&local, global) in &tree.ids {
-                    if *global == *target {
-                        break 'resolve (id, tree, local);
-                    }
-                }
-            }
-            return Err(Refusal::Missing);
+    /// Moves the embedded views of one subscription out.
+    pub fn take(&mut self, id: u32) -> Self {
+        let taken = self.trees.remove(&id).map(|it| (id, it));
+        Self {
+            trees: taken.into_iter().collect(),
+            next: 0,
+        }
+    }
+
+    /// Everything that the page shows of a subscription. Also returns whether the
+    /// view itself shows `painted`, and the number that its renderer gave it.
+    pub fn shown<'a>(
+        &'a self,
+        subscription: u32,
+        page: Option<&'a render::Mounted>,
+        painted: &InstanceRef,
+    ) -> Option<(provenance::Shown<'a>, bool, InstanceRef)> {
+        let tree = self.trees.get(&subscription);
+        let in_page = page.is_some_and(|page| page.find(painted).is_some());
+        let instance = if in_page {
+            painted.clone()
+        } else {
+            tree?.local(painted)?
         };
-        *target = local;
+        let mut parts = Vec::new();
+        if let Some(windows) = tree.and_then(|tree| tree.windows.as_ref()) {
+            parts.extend(windows.parts());
+        } else if let Some(tree) = tree {
+            let children = tree.composition.children();
+            parts.extend(children.map(|(slot, root)| provenance::Part {
+                in_page: *explicit(&mut slot.instance.clone()) & CHILD == 0,
+                slot: slot.clone(),
+                root,
+            }));
+        }
+        Some((provenance::Shown { page, parts }, in_page, instance))
+    }
+
+    /// Finds a painted template in an embedded view of a subscription.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn occurrence(&self, subscription: u32, painted: &InstanceRef) -> Option<Occurrence<'_>> {
+        let tree = self.trees.get(&subscription)?;
+        let painted = tree.local(painted)?;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            return windows.occurrence(&painted, subscription);
         }
-        for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
-            let plan = plans[&hash].verified();
-            if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
-                let context = tree
-                    .active
-                    .iter()
-                    .find(|c| c.hash == hash && &c.key == key)
-                    .ok_or(Refusal::Missing)?;
-                return Ok(EventSource {
-                    id,
-                    plan: hash,
-                    instance: context.instance.clone(),
-                    world: context.world.clone(),
-                    row: row.cloned(),
-                    binding: binding.clone(),
-                    projected: None,
-                });
-            }
-        }
-        Err(Refusal::Refused)
+        let (key, path, node) = tree.composition.mounted_path(&painted)?;
+        let plan = node.plan;
+        let context = (tree.active.iter()).find(|c| c.hash == plan && c.key == *key)?;
+        Some(Occurrence {
+            subscription,
+            instance: &context.instance,
+            path,
+            plan,
+            template: node.template,
+            row: node.row.as_ref(),
+            owner: Owner::Child(context),
+        })
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -192,6 +291,7 @@ impl Trees {
             evaluator,
             library,
             root,
+            typed,
             remaining,
             labels,
             counters,
@@ -218,6 +318,7 @@ impl Trees {
                 node: root,
                 changes: &roots.changes,
                 first_child: CHILD,
+                typed,
             }),
         )?;
         tree.active = library.into_contexts();
@@ -235,9 +336,11 @@ impl Trees {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         mounts: &[views::Mount],
+        undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
+        evidence: super::projected::Evidence,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
@@ -251,7 +354,9 @@ impl Trees {
             root,
             plans,
             mounts,
+            undrawn,
             confirmed,
+            evidence,
             evaluator,
             roots,
             labels,
@@ -293,9 +398,7 @@ impl Trees {
                     id(instance)?;
                     id(explicit(&mut parent.instance))?;
                 }
-                Command::Minimum { parent, .. } | Command::SlotError { parent } => {
-                    id(explicit(&mut parent.instance))?
-                }
+                Command::Minimum { parent, .. } => id(explicit(&mut parent.instance))?,
                 Command::Render(change) => match change {
                     Change::Mount {
                         instance, parent, ..
@@ -315,8 +418,13 @@ impl Trees {
                     }
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
+                    | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
-                    Change::Refused { .. } => {}
+                    Change::Refused { .. }
+                    | Change::Baseline
+                    | Change::TextLost
+                    | Change::Outdated
+                    | Change::Threw { .. } => {}
                 },
             }
             out.push(command);
@@ -331,6 +439,7 @@ pub(super) struct Paint<'a> {
     pub evaluator: &'a Evaluator<'a>,
     pub library: Library<'a>,
     pub root: Option<&'a render::Mounted>,
+    pub typed: render::Typed,
     pub remaining: u64,
     pub labels: &'a mut LabelDictionary,
     pub counters: &'a mut EvalCounters,
@@ -340,7 +449,7 @@ pub(super) struct Paint<'a> {
 // contexts in stable pages and retain only the mounted ones after publication.
 type Page = OnceCell<Vec<OnceCell<Rc<Context>>>>;
 pub(super) struct Library<'a> {
-    plans: &'a PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &'a PlanMap<PlanHash, SharedPlan>,
     policy: &'a BrowserPolicy,
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
@@ -409,6 +518,7 @@ impl<'a> Library<'a> {
         request: &'a Subscription,
         evaluator: &Evaluator<'a>,
         snapshot: &super::Snapshot,
+        references: &crate::runtime::RowTable<Row>,
     ) -> Result<Self, Refusal> {
         let image = &snapshot.views;
         let mut bases = PlanTable::new();
@@ -443,14 +553,14 @@ impl<'a> Library<'a> {
             evidence
                 .bindings
                 .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
-            evidence
-                .floors
-                .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
             // An unmounted creation site can require policies supplied only by
             // a future instance. Retain its exact refusal for any attempted
             // mount, including it in provider ambiguity checks in the meantime.
-            let base = crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)
-                .map(|_| world);
+            let base = evaluator.session.floors(plan).and_then(|floors| {
+                evidence.floors = floors;
+                crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)?;
+                Ok(world)
+            });
             bases.insert(hash, base);
         }
         let mut members = crate::runtime::RowTable::default();
@@ -465,13 +575,20 @@ impl<'a> Library<'a> {
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
+        // `references` has the rows that this page's rows refer to. The page
+        // itself does not see them, so that they extend no list.
+        for (key, row) in references {
+            // The server's copy has the declared labels. It is never older, because
+            // the tab changes only rows that the server never sends as references.
+            if !support.contains_key(key) {
+                support.insert(key.clone(), row.clone());
+            }
+        }
         for (key, row) in &evaluator.world.rows {
             if !evaluator.in_scope(key) {
                 continue;
             }
-            if parent.relations[&key.relation].scope == Scope::PerSpace
-                && !support.contains_key(key)
-            {
+            if !support.contains_key(key) {
                 support.insert(key.clone(), row.clone());
             }
             if !row
@@ -512,7 +629,7 @@ impl<'a> Library<'a> {
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
                     return Err(Refusal::InvalidInput);
                 };
-                let Some(output) = delivered.get(&(def.query, slot)) else {
+                let Some(Ok(output)) = delivered.get(&(def.query, slot)) else {
                     continue;
                 };
                 for row in &output.rows {
@@ -573,6 +690,10 @@ impl<'a> Library<'a> {
 }
 
 impl render::Snapshot for Library<'_> {
+    fn has_member(&self, instance: Id) -> bool {
+        self.policy.members.contains_key(&instance)
+    }
+
     fn slot_input(&self, hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
         self.plans
             .get(&hash)?
@@ -671,11 +792,16 @@ impl render::Snapshot for Library<'_> {
                 && !world.rows.contains_key(key)
                 && let Some(row) = self.support.get(key)
                 && let Some(relation) = plan.relations.get(&key.relation)
-                && relation.scope == Scope::PerSpace
             {
+                if relation.scope != Scope::PerSpace {
+                    world
+                        .partitions
+                        .insert(key.clone(), self.policy.partition.to_le_bytes().to_vec());
+                }
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
-                    if !valid_input(plan, ty, field) {
+                    // A value that the row lacks fails only where it is used.
+                    if !field.failed() && !valid_input(plan, ty, field) {
                         return Err(Refusal::InvalidInput);
                     }
                 }
@@ -700,8 +826,15 @@ impl render::Snapshot for Library<'_> {
                     .get(&field.relation)
                     .ok_or(Refusal::Missing)?;
                 let column = def.fields.get(&field.field).ok_or(Refusal::Missing)?;
-                let ty = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
-                if !matches!(ty.kind, InputKind::Reference { .. }) && column.ty.ty != ty.ty {
+                let declared = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
+                // A read of an optional column gives a value that can be absent.
+                let same = if column.ty.optional {
+                    let read = &plan.types[declared.ty.0 as usize];
+                    matches!(read, TypeDef::Optional { value } if *value == column.ty.ty)
+                } else {
+                    column.ty.ty == declared.ty
+                };
+                if !matches!(declared.kind, InputKind::Reference { .. }) && !same {
                     return Err(Refusal::InvalidInput);
                 }
                 let row = session_key(
@@ -745,12 +878,17 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
+        if matches!(key, ChildKey::Application { .. }) {
+            let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
+            let left_out = crate::eval::left_out(plan, passed).map(|id| (id, collection));
+            world.left_out = left_out.collect();
+        }
         apply_session(
             &mut world,
             self.state,
             &self.request.space,
             &instance,
-            hash,
+            &verified,
             self.policy.partition,
         );
         let mut arrays = PlanTable::new();
@@ -794,6 +932,7 @@ impl render::Snapshot for Library<'_> {
         self.count.set(n + 1);
         let ctx = page[n % 256].get_or_init(|| {
             Rc::new(Context {
+                view,
                 key: key.clone(),
                 hash,
                 instance: instance.clone(),

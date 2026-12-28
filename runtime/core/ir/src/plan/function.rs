@@ -11,6 +11,10 @@ identifiers!(u32;
     LibraryOpId,
 );
 
+/// The most parameters that a function can have. The verifier keeps the
+/// parameters a value comes from as the bits of one number.
+pub const MAX_PARAMETERS: usize = 64;
+
 record! {
     Function {
         signature: TypeId,
@@ -74,6 +78,80 @@ impl Operation {
         )
     }
 
+    /// Reports whether the result follows from the operands and the function's
+    /// variables alone. Control flow and calls depend on what they run, so
+    /// they do not count.
+    pub fn uses_operands_only(&self) -> bool {
+        use Operation::*;
+        match self {
+            // The host answers the operations with the highest numbers.
+            Library { op, .. } => {
+                op.0 < 0xf000_0000
+                    || matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
+            }
+            Constant { .. }
+            | Null
+            | Not { .. }
+            | BoolEq { .. }
+            | EnumEq { .. }
+            | RefEq { .. }
+            | Convert { .. }
+            | ContextNumber { .. }
+            | NumberArithmetic { .. }
+            | NumberCompare { .. }
+            | NumberNegate { .. }
+            | IntArithmetic { .. }
+            | IntCompare { .. }
+            | IntNegate { .. }
+            | DecimalArithmetic { .. }
+            | DecimalCompare { .. }
+            | DecimalNegate { .. }
+            | RecordNew { .. }
+            | RecordGet { .. }
+            | RecordWith { .. }
+            | OptionalNone
+            | OptionalSome { .. }
+            | OptionalIsSome { .. }
+            | OptionalGet { .. }
+            | UnionNew { .. }
+            | UnionTag { .. }
+            | UnionGet { .. }
+            | ArrayNew { .. }
+            | ArrayLen { .. }
+            | ArrayGet { .. }
+            | ArrayPush { .. }
+            | ArrayPop { .. }
+            | ArrayShift { .. }
+            | ArraySet { .. }
+            | ArraySlice { .. }
+            | ArraySplice { .. }
+            | ArrayConcat { .. }
+            | ArrayReverse { .. }
+            | ArrayFill { .. }
+            | MapNew { .. }
+            | MapGet { .. }
+            | MapSet { .. }
+            | MapHas { .. }
+            | MapDelete { .. }
+            | MapSize { .. }
+            | MapEntries { .. }
+            | MapClear { .. }
+            | SetNew { .. }
+            | SetAdd { .. }
+            | SetHas { .. }
+            | SetDelete { .. }
+            | SetSize { .. }
+            | SetValues { .. }
+            | SetClear { .. }
+            | ToVector { .. }
+            | Distance { .. }
+            | Copy { .. }
+            | LocalGet { .. }
+            | LocalSet { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Reports whether reaching the next instruction depends on avoiding a
     /// function exit. A yield or a local branch stays inside the function.
     pub fn may_exit_function(&self) -> bool {
@@ -91,6 +169,317 @@ impl Operation {
             }
         }
         false
+    }
+
+    /// Visits the values an operation takes from its own block. These include
+    /// the arguments of nested blocks, but not what those blocks use.
+    pub fn visit_operands(&mut self, mut visit: impl FnMut(&mut ValueId)) {
+        use Operation::*;
+        match self {
+            RowSeek { values, .. } => values.iter_mut().for_each(visit),
+            Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+            Block { arm } => arm.arguments.iter_mut().for_each(visit),
+            If { condition, yes, no } => {
+                visit(condition);
+                yes.arguments
+                    .iter_mut()
+                    .chain(&mut no.arguments)
+                    .for_each(visit)
+            }
+            Switch {
+                value,
+                arms,
+                default,
+            } => {
+                visit(value);
+                for a in arms.values_mut().chain(default.as_deref_mut()) {
+                    a.arguments.iter_mut().for_each(&mut visit)
+                }
+            }
+            Loop { initial, .. } => initial.iter_mut().for_each(visit),
+            RequireIntegrity {
+                value: left,
+                meets: right,
+            }
+            | NumberArithmetic { left, right, .. }
+            | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. }
+            | IntArithmetic { left, right, .. }
+            | EnumEq { left, right }
+            | BoolEq { left, right }
+            | BlobEq { left, right }
+            | RefEq { left, right }
+            | ArrayPush {
+                array: left,
+                value: right,
+            }
+            | ArrayGet {
+                array: left,
+                index: right,
+                ..
+            }
+            | MapGet {
+                map: left,
+                key: right,
+            }
+            | MapHas {
+                map: left,
+                key: right,
+            }
+            | MapDelete {
+                map: left,
+                key: right,
+            }
+            | SetDelete {
+                set: left,
+                value: right,
+            }
+            | SetHas {
+                set: left,
+                value: right,
+            }
+            | SetAdd {
+                set: left,
+                value: right,
+            }
+            | SearchRanks {
+                keys: left,
+                target: right,
+                ..
+            } => {
+                visit(left);
+                visit(right)
+            }
+            LabelMeets { value, .. }
+            | FieldGet { reference: value }
+            | ToVector { numbers: value }
+            | ContextNumber { value }
+            | ReasonIs { value, .. }
+            | OptionalIsSome { value }
+            | OptionalSome { value }
+            | OptionalGet { value }
+            | Not { value }
+            | BlobType { value }
+            | BlobSize { value }
+            | NumberNegate { value }
+            | ArrayLen { array: value }
+            | Convert { value, .. }
+            | RowProbe { row: value, .. }
+            | RowResolve { row: value, .. }
+            | RowGet { row: value, .. }
+            | RecordGet { record: value, .. }
+            | SetValues { set: value }
+            | MapEntries { map: value }
+            | SetSize { set: value }
+            | SetClear { set: value }
+            | MapClear { map: value }
+            | ArrayPop { array: value }
+            | ArrayShift { array: value }
+            | Embedding { text: value, .. }
+            | LocalSet { value, .. }
+            | UnionGet { union: value, .. }
+            | UnionNew { value, .. }
+            | ArrayReverse { array: value } => visit(value),
+            Request {
+                arguments, owner, ..
+            } => {
+                arguments.iter_mut().for_each(&mut visit);
+                if let Some(owner) = owner {
+                    visit(owner);
+                }
+            }
+            Issue {
+                event, key, owner, ..
+            } => {
+                visit(event);
+                visit(key);
+                if let Some(owner) = owner {
+                    visit(owner);
+                }
+            }
+            MyRole { viewer, reference } => {
+                visit(viewer);
+                if let Some(reference) = reference {
+                    visit(reference);
+                }
+            }
+            PrincipalOf {
+                values: elements, ..
+            }
+            | ArrayNew { elements }
+            | ArrayConcat { arrays: elements }
+            | Library {
+                arguments: elements,
+                ..
+            }
+            | Query {
+                arguments: elements,
+                ..
+            }
+            | Call {
+                arguments: elements,
+                ..
+            }
+            | SetNew { values: elements } => elements.iter_mut().for_each(visit),
+            RecordNew { fields } => fields.iter_mut().for_each(|field| visit(&mut field.value)),
+            ArraySort {
+                array, captures, ..
+            } => {
+                visit(array);
+                captures.iter_mut().for_each(visit)
+            }
+            ArraySet {
+                array,
+                index,
+                value,
+            } => {
+                visit(array);
+                visit(index);
+                visit(value)
+            }
+            ArraySplice {
+                array,
+                start,
+                delete,
+                insert,
+            } => {
+                visit(array);
+                visit(start);
+                visit(delete);
+                insert.iter_mut().for_each(visit)
+            }
+            ArrayFill {
+                array,
+                value,
+                start,
+                end,
+            } => {
+                visit(array);
+                visit(value);
+                visit(start);
+                end.iter_mut().for_each(visit)
+            }
+            ArraySlice { array, start, end } => {
+                visit(array);
+                visit(start);
+                end.iter_mut().for_each(visit)
+            }
+            MapNew { entries } => {
+                for e in entries {
+                    visit(&mut e.key);
+                    visit(&mut e.value)
+                }
+            }
+            MapSet { map, key, value } => {
+                visit(map);
+                visit(key);
+                visit(value)
+            }
+            Context { .. } | PatternRef { .. } => {}
+            RowCreate { record: value, .. }
+            | RowRemove { row: value }
+            | Enqueue { request: value, .. }
+            | Send { event: value, .. }
+            | Copy { value } => visit(value),
+            FieldSet {
+                reference: left,
+                value: right,
+            }
+            | RowSet {
+                row: left,
+                value: right,
+                ..
+            }
+            | RowMoveAfter {
+                row: left,
+                previous: right,
+            }
+            | SendVerb {
+                reference: left,
+                event: right,
+            }
+            | SendMember {
+                member: left,
+                event: right,
+                ..
+            }
+            | Distance { left, right, .. } => {
+                visit(left);
+                visit(right)
+            }
+            InstanceCreate { bindings, .. } => bindings.values_mut().for_each(visit),
+            InstanceCreateRef {
+                reference,
+                bindings,
+                ..
+            }
+            | PatternBind {
+                reference,
+                bindings,
+            } => {
+                visit(reference);
+                bindings.values_mut().for_each(visit)
+            }
+            ReasonOf { .. } => {}
+            Null => {}
+            IntNegate { value }
+            | DecimalNegate { value }
+            | UnionTag { value }
+            | MapSize { map: value }
+            | RowExists { row: value }
+            | CollectionRead { collection: value }
+            | OutputRead { output: value, .. } => visit(value),
+            DecimalArithmetic { left, right, .. }
+            | DecimalCompare { left, right, .. }
+            | CollectionAppend {
+                collection: left,
+                value: right,
+            }
+            | CollectionRemove {
+                collection: left,
+                occurrence: right,
+            }
+            | CollectionPointRead {
+                collection: left,
+                reference: right,
+            } => {
+                visit(left);
+                visit(right)
+            }
+            RecordWith { record, fields } => {
+                visit(record);
+                fields.iter_mut().for_each(|field| visit(&mut field.value))
+            }
+            CollectionInsert {
+                collection,
+                value,
+                before,
+            } => {
+                visit(collection);
+                visit(value);
+                visit(before)
+            }
+            CollectionMove {
+                collection,
+                occurrence,
+                before,
+            } => {
+                visit(collection);
+                visit(occurrence);
+                before.iter_mut().for_each(visit)
+            }
+            TextSearch { arguments, .. } | Nearest { arguments, .. } => {
+                arguments.iter_mut().for_each(visit)
+            }
+            QueryRef {
+                reference,
+                arguments,
+                ..
+            } => {
+                visit(reference);
+                arguments.iter_mut().for_each(visit)
+            }
+        }
     }
 
     /// Reports whether a block of this instruction can end one that encloses
@@ -171,6 +560,14 @@ impl Operation {
 }
 
 impl Block {
+    /// The type of a value of this block. The parameters have the first numbers,
+    /// followed by the instructions that have a result.
+    pub fn value_type(&self, value: ValueId) -> Option<TypeId> {
+        let results = self.instructions.iter().filter_map(|i| i.result);
+        let mut types = self.parameters.iter().copied().chain(results);
+        types.nth(value.0 as usize)
+    }
+
     /// Visits each instruction, also those of nested blocks.
     pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
         for instruction in &self.instructions {
@@ -213,6 +610,90 @@ impl Block {
                     }
                 ) && !role
         })
+    }
+
+    /// The values of this block that a computation, a condition or a result
+    /// needs. A value that nested blocks only receive is not used. Every value
+    /// that a loop passes to its next turn is.
+    pub fn used_values(&self) -> PlanKeys<ValueId> {
+        let mut used = Vec::new();
+        for instruction in &self.instructions {
+            let mut nested = |arguments: &[ValueId], body: &Block| {
+                let inner = body.used_values();
+                used.extend(
+                    (0..)
+                        .map(ValueId)
+                        .zip(arguments)
+                        .filter(|(parameter, _)| inner.contains(parameter))
+                        .map(|(_, &argument)| argument),
+                );
+            };
+            match &instruction.operation {
+                Operation::Block { arm } => nested(&arm.arguments, &arm.body),
+                Operation::Loop { initial, body } => nested(initial, body),
+                Operation::If { condition, yes, no } => {
+                    nested(&yes.arguments, &yes.body);
+                    nested(&no.arguments, &no.body);
+                    used.push(*condition);
+                }
+                Operation::Switch {
+                    value,
+                    arms,
+                    default,
+                } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        nested(&arm.arguments, &arm.body);
+                    }
+                    used.push(*value);
+                }
+                operation => operation.clone().visit_operands(|id| {
+                    used.push(*id);
+                }),
+            }
+        }
+        match &self.exit {
+            Exit::Yield { value } | Exit::Return { value } => used.extend(value),
+            Exit::Fault { reason } => {
+                used.push(*reason);
+            }
+            Exit::Branch { target } => used.extend(&target.arguments),
+            Exit::BranchIf { condition, yes, no } => {
+                used.push(*condition);
+                used.extend(yes.arguments.iter().chain(&no.arguments));
+            }
+            Exit::InvalidValue => {}
+        }
+        used.into_iter().collect()
+    }
+
+    /// Reads an export of the instance that a handle names, or its availability.
+    fn reads_member_export(&self) -> bool {
+        self.contains_op(|op| {
+            matches!(
+                op,
+                Operation::Library { op, .. }
+                    if matches!(
+                        op.member_parts(),
+                        Some((
+                            LibraryOpId::MEMBER_VALUE
+                                | LibraryOpId::MEMBER_UNAVAILABLE
+                                | LibraryOpId::MEMBER_SYNCING
+                                | LibraryOpId::MEMBER_QUERY
+                                | LibraryOpId::MEMBER_WINDOW,
+                            _,
+                            _,
+                        ))
+                    )
+            )
+        })
+    }
+
+    /// Reads anything that the instance that a handle names provides. That
+    /// includes parts of an export and whether the instance can be drawn.
+    fn reads_member(&self) -> bool {
+        self.contains_op(
+            |op| matches!(op, Operation::Library { op, .. } if op.member_parts().is_some()),
+        )
     }
 
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
@@ -304,7 +785,7 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
             if !seen.insert(ty) {
@@ -431,22 +912,88 @@ impl ExecutablePlan {
             .requires
             .values()
             .any(|contract| !contract.outputs.is_empty() || contract.has_member_queries())
-            && self.functions.iter().any(|f| {
-                f.body.contains_op(|op| {
-                    matches!(
-                        op,
-                        Operation::Library { op, .. }
-                            if matches!(
-                                op.member_parts(),
-                                Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_SYNCING | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
-                                    _,
-                                    _,
-                                ))
-                            )
-                    )
-                })
+            && self.functions.iter().any(|f| f.body.reads_member_export())
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads an export of an
+    /// instance that a row names or an input holds, or whether that export is
+    /// available.
+    pub fn shows_member_exports(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
+        (!self.interface.member_inputs.is_empty() || self.reads_member_exports())
+            && self.reaches_member(
+                views,
+                |input| self.interface.member_inputs.contains_key(input),
+                Block::reads_member_export,
+            )
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads anything that an
+    /// instance provides that a row names or an input holds. The viewer's role
+    /// in that instance does not count. `passed` tells the inputs that hold
+    /// such an export. Only the lock of a plan names all of them.
+    pub fn reads_through_references(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+    ) -> bool {
+        self.reaches_member(views, passed, Block::reads_member)
+    }
+
+    /// Whether `views` read an input that `passed` accepts, or reach a function
+    /// that `reads` accepts.
+    fn reaches_member(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+        reads: impl Fn(&Block) -> bool,
+    ) -> bool {
+        let mut shown = false;
+        let mut pending = Vec::from_iter(views);
+        let mut seen = PlanKeys::new();
+        let mut functions = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if let Some(view) = self.views.get(&id)
+                && seen.insert(id)
+                && let Some(query) = self.queries.get(&view.query)
+            {
+                let mut read = |inputs: &PlanKeys<ViewInput>| {
+                    for input in inputs.iter() {
+                        match input {
+                            ViewInput::View { view } => pending.push(*view),
+                            ViewInput::Binding { input } => shown |= passed(input),
+                            _ => {}
+                        }
+                    }
+                };
+                read(&view.inputs);
+                let walk = query.walk_dependencies(self, |query, _| read(&query.inputs));
+                functions.extend(walk.functions);
+            }
+        }
+        shown
+            || self.reachable(functions).is_some_and(|functions| {
+                let mut functions = functions.iter();
+                functions.any(|id| reads(&self.functions[id.0 as usize].body))
             })
+    }
+
+    /// `functions` with every function that they call, also through a query.
+    pub fn reachable(
+        &self,
+        functions: impl IntoIterator<Item = FunctionId>,
+    ) -> Option<PlanKeys<FunctionId>> {
+        let mut pending = Vec::from_iter(functions);
+        let mut seen = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let function = self.functions.get(id.0 as usize)?;
+                pending.extend(&function.calls);
+                for query in &function.effects.reads.queries {
+                    pending.extend(self.queries.get(query)?.dependencies(self).functions);
+                }
+            }
+        }
+        Some(seen)
     }
 }
 
@@ -583,6 +1130,7 @@ tagged! {
         84 => ArraySplice { [array: ValueId, start: ValueId, delete: ValueId] insert: Vec<ValueId> },
         85 => ArrayReverse { [array: ValueId] },
         86 => ArrayFill { [array: ValueId, value: ValueId, start: ValueId] end: Option<ValueId> },
+        // `compare` takes two elements, and then the captures.
         87 => ArraySort { [array: ValueId, compare: FunctionId] captures: Vec<ValueId> },
         88 => MapClear { [map: ValueId] },
         89 => SetClear { [set: ValueId] },

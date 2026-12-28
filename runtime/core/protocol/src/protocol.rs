@@ -14,7 +14,10 @@ pub use crate::space::{Create, CreateResult, Created, Genesis, Nonce, Review};
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::outcome::{self as call, Disposition, Minted, Reason, ReasonClass, Shown};
+pub use crate::outcome::{
+    self as call, Disposition, Minted, Reason, ReasonClass, Shown, Unsupported,
+};
+use crate::statement::{FIELD, Provenance};
 use wire::{Reader, Result, Writer};
 
 pub use crate::MAX_IDENTIFIER_BYTES;
@@ -107,7 +110,27 @@ pub struct ReadOptions {
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
+    /// Asks for the view that the instance shows on a page, which the server
+    /// chooses. The message then carries view 0, and `first` says which view it
+    /// holds.
+    pub page: Option<Choice>,
+    /// What the session states about the session values.
+    pub provenance: Option<Provenance>,
 }
+
+/// Who may know what made a page show an instance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Choice {
+    #[default]
+    Public,
+    /// Not everybody. The instances that this one shows are then opened by the
+    /// page itself only if nobody sees who opens them.
+    Private,
+}
+
+/// The export whose view a page shows, as a subscription names it.
+const PAGE_EXPORT: &[u8] = b"[UI]";
 
 fn decode_with_generation<T>(
     bytes: &[u8],
@@ -120,6 +143,7 @@ fn decode_with_generation<T>(
         &mut None,
         &mut None,
         &mut Vec::new(),
+        &mut Vec::new(),
     )
     .map(|(m, o)| (m, o.generation))
 }
@@ -131,6 +155,7 @@ fn decode_extended<T>(
     branch: &mut Option<u64>,
     gap: &mut Option<u64>,
     live: &mut Vec<LiveChange>,
+    session_values: &mut Vec<u8>,
 ) -> std::result::Result<(T, ReadOptions), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
@@ -206,10 +231,10 @@ fn decode_extended<T>(
                 {
                     return Err(CodecError("Invalid subscription refusals").into());
                 }
-                for pair in value.chunks_exact(8) {
+                for &[sub, count] in value.as_chunks::<4>().0.as_chunks::<2>().0 {
                     ended.push((
-                        u32::from_le_bytes(pair[..4].try_into().unwrap()),
-                        positive(u32::from_le_bytes(pair[4..].try_into().unwrap()))?,
+                        u32::from_le_bytes(sub),
+                        positive(u32::from_le_bytes(count))?,
                     ));
                 }
                 distinct(ended.iter().map(|p| p.0))?;
@@ -218,6 +243,26 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid row delivery flag").into());
                 }
                 options.rows = true;
+            } else if kind == 0 && tag == 11 {
+                let choice = match value.split_first() {
+                    Some((0, PAGE_EXPORT)) => Choice::Public,
+                    Some((1, PAGE_EXPORT)) => Choice::Private,
+                    _ => return Err(CodecError("Invalid export name").into()),
+                };
+                if options.page.replace(choice).is_some() {
+                    return Err(CodecError("Invalid export name").into());
+                }
+            } else if kind == 0 && tag == 10 {
+                if !session_values.is_empty() || value.is_empty() {
+                    return Err(CodecError("Invalid session values").into());
+                }
+                *session_values = value;
+            } else if kind == 0 && tag == FIELD {
+                let provenance = Provenance::decode(&value).ok();
+                if options.provenance.is_some() || provenance.is_none() {
+                    return Err(CodecError("Invalid provenance").into());
+                }
+                options.provenance = provenance;
             } else if kind == 0 && tag == 3 {
                 if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
                     return Err(CodecError("Invalid once flag").into());
@@ -232,13 +277,18 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid projection size").into());
                 }
                 let fields = value[4..]
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
                     .collect::<Vec<_>>();
                 distinct(fields.iter())?;
                 options.projection = Some(fields);
             }
         }
+    }
+    if options.provenance.is_some() && session_values.is_empty() {
+        return Err(CodecError("Provenance without session values").into());
     }
     if gap.is_some_and(|g| g > options.generation.unwrap_or_default()) {
         return Err(CodecError("Restore gap exceeds generation").into());
@@ -346,6 +396,9 @@ pub struct SubscribeMessage {
     pub held_plan_hashes: Vec<[u8; 32]>,
     pub positions: Option<Positions>,
     pub include_changes: bool,
+    /// The tab's values of the fields that the view reads, encoded as in an
+    /// event. A new session starts without them (CLIENT-7).
+    pub session_values: Vec<u8>,
 }
 
 /// Changes the requested window of a live subscription.
@@ -377,6 +430,8 @@ pub struct EventMessage {
     pub session_values: Vec<u8>,
     pub dependencies: Vec<Identifier>,
     pub evidence: Option<Vec<u8>>,
+    /// The encoded [`Statement`](crate::statement::Statement), or empty.
+    pub statement: Vec<u8>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -398,7 +453,7 @@ impl EventMessage {
                     *mint(
                         &SpaceIdentity::new(&instance),
                         &Cause::Derived {
-                            site: cause.site,
+                            site: cause.creation.site,
                             from: Derivation::Group(IdentityKey::Bytes(bytes)),
                         },
                     )
@@ -540,6 +595,9 @@ pub enum Refusal {
         limit: call::Limit,
         value: u64,
     },
+    /// The instance exists, and the server cannot run its plan.
+    #[cfg(not(target_arch = "wasm32"))]
+    Unavailable,
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -550,6 +608,10 @@ pub struct StreamMessage {
     pub hole: Vec<u8>,
     pub text: Text,
 }
+
+/// Message kinds that let a session track a read without decoding its rows.
+pub const SUBSCRIBE: u8 = 0;
+pub const UNSUBSCRIBE: u8 = 2;
 
 /// The client-to-server CRAB messages.
 #[derive(Clone, Debug, PartialEq)]
@@ -590,7 +652,9 @@ impl SubscribeMessage {
     }
 
     pub fn encode_scoped(&self, options: &ReadOptions, branch: Option<u64>) -> Result<Vec<u8>> {
-        let mut bytes = ClientMessage::Subscribe(self.clone()).encode()?;
+        let mut base = self.clone();
+        let session_values = std::mem::take(&mut base.session_values);
+        let mut bytes = ClientMessage::Subscribe(base).encode()?;
         let mut fields = Vec::new();
         if let Some(g) = options.generation {
             if self.positions.is_none() {
@@ -618,6 +682,19 @@ impl SubscribeMessage {
         if options.rows {
             fields.push((9, vec![1]));
         }
+        if !session_values.is_empty() {
+            fields.push((10, session_values));
+        }
+        if let Some(choice) = options.page {
+            fields.push((11, [&[choice as u8], PAGE_EXPORT].concat()));
+        }
+        if let Some(provenance) = &options.provenance {
+            if self.session_values.is_empty() {
+                return Err(CodecError("Provenance without session values"));
+            }
+            let provenance = provenance.encode();
+            fields.push((FIELD, provenance.map_err(|_| CodecError("Provenance"))?));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -641,13 +718,13 @@ impl ClientMessage {
     }
 
     pub fn encode_scoped(&self, branch: Option<u64>) -> Result<Vec<u8>> {
-        if let Some(id) = branch {
-            if let Self::Subscribe(m) = self {
-                return m.encode_scoped(&ReadOptions::default(), Some(id));
-            }
-            if !matches!(self, Self::Event(_)) {
-                return Err(CodecError("Unexpected branch"));
-            }
+        if let Self::Subscribe(m) = self
+            && (branch.is_some() || !m.session_values.is_empty())
+        {
+            return m.encode_scoped(&ReadOptions::default(), branch);
+        }
+        if branch.is_some() && !matches!(self, Self::Event(_)) {
+            return Err(CodecError("Unexpected branch"));
         }
         let mut w = Writer::new();
         match self {
@@ -662,7 +739,7 @@ impl ClientMessage {
                 w.optional(instance.as_deref(), Writer::identifier)?;
             }
             Self::Subscribe(m) => {
-                w.kind(0)?;
+                w.kind(SUBSCRIBE)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
                 w.identifier(&m.space)?;
@@ -688,7 +765,7 @@ impl ClientMessage {
                 write_window(&mut w, &m.window)?;
             }
             Self::Unsubscribe(m) => {
-                w.kind(2)?;
+                w.kind(UNSUBSCRIBE)?;
                 w.u32(m.sub_id)?;
             }
             Self::Event(m) => {
@@ -704,7 +781,8 @@ impl ClientMessage {
                 distinct(m.dependencies.iter())?;
                 w.list(&m.dependencies, |w, id| w.identifier(id))?;
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
-                w.u32(u32::from(m.plan.is_some()) + u32::from(branch.is_some()))?;
+                let fields = [m.plan.is_some(), branch.is_some(), !m.statement.is_empty()];
+                w.u32(fields.into_iter().map(u32::from).sum())?;
                 if let Some(plan) = m.plan {
                     w.u8(EVENT_PLAN)?;
                     w.blob(&plan)?;
@@ -712,6 +790,10 @@ impl ClientMessage {
                 if let Some(id) = branch {
                     w.u8(6)?;
                     w.blob(&id.to_le_bytes())?;
+                }
+                if !m.statement.is_empty() {
+                    w.u8(FIELD)?;
+                    w.blob(&m.statement)?;
                 }
                 return w.finish_fields();
             }
@@ -736,13 +818,15 @@ impl ClientMessage {
     ) -> std::result::Result<(Self, ReadOptions, Option<u64>), DecodeError> {
         let mut event_branch = None;
         let mut branch = None;
-        let (message, options) = decode_extended(
+        let mut session_values = Vec::new();
+        let (mut message, options) = decode_extended(
             bytes,
             |r, k| read_client_scoped(r, k, &mut event_branch),
             &mut Vec::new(),
             &mut branch,
             &mut None,
             &mut Vec::new(),
+            &mut session_values,
         )?;
         if options.generation.is_some()
             && matches!(
@@ -754,6 +838,12 @@ impl ClientMessage {
             )
         {
             return Err(CodecError("Missing generation positions").into());
+        }
+        if let Self::Subscribe(m) = &mut message {
+            if options.page.is_some() && m.view != 0 {
+                return Err(CodecError("A view beside an export name").into());
+            }
+            m.session_values = session_values;
         }
         Ok((message, options, branch.or(event_branch)))
     }
@@ -822,6 +912,7 @@ impl FrameMessage {
             &mut None,
             &mut None,
             &mut live,
+            &mut Vec::new(),
         )?
         else {
             return Err(CodecError("Expected live frame").into());
@@ -848,6 +939,7 @@ impl FrameMessage {
             &mut ended,
             &mut None,
             &mut None,
+            &mut Vec::new(),
             &mut Vec::new(),
         )?
         else {
@@ -923,6 +1015,8 @@ impl ServerMessage {
                         w.u8(limit as u8)?;
                         w.u64(value)?;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Refusal::Unavailable => w.u8(5)?,
                 }
             }
             Self::Stream(m) => {
@@ -954,6 +1048,7 @@ impl ServerMessage {
             &mut Vec::new(),
             &mut None,
             &mut journal_gap_gen,
+            &mut Vec::new(),
             &mut Vec::new(),
         )?;
         if !matches!(message, Self::First(_)) {
@@ -988,11 +1083,25 @@ impl ServerMessage {
 impl RowMessage {
     /// Decodes a complete message in either direction, skipping unknown kinds.
     pub fn decode(bytes: &[u8]) -> Result<Option<Self>> {
-        match decode(bytes, |r, kind| match kind {
-            0..=3 | 12 => read_client(r, kind).map(Self::Client),
-            _ => read_server(r, kind).map(Self::Server),
-        }) {
-            Ok(message) => Ok(Some(message)),
+        let mut session_values = Vec::new();
+        match decode_extended(
+            bytes,
+            |r, kind| match kind {
+                0..=3 | 12 => read_client(r, kind).map(Self::Client),
+                _ => read_server(r, kind).map(Self::Server),
+            },
+            &mut Vec::new(),
+            &mut None,
+            &mut None,
+            &mut Vec::new(),
+            &mut session_values,
+        ) {
+            Ok((mut message, _)) => {
+                if let Self::Client(ClientMessage::Subscribe(m)) = &mut message {
+                    m.session_values = session_values;
+                }
+                Ok(Some(message))
+            }
             Err(DecodeError::Unknown { .. }) => Ok(None),
             Err(DecodeError::Invalid(error)) => Err(error),
         }
@@ -1031,7 +1140,7 @@ fn read_client_scoped(
             space: r.identifier()?,
             instance: r.optional(Reader::identifier)?,
         },
-        0 => ClientMessage::Subscribe(SubscribeMessage {
+        SUBSCRIBE => ClientMessage::Subscribe(SubscribeMessage {
             sub_id: r.u32()?,
             request_id: positive(r.u32()?)?,
             space: r.identifier()?,
@@ -1042,13 +1151,14 @@ fn read_client_scoped(
             held_plan_hashes: read_hashes(r)?,
             positions: r.optional(read_positions)?,
             include_changes: r.bool()?,
+            session_values: vec![],
         }),
         1 => ClientMessage::Window(WindowMessage {
             sub_id: r.u32()?,
             request_id: positive(r.u32()?)?,
             window: read_window(r)?,
         }),
-        2 => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
+        UNSUBSCRIBE => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
         3 => {
             let mut event = EventMessage {
                 plan: None,
@@ -1062,6 +1172,7 @@ fn read_client_scoped(
                 session_values: r.blob()?,
                 dependencies: r.list(Reader::identifier)?,
                 evidence: r.optional(Reader::blob)?,
+                statement: vec![],
             };
             distinct(event.dependencies.iter())?;
             for (tag, bytes) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
@@ -1076,6 +1187,11 @@ fn read_client_scoped(
                             .try_into()
                             .map_err(|_| CodecError("Invalid event plan"))?,
                     );
+                } else if tag == FIELD {
+                    if !event.statement.is_empty() || bytes.is_empty() {
+                        return Err(CodecError("Invalid event statement"));
+                    }
+                    event.statement = bytes;
                 }
             }
             ClientMessage::Event(event)
@@ -1148,6 +1264,10 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                     };
                     reason
                 }
+                #[cfg(target_arch = "wasm32")]
+                5 => Refusal::Refused,
+                #[cfg(not(target_arch = "wasm32"))]
+                5 => Refusal::Unavailable,
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {
@@ -1391,6 +1511,170 @@ fn event_time(ms: f64) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_kernel::Stated;
+
+    #[test]
+    fn a_refusal_keeps_its_reason() {
+        for (sub_id, reason) in [
+            (0, Refusal::Refused),
+            (0, Refusal::NotFound),
+            (7, Refusal::NotFound),
+            (0, Refusal::Unavailable),
+            (7, Refusal::Unavailable),
+        ] {
+            let sent = ServerMessage::Refusal(RefusalMessage {
+                seq: 1,
+                sub_id,
+                request_id: 3,
+                reason,
+            });
+            let bytes = sent.encode().unwrap();
+            assert_eq!(ServerMessage::decode(&bytes).unwrap(), sent);
+        }
+    }
+
+    #[test]
+    fn a_subscription_carries_the_values_of_its_tab() {
+        let mut message = SubscribeMessage {
+            sub_id: 1,
+            request_id: 2,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            view: 3,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: true,
+            session_values: vec![],
+        };
+        let plain = ClientMessage::Subscribe(message.clone()).encode().unwrap();
+        message.session_values = vec![7, 8, 9];
+        let options = ReadOptions {
+            rows: true,
+            provenance: Some(Provenance {
+                fields: vec![Stated::default()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = message.encode_scoped(&options, Some(4)).unwrap();
+        // An older server skips the provenance of the values, which comes last.
+        let end = [&[12, 17, 0, 0, 0][..], &[0; 12], &[1, 0, 0, 0, 0]].concat();
+        assert!(bytes.ends_with(&end));
+        let malformed = [&bytes[..bytes.len() - 1], &[255]].concat();
+        assert!(ClientMessage::decode_scoped(&malformed).is_err());
+        assert_eq!(
+            ClientMessage::decode_scoped(&bytes).unwrap(),
+            (ClientMessage::Subscribe(message.clone()), options, Some(4))
+        );
+        let subscribe = ClientMessage::Subscribe(message);
+        let bytes = subscribe.encode().unwrap();
+        assert_eq!(ClientMessage::decode(&bytes).unwrap(), subscribe);
+        assert_eq!(
+            RowMessage::decode(&bytes).unwrap(),
+            Some(RowMessage::Client(subscribe))
+        );
+        // Without values the message is the one that an older server knows.
+        // With them it has a single field more: a tag, a length and 3 bytes.
+        assert_eq!(bytes.len(), plain.len() + 8);
+        assert_eq!(bytes[bytes.len() - 8..], [10, 3, 0, 0, 0, 7, 8, 9]);
+    }
+
+    /// A subscription that leaves the view to the server.
+    fn page_request() -> SubscribeMessage {
+        SubscribeMessage {
+            sub_id: 1,
+            request_id: 2,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            view: 0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        }
+    }
+
+    #[test]
+    fn a_subscription_names_a_view_or_the_page() {
+        let mut message = page_request();
+        for choice in [Choice::Public, Choice::Private] {
+            let options = ReadOptions {
+                page: Some(choice),
+                ..Default::default()
+            };
+            let subscribe = ClientMessage::Subscribe(message.clone());
+            let bytes = message.encode_read(&options).unwrap();
+            assert_eq!(
+                ClientMessage::decode_scoped(&bytes).unwrap(),
+                (subscribe, options.clone(), None)
+            );
+            message.view = 3;
+            let bytes = message.encode_read(&options).unwrap();
+            assert!(ClientMessage::decode_scoped(&bytes).is_err());
+            message.view = 0;
+        }
+    }
+
+    #[test]
+    fn a_subscription_with_a_malformed_or_repeated_field_is_invalid() {
+        type Fields<'a> = &'a [(u8, &'a [u8])];
+        let plain = ClientMessage::Subscribe(page_request()).encode().unwrap();
+        let cases: [(Fields, &str); 20] = [
+            (&[(2, &[0; 7])], "Invalid generation"),
+            (&[(2, &[0; 8]), (2, &[0; 8])], "Duplicate generation"),
+            (&[(2, &[0; 8])], "Missing generation positions"),
+            (&[(3, &[2])], "Invalid once flag"),
+            (&[(3, &[1]), (3, &[1])], "Invalid once flag"),
+            (&[(4, &[0; 3])], "Invalid projection"),
+            (&[(4, &[0; 4]), (4, &[0; 4])], "Invalid projection"),
+            (&[(4, &[1, 0, 0, 0])], "Invalid projection size"),
+            (
+                &[(4, &[2, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0])],
+                "Duplicate frame field",
+            ),
+            (&[(6, &[0; 7])], "Invalid branch"),
+            (&[(6, &[0; 8]), (6, &[0; 8])], "Duplicate branch"),
+            (&[(9, &[0])], "Invalid row delivery flag"),
+            (&[(9, &[1]), (9, &[1])], "Invalid row delivery flag"),
+            (&[(10, &[])], "Invalid session values"),
+            (&[(10, &[1]), (10, &[1])], "Invalid session values"),
+            (&[(FIELD, &[0; 16])], "Provenance without session values"),
+            (&[(11, &[])], "Invalid export name"),
+            (&[(11, b"\x02[UI]")], "Invalid export name"),
+            (&[(11, b"\x00name")], "Invalid export name"),
+            (
+                &[(11, b"\x00[UI]"), (11, b"\x01[UI]")],
+                "Invalid export name",
+            ),
+        ];
+        for (fields, reason) in cases {
+            // The message ends with the number of its fields.
+            let mut bytes = plain[..plain.len() - 4].to_vec();
+            bytes.extend((fields.len() as u32).to_le_bytes());
+            for (tag, value) in fields {
+                bytes.push(*tag);
+                bytes.extend((value.len() as u32).to_le_bytes());
+                bytes.extend(*value);
+            }
+            let length = (bytes.len() - BODY_START) as u32;
+            bytes[6..10].copy_from_slice(&length.to_le_bytes());
+            assert_eq!(
+                ClientMessage::decode_scoped(&bytes),
+                Err(DecodeError::Invalid(CodecError(reason))),
+                "{fields:?}"
+            );
+        }
+    }
 
     #[test]
     fn frame_rejects_a_summary_that_disagrees_with_its_reply() {

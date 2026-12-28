@@ -6,6 +6,7 @@ use crate::{
     auth::did,
     directory::views::{Demand, InstancePlan},
     exec_core::window::{Rendered, Window},
+    plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow, call},
 };
 use commonfabric_core_exec::{
@@ -14,13 +15,21 @@ use commonfabric_core_exec::{
         release::{Recipient, Release},
         views,
     },
-    eval::Evaluator,
+    eval::{Evaluator, postings::Classes},
 };
 use commonfabric_core_ir::{
     identity::Id,
     plan::{PlanHash, PlanTable, ViewId},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::{
+    binding::Snapshot, image::Positions as ImagePositions, labels::LabelStore,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 pub(in crate::directory) enum Released {
     Ready(Vec<u8>),
@@ -63,6 +72,8 @@ pub(crate) struct Subscription {
     /// The bound the last refused release reached, where this session may
     /// be told it.
     pub(in crate::directory) limit: Option<(call::Limit, u64)>,
+    /// The space that the last refused release needed and could not read.
+    pub(in crate::directory) unread: std::cell::Cell<Option<[u8; 32]>>,
 }
 
 type DeliveredRow<'a> = (Id, &'a PlanTable<u32, Option<views::Field>>);
@@ -211,7 +222,7 @@ pub(crate) fn delivered_file<'a>(
     });
     let items = mounts
         .iter()
-        .flat_map(|mount| &mount.changes)
+        .flat_map(|mount| mount.changes.iter())
         .filter(|((view, window), _)| view.0 == at.view && *window != 0)
         .flat_map(|(_, edits)| edits)
         .filter_map(delivered_row)
@@ -304,6 +315,7 @@ impl Subscription {
             expiry: Default::default(),
             dependencies: Default::default(),
             limit: None,
+            unread: Default::default(),
         })
     }
 
@@ -320,11 +332,29 @@ impl Subscription {
     }
 
     pub fn current(&self, live: &Live, peer: &Peer, branch: Option<u64>) -> Option<InstancePlan> {
+        self.readable(live, peer, branch)
+            .filter(|p| p.hash == self.hash)
+    }
+
+    fn readable(&self, live: &Live, peer: &Peer, branch: Option<u64>) -> Option<InstancePlan> {
         if !peer.read_access(live)?.can_read() {
             return None;
         }
         live.instance_plan(peer, self.instance, branch)
-            .filter(|p| p.hash == self.hash)
+    }
+
+    /// Whether the browser can subscribe again after this view has ended, because
+    /// the instance runs another plan and the viewer still reads it.
+    pub(in crate::directory) fn replaced(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        branch: Option<u64>,
+    ) -> bool {
+        self.is_browser()
+            && self
+                .readable(live, peer, branch)
+                .is_some_and(|p| p.hash != self.hash)
     }
 
     // Keep the previous delivery until the directory holds all source turns.
@@ -410,7 +440,7 @@ impl Subscription {
         Some(Preview {
             membership_position: live.core.membership_position(),
             reader: peer.reader(live),
-            checked: live.application.checked(&installed)?,
+            checked: installed.checked()?,
             classes,
             rows,
             policy: base.policy,
@@ -447,7 +477,9 @@ impl Subscription {
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         let _display = live.application.display(peer);
+        let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
+        self.unread.take();
         self.missing_requests.clear();
         self.deferred = false;
         // Each peer reopens the installation under its own live authority,
@@ -480,9 +512,14 @@ impl Subscription {
                     .ok()?
                     .is_some()
         {
-            installed.ui = Some(super::Ui::load(live.core.store(), plan, self.instance)?);
+            installed.ui = Some(super::Ui::load(
+                live.core.store(),
+                plan,
+                installed.hash,
+                self.instance,
+            )?);
         }
-        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let assets = if !plan.sub_plans.is_empty() {
             Some(
                 live.application
                     .assets(live.core.store(), installed.hash)
@@ -495,7 +532,7 @@ impl Subscription {
         let verified = if let Some(assets) = &assets {
             assets.root(installed.hash)?.installed.verified()
         } else {
-            checked = live.application.checked(&installed)?;
+            checked = installed.checked()?;
             checked.verified()
         };
         let request = self.subscription(live, demand, sub)?;
@@ -505,10 +542,7 @@ impl Subscription {
         let names = if installed.branch.is_some() {
             None
         } else {
-            let cached = live.application.executable.borrow();
-            let windows = cached.get(&self.hash).map(|code| &code.windows);
-            self.window
-                .sources(&request, windows.unwrap_or(&BTreeMap::new()))
+            self.window.sources(&request, installed.plan.windows())
         };
         // The full-load oracle scans all relations but confirms the same
         // authored windows and retains only handles from their shown rows.
@@ -516,9 +550,17 @@ impl Subscription {
             .iter()
             .flat_map(super::cursor::Named::window_relations)
             .collect();
+        // The policy under which the values of an event can go to the tab with
+        // its outcome, before the rows. A new window waits for its rows.
+        let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
+        // The full-load oracle and any fallback each build their own dictionary.
+        let publication = Cell::new(fanout.as_ref().and_then(|f| f.publication.clone()));
+        let current = std::cell::RefCell::new(None);
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
+            let failed = &live.application.failed_reads;
+            let outer = failed.replace(Some(BTreeSet::new()));
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 #[cfg(feature = "measure")]
@@ -534,10 +576,14 @@ impl Subscription {
                     skip,
                     named,
                     &windows,
-                    Some(super::Capture::Window),
+                    Some(super::Capture::Window(publication.take())),
+                    true,
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
+                }
+                if results {
+                    *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
@@ -563,22 +609,46 @@ impl Subscription {
                 // contributors under the same snapshot and policy.
                 rendered = evaluate(None, &mut scan);
             }
+            dependencies.extend(failed.replace(outer).into_iter().flatten());
+            // A lookup in a Home names the person, whose number is also that of
+            // the space. The root of the space answers it.
+            if dependencies.contains(&live.core.space_id()) {
+                match live.reader.borrow_mut().read(|s| s.root_instance()) {
+                    Ok(root) => dependencies.extend(root.map(|root| *root.id.as_bytes())),
+                    Err(error) => crate::auth::log_error("Cannot read a Home's root", error),
+                }
+            }
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
         let time = fanout
             .as_ref()
             .map_or_else(|| crate::lifecycle::now() / 1000, |f| f.time);
-        let fan_out = fanout.is_some();
         let evaluate = || {
-            let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
-            let compare = || self.window.evaluate(plan, names, compute);
-            if pin {
-                commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
-                    .ok()
-            } else {
-                Some(compare())
-            }
+            let compare = || {
+                // A tab can close during a refresh. A later read of an
+                // instance then lacks the session of the first read.
+                let comparable =
+                    |asked: &BTreeSet<_>| live.application.comparable(asked) && peer.registered();
+                if !check_loads() || names.is_none() {
+                    return self.window.evaluate(plan, names, compute, comparable);
+                }
+                let sources = super::compose::CheckedSources::new(&live.application);
+                self.window.evaluate(
+                    plan,
+                    names,
+                    |named| {
+                        let result = compute(named.clone());
+                        if named.is_some() && sources.republished() {
+                            return compute(named);
+                        }
+                        result
+                    },
+                    comparable,
+                )
+            };
+            commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
+                .ok()
         };
         let (rendered, failure, dependencies) = if let Some(cache) = fanout
             && !check_loads()
@@ -594,7 +664,13 @@ impl Subscription {
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
-                if let Some(image) = &result.0 {
+                // An image that lacks a source is not kept, because its next
+                // viewer would not learn that something is missing. The
+                // dependencies do not name each such source: another space
+                // does not say what an instance that failed there has read.
+                if let Some(image) = &result.0
+                    && live.application.busy_sources.borrow().is_empty()
+                {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
                 result
@@ -602,8 +678,27 @@ impl Subscription {
         } else {
             evaluate()?
         };
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
         if self.defer(live, delta, &dependencies) {
-            return None;
+            let policy = current.take()?;
+            let release = Release {
+                plan: &verified,
+                session: &session,
+                policy: &policy,
+            };
+            let bytes = self.browser.as_ref()?.release_results(
+                sub,
+                peer,
+                tables,
+                &mut self.window.recipient,
+                release,
+                self.positions,
+            )?;
+            self.unchanged = false;
+            return Some(Released::Ready(bytes));
         }
         self.limit = failure.and_then(|(error, visible)| {
             if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
@@ -639,10 +734,9 @@ impl Subscription {
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
-        for wish in plan
-            .inputs
-            .values()
-            .filter_map(|input| input.wish.as_ref())
+        for wish in installed
+            .plan
+            .wishes()
             .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]
@@ -658,15 +752,24 @@ impl Subscription {
                 }
             }
         }
+        // Rows of a configured instance can have the person who wrote them as
+        // their owner, so each change to the relations counts for its page.
+        let configured = installed.ui.as_ref().is_some_and(super::Ui::configured);
+        let instances = (!configured).then(|| {
+            let read = dependencies.iter().copied();
+            read.chain([self.instance]).collect()
+        });
         live.with_space_engine(|engine| {
-            self.window.observe(engine, &rendered.pins, targets);
+            self.window.observe(
+                engine,
+                &rendered.pins,
+                targets,
+                instances,
+                peer.session.principal,
+            );
             Ok(())
         })
         .ok()?;
-        let session = BrowserSession {
-            principal: did(&peer.session.principal.0),
-            id: peer.id.to_vec(),
-        };
         // Once all reads and mount decisions have finished, the recipient
         // check and encoding need no access to the store or other peers.
         if let Some(peer) = background
@@ -679,7 +782,7 @@ impl Subscription {
             && rendered.providers.is_empty()
             && let Some(directory) = live.application.directory.upgrade()
         {
-            let checked = live.application.checked(&installed)?;
+            let checked = installed.checked()?;
             let mut browser = self.browser.take()?;
             let mut recipient =
                 std::mem::replace(&mut self.window.recipient, Recipient::new(session.clone()));
@@ -742,7 +845,7 @@ impl Subscription {
                 // Only the checked recipient can authorize a room. A refusal
                 // replaces all grants for this subscription with an empty set.
                 rooms.clear();
-                if let Some(cap) = peer.access(live).filter(|role| role.can_read())
+                if let Some(cap) = peer.direct_read(live).filter(|role| role.can_read())
                     && let Ok(grants) = self.window.recipient.presence_grants(sub, &verified, cap)
                 {
                     for (field, grant) in grants {
@@ -796,6 +899,9 @@ impl Subscription {
 }
 
 pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
+    if !peer.verified.list_reason && views::has_reason(image) {
+        return false;
+    }
     for packed in image.values() {
         if !peer.verified.admits_label(&packed.existence)
             || packed.rows.iter().chain(packed.support.values()).any(|r| {
@@ -873,7 +979,7 @@ impl PreviewRows {
 pub(in crate::directory) struct Preview {
     membership_position: u64,
     reader: Option<commonfabric_core_store::events::PrincipalId>,
-    checked: std::sync::Arc<commonfabric_core_verify::InstalledPlan>,
+    checked: std::sync::Arc<PlanAsset>,
     classes: BTreeMap<u32, commonfabric_core_kernel::Label>,
     rows: PreviewRows,
     policy: client::BrowserPolicy,
@@ -953,7 +1059,7 @@ impl Preview {
         let mut needs_address = false;
         views::release_links(
             plan,
-            views::LinkAudience::new(live.core.store().members()),
+            &crate::auth::did(&peer.session.principal.0),
             &mut image,
             |_| {
                 needs_address = true;
@@ -1009,6 +1115,33 @@ pub(super) fn visible_pins(
     pins
 }
 
+/// The classes of the rows that a page of hits comes from, which are not
+/// loaded. It keeps each label that the search asked for. A label beyond the
+/// limit of a delegated reader refuses the search, as it does when the rows
+/// are loaded.
+struct StoredClasses<'a> {
+    store: &'a LabelStore,
+    peer: &'a Peer,
+    found: RefCell<BTreeMap<u32, TimedLabel>>,
+}
+
+impl Classes for StoredClasses<'_> {
+    fn label(&self, class: u32, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+        let mut found = self.found.borrow_mut();
+        if let Some(label) = found.get(&class) {
+            return Some(label.clone());
+        }
+        let shape = super::cursor::resolved_class(self.store, class)?;
+        let label = super::bindings::portable(shape)?;
+        if !self.peer.verified.admits_label(&label) {
+            return None;
+        }
+        let label = labels.intern(label).ok()?;
+        found.insert(class, label.clone());
+        Some(label)
+    }
+}
+
 impl Projection {
     /// Loads winning rows before the evaluator walks the mounted templates.
     /// Nested lists use their own authored bounds and no client cursor.
@@ -1052,7 +1185,7 @@ impl Projection {
                         0,
                     )
                     .is_some_and(|site| {
-                        !self.borrowed.contains(&site.relation)
+                        !self.borrowed.contains_key(&site.relation)
                             && super::cursor::local_fields(&installed.plan, site.relation)
                             && !self
                                 .external_fields
@@ -1066,11 +1199,7 @@ impl Projection {
                     super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
                 })
                 .ok()?
-                .map(|site| super::TextRead {
-                    query,
-                    site,
-                    classes: Default::default(),
-                })
+                .map(|site| super::TextRead { query, site })
         } else {
             search
         };
@@ -1104,6 +1233,11 @@ impl Projection {
             &query_bindings,
             &authority,
         );
+        let classes = StoredClasses {
+            store: &self.classes,
+            peer,
+            found: Default::default(),
+        };
         let result = live
             .reader
             .borrow_mut()
@@ -1112,7 +1246,7 @@ impl Projection {
                     snapshot,
                     sites: &sites,
                     expired: &Default::default(),
-                    classes: &search.classes,
+                    classes: &classes,
                 };
                 Ok(eval.prepare_search(
                     &source,
@@ -1135,16 +1269,23 @@ impl Projection {
         let Some(mut result) = result else {
             let mut site = sites[&query].clone();
             site.scan_only = true;
-            *scan = Some(super::TextRead {
-                query,
-                site,
-                classes: Default::default(),
-            });
+            *scan = Some(super::TextRead { query, site });
             return None;
         };
-        let mut resolved = search.classes;
-        let mut selected = Vec::new();
-        for row in result.rows.drain(..) {
+        let mut resolved = classes.found.into_inner();
+        let mut selected: Vec<_> = result
+            .rows
+            .drain(..)
+            .map(|row| client::ConfirmedRow {
+                relation,
+                row: row.into(),
+            })
+            .collect();
+        live.reader
+            .borrow_mut()
+            .read(|s| super::layout::fit_earlier_plan(&installed.plan, s, &mut selected))
+            .ok()?;
+        for client::ConfirmedRow { row, .. } in &selected {
             for &id in row
                 .field_labels
                 .values()
@@ -1161,10 +1302,6 @@ impl Projection {
                     slot.insert(labels.intern(label).ok()?);
                 }
             }
-            selected.push(client::ConfirmedRow {
-                relation,
-                row: row.into(),
-            });
         }
         client::update_rows(
             &mut self.world,
@@ -1183,21 +1320,79 @@ impl Projection {
     }
 }
 
+/// One space writer supplies the committed dictionary and image positions for
+/// a publication. Each recipient still computes its own clearance and policy.
+#[derive(Clone, Default)]
+pub(super) struct Publication(Rc<Cell<Option<Inputs>>>);
+
+struct Inputs {
+    epoch: u64,
+    classes: LabelStore,
+    head: ImagePositions,
+}
+
+pub(super) struct PublicationRead {
+    publication: Publication,
+    epoch: u64,
+    head: ImagePositions,
+}
+
+impl PublicationRead {
+    pub(super) fn load(
+        snapshot: &Snapshot<'_>,
+        publication: Option<&Publication>,
+    ) -> Option<(LabelStore, ImagePositions, Option<Self>)> {
+        let stable = publication.zip(snapshot.stable_epoch());
+        let (classes, head) = if let Some((publication, epoch)) = stable
+            && let Some(inputs) = publication.0.take()
+            && inputs.epoch == epoch
+        {
+            (inputs.classes, inputs.head)
+        } else {
+            (
+                LabelStore::load(snapshot).ok()?,
+                snapshot.image_positions().ok()?,
+            )
+        };
+        let read = stable.map(|(publication, epoch)| Self {
+            publication: publication.clone(),
+            epoch,
+            head: head.clone(),
+        });
+        Some((classes, head, read))
+    }
+
+    pub(super) fn finish(self, classes: LabelStore) {
+        self.publication.0.set(Some(Inputs {
+            epoch: self.epoch,
+            classes,
+            head: self.head,
+        }));
+    }
+}
+
 /// Exists for one publication under one space writer. Role, clearance,
 /// catalog and input bindings are fixed for a direct principal in this turn.
 pub(in crate::directory) struct Fanout {
     time: u64,
+    publication: Option<Publication>,
     images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
 
-type PublicationPlan = (
-    std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
-    Option<Vec<u8>>,
-);
+type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
 
 impl Fanout {
-    // Only immutable code and its lock are common to this publication.
+    pub(in crate::directory) fn new(subscribers: usize) -> Self {
+        Self {
+            time: crate::lifecycle::now() / 1000,
+            publication: (subscribers > 1).then(Publication::default),
+            images: Default::default(),
+            plans: Default::default(),
+        }
+    }
+
+    // Only the code and lock of an installation are common to the publication.
     // Each recipient still resolves the live instance and its existence label.
     fn installation(
         &mut self,
@@ -1233,16 +1428,6 @@ impl Fanout {
     }
 }
 
-impl Default for Fanout {
-    fn default() -> Self {
-        Self {
-            time: crate::lifecycle::now() / 1000,
-            images: Default::default(),
-            plans: Default::default(),
-        }
-    }
-}
-
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Group {
     session: Option<[u8; 32]>,
@@ -1252,6 +1437,8 @@ struct Group {
     instance: [u8; 32],
     hash: PlanHash,
     browser: bool,
+    /// Whether the page can show the reason in the place of a list.
+    list_reason: bool,
     view: ViewId,
     parameters: Vec<u8>,
     cursor: Vec<u8>,
@@ -1292,10 +1479,51 @@ impl Group {
             instance: request.instance.as_slice().try_into().ok()?,
             hash: installed.hash,
             browser,
+            list_reason: peer.verified.list_reason,
             view: request.view,
             parameters: demand.parameters.clone(),
             cursor: demand.window.cursor.clone(),
             count: demand.window.count,
         })
     }
+}
+
+#[test]
+fn a_publication_reads_the_dictionary_once_until_the_next_write() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::binding::Store;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let mut writer = LabelStore::open(&store).unwrap();
+    let private = |name: &str| Label {
+        confidentiality: vec![vec![Atom::User(name.into())]],
+        integrity: vec![],
+    };
+    let first = writer
+        .write(&mut store, |tx| tx.intern_class(private("first")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let publication = Publication::default();
+    reader.read(|_| Ok(())).unwrap();
+    reader.take_work();
+    reader.read(|_| Ok(())).unwrap();
+    let empty = reader.take_work().rows_read;
+    let mut read = |id| {
+        let (labels, _, next) = reader
+            .read(|snapshot| Ok(PublicationRead::load(snapshot, Some(&publication)).unwrap()))
+            .unwrap();
+        assert!(labels.class_shape(id).is_some());
+        next.unwrap().finish(labels);
+        reader.take_work().rows_read
+    };
+    assert!(read(first) > empty);
+    assert_eq!(read(first), empty);
+
+    // This write has no sequencer entry. The log position alone would leave
+    // the next recipient with a dictionary that lacks the new class.
+    let second = writer
+        .write(&mut store, |tx| tx.intern_class(private("second")))
+        .unwrap();
+    assert!(read(second) > empty);
+    assert_eq!(read(second), empty);
 }

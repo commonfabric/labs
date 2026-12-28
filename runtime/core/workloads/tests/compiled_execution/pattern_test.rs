@@ -143,8 +143,8 @@ export const roles=test("roles",t=>{
   const s=Tasting({title:"poll"});
   return [
     t.stranger("outside").sends(s.suggest,{flavor:"pear"}).refused("not-found"),
-    reader.sends(s.vote,{flavor:"pear"}).refused("policy"),
-    sender.sends(s.vote,{flavor:"fig"}).refused("policy"),
+    reader.sends(s.vote,{flavor:"pear"}).refused("role"),
+    sender.sends(s.vote,{flavor:"fig"}).refused("not-found"),
     sender.sends(s.suggest,{flavor:"fig"}),
     reader.sees(s.tally,including([{name:"fig"}])),
     ada.sees(s.flavors,["fig"])
@@ -277,14 +277,16 @@ fn reviewed_chain_checks_each_copy_before_publication() {
     type State = {
         saved: Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","SaveSurface",["SaveSurface"]>,{ownerPrincipal:CurrentPrincipal}>;
         receipt: TrustedActionUiContract<Default<string,"">,"Save","SaveSurface">;
+        repeated: TrustedActionUiContract<RequiresIntegrity<Default<string,"">,["SaveSurface"]>,"Save","SaveSurface">;
         reviewed: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["SaveSurface"]>,typeof review,"Review","ReviewSurface",["ReviewSurface","Rendered"]>;
         published: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["ReviewSurface","Rendered"]>,typeof publish,"Publish","PublishSurface",["PublishSurface"]>;
         attempts: Default<number,0>;
     };
     const save = handler<{title:string},State>((e,s)=>{s.attempts+=1;s.receipt=e.title;s.saved=e.title;});
+    const repeat = handler<{},State>((_,s)=>{s.repeated=s.saved;});
     const review = handler<{},State>((_,s)=>{s.reviewed=s.saved;});
     const publish = handler<{},State>((_,s)=>{s.published=s.reviewed;});
-    export default pattern((s:PatternState<State>)=>({save:save(s),review:review(s),publish:publish(s),published:s.published,attempts:s.attempts,receipt:s.receipt}));"#;
+    export default pattern((s:PatternState<State>)=>({save:save(s),repeat:repeat(s),review:review(s),publish:publish(s),published:s.published,repeated:s.repeated,attempts:s.attempts,receipt:s.receipt}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
     import App from "./main.tsx";
     export const chain=test("reviewed edits", t=>{
@@ -301,6 +303,10 @@ fn reviewed_chain_checks_each_copy_before_publication() {
         a.reviews(s.save,{title:"draft"},"Save","SaveSurface",["SaveSurface"]),
         a.sees(s.attempts,1),
         a.sees(s.receipt,"draft"),
+        // `saved` already has the certificate that a press gives `repeated`.
+        a.sends(s.repeat,{}).refused("policy"),
+        a.reviews(s.repeat,{},"Save","SaveSurface",["SaveSurface"]),
+        a.sees(s.repeated,"draft"),
         a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("not-found"),
         a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["Rendered","ReviewSurface"]).refused("evidence"),
@@ -679,6 +685,44 @@ export const chat=test("review required",t=>{
 }
 
 #[test]
+fn a_dialog_tool_can_return_a_value_that_is_missing() {
+    let one = r#"return input==="known" ? "Known" : undefined;"#;
+    let several = r#"if(input==="known")return "Known";"#;
+    for (body, input) in [one, several]
+        .iter()
+        .flat_map(|body| ["known", "other"].map(|input| (body, input)))
+    {
+        let report = run(
+            &r#"import {pattern,handler,llmDialog,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={title:Default<string,"draft">};
+const rename=handler<{input:string},State>(({input},s)=>{s.title=input;BODY});
+export default pattern((s:PatternState<State>)=>{
+ const update=rename(s);
+ const d=llmDialog({tools:{rename:update}});
+ return {addMessage:d.addMessage,update,pending:d.pending,title:s.title};
+});"#
+                .replace("BODY", body),
+            &r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const chat=test("missing result",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+   mock("model",{ok:'{"text":"go","calls":[{"name":"rename","input":"INPUT"}]}'}),
+   mock("model",{ok:'{"text":"done"}'}),
+   a.sends(p.addMessage,{text:"hi"}),wait(1),a.sees(p.title,"TITLE")
+ ];
+});"#
+                .replace("INPUT", input)
+                .replace("TITLE", input),
+            1,
+            None,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{body} {input}: {report}");
+    }
+}
+
+#[test]
 fn demand_budget_counts_misses_and_reopens_in_the_next_interval() {
     let report = run(
         r#"import {pattern,generateText,handler,type PatternState} from "@commonfabric/pattern-language";
@@ -992,6 +1036,127 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn once_on_a_page_reads_a_whole_list() {
+    let report = run(
+        r#"import {pattern,handler,once,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={orders:Default<{text:string}[],[]>;shop:Default<string,"North">;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const first=s.orders.at(0);
+ const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`},s.orders.length);
+ return {send,add:add(s),got:s.got,[UI]:<div>{s.shop}{sent.pending}</div>};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sees(p.got,""),
+  a.sends(p.add,{text:"rye"}),
+  a.sees(p.got,"rye North 1;"),
+  a.sends(p.add,{text:"bun"}),
+  a.sees(p.got,"rye North 1;rye North 2;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn once_on_a_page_reads_a_wished_text() {
+    let report = run(
+        r#"import {pattern,handler,isReady,once,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State={text:Wish<string,"space","text">;n:Default<number,0>;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const count=handler<{by:number},State>(({by},s)=>{s.n+=by;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=once(send,isReady(s.text)?{text:`${s.text} ${s.n}`}:undefined,s.n);
+ return {send,count:count(s),got:s.got,[UI]:<div>{sent.pending}</div>};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({text:"rye"});
+ return [
+  a.sends(p.count,{by:1}),
+  a.sees(p.got,"rye 1;"),
+  a.sends(p.count,{by:1}),
+  a.sees(p.got,"rye 1;rye 2;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The rule of `once` runs without arguments, whether or not an export other
+/// than `area` reads the event.
+#[test]
+fn once_is_sent_beside_an_export_with_arguments() {
+    let source = r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={shop:Default<string,"">;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const open=handler<{text:string},State>(({text},s)=>{s.shop=text;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=once(send,s.shop===""?undefined:{text:s.shop});
+ return {send,open:open(s),got:s.got,OTHERS
+  area:(q:{text:string})=>`${q.text}${sent.pending}`};
+});"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [a.sends(p.open,{text:"North"}),a.sees(p.got,"North;")];
+});"#;
+    for others in ["waits:sent.pending,", ""] {
+        let report = run(&source.replace("OTHERS", others), test, 1, None);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+/// The body has a list of requests, one for each row.
+#[test]
+fn once_for_each_row_is_sent_where_only_an_export_with_arguments_reads_it() {
+    let report = run(
+        r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={orders:Default<{text:string}[],[]>;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=s.orders.map(order=>once(send,{text:order.text},order.text));
+ return {send,add:add(s),got:s.got,
+  area:(q:{text:string})=>`${q.text}${sent.some(one=>one.pending)}`};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sends(p.add,{text:"rye"}),
+  a.sees(p.got,"rye;"),
+  a.sends(p.add,{text:"oat"}),
+  a.sees(p.got,"rye;oat;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // `cf test` predicts an event in the browser's executor before the server runs
 // it, so each view here also reads the record that a prediction wrote.
 #[test]
@@ -1043,6 +1208,80 @@ export const records=test("records",t=>{
   a.sends(p.keep,undefined),
   a.sees(p.room,{name:"draft",size:5,tags:[]}),
  ];
+});"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_handler_creates_one_pattern_in_several_places() {
+    let report = run(
+        r#"import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI} from "@commonfabric/pattern-language";
+type Shown={name:string;goods:string[]};
+type Shelf={name:string;stock:Default<{good:string}[],[]>};
+export const Shop=pattern((s:PatternState<Shelf>)=>({
+    name:s.name,goods:s.stock.map(row=>row.good),[UI]:<p>{s.name}</p>,
+}));
+type State={shops:Default<{shop:InstanceRef<Shown>}[],[]>};
+const open=handler<{name:string},State>(({name},s)=>{
+ const small=()=>{
+  const shop:InstanceRef<Shown>=Shop({name:`${name}, small`,stock:[{good:"tea"}]});
+  s.shops.push({shop});
+ };
+ if (name==="bakery") {
+  const shop:InstanceRef<Shown>=Shop({name,stock:[{good:"bread"},{good:"rolls"}]});
+  s.shops.push({shop});
+ } else if (name==="kiosk") {
+  small();
+ } else {
+  const shop:InstanceRef<Shown>=Shop({name});
+  s.shops.push({shop});
+ }
+});
+export default pattern((s:PatternState<State>):{open:Verb<{name:string}>;shops:{name:string;goods:string[]}[]}=>({
+    open:open(s),shops:s.shops.map(row=>({name:row.shop.name,goods:row.shop.goods})),
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const shops=test("shops",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sends(p.open,{name:"bakery"}),
+  a.sees(p.shops,[{name:"bakery",goods:["bread","rolls"]}]),
+  a.sends(p.open,{name:"kiosk"}),
+  a.sends(p.open,{name:"bank"}),
+  a.sees(p.shops,[
+   {name:"bakery",goods:["bread","rolls"]},{name:"kiosk, small",goods:["tea"]},{name:"bank",goods:[]},
+  ]),
+ ];
+});"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_handler_uses_one_value_library_in_several_places() {
+    let report = run(
+        r#"import {pattern,handler,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by-3}));
+type State={ns:Default<number[],[]>;ends:Default<number[],[]>};
+const sort=handler<void,State>((_,s)=>{
+ const least=s.ns.toSorted((a,b)=>(a-b)*Scale({by:4}).result).at(0)??0;
+ const most=s.ns.toSorted((a,b)=>(a-b)*Scale({by:2}).result).at(0)??0;
+ s.ends=[least,most];
+});
+export default pattern((s:PatternState<State>):{sort:Verb<void>;ends:number[]}=>({sort:sort(s),ends:s.ends}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const ends=test("ends",t=>{
+ const a=t.owner("ada");
+ const p=P({ns:[5,9,2]});
+ return [a.sends(p.sort,undefined),a.sees(p.ends,[2,9])];
 });"#,
         42,
         None,

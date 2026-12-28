@@ -2,6 +2,7 @@
 
 import { utf8Compare } from "@commonfabric/text/utf8";
 import { type Bytes, FrameReader } from "./binary.ts";
+import type { PatternStep } from "./collaborative.ts";
 import type { Described, InterfaceField, StructuralType } from "./describe.ts";
 import type { FirstMessage, FrameMessage } from "./messages.ts";
 import { readValue, type ResultValue } from "./outcome.ts";
@@ -100,6 +101,11 @@ type ProjectedColumn = Omit<Column, "field">;
 type ProjectionEdit =
   | Exclude<RowEdit, { kind: "update" }>
   | {
+    /** Why a list of a page has no rows, or that it has rows again. */
+    kind: "reason";
+    reason?: typeof unavailableReasons[number];
+  }
+  | {
     kind: "update";
     id: string;
     support?: number;
@@ -107,9 +113,11 @@ type ProjectionEdit =
     fields: Map<number, ProjectedColumn | undefined>;
   };
 
-// Browser deliveries can include storage rows for prediction. Only the
-// checked windows supply the labels and provenance of a reviewed control.
-function skipPredictionRow(r: FrameReader) {
+/**
+ * Consumes one storage row supplied for prediction. Only checked windows
+ * supply the labels and provenance of a reviewed control.
+ */
+export function skipPredictionRow(r: FrameReader) {
   r.u32(); // relation
   r.bytes(32);
   r.u64(); // version
@@ -140,15 +148,20 @@ export function projectionEdits(
     return windows;
   }
   let windows: ReturnType<typeof readWindows> | undefined;
+  let left = false;
   r.list(() => {
     const tag = r.u8();
     if (tag === 3 && !windows) windows = readWindows(r);
-    else if (mode === "review" && (tag === 0 || tag === 2)) {
+    // Only the browser core reads what an event left in this tab.
+    else if (tag === 4) {
+      r.blob();
+      left = true;
+    } else if (mode === "review" && (tag === 0 || tag === 2)) {
       skipPredictionRow(r);
     } else if (mode === "review" && tag === 1) r.bytes(36);
     else throw new TypeError("Expected a confirmed projection");
   });
-  if (!windows && mode !== "review") {
+  if (!windows && !left && mode !== "review") {
     throw new TypeError("Expected a confirmed projection");
   }
   // A window change appends the optional row cursor and requested count.
@@ -162,7 +175,8 @@ export function projectionEdits(
   return windows ?? [];
 }
 
-function readWindows(r: FrameReader) {
+/** Reads the windows of a page or one applied pattern. */
+export function readWindows(r: FrameReader) {
   const classes: Bytes[] = [];
   const label = () => {
     const index = r.u32();
@@ -177,6 +191,12 @@ function readWindows(r: FrameReader) {
     const edits = r.list((): ProjectionEdit => {
       const tag = r.u8();
       if (tag === 3) return { kind: "existence", label: label() };
+      if (tag === 5) {
+        if (!r.bool()) return { kind: "reason" };
+        const reason = unavailableReasons[r.u8()];
+        if (!reason) throw new TypeError("Invalid reason");
+        return { kind: "reason", reason };
+      }
       const id = r.bytes(32).toHex();
       if (tag === 0) return { kind: "remove", id };
       if (tag === 1) return { kind: "place", id, at: r.u32() };
@@ -220,11 +240,13 @@ function readEdits(
 ): RowEdit[] {
   if (delta && !bytes.length) return [];
   const windows = projectionEdits(bytes, delta);
+  if (delta && !windows.length) return [];
   if (windows.length !== 1 || windows[0].template !== 0) {
     throw new TypeError("Expected a single row projection");
   }
   const declarations = new Map(fields.map((f) => [f.id, f]));
   return windows[0].edits.map((edit): RowEdit => {
+    if (edit.kind === "reason") throw new TypeError("Unexpected list reason");
     if (edit.kind !== "update") return edit;
     if (edit.support !== undefined) {
       throw new TypeError("Unexpected support row");
@@ -248,32 +270,42 @@ function readEdits(
 const rowBindingBytes = 4 + 32 + 32 + 4 + 1;
 const mixedFrame = 0xffff_ffff;
 
+/** Mixed frames put row bindings before browser policies and row deltas last. */
+function mixedIdentifiers(message: FirstMessage | FrameMessage, rows: boolean) {
+  if (message.kind !== "frame" || !message.identifiers.length) return;
+  const { identifiers, deltas } = message;
+  // A flat row frame can use the marker as its first subscription ID.
+  if (
+    rows && deltas[0]?.subId === mixedFrame &&
+    identifiers.length === deltas.length * rowBindingBytes
+  ) return;
+  const r = new FrameReader(identifiers, "payload");
+  if (r.u32() !== mixedFrame) return;
+  const count = r.u32();
+  // The browser driver passes every binding but only the deltas of its
+  // own subscription. Only the row client sees the complete delta list.
+  if (count === 0 || (rows && count > deltas.length)) {
+    throw new TypeError("Invalid row binding count");
+  }
+  return {
+    count,
+    bindings: r.bytes(count * rowBindingBytes),
+    policies: r.rest(),
+  };
+}
+
 /** Refuses a stale description before reading any values. */
 export function decodeRows(
   message: FirstMessage | FrameMessage,
   subId: number,
   description: Described,
 ): RowDelivery {
-  let bindings = message.identifiers;
+  const mixed = mixedIdentifiers(message, true);
+  const bindings = mixed?.bindings ?? message.identifiers;
   const subs = message.kind === "first"
     ? [message.subId]
     : message.deltas.map((d) => d.subId);
-  let start = 0;
-  // Flat frames can use the marker as a subscription ID. In mixed frames
-  // the counted bindings precede browser policies, but row deltas come last.
-  const flatWithMarker = subs[0] === mixedFrame &&
-    bindings.length === subs.length * rowBindingBytes;
-  if (message.kind === "frame" && !flatWithMarker && bindings.length) {
-    const prefix = new FrameReader(bindings, "payload");
-    if (prefix.u32() === mixedFrame) {
-      const count = prefix.u32();
-      if (count === 0 || count > subs.length) {
-        throw new TypeError("Invalid row binding count");
-      }
-      bindings = prefix.bytes(count * rowBindingBytes);
-      start = subs.length - count;
-    }
-  }
+  const start = mixed ? subs.length - mixed.count : 0;
   const metadata = new FrameReader(bindings, "payload");
   let selected: Omit<RowDelivery, "edits"> | undefined;
   for (let i = start; i < subs.length; i++) {
@@ -376,4 +408,123 @@ export function listItems(
       }),
     ),
   }));
+}
+
+export interface MountAddress {
+  parent: number;
+  step: PatternStep;
+  plan: string;
+}
+
+export type DeliveredMount =
+  | number
+  | MountAddress & {
+    windows: ReturnType<typeof readWindows>;
+  };
+
+/** Skips a subscription parameter before its browser policy. */
+function parameter(r: FrameReader, depth = 0): void {
+  if (depth >= 32) throw new RangeError("Too many nested parameters");
+  switch (r.u8()) {
+    case 0:
+    case 6:
+    case 27:
+      return;
+    case 1:
+      r.bool();
+      return;
+    case 2:
+    case 3:
+      r.u64();
+      return;
+    case 4:
+      r.text();
+      return;
+    case 5:
+      r.blob();
+      return;
+    case 8:
+      r.list(() => parameter(r, depth + 1));
+      return;
+    case 9:
+      r.list(() => {
+        r.u32();
+        parameter(r, depth + 1);
+      });
+      return;
+    default:
+      throw new TypeError("Invalid subscription parameter");
+  }
+}
+
+/** Reads the checked windows inside a browser policy, in delivery order. */
+function mountedWindows(r: FrameReader): DeliveredMount[] {
+  // Position, time, partition, evidence, bindings and floors precede
+  // the optional policy tables in abi/src/browser/server.rs.
+  r.bytes(3 * 8 + 4);
+  r.blob();
+  r.list(() => r.bytes(8));
+  r.list(() => {
+    r.u32();
+    r.blob();
+  });
+  // Reserved input counts introduce the viewer role, space members,
+  // undrawn slots and mounted views, in that order.
+  let count = r.u32();
+  if (count === 0xffff_fffe) {
+    r.u8();
+    count = r.u32();
+  }
+  if (count === 0xffff_fffd) {
+    r.list(() => {
+      r.bytes(33);
+      if (r.bool()) r.bytes(32);
+    });
+    count = r.u32();
+  }
+  if (count === 0xffff_fffc) {
+    r.list(() => r.bytes(44));
+    count = r.u32();
+  }
+  const mounts = count === 0xffff_ffff
+    ? r.list(() => {
+      const parent = r.u32();
+      if (parent === 0xffff_ffff) return r.u32();
+      const step = {
+        template: r.u32(),
+        row: r.bytes(32).toHex(),
+        slot: r.u32(),
+      };
+      r.bytes(32);
+      const plan = r.bytes(32).toHex();
+      r.u32();
+      return { parent, step, plan, windows: readWindows(r) };
+    })
+    : [];
+  if (count === 0xffff_ffff) count = r.u32();
+  r.bytes(count * 12); // Input, relation and field numbers.
+  return mounts;
+}
+
+/** Returns the mounts replaced by this delivery, by subscription. */
+export function reviewMounts(message: FirstMessage | FrameMessage) {
+  const bytes = mixedIdentifiers(message, false)?.policies ??
+    message.identifiers;
+  const result = new Map<number, DeliveredMount[]>();
+  if (!bytes.length) return result;
+  const r = new FrameReader(bytes, "payload");
+  if (message.kind === "first") {
+    r.identifier();
+    r.text();
+    r.identifier();
+    r.identifier(true);
+    r.bytes(36);
+    r.list(() => parameter(r));
+    if (r.bool()) r.bytes(32);
+    if (r.bool()) r.u32();
+    result.set(message.subId, mountedWindows(r));
+  } else {
+    r.list(() => result.set(r.u32(), mountedWindows(r)));
+  }
+  return result;
 }

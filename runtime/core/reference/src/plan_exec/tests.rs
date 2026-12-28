@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_ir::{
-    identity::{Cause, SpaceIdentity, mint},
-    plan::*,
-};
+use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
@@ -335,6 +332,10 @@ impl Fixture {
             ),
         };
         let world = World {
+            context: BTreeMap::from([(
+                ContextValue::Time,
+                Datum::new(Value::Time(0), public.clone()),
+            )]),
             existence: BTreeMap::from([(RELATION, public.clone())]),
             field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
             destinations: [
@@ -994,6 +995,100 @@ fn a_record_holds_the_value_of_an_optional_field() {
     assert_eq!(fields[&1], present);
 }
 
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/lookups.rs`).
+#[test]
+fn a_value_that_is_too_deep_fails_with_the_label_of_what_is_nested_in_it() {
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+
+    let mut fixture = Fixture::new();
+    // Public arrays around a private number.
+    let nested = |fixture: &Fixture, levels| {
+        (0..levels).fold(fixture.hidden(Value::Int(3)), |inner, _| {
+            fixture.public(Value::Array(vec![inner]))
+        })
+    };
+    let array = |elements| Operation::ArrayNew { elements };
+    for push in [false, true] {
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER]);
+        let first = if push { vec![] } else { vec![v(0)] };
+        let outer = body.add(array(first), Some(OTHER));
+        if push {
+            body.add(
+                Operation::ArrayPush {
+                    array: outer,
+                    value: v(0),
+                },
+                Some(NUMBER),
+            );
+        }
+        let main = handler(&mut plan, body.finish(ret(outer.0)), &[]);
+        let fits = nested(&fixture, MAX_DEPTH - 1);
+        let run = fixture.run(&plan, main, vec![fits.clone()], 1_000);
+        let result = run.result.unwrap();
+        let Value::Array(items) = &*result.value else {
+            panic!("expected an array")
+        };
+        assert_eq!(items[0], fits, "{push}");
+        let deeper = nested(&fixture, MAX_DEPTH);
+        let run = fixture.run(&plan, main, vec![deeper], 1_000);
+        let expected = FaultObservation {
+            fault: RunFault::ResourceLimit,
+            label: fixture.secret.clone(),
+        };
+        assert_eq!(run.result.unwrap_err(), expected, "{push}");
+    }
+}
+
+#[test]
+fn a_pattern_reference_keeps_each_argument_with_its_label() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let used = SubPlanUseId(0);
+    let target = SubPlanTarget::Reference {
+        interface: InterfaceId(0),
+    };
+    plan.sub_plans.insert(
+        used,
+        SubPlanUse {
+            site: SiteId([4; 32]),
+            target,
+            bindings: BTreeMap::new(),
+            mode: SubPlanMode::Once,
+        },
+    );
+    let input = InputId(0);
+    // The number is how often the handler gives the same argument.
+    let mut run = |times| {
+        let mut body = Body::new(&[INT]);
+        let mut reference = body.add(Operation::PatternRef { sub_plan: used }, Some(OTHER));
+        for _ in 0..times {
+            let bindings = [(input, v(0))].into();
+            reference = body.add(
+                Operation::PatternBind {
+                    reference,
+                    bindings,
+                },
+                Some(OTHER),
+            );
+        }
+        let main = handler(&mut plan, body.finish(ret(reference.0)), &[]);
+        let argument = fixture.hidden(Value::Int(3));
+        fixture.run(&plan, main, vec![argument], 128).result
+    };
+    let bound = run(1).unwrap();
+    let twice = run(2).unwrap_err();
+    let Value::Reference(Reference::Pattern { use_id, bindings }) = &*bound.value else {
+        panic!("expected a pattern reference")
+    };
+    assert_eq!(*use_id, used);
+    assert_eq!(bindings[&input], fixture.hidden(Value::Int(3)));
+    assert_eq!(bound.label, fixture.secret);
+    assert_eq!(twice.fault, RunFault::InvalidValue);
+    assert_eq!(twice.label, fixture.secret);
+}
+
 #[test]
 fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
     use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
@@ -1234,6 +1329,207 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
         fixture.view(&left).comparison_bytes(),
         fixture.view(&right).comparison_bytes()
     );
+}
+
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/texts.rs`).
+#[test]
+fn an_operation_on_a_part_of_a_text_costs_what_it_reads() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut run = |name, arguments: Vec<Datum>| {
+        let types = arguments
+            .iter()
+            .map(|argument| match &*argument.value {
+                Value::Text(_) => TEXT,
+                _ => NUMBER,
+            })
+            .collect::<Vec<_>>();
+        let op = LibraryOpId(0);
+        let mut body = Body::new(&types);
+        let operation = Operation::Library {
+            op,
+            arguments: (0..types.len() as u32).map(v).collect(),
+            regex: None,
+        };
+        let shape = if name == "indexOf" { NUMBER } else { TEXT };
+        let result = body.add(operation, Some(shape));
+        let body = function(body.finish(ret(result.0)), &[], FunctionKind::Pure);
+        plan.functions.push(body);
+        let environment = Environment {
+            delegate: None,
+            origin: Default::default(),
+            world: &fixture.world,
+            clearance: &fixture.reader,
+            reader: None,
+            library: &[(op, LibraryOp::String(name))].into(),
+            identity: &fixture.identity,
+            ingress: 1,
+        };
+        let id = FunctionId(plan.functions.len() as u32 - 1);
+        interpret(
+            &plan,
+            id,
+            arguments,
+            &environment,
+            &mut fixture.labels,
+            1_000_000,
+        )
+        .unwrap()
+    };
+    let (public, secret) = (fixture.public.clone(), fixture.secret.clone());
+    let word = |value: &str| Value::Text(text(value));
+    let number = |value| Value::Number(Number::new(value));
+    let long = "ab".repeat(10_000);
+    for (name, others, expected, reads_all) in [
+        ("concat", vec![word("c")], word(&format!("{long}c")), true),
+        ("charAt", vec![number(1.)], word("b"), false),
+        ("slice", vec![number(-2.)], word("ab"), false),
+        ("indexOf", vec![word("b")], number(1.), false),
+    ] {
+        for label in [&public, &secret] {
+            let mut run = |value: &str| {
+                let mut arguments = vec![Datum::new(word(value), label.clone())];
+                arguments.extend(others.iter().map(|v| Datum::new(v.clone(), public.clone())));
+                run(name, arguments)
+            };
+            let (short, long) = (run("abab"), run(&long));
+            let expected = Datum::new(expected.clone(), label.clone());
+            assert_eq!(long.result.unwrap(), expected, "{name}");
+            // The cost can tell something about the text.
+            assert_eq!(long.fuel_label, *label, "{name}");
+            let more = long.fuel_used - short.fuel_used;
+            assert_eq!(more > 100, reads_all, "{name}: {more}");
+        }
+    }
+    let refused = run(
+        "concat",
+        vec![
+            Datum::new(word("a"), public.clone()),
+            Datum::new(number(1.), public.clone()),
+        ],
+    );
+    assert_eq!(refused.result.unwrap_err().fault, RunFault::InvalidValue);
+}
+
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/elements.rs`).
+#[test]
+fn an_operation_that_chooses_elements_keeps_the_label_of_each() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let list = add_type(&mut plan, TypeDef::Array { element: TEXT });
+    let found = add_type(&mut plan, TypeDef::Optional { value: TEXT });
+    let mut run = |op: Profile, arguments: Vec<(TypeId, Datum)>| {
+        let (types, arguments): (Vec<_>, _) = arguments.into_iter().unzip();
+        let op = LibraryOpId(op as u32);
+        let mut body = Body::new(&types);
+        let operation = Operation::Library {
+            op,
+            arguments: (0..types.len() as u32).map(v).collect(),
+            regex: None,
+        };
+        let result = match op.0 == Profile::ArrayAt as u32 {
+            true => found,
+            false => list,
+        };
+        let result = body.add(operation, Some(result));
+        let body = function(body.finish(ret(result.0)), &[], FunctionKind::Pure);
+        plan.functions.push(body);
+        let environment = Environment {
+            delegate: None,
+            origin: Default::default(),
+            world: &fixture.world,
+            clearance: &fixture.reader,
+            reader: None,
+            library: &[(op, LibraryOp::Collection(Family::Array, "at"))].into(),
+            identity: &fixture.identity,
+            ingress: 1,
+        };
+        let id = FunctionId(plan.functions.len() as u32 - 1);
+        interpret(
+            &plan,
+            id,
+            arguments,
+            &environment,
+            &mut fixture.labels,
+            1_000,
+        )
+        .unwrap()
+        .result
+    };
+    let (public, secret) = (fixture.public.clone(), fixture.secret.clone());
+    let word = |name: &str, label: &TimedLabel| Datum::new(Value::Text(text(name)), label.clone());
+    let place = |n, label: &TimedLabel| {
+        let place = Value::Number(Number::new(n));
+        (NUMBER, Datum::new(place, label.clone()))
+    };
+    let (b, a, c) = (word("b", &public), word("a", &secret), word("c", &public));
+    let many = |items: &[&Datum], label: &TimedLabel| {
+        let items = items.iter().map(|&item| item.clone()).collect();
+        Datum::new(Value::Array(items), label.clone())
+    };
+    let array = || (list, many(&[&b, &a], &public));
+    let item = || (TEXT, c.clone());
+    for (op, arguments, expected) in [
+        (
+            Profile::ArrayConcat,
+            vec![array(), item(), array()],
+            many(&[&b, &a, &c, &b, &a], &public),
+        ),
+        (
+            Profile::ArrayWith,
+            vec![array(), place(1., &public), item()],
+            many(&[&b, &c], &public),
+        ),
+        (
+            Profile::ArrayToSpliced,
+            vec![array(), place(1., &secret)],
+            many(&[&b], &secret),
+        ),
+        // The order says something about each text.
+        (
+            Profile::ArrayToSorted,
+            vec![array()],
+            many(&[&a, &b], &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &public)],
+            b.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(1., &public)],
+            a.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &secret)],
+            word("b", &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(2., &public)],
+            Datum::new(Value::Undefined, public.clone()),
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap(), expected, "{op:?}");
+    }
+    for (op, arguments, fault) in [
+        (
+            Profile::ArrayWith,
+            vec![array(), place(2., &public), item()],
+            RunFault::Range,
+        ),
+        (
+            Profile::ArrayConcat,
+            vec![item(), array()],
+            RunFault::InvalidValue,
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap_err().fault, fault, "{op:?}");
+    }
 }
 
 #[test]
@@ -2095,6 +2391,12 @@ fn collection_append_and_insert_keep_nested_null() {
             assert_eq!((fields.len(), items.len()), (1, 1));
             assert_eq!(*items[0].value, leaf);
         }
+        // The identifier of the new entry begins with the event's time (DATA-17).
+        fixture.world.context.clear();
+        let entry = fixture.public(Value::Int(9));
+        let args = vec![collection.clone(), entry, collection];
+        let run = fixture.run(&plan, handler, args, 256);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
     }
 }
 

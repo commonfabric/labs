@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = ["search"]
+measure = ["commonfabric-core-ir/measure"]
 search = ["commonfabric-core-oplib/search", "commonfabric-core-ir/search"]
 
 [dependencies]

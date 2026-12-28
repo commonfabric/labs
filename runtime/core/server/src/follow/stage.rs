@@ -18,7 +18,10 @@ use commonfabric_core_ir::{
     plan::ExecutablePlan,
 };
 use commonfabric_core_store::schema::outcome::{Disposition, Outcome, ReasonClass};
-use commonfabric_core_verify::upgrade::{LockUpgradeInput, UpgradeCheckInput, verify_upgrade};
+use commonfabric_core_verify::{
+    PlanRejection,
+    upgrade::{LockUpgradeInput, UpgradeCheckInput, verify_upgrade},
+};
 use exchange::Source;
 
 /// An explicit apply can outlive a delegation during compilation or
@@ -81,6 +84,7 @@ mod migration;
 pub(super) use migration::Destination;
 mod replacement;
 mod replay;
+pub(super) use replay::{lacks_releases, retain_recompiled};
 
 impl History {
     fn read(records: &[RecordedStatement], key: Key) -> Option<Self> {
@@ -169,6 +173,8 @@ struct Material {
     lock: Vec<u8>,
     imports: Vec<(Hash, Vec<u8>)>,
     bundle: Option<SourceBundle>,
+    /// The first rejection of an import or the plan itself, if any.
+    admission: Result<(), PlanRejection>,
 }
 
 impl Material {
@@ -200,6 +206,7 @@ impl Material {
                 imports.push((*hash, bytes));
             }
         }
+        let admission = checked.iter().try_for_each(|p| p.verified().admit_new());
         let plan = checked.pop()?;
         let lock = source.read(release.lock)?;
         let bundle = if let Some(id) = release.bundle.filter(|_| keep) {
@@ -235,7 +242,30 @@ impl Material {
             lock,
             imports,
             bundle,
+            admission,
         })
+    }
+}
+
+impl Material {
+    /// Returns the plan for a space whose lineage runs the plan `running`. A
+    /// plan that only a space already holding it may keep is refused unless
+    /// the release changes nothing about it.
+    fn plan_after(&self, running: Option<PlanHash>) -> HostResult<&InstalledPlan> {
+        if let Err(reason) = self.admission
+            && running != Some(self.plan.verified().hash())
+        {
+            return Err(match reason {
+                PlanRejection::InvalidTemplate => {
+                    "The release uses an element or attribute that a new plan may not use".into()
+                }
+                PlanRejection::InvalidBinding => {
+                    "The release has a response handler with state or effects".into()
+                }
+                other => other.into(),
+            });
+        }
+        Ok(&self.plan)
     }
 }
 
@@ -258,16 +288,28 @@ struct Prior {
     imports: Vec<(PlanHash, ExecutablePlan)>,
 }
 
+/// This build cannot compare any release with the running plan. That says
+/// nothing about the release, which a later build can install.
+#[derive(Debug)]
+struct Predecessor(PlanHash, String);
+
+impl std::fmt::Display for Predecessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(hash, reason) = self;
+        write!(
+            f,
+            "Cannot compare with plan {} ({reason})",
+            crate::auth::hex(&hash.0)
+        )
+    }
+}
+
+impl std::error::Error for Predecessor {}
+
 impl Prior {
     fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
         commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
-            .map_err(|e| {
-                format!(
-                    "Invalid predecessor schema for {} ({e})",
-                    crate::auth::hex(&self.hash.0)
-                )
-                .into()
-            })
+            .map_err(|e| Predecessor(self.hash, e.to_string()).into())
     }
 }
 
@@ -278,17 +320,15 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
-    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)
+        .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?;
     if plan.header.lineage != lineage {
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
-        imports: core.schema_imports(saved, &plan).map_err(|e| {
-            format!(
-                "Could not load predecessor imports for {} ({e})",
-                crate::auth::hex(&saved.plan_hash.0)
-            )
-        })?,
+        imports: core
+            .schema_imports(saved, &plan)
+            .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?,
         plan,
         hash: saved.plan_hash,
     }))
@@ -383,6 +423,7 @@ impl Prepared<'_> {
             evidence: None,
             admitted_at_ms: event.now_ms,
             random_seed: [0; 32],
+            provenance: None,
         };
         let overlay = EventOverlay::new(EventOutcome::Invocation {
             receipt: Box::new(receipt),
@@ -422,7 +463,8 @@ impl Prepared<'_> {
         }
         let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
-        let plan = self.material.plan.verified();
+        let running = old.as_ref().map(|prior| prior.hash);
+        let plan = self.material.plan_after(running)?.verified();
         if plan.header.lineage != lineage {
             return Err("Wrong release lineage".into());
         }
@@ -517,7 +559,6 @@ impl Prepared<'_> {
         let core = dest.core()?;
         let key = &dir.following.runtime().key;
         let cutover = api::Cutover {
-            evidence: proof.evidence(),
             previous: before.as_ref(),
             migration,
             number,
@@ -533,7 +574,7 @@ impl Prepared<'_> {
             restored_position: None,
             restored_admission: None,
         };
-        replay::retain(dir, f, proof.digest(), &cutover.input)?;
+        replay::retain(dir, f.follow_id, proof.digest(), &cutover.input)?;
         let receipt = core.cutover_release(
             cutover,
             owner.map(|o| (o.current(), o.peer.session.principal)),
@@ -562,6 +603,15 @@ impl Prepared<'_> {
 fn refused(view: &mut Stage, reason: String) {
     view.state = State::Refused;
     view.refusal = Some(reason);
+}
+
+/// Shows why a release was not installed. The release itself is refused only
+/// if this build could compare it with the running plan.
+fn not_installed(view: &mut Stage, error: &(dyn std::error::Error + Send + Sync + 'static)) {
+    refused(view, error.to_string());
+    if error.is::<Predecessor>() {
+        view.state = State::Unavailable;
+    }
 }
 
 fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::create::Turn> {
@@ -725,7 +775,7 @@ fn look(
         .map_or(0, |v| v.revision);
     let target = history.and_then(|h| h.target(f, None));
     let previous = target
-        .map(|r| live.core.store().release_refusal(f.follow_id, r.digest))
+        .map(|r| live.core.release_refusal(f.follow_id, r.digest))
         .transpose()?
         .flatten();
     drop(turn);
@@ -734,9 +784,7 @@ fn look(
         && let Some(r) = target
     {
         v.number = Some(r.number);
-        // Recheck a cached predecessor rejection against the stored schema.
-        // Other refusals still bind this release to the same decision.
-        if let Some(refusal) = previous.filter(|r| r.reason != "Invalid prior executable") {
+        if let Some(refusal) = previous {
             v.changes = refusal.changes;
             v.difference = refusal.difference;
             refused(v, refusal.reason);
@@ -820,7 +868,7 @@ fn look(
                 }
                 return Ok(());
             }
-            Err(err) => refused(v, err.to_string()),
+            Err(err) => not_installed(v, &*err),
             Ok(None) => {}
         }
         if v.state == State::Refused {
@@ -847,21 +895,37 @@ fn look(
             }
             Err(e) => {
                 if let Some(v) = &mut view {
-                    refused(v, e.to_string())
+                    not_installed(v, &*e);
                 }
             }
             _ => {}
         }
     }
-    let prior = live.stages.remove(&f.follow_id);
-    let changed = prior != view;
-    if let Some(v) = view {
-        live.stages.insert(f.follow_id, v);
+    // A cutover can record its refusal, which takes a batch.
+    if !installed {
+        dest.advance_image(dir)?;
     }
-    if changed || installed {
-        live.publication_changed(installed)?;
+    let Destination::Automatic {
+        turn: Some(turn), ..
+    } = &mut dest
+    else {
+        return Ok(());
+    };
+    if turn.slot.live.is_none() {
+        return Ok(());
     }
-    compare::start(dir, live);
+    turn.slot.update(|mut live| {
+        let prior = live.stages.remove(&f.follow_id);
+        let changed = prior != view;
+        if let Some(v) = view {
+            live.stages.insert(f.follow_id, v);
+        }
+        if changed || installed {
+            live.publication_changed(installed)?;
+        }
+        compare::start(dir, &mut live);
+        Ok(live)
+    })?;
     if installed {
         dir.invalidate_home(id);
         // The next refresh looks for a release that follows this one, also
@@ -931,6 +995,84 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
     assert!(poll!(&mut again.gated[0]).is_ready());
     assert!(refresh().await.gated.is_empty());
     directory.shutdown().await;
+}
+
+#[cfg(test)]
+#[test]
+fn a_release_reports_why_a_new_plan_cannot_be_installed() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_ir::plan::{TemplateNode, decode_hashed_executable, executable_hash};
+
+    let source = r#"
+        import {fetch, pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+        export const Page = pattern((_: PatternState<{}>) => {
+            const page = fetch({url: "/"});
+            return { [UI]: <div title="text">{page.result?.text ?? ""}</div> };
+        });"#;
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    })
+    else {
+        panic!("The pattern does not compile")
+    };
+    let (listed, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let mut unlisted = listed.clone();
+    let mut renamed = 0;
+    for template in unlisted.templates.values_mut() {
+        if let TemplateNode::Element { attributes, .. } = &mut template.root
+            && let Some(value) = attributes.remove(&"title".into())
+        {
+            attributes.insert("popover".into(), value);
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 1);
+    let mut active = listed.clone();
+    let (&id, effect) = active.effects.iter().next().unwrap();
+    let receiver = active.handlers.get_mut(&effect.receiver).unwrap();
+    receiver.effects.effects.insert(id);
+    let offer = |plan: &ExecutablePlan, running| {
+        let hash = executable_hash(plan).unwrap();
+        let plan = InstalledPlan::from_executable(plan.clone(), hash).unwrap();
+        Material {
+            admission: plan.verified().admit_new(),
+            plan: Arc::new(plan),
+            lock: vec![],
+            imports: vec![],
+            bundle: None,
+        }
+        .plan_after(running)
+        .map(|_| ())
+        .map_err(|reason| reason.to_string())
+    };
+    let before = executable_hash(&listed).unwrap();
+    assert_eq!(offer(&listed, None), Ok(()));
+    for (plan, reason) in [
+        (
+            &unlisted,
+            "The release uses an element or attribute that a new plan may not use",
+        ),
+        (
+            &active,
+            "The release has a response handler with state or effects",
+        ),
+    ] {
+        assert_eq!(offer(plan, None).unwrap_err(), reason);
+        assert_eq!(offer(plan, Some(before)).unwrap_err(), reason);
+        // A release can name the plan that the space already runs.
+        let held = executable_hash(plan).unwrap();
+        assert_eq!(offer(plan, Some(held)), Ok(()));
+    }
 }
 
 pub(super) fn apply(

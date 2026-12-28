@@ -10,12 +10,25 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Bring the runtime in line with its layers](runtime-layers/README.md) holds
+  sixteen plans for the places where the code and the specifications differ from
+  [Runtime layers](../development/runtime-layers.md). Its overview gives the
+  order of the pull requests, the open decisions and what to check first.
+- [Show a change before the server answers](show-changes-at-once.md) says why
+  most presses wait for the server, what a person sees after each step, and which
+  controls each step covers.
+- [Look up the rows of a filtered list on a page](lookups-in-views.md) counts
+  the filters on pages that no index serves and extends the forms that an index
+  can serve.
 - [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
   build after the switch and says how they run, how their timings stay
   comparable, and how a slowdown fails a check.
 - [Language and runtime features that patterns in general need](language-and-runtime-features.md)
   finishes rules, model calls, lookups, search and tools for agents, and adds
   bytes, dates and parsers for outside data.
+- [What an intention engine needs from the harness](intention-engine.md) says
+  what `cf-harness` and the runtime have to do for agents that act on what a
+  person wants, first with rules written as instructions and later with checks.
 - [Model requests for one tab](session-model-requests.md) proposes a way to
   ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
@@ -82,12 +95,6 @@ a record: archive it to `docs/history/plans/` following the procedure in
   that render `marked` tokens — the `<cf-markdown>` component, the harness
   console, and CLI terminal UIs — onto one character reference decoder and one URL
   policy, and asks whether the two Lit renderers should share their token walk.
-- [Acquiring skills from the open internet](external-skill-acquisition.md)
-  splits discovery from acquisition against a public skill registry: the
-  registry answers what exists, a digest-verified `.well-known` entry or a git
-  commit SHA answers for the bytes, the text loads by handle into a child the
-  chooser never reads, and a split-mint provenance mark records where it came
-  from without declassifying anything.
 - [cf-harness Codex subscription authentication](cf-harness-codex-subscription-auth.md)
   tracks the remaining shipping gates after the core implementation.
 - [Hosted pattern authoring](hosted-pattern-authoring.md) sequences the shared

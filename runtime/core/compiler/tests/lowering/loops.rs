@@ -4,12 +4,12 @@
 use super::*;
 
 /// A pattern whose handler has the statements `body`.
-fn handler(body: &str) -> CompileRequest {
+pub(super) fn handler(body: &str) -> CompileRequest {
     handler_with("", body)
 }
 
 /// Like [`handler`], with the functions `helpers` on the line before it.
-fn handler_with(helpers: &str, body: &str) -> CompileRequest {
+pub(super) fn handler_with(helpers: &str, body: &str) -> CompileRequest {
     request(&format!(
         r#"import {{handler, pattern, type Confidential, type Default, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
@@ -61,7 +61,7 @@ fn a_case_of_a_switch_ends_with_a_jump() {
             "unreachable statement after `return`, `throw`, `break` or `continue`"
         );
     }
-    let d = refused(&switch("case 'a': s.visible = step.by;"), "PLAN-61");
+    let d = refused(&switch("case 'a': s.visible = step.by;"), "Type error");
     assert_eq!(d.line, 6, "{d:?}");
     assert_eq!(
         d.message,
@@ -153,7 +153,10 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"#
 #[test]
 fn a_callback_cannot_leave_the_loop_around_it() {
     for (jump, message) in [
-        ("break", "`break` leaves a loop of the same function"),
+        (
+            "break",
+            "`break` leaves a loop or a `switch` of the same function",
+        ),
         (
             "continue",
             "`continue` belongs to a loop of the same function",
@@ -850,16 +853,58 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
     };
     let writes = "row.n = 1;\n".repeat(40);
     let reads = "if (s.flag) continue;\n".repeat(40);
-    let mut apart = source(&writes, &reads);
-    let mut together = source(&format!("{writes}{reads}"), "");
-    for request in [&mut apart, &mut together] {
-        request.limits.work_budget = 450_000;
+    let apart = least_work(source(&writes, &reads));
+    let together = least_work(source(&format!("{writes}{reads}"), ""));
+    eprintln!("WORK OF PASSES {apart} {together}");
+    // The report of each write copies the 40 reads, at 128 units and more.
+    assert!(together > apart + 40 * 40 * 128, "{apart} {together}");
+}
+
+/// The least work budget that compiles `request`, up to 1,000 more.
+fn least_work(mut request: CompileRequest) -> usize {
+    let (mut refused, mut accepted) = (0, 4 * 1024 * 1024);
+    while accepted - refused > 1_000 {
+        let budget = (refused + accepted) / 2;
+        request.limits.work_budget = budget;
+        match compile_in_process(&request) {
+            CompileResponse::Rejected(_) => refused = budget,
+            _ => accepted = budget,
+        }
     }
-    accepted(&apart);
-    let d = refused(&together, "D16");
-    assert_eq!(d.message, "work budget exhausted");
-    together.limits.work_budget = 700_000;
-    accepted(&together);
+    accepted
+}
+
+/// The work of a handler that has `statement` `times` times in the innermost of
+/// `depth` loops.
+fn work_of_nested_loops(statement: &str, times: usize, depth: usize) -> usize {
+    let mut body = statement.repeat(times);
+    for _ in 0..depth {
+        body = format!("for (const row of s.rows) {{ {body} }}");
+    }
+    least_work(request(&format!(
+        "import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+interface Row {{ n: number }}
+interface Block {{ rows: Row[] }}
+type State = {{ rows: Row[]; blocks: Block[] }};
+const run = handler<void, State>((_, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
+    )))
+}
+
+/// A loop is lowered once if no pass leaves anything to the next, however many
+/// loops it is in. What a pass makes for itself is no exception: a record, or
+/// an array that holds rows from outside the pass.
+#[test]
+fn a_loop_in_a_loop_does_not_multiply_the_work() {
+    let write = "row.n = 1;\n";
+    let record = "{ const held = { n: row.n }; row.n = held.n; }\n";
+    let array = "for (const block of s.blocks) block.rows = block.rows.filter((r) => r !== row);\n";
+    // Four loops need less than `most` times the work of one.
+    for (statement, times, most) in [(write, 40, 3), (record, 40, 3), (array, 4, 2)] {
+        let [one, four] = [1, 4].map(|depth| work_of_nested_loops(statement, times, depth));
+        eprintln!("WORK OF LOOPS {one} {four}");
+        assert!(four < most * one, "{statement} {one} {four}");
+    }
 }
 
 /// The compiler lowers a loop again until the facts about its variables settle.

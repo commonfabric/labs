@@ -6,6 +6,8 @@
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod binding;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod calls;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod events;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod fence;

@@ -12,8 +12,9 @@ const HEADER: &str = r#"
 "#;
 
 /// Two patterns whose handler `load` writes what `body` adds to `log`. The
-/// first runs `body` in the handler, and the second in a pure function.
-fn apps(body: &str) -> [App; 2] {
+/// first runs `body` in the handler, and the second in a pure function. Both
+/// can call the functions that `helpers` declares.
+fn apps(helpers: &str, body: &str) -> [App; 2] {
     let handler = format!(
         "const load = handler<{{text: string}}, State>(({{text}}, s) => {{
             let log = ''; {body}
@@ -29,7 +30,7 @@ fn apps(body: &str) -> [App; 2] {
     );
     [handler, function].map(|source| {
         App::new(&format!(
-            "{HEADER}{source}
+            "{HEADER}{helpers}{source}
             export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));"
         ))
     })
@@ -37,7 +38,12 @@ fn apps(body: &str) -> [App; 2] {
 
 #[track_caller]
 fn check(body: &str, expected: &str) {
-    for mut app in apps(body) {
+    check_with("", body, expected);
+}
+
+#[track_caller]
+pub(super) fn check_with(helpers: &str, body: &str, expected: &str) {
+    for mut app in apps(helpers, body) {
         let run = app.load_as_reference("abc", 1_000_000);
         assert!(run.result.is_ok(), "{body}: {:?}", run.result);
         assert_eq!(app.written(&run, "out"), text(expected), "{body}");
@@ -290,7 +296,7 @@ fn an_endless_loop_stops_when_the_fuel_is_used() {
         "let i = 0; while (i < 1) { if (text) continue; i++; }",
         "const xs = [1]; for (const x of xs) { xs.push(x); }",
     ] {
-        for mut app in apps(body) {
+        for mut app in apps("", body) {
             let run = app.load_as_reference("abc", 10_000);
             assert_eq!(
                 run.result.unwrap_err().fault,
@@ -330,4 +336,24 @@ fn a_loop_visits_the_names_of_a_record() {
     ] {
         check(body, expected);
     }
+}
+
+#[test]
+fn a_function_starts_with_no_values_of_the_blocks_and_calls_before_it() {
+    let helpers = r#"
+        function sign(n: number): number { return n < 0 ? -1 : 1; }
+        function order(list: number[], up: boolean): number[] {
+            const own = [...list];
+            if (up) own.sort((a, b) => sign(a - b)); else own.sort((a, b) => sign(b - a));
+            return own;
+        }"#;
+    check_with(
+        helpers,
+        "for (const by of [1, -1]) {
+            const own = order([2, 0, 1], by > 0); own.push(3); const kept = own;
+            for (const n of own) { if (n === 1) continue; log += digit(n); }
+            kept.push(by); log += digit(own.length);
+        }",
+        "02352035",
+    );
 }

@@ -418,6 +418,7 @@ impl Module {
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: fields(args),
             dependencies: vec![],
         }
@@ -556,6 +557,7 @@ impl Socket {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }))
         .await;
         let reply = self.receive().await;

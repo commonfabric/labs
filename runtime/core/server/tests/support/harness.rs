@@ -288,7 +288,7 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
     .unwrap();
     let mut agent = delegated_socket(server.addr, 2, true, &[link.encode().unwrap()]).await;
     let refused = decide(&mut agent, 2, &app, 41, decision).await;
-    assert_refused(&refused, ReasonClass::Policy);
+    assert_refused(&refused, ReasonClass::Evidence);
 
     // Used evidence stays used after a restart.
     drop((owner, shell, agent));
@@ -403,7 +403,7 @@ async fn a_signed_confirmation_decides_in_an_earlier_release() {
             ..decision
         };
         let refused = decide(&mut shell, 1, &app, n, decision).await;
-        assert_refused(&refused, ReasonClass::Policy);
+        assert_refused(&refused, ReasonClass::Unsupported(Unsupported::Proposal));
     }
 }
 
@@ -454,6 +454,7 @@ async fn decide(
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     };
     let once = ReadOptions {
         once: true,
@@ -588,6 +589,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
                 session_scope_values: vec![0; 4],
                 sealed_burst: None,
                 after_burst_id: None,
+                statement: vec![],
             })),
         }),
     }

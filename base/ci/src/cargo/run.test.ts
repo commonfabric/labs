@@ -51,6 +51,9 @@ interface Machine {
   /** What Cargo prints as linked paths, where not the usual ones. */
   linked?: unknown[];
 
+  /** What Cargo prints as linked paths in the plan's `cargo build` steps. */
+  stepLinked?: string[];
+
   /** A line the build prints among its messages that is not one. */
   stray?: string;
 
@@ -93,6 +96,13 @@ function ended(
 /** The test binary the scripted machine builds for `unit`. */
 const binaryOf = (unit: string) =>
   `/target/debug/deps/${unit.replaceAll("/", "_")}`;
+
+/** The programs that the scripted machine builds beside its test binaries. */
+const PROGRAMS = ["build-script", "helper", "other-server", "server"];
+
+/** Where the scripted `machine` builds the program `name`. */
+const programOf = (machine: Machine, name: string) =>
+  path.join(machine.work, "bin", name);
 
 /** The dependencies of a driver running on the scripted `machine`. */
 function scripted(machine: Machine, signal?: (stop: () => void) => void) {
@@ -200,11 +210,10 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
         }),
       );
     }
-    return ended(
-      0,
-      JSON.stringify({
+    const lines = [
+      {
         reason: "compiler-artifact",
-        executable: "/bin/helper",
+        executable: programOf(machine, "helper"),
         manifest_path: `${machine.root}/core/tools/Cargo.toml`,
         target: {
           kind: ["bin"],
@@ -212,8 +221,13 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
           name: "helper",
         },
         profile: { test: false },
-      }),
-    );
+      },
+      {
+        reason: "build-script-executed",
+        linked_paths: machine.stepLinked ?? [],
+      },
+    ];
+    return ended(0, lines.map((line) => JSON.stringify(line)).join("\n"));
   }
   // The driver selects the whole workspace: every package the machine holds.
   const packages = args.includes("--workspace")
@@ -255,7 +269,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
   lines.push(JSON.stringify({ reason: "compiler-artifact", executable: null }));
   lines.push(JSON.stringify({
     reason: "compiler-artifact",
-    executable: "/bin/build-script",
+    executable: programOf(machine, "build-script"),
     manifest_path: `${machine.root}/core/sums/Cargo.toml`,
     target: {
       kind: ["custom-build"],
@@ -274,7 +288,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
 
   lines.push(JSON.stringify({
     reason: "compiler-artifact",
-    executable: "/bin/server",
+    executable: programOf(machine, "server"),
     manifest_path: `${machine.root}/core/sums/Cargo.toml`,
     target: {
       kind: ["bin"],
@@ -286,7 +300,7 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
   if (packages.includes("other")) {
     lines.push(JSON.stringify({
       reason: "compiler-artifact",
-      executable: "/bin/other-server",
+      executable: programOf(machine, "other-server"),
       manifest_path: `${machine.root}/core/other/Cargo.toml`,
       target: {
         kind: ["bin"],
@@ -385,7 +399,12 @@ describe("run", () => {
         "",
       );
     }
-    return { root: `${work}/repository`, work, ...machine };
+    const full = { root: `${work}/repository`, work, ...machine };
+    await Deno.mkdir(path.join(work, "bin"));
+    for (const name of PROGRAMS) {
+      await Deno.writeTextFile(programOf(full, name), name);
+    }
+    return full;
   }
 
   afterEach(async () => {
@@ -566,6 +585,7 @@ describe("run", () => {
       ]);
       expect(started.indexOf(build!)).toBeLessThan(started.indexOf(test!));
       expect(test!.env.LLVM_PROFILE_FILE).toBeUndefined();
+      expect(test!.env.RUSTC_WORKSPACE_WRAPPER).toBeUndefined();
     });
 
     it("measures the planned units' tests and writes their coverage", async () => {
@@ -579,11 +599,22 @@ describe("run", () => {
         machine.work,
         "cargo-run/profiles/core__sums__src__lib.rs",
       );
+      const reported: string[] = [];
       deps.spawn = ((spawn) => (command, options) => {
-        // An instrumented test binary writes its profile as it runs.
+        // An instrumented test binary writes its profile as it runs. This one
+        // also builds a program again, as Cargo does it, and removes another.
         if (command === binaryOf(LIB) && options.args?.[0] === "adds") {
           Deno.mkdirSync(profiles, { recursive: true });
           Deno.writeTextFileSync(path.join(profiles, "1.profraw"), "");
+          Deno.removeSync(programOf(machine, "server"));
+          Deno.writeTextFileSync(programOf(machine, "server"), "server again");
+          Deno.removeSync(programOf(machine, "helper"));
+        }
+        if (command.endsWith("llvm-cov")) {
+          for (const arg of options.args?.slice(-7) ?? []) {
+            const program = arg.startsWith(machine.work);
+            reported.push(program ? Deno.readTextFileSync(arg) : arg);
+          }
         }
         return spawn(command, options);
       })(deps.spawn);
@@ -591,7 +622,8 @@ describe("run", () => {
       const plan = await planFile(machine, {
         targets: [planned(LIB), planned(OTHER)],
         coverage: [{ directory, units: [LIB] }],
-        builds: [{ bins: ["helper"], units: [LIB] }],
+        // Two steps can build the same program.
+        builds: [1, 2].map(() => ({ bins: ["helper"], units: [LIB] })),
       });
       expect(await main([plan], deps)).toBe(0);
       const wrapper = path.join(machine.work, "target/instrument-coverage");
@@ -601,16 +633,23 @@ describe("run", () => {
       );
       // It hands rustc every variable Cargo gave it, one whose name holds a
       // hyphen included, and the flag that instruments the crate.
-      const printed = await new Deno.Command(wrapper, {
-        args: [
-          "python3",
-          "-c",
-          'import os, sys; print(os.environ["CARGO_BIN_EXE_a-b"], *sys.argv[1:])',
-        ],
-        env: { "CARGO_BIN_EXE_a-b": "/bin/a-b" },
-      }).output();
-      expect(new TextDecoder().decode(printed.stdout)).toBe(
-        "/bin/a-b -C instrument-coverage\n",
+      const printedFor = async (...args: string[]) => {
+        const { stdout } = await new Deno.Command(wrapper, {
+          args: [
+            "python3",
+            "-c",
+            'import os, sys; print(os.environ["CARGO_BIN_EXE_a-b"], *sys.argv[1:])',
+            ...args,
+          ],
+          env: { "CARGO_BIN_EXE_a-b": "/bin/a-b" },
+        }).output();
+        return new TextDecoder().decode(stdout);
+      };
+      expect(await printedFor("--target", "x86_64-unknown-linux-gnu")).toBe(
+        "/bin/a-b --target x86_64-unknown-linux-gnu -C instrument-coverage\n",
+      );
+      expect(await printedFor("--target", "wasm32-unknown-unknown")).toBe(
+        "/bin/a-b --target wasm32-unknown-unknown\n",
       );
       const tests = started.filter(({ args }) => args.includes("--exact"));
       expect(
@@ -619,6 +658,10 @@ describe("run", () => {
         [binaryOf(LIB), path.join(profiles, "%p-%m.profraw")],
         [binaryOf(OTHER), unmeasured],
       ]));
+      // A program that a test builds itself is instrumented too.
+      for (const { env } of tests) {
+        expect(env.RUSTC_WORKSPACE_WRAPPER).toBe(wrapper);
+      }
       // A measured unit's listing counts its lines unrun, and what else no
       // measured test starts writes its profile out of the checkout.
       for (const { command, args, env } of started) {
@@ -637,18 +680,17 @@ describe("run", () => {
         started.find(({ args }) => args[0] === "test")?.env
           .RUSTC_WORKSPACE_WRAPPER,
       ).toBe(wrapper);
-      const report = started.find(({ command }) =>
-        command.endsWith("llvm-cov")
-      )!;
-      expect(report.args.slice(-5)).toEqual([
+      // The program from before a test built it again ran the other tests.
+      // Another package's binary compiles the same code apart.
+      expect(reported).toEqual([
         binaryOf(LIB),
         "-object",
-        "/bin/server",
+        "server",
         "-object",
-        "/bin/helper",
+        "server again",
+        "-object",
+        "helper",
       ]);
-      // Another package's binary compiles the same code apart.
-      expect(report.args).not.toContain("/bin/other-server");
       const reports = [...Deno.readDirSync(directory)];
       expect(reports.length).toBe(1);
       // The scripted report names only a file outside the checkout.
@@ -834,6 +876,20 @@ describe("run", () => {
         `${ours()}:/Users/me/lib:/usr/local/lib:/usr/lib`,
       );
       expect((await search("freebsd", {})).LD_LIBRARY_PATH).toBe(ours());
+    });
+
+    it("searches the libraries that a build step's program was linked with", async () => {
+      const machine = await machineWith({ tests: { [LIB]: ["adds"] } });
+      const library = path.join(machine.work, "target/debug/build/tools/out");
+      machine.stepLinked = [`native=${library}`];
+      machine.os = "linux";
+      const { deps, started } = scripted(machine);
+      const plan = await planFile(machine, {
+        builds: [{ bins: ["helper"], units: [LIB] }],
+      });
+      expect(await main([plan], deps)).toBe(0);
+      const { env } = started.find(({ args }) => args.includes("--exact"))!;
+      expect(env.LD_LIBRARY_PATH!.split(":")).toContain(library);
     });
 
     it("stops the tests it is running when a signal arrives, and records none of them", async () => {

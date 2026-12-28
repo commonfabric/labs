@@ -10,25 +10,28 @@ use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
     space_instance::{
-        ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject, following,
+        ChangeCause, RUNTIME_UPDATE_STATEMENTS, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId,
+        Subject, following, requests,
     },
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WorkCounts},
+    plan::{LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
 
 use super::create::Live;
+use crate::http::socket::Request;
+use crate::plans::verified::PlanAsset;
 use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow};
 
 pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows,requests,runtimeUpdateStatements;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply,claim-request,renew-request,report-request,settle-request,cancel-request,remove-request,runtime-updates",
     ))
 }
 
@@ -124,6 +127,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("lockHash?", "bytes"),
             ("subplans?", "bytes"),
             ("reachDifference?", "text"),
+            ("neverRelax?", "bool"),
         ],
         9 => &[
             ("instance", "bytes"),
@@ -142,6 +146,8 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("events", "int"),
             ("effects", "int"),
         ],
+        18 => requests::VIEW.2,
+        19 => &[("lineage", "bytes"), ("neverRelax", "bool")],
         _ => following::VIEWS.iter().find(|v| v.0 == view)?.2,
     })
 }
@@ -200,6 +206,7 @@ pub(super) fn members_label(live: &Live) -> Label {
     for (subject, role) in live.core.queue_roles() {
         if role.can_read() {
             match subject {
+                Subject::Group(_) => {}
                 Subject::Everyone => return Label::default(),
                 Subject::Principal(id) => {
                     readers.push(Atom::User(crate::auth::did(&id.0)));
@@ -213,11 +220,27 @@ pub(super) fn members_label(live: &Live) -> Label {
     }
 }
 
+/// The label of what the space governs because it has none of its own (D38).
+/// A viewer who is no reader, such as a `sender`, is told only that it may
+/// see what it is shown (SHARE-15).
+pub(super) fn space_label(live: &Live, peer: &super::Peer) -> Label {
+    if peer.read_access(live).is_some_and(Role::can_read) {
+        return members_label(live);
+    }
+    Label {
+        confidentiality: vec![vec![Atom::User(peer.verified.issuer().to_string())]],
+        integrity: vec![],
+    }
+}
+
 pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &Live) -> Described {
     let space = live.core.space_id();
     let home = peer.session.principal.0 == space
         && !peer.session.acts_for
         && peer.verified.owner_metadata();
+    // A read delegation alone covers rows, and of the space's own views only
+    // `row` and the two that need no role.
+    let direct = peer.direct_read(live).is_some();
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
         let id = index as u32 + 1;
@@ -225,6 +248,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             continue;
         };
         if id == 14 && !home
+            || !direct && !matches!(id, 5 | 13 | 16)
             || !role.can_read() && !matches!(id, 1 | 13)
             || (id == 3 && !peer.verified.admits_label(&members_label(live)))
             || (matches!(id, 4 | 6..=11) && (!role.is_owner() || !peer.verified.owner_metadata()))
@@ -287,6 +311,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             ],
             Remove => &[("instance", "bytes")],
             Forget => &[("lineage", "bytes")],
+            RuntimeUpdates => &[("lineage", "bytes"), ("neverRelax", "bool")],
             Recover | Branch => &[("position", "bytes")],
             Merge | Discard => &[("branch", "bytes")],
             Undo => &[("event", "bytes"), ("sender?", "bytes")],
@@ -342,6 +367,33 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         e.rows = Some(fields(cols));
         exports.push(e);
     }
+    if direct && role.can_read() {
+        if peer.verified.admits_label(&members_label(live)) {
+            let (id, name) = RUNTIME_UPDATE_STATEMENTS;
+            let mut view = export(id, name, ExportKind::View);
+            view.rows = Some(fields(
+                columns(id).expect("runtime update statement columns"),
+            ));
+            exports.push(view);
+        }
+        // Everybody has their own requests here, and only those.
+        let (id, name, cols) = requests::VIEW;
+        let mut view = export(id, name, ExportKind::View);
+        view.rows = Some(fields(cols));
+        exports.push(view);
+        for &(name, verb, cols) in requests::VERBS {
+            let mut e = export(verb as u32, name, ExportKind::Verb);
+            e.event = Some(fields(cols));
+            // The request, so that a later look at the outcome finds its labels.
+            e.result = Some(Type::Scalar("bytes".into()));
+            e.callable = Some(if peer.verified.permits(LINEAGE.0, name) {
+                Callable::AtCommit
+            } else {
+                Callable::DoesNotMeet
+            });
+            exports.push(e);
+        }
+    }
     if role.can_read() {
         for &(name, verb, cols) in following::VERBS {
             let mut e = export(verb as u32, name, ExportKind::Verb);
@@ -388,7 +440,7 @@ pub(super) struct InstancePlan {
     pub existence: commonfabric_core_kernel::Label,
     pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
-    pub plan: std::sync::Arc<ExecutablePlan>,
+    pub plan: std::sync::Arc<PlanAsset>,
     pub lock: Option<Vec<u8>>,
     pub branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
@@ -396,7 +448,58 @@ pub(super) struct InstancePlan {
     )>,
 }
 
+/// The code that an instance names, before this build has checked it.
+struct Located {
+    row: commonfabric_core_store::instances::Instance,
+    existence: Label,
+    hash: PlanHash,
+    bytes: Vec<u8>,
+    lock: Option<Vec<u8>>,
+    /// Whether the instance keeps its plan when its lineage is saved.
+    linked: bool,
+    branch: Option<(
+        commonfabric_core_exec::space_instance::BranchView,
+        super::branch::Image,
+    )>,
+}
+
+impl Located {
+    /// Verifies the plan with its imports. A branch brings the ones that the
+    /// store may lack.
+    fn plan(&self, live: &Live) -> crate::HostResult<Option<std::sync::Arc<PlanAsset>>> {
+        let version = self.branch.as_ref().filter(|_| !self.linked);
+        let version = version.and_then(|(_, image)| image.version(self.row.lineage));
+        let (plans, store) = (&live.application.plans, live.core.store());
+        match version.and_then(|version| version.binding_plan().1) {
+            Some(private) => plans.private(store, self.hash, private),
+            None => plans.plan(store, self.hash, &self.bytes),
+        }
+    }
+}
+
+/// The instance that a subscription, an event or a description names.
+pub(super) fn target_of(request: &Request) -> Option<[u8; 32]> {
+    use crate::protocol::ClientMessage;
+    match request {
+        Request::View(ClientMessage::Subscribe(m), _) => m.instance.as_slice().try_into().ok(),
+        Request::View(ClientMessage::Event(m), _) => m.instance.as_slice().try_into().ok(),
+        Request::Describe(m) => Some(m.instance),
+        _ => None,
+    }
+}
+
 impl InstancePlan {
+    /// Returns the plan if it can run by itself. A plan that links another one
+    /// runs with the imports of its installation.
+    pub(super) fn checked(&self) -> Option<std::sync::Arc<PlanAsset>> {
+        let linked = self
+            .plan
+            .sub_plans
+            .values()
+            .any(|sub| matches!(sub.target, SubPlanTarget::Plan { .. }));
+        (!linked).then(|| self.plan.clone())
+    }
+
     pub fn describe(
         &self,
         m: &crate::protocol::Describe,
@@ -417,7 +520,7 @@ impl InstancePlan {
             if export.callable.is_some()
                 && (!super::follow::permits(
                     Some(core),
-                    peer,
+                    &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),
                 ))
@@ -441,54 +544,126 @@ impl Live {
         peer: &super::Peer,
         id: Id,
         branch: Option<u64>,
-    ) -> Option<(
-        commonfabric_core_store::instances::Instance,
-        commonfabric_core_kernel::Label,
-    )> {
+    ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
+        self.try_visible_instance(peer, id, branch).ok().flatten()
+    }
+
+    /// A missing instance or a known denial gives no row. A failed read leaves
+    /// it unknown whether opening the instance would be visible to others.
+    pub(super) fn try_visible_instance(
+        &self,
+        peer: &super::Peer,
+        id: Id,
+        branch: Option<u64>,
+    ) -> crate::HostResult<Option<(commonfabric_core_store::instances::Instance, Label)>> {
         if !self.core.live_instance(id) {
-            return None;
+            return Ok(None);
         }
-        self.readable_instance(peer, id, branch)
+        self.try_readable_instance(peer, id, branch)
+    }
+
+    /// Whether a session may read what carries this label: with its own access if
+    /// `direct`, or for the person that it reads for.
+    fn admits(
+        &self,
+        peer: &super::Peer,
+        direct: bool,
+        label: &Label,
+        shape: &commonfabric_core_kernel::FactoredLabel,
+        labels: &commonfabric_core_store::labels::LabelStore,
+        branch: Option<u64>,
+    ) -> bool {
+        let own =
+            || direct && crate::describe::clearance(peer.session.principal, labels).allows(shape);
+        let delegated = || {
+            branch.is_none()
+                && peer.reader(self).is_some_and(|person| {
+                    peer.verified.admits_read_label(label)
+                        && crate::describe::clearance(person, labels).allows(shape)
+                })
+        };
+        peer.verified.admits_label(label) && (own() || delegated())
+    }
+
+    /// The person of this session, who follows the delegated exports of an
+    /// instance.
+    pub(super) fn path_reader<'a>(
+        &'a self,
+        peer: &'a super::Peer,
+        branch: Option<u64>,
+    ) -> crate::resolve::PathReader<'a> {
+        // A policy that names the current person means the one whose access this
+        // read uses. A session that may not read here itself reads for another
+        // person, and only with the access of that person.
+        let access = peer.access(self);
+        let reads = peer.direct_read(self).is_some_and(|role| role.can_read());
+        let reader = || peer.reader(self).filter(|_| branch.is_none());
+        let person = (!reads).then(reader).flatten();
+        let direct = person.is_none() && access.is_some();
+        crate::resolve::PathReader::new(
+            crate::auth::did(&person.unwrap_or(peer.session.principal).0),
+            Box::new(move |label, labels| {
+                label
+                    .clone()
+                    .try_into()
+                    .is_ok_and(|shape| self.admits(peer, direct, label, &shape, labels, branch))
+            }),
+        )
+        .with_plans(&self.application.plans)
     }
 
     /// Checks current authority and existence labels on a retained instance.
-    fn readable_instance(
+    pub(super) fn readable_instance(
         &self,
         peer: &super::Peer,
         id: Id,
         branch: Option<u64>,
     ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
-        peer.read_access(self)?;
-        let mut reader = self.reader.borrow_mut();
-        let row = reader.read(|s| s.instance(id)).ok()??;
-        let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
-            let labels = reader
-                .read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))
-                .ok()?
-                .ok()?;
-            let l = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        self.try_readable_instance(peer, id, branch).ok().flatten()
+    }
+
+    fn try_readable_instance(
+        &self,
+        peer: &super::Peer,
+        id: Id,
+        branch: Option<u64>,
+    ) -> crate::HostResult<Option<(commonfabric_core_store::instances::Instance, Label)>> {
+        // A write reaches an instance its session may not read. Each release
+        // tests the session's bound on reads with `read_access`.
+        let direct = peer.access(self).is_some();
+        if !direct && peer.reader(self).is_none() {
+            return Ok(None);
+        }
+        let Some((row, labeled)) = self.reader.borrow_mut().read(|s| {
+            let Some(row) = s.instance(id)? else {
+                return Ok(None);
+            };
+            let labeled = s
+                .instance_label(id)?
+                .map(|class| (class, commonfabric_core_store::labels::LabelStore::load(s)));
+            Ok(Some((row, labeled)))
+        })?
+        else {
+            return Ok(None);
+        };
+        let existence = if let Some((class, labels)) = labeled {
+            let labels = labels?;
+            let handle = labels.label(class).ok_or("missing instance label class")?;
+            let l = labels.dictionary().resolve(handle)?;
             let label = commonfabric_core_kernel::Label {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            let direct = peer.access(self).is_some()
-                && crate::describe::clearance(peer.session.principal, &labels).allows(l);
-            let delegated = branch.is_none()
-                && peer.reader(self).is_some_and(|person| {
-                    peer.verified.admits_read_label(&label)
-                        && crate::describe::clearance(person, &labels).allows(l)
-                });
             if !l.exchange_units().is_empty()
-                || !peer.verified.admits_label(&label)
-                || !(direct || delegated)
+                || !self.admits(peer, direct, &label, l, &labels, branch)
             {
-                return None;
+                return Ok(None);
             }
             label
         } else {
             Default::default()
         };
-        Some((row, existence))
+        Ok(Some((row, existence)))
     }
 
     /// Reconstructs an audit-only provider from the member at the signed render batch.
@@ -496,18 +671,21 @@ impl Live {
         &self,
         peer: &super::Peer,
         member: commonfabric_core_exec::members::Member,
-        asset: &crate::http::PlanAsset,
+        asset: &std::sync::Arc<PlanAsset>,
     ) -> Option<InstancePlan> {
         let (row, existence) = self.readable_instance(peer, member.instance, None)?;
-        let plan = asset.executable(&self.core.executable_bytes(member.plan).ok()??)?;
-        if plan.header.lineage != row.lineage || asset.installed.verified().hash() != member.plan {
+        let bytes = self.core.executable_bytes(member.plan).ok()??;
+        if asset.bytes != bytes
+            || asset.header.lineage != row.lineage
+            || asset.verified().hash() != member.plan
+        {
             return None;
         }
         Some(InstancePlan {
             existence,
             ui: None,
             hash: member.plan,
-            plan,
+            plan: asset.clone(),
             lock: None,
             branch: None,
         })
@@ -519,23 +697,34 @@ impl Live {
         &self,
         peer: &super::Peer,
         id: [u8; 32],
-        inspect: impl FnOnce(PlanHash, &ExecutablePlan) -> T,
+        inspect: impl FnOnce(PlanHash, &PlanAsset) -> T,
     ) -> Option<T> {
         let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
+        self.inspect_row_plan(&row, inspect)
+    }
+
+    /// Inspects the plan of a row whose visibility the caller has checked.
+    pub(super) fn inspect_row_plan<T>(
+        &self,
+        row: &commonfabric_core_store::instances::Instance,
+        inspect: impl FnOnce(PlanHash, &PlanAsset) -> T,
+    ) -> Option<T> {
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
         let retained;
-        let plan = if let Some(plan) = self
+        let plan: &PlanAsset = if let Some(plan) = self
             .engine
             .as_ref()
             .and_then(|engine| engine.plan(row.plan, &bytes))
         {
             retained = plan;
-            &*retained
+            &retained
         } else {
             decoded = self
                 .application
-                .executable(self.core.store(), row.plan, bytes)?;
+                .plans
+                .plan(self.core.store(), row.plan, &bytes)
+                .ok()??;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -550,6 +739,40 @@ impl Live {
         self.instance_with_asset(peer, id, branch, |_| None)
     }
 
+    /// Finds an instance that `peer` may see and whose plan this build refuses
+    /// to run, with that plan. If the branch itself does not decode, its version
+    /// is unknown, and the plan is the one on main.
+    pub(super) fn withheld(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<commonfabric_core_store::instances::Instance> {
+        let found = match self.located(peer, id, branch)? {
+            Ok(found) => found,
+            Err(row) => return Some(row),
+        };
+        let plans = &self.application.plans;
+        if plans.refusal(found.hash).is_none() {
+            found.plan(self).ok()?;
+        }
+        plans.refusal(found.hash)?;
+        Some(commonfabric_core_store::instances::Instance {
+            plan: found.hash,
+            ..found.row
+        })
+    }
+
+    /// Refuses a request that found nothing to run. Someone who may see the
+    /// instance learns that it is unavailable. For anyone else it does not
+    /// exist.
+    pub(super) fn refuse(&self, peer: &super::Peer, request: &Request, branch: Option<u64>) {
+        match target_of(request).and_then(|id| self.withheld(peer, id, branch)) {
+            Some(_) => peer.refuse_unavailable(request),
+            None => peer.refuse(request),
+        }
+    }
+
     /// A member reuses the consumer's verified imports after the same visibility,
     /// version and lineage checks as a direct request.
     pub(super) fn instance_with_asset<'a>(
@@ -557,46 +780,31 @@ impl Live {
         peer: &super::Peer,
         id: [u8; 32],
         branch: Option<u64>,
-        asset: impl FnOnce(PlanHash) -> Option<&'a crate::http::PlanAsset>,
+        asset: impl FnOnce(PlanHash) -> Option<&'a std::sync::Arc<PlanAsset>>,
     ) -> Option<InstancePlan> {
-        let id = Id::from_bytes(id);
-        let (row, existence) = if branch.is_some() {
-            self.readable_instance(peer, id, branch)?
-        } else {
-            self.visible_instance(peer, id, None)?
-        };
-        let mut hash = row.plan;
-        let mut lock = None;
-        let mut bytes = None;
-        let mut snapshot = None;
-        if let Some(branch) = branch {
-            let view = self.private_branch(peer, branch)?;
-            let image = super::branch::Image::load(self, view).ok()?;
-            if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
-            {
+        let found = self.located(peer, id, branch)?.ok()?;
+        let plan = if let Some(asset) = asset(found.hash) {
+            if found.hash != asset.verified().hash() || asset.bytes != found.bytes {
                 return None;
             }
-            let v = image.version(row.lineage)?;
-            hash = PlanHash(v.hash);
-            bytes = v.executable.clone();
-            lock = v.lock.clone();
-            snapshot = Some((view, image));
-        }
-        let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = if let Some(asset) = asset(hash) {
-            if hash != asset.installed.verified().hash() {
-                return None;
-            }
-            asset.executable(&bytes)?
+            asset.clone()
         } else {
-            self.application
-                .executable(self.core.store(), hash, bytes)?
+            found.plan(self).ok()??
         };
+        let Located {
+            row,
+            existence,
+            hash,
+            mut lock,
+            linked,
+            branch: snapshot,
+            ..
+        } = found;
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() {
-            lock = self.core.lineage_lock(row.lineage).ok().flatten();
+        if branch.is_none() || linked {
+            lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {
             existence,
@@ -606,6 +814,70 @@ impl Live {
             lock,
             branch: snapshot,
         })
+    }
+
+    /// Finds the plan that an instance runs for `peer`, on main or on a branch.
+    /// Returns only the instance if this build does not decode a version that
+    /// was saved on the branch, or the one on main.
+    fn located(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<Result<Located, commonfabric_core_store::instances::Instance>> {
+        use crate::protocol::ReasonClass;
+        use commonfabric_core_exec::space_instance::AdminError;
+        let id = Id::from_bytes(id);
+        let (row, existence) = if branch.is_some() {
+            self.readable_instance(peer, id, branch)?
+        } else {
+            self.visible_instance(peer, id, None)?
+        };
+        let mut hash = row.plan;
+        let mut lock = None;
+        let mut bytes = None;
+        let mut linked = false;
+        let mut snapshot = None;
+        if let Some(branch) = branch {
+            let view = self.private_branch(peer, branch)?;
+            let image = match super::branch::Image::load(self, view) {
+                Ok(image) => image,
+                Err(AdminError::Refused(ReasonClass::Unavailable)) => return Some(Err(row)),
+                Err(_) => return None,
+            };
+            if !image.holds(self, &view, id) {
+                return None;
+            }
+            let endpoint = self.reader.borrow_mut().read(|s| s.binding_endpoint(id));
+            (_, linked) = endpoint.ok()??;
+            if !linked {
+                let v = image.version(row.lineage)?;
+                hash = PlanHash(v.hash);
+                bytes = v.executable.clone();
+                lock = v.lock.clone();
+                // The labels of the version on the main line apply here too
+                // (LIFE-100), so the page is unavailable without them.
+                if hash != row.plan {
+                    let bytes = self.core.executable_bytes(row.plan).ok().flatten();
+                    let plans = &self.application.plans;
+                    let declared = bytes.and_then(|b| plans.declared_in_snapshot(row.plan, &b));
+                    if declared.is_none() {
+                        return Some(Err(row));
+                    }
+                }
+            }
+            snapshot = Some((view, image));
+        }
+        let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
+        Some(Ok(Located {
+            row,
+            existence,
+            hash,
+            bytes,
+            lock,
+            linked,
+            branch: snapshot,
+        }))
     }
 
     pub(super) fn resolve(
@@ -657,7 +929,10 @@ impl Live {
                     ..
                 } if !peer.verified.bounded() => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {
-                    let p = self.instance_plan(peer, *entity, None)?;
+                    let Some(p) = self.instance_plan(peer, *entity, None) else {
+                        let row = self.withheld(peer, *entity, None)?;
+                        return self.found(address, *entity, unavailable(&row));
+                    };
                     if let Kind::Export { export, what } = kind {
                         let m = crate::protocol::Describe {
                             request_id: 1,
@@ -681,7 +956,24 @@ impl Live {
                     }
                     return Some(resolved);
                 }
-                Resolved::Unavailable { .. } => return Some(resolved),
+                Resolved::Unavailable { .. } => {
+                    // No name can be looked up in a plan that does not decode.
+                    let instance = Address::new(
+                        target.authority().clone(),
+                        target.space().map(str::to_owned),
+                        target.entity().cloned(),
+                        vec![],
+                    )
+                    .ok()?;
+                    if !target.tokens().is_empty()
+                        && let Resolved::Found { entity, .. } =
+                            resolver.resolve(self.core.store(), &instance.to_string())
+                        && let Some(row) = self.withheld(peer, entity, None)
+                    {
+                        return self.found(address, entity, unavailable(&row));
+                    }
+                    return Some(resolved);
+                }
                 _ if matches!(address.entity(), Some(Entity::Name(_))) => return None,
                 _ => {}
             }
@@ -701,9 +993,13 @@ impl Live {
                     Entity::Row(id) => *id,
                     _ => return None,
                 };
-                let mut p = self.instance_plan(peer, entity, branch)?;
+                let Some(mut p) = self.instance_plan(peer, entity, branch) else {
+                    let row = self.withheld(peer, entity, branch)?;
+                    return self.found(address, entity, unavailable(&row));
+                };
                 let kind = if let [name] = address.tokens() {
-                    let mut path = crate::resolve::ExportPath::default();
+                    let reader = self.path_reader(peer, branch);
+                    let mut path = crate::resolve::ExportPath::new(&reader);
                     loop {
                         let locks = crate::resolve::lock::retained(
                             self.core.store(),
@@ -773,6 +1069,10 @@ impl Live {
             }
             _ => return None,
         };
+        self.found(address, entity, kind)
+    }
+
+    fn found(&self, address: &Address, entity: [u8; 32], kind: Kind) -> Option<Resolved> {
         let canonical = if address.entity().is_none() {
             address.to_string()
         } else {
@@ -801,11 +1101,17 @@ impl Live {
     }
 }
 
+/// An address of an instance whose plan does not run here names the instance,
+/// so that the reader can ask why it is unavailable.
+fn unavailable(row: &commonfabric_core_store::instances::Instance) -> Kind {
+    Kind::Instance {
+        lineage: row.lineage,
+        plan: row.plan,
+    }
+}
+
 fn subject(s: Subject) -> Value {
-    Value::Bytes(match s {
-        Subject::Everyone => vec![],
-        Subject::Principal(p) => p.0.to_vec(),
-    })
+    Value::Bytes(s.key().into_owned())
 }
 
 fn role(r: Role) -> Value {
@@ -824,7 +1130,6 @@ fn cause(c: ChangeCause) -> Value {
 }
 
 pub(super) struct Demand {
-    pub(super) resumed: bool,
     pub request: u32,
     pub(super) view: u32,
     pub window: ViewWindow,
@@ -833,6 +1138,9 @@ pub(super) struct Demand {
     pub branch: Option<u64>,
     presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     row: Option<crate::describe::ReferencedRow>,
+    /// Whether the last release of the view `requests` changed nothing.
+    pub(super) unchanged: bool,
+    more: bool,
     pub(super) parameters: Vec<u8>,
     pub(super) application: Option<super::application::Subscription>,
 }
@@ -865,10 +1173,11 @@ impl Demand {
                 .ok()??;
             return Some(Self {
                 request: m.request_id,
-                resumed: m.positions.is_some(),
                 parameters: m.parameters.clone(),
                 presented,
                 row: None,
+                unchanged: false,
+                more: false,
                 branch,
                 view: m.view,
                 window: request.window,
@@ -890,7 +1199,9 @@ impl Demand {
                 roles: &roles,
             };
             let ids = peer.ids.lock().ok()?;
-            let direct = resolver.read_row(live.core.store(), &ids, m, options);
+            let store = live.core.store();
+            let runs = |plan| live.application.plans.imports(store, plan).is_ok();
+            let direct = resolver.read_row(store, runs, &ids, m, options);
             match direct {
                 Some(row) => Some(row),
                 None => {
@@ -899,7 +1210,7 @@ impl Demand {
                         actor: peer.reader(live)?,
                         ..resolver
                     };
-                    let row = resolver.read_row(live.core.store(), &ids, m, options)?;
+                    let row = resolver.read_row(store, runs, &ids, m, options)?;
                     if !peer.verified.admits_read_label(&row.existence)
                         || row
                             .fields
@@ -926,10 +1237,11 @@ impl Demand {
         }
         Some(Self {
             request: m.request_id,
-            resumed: m.positions.is_some(),
             parameters: m.parameters.clone(),
             presented,
             row,
+            unchanged: false,
+            more: false,
             branch,
             view: m.view,
             window: m.window.clone(),
@@ -951,6 +1263,11 @@ impl Demand {
         self.application.as_ref()?.limit
     }
 
+    /// The space that the last refused release needed and could not read.
+    pub fn unread(&self) -> Option<super::SpaceId> {
+        self.application.as_ref()?.unread.get()
+    }
+
     /// Checks the live relation before computing even an empty delta.
     pub fn release(
         &mut self,
@@ -969,11 +1286,12 @@ impl Demand {
         let access = if self.row.is_some() {
             peer.read_access(live)
         } else {
-            peer.access(live)
+            peer.direct_read(live)
         };
         if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
-                || (self.view == 3 && !peer.verified.admits_label(&members_label(live)))
+                || (matches!(self.view, 3 | 19)
+                    && !peer.verified.admits_label(&members_label(live)))
                 || matches!(self.view, 4 | 6..=11 | 15 | 17)
                     && (!access?.is_owner() || !peer.verified.owner_metadata()))
         {
@@ -1017,15 +1335,18 @@ impl Demand {
             return Some(bytes);
         }
         let mut existence = std::collections::BTreeMap::new();
+        // The labels of the columns of a row, where they differ.
+        let mut columns = std::collections::BTreeMap::<_, Vec<Label>>::new();
         let mut output = Output::default();
         let mut seeking = !self.window.cursor.is_empty();
         let mut more = false;
+        let mut size = 0;
         let mut add = |id: [u8; 32], values: Vec<Option<Value>>| {
             if seeking {
                 seeking = self.window.cursor != id;
                 return;
             }
-            if output.rows.len() >= self.window.count as usize {
+            if more || output.rows.len() >= self.window.count as usize {
                 more = true;
                 return;
             }
@@ -1049,13 +1370,34 @@ impl Demand {
                     ))
                 })
                 .collect();
-            output.rows.push(Row {
+            let row = Row {
                 id: Id::from_bytes(id),
                 label: Default::default(),
                 fields,
-            });
+            };
+            // A page ends early where its texts could exceed a frame.
+            size += row.fields.values().map(length).sum::<usize>();
+            more = !output.rows.is_empty() && size > PAGE_BYTES;
+            if !more {
+                output.rows.push(row);
+            }
         };
         match self.view {
+            19 => {
+                let label = peer.verified.redact(members_label(live));
+                for lineage in live.core.runtime_update_statements(actor).ok()? {
+                    existence.insert(lineage.0, label.clone());
+                    add(lineage.0, vec![bytes(lineage.0), Some(Value::Bool(true))]);
+                }
+            }
+            18 if branch.is_none() => {
+                for row in super::requests::shown(live, peer).ok()? {
+                    let (values, labels) = row.fields.into_iter().unzip();
+                    add(row.id, values);
+                    existence.insert(row.id, row.existence);
+                    columns.insert(row.id, labels);
+                }
+            }
             15 if branch.is_none() => {
                 for row in live.core.publications(actor).ok()? {
                     add(row.publication.lineage, row.fields());
@@ -1076,8 +1418,8 @@ impl Demand {
                     return None;
                 }
                 let lineage = LineageId(id.as_slice().try_into().ok()?);
-                let member =
-                    peer.access(live).is_some_and(Role::can_read) && peer.verified.owner_metadata();
+                let member = peer.direct_read(live).is_some_and(Role::can_read)
+                    && peer.verified.owner_metadata();
                 if !member
                     && !live.core.store().list_publications().ok()?.iter().any(|p| {
                         p.lineage == lineage.0 && p.audience == following::Audience::Everyone
@@ -1154,7 +1496,12 @@ impl Demand {
                 );
             }
             3 => {
-                for member in live.core.members(actor).ok()? {
+                // A row keeps its place when its role changes (READ-21).
+                let mut members = live.core.members(actor).ok()?;
+                members.sort_by_cached_key(|member| {
+                    commonfabric_core_exec::runtime::MemberSubject::from(member.subject)
+                });
+                for member in members {
                     let entry = live.core.store().members().entry(member.subject)?;
                     let key = content_hash(&entry.id);
                     add(
@@ -1245,28 +1592,26 @@ impl Demand {
                 }
             }
             8 if image.is_some() => {
+                let statements = live.core.runtime_update_statements(actor).ok()?;
                 for v in image?.versions {
-                    add(
-                        v.lineage,
-                        vec![
-                            bytes(v.lineage),
-                            bytes(v.hash),
-                            int(v.revision),
-                            Some(Value::Bool(v.bundle.is_some())),
-                            v.bundle.and_then(bytes),
-                            Some(Value::Bytes(v.succession)),
-                        ],
-                    );
+                    let mut fields = vec![
+                        bytes(v.lineage),
+                        bytes(v.hash),
+                        int(v.revision),
+                        Some(Value::Bool(v.bundle.is_some())),
+                        v.bundle.and_then(bytes),
+                        Some(Value::Bytes(v.succession)),
+                    ];
+                    if statements.contains(&LineageId(v.lineage)) {
+                        fields.resize(9, None);
+                        fields.push(Some(Value::Bool(true)));
+                    }
+                    add(v.lineage, fields);
                 }
             }
             8 => {
                 for v in live.core.lineages(actor).ok()? {
-                    let mut succession = vec![];
-                    for s in v.succession {
-                        succession.extend(s.predecessor.0);
-                        succession.extend(s.successor.0);
-                        succession.push(s.same_bundle.into());
-                    }
+                    let succession = v.succession.iter().flat_map(|s| s.encode()).collect();
                     let mut fields = vec![
                         bytes(v.lineage.0),
                         bytes(v.plan_hash.0),
@@ -1277,6 +1622,11 @@ impl Demand {
                     ];
                     if let Ok(candidate) = live.core.release_candidate(actor, v.lineage) {
                         fields.extend(candidate.fields());
+                    }
+                    if v.never_relax {
+                        // The columns of a release candidate can be absent.
+                        fields.resize(9, None);
+                        fields.push(Some(Value::Bool(true)));
                     }
                     add(v.lineage.0, fields);
                 }
@@ -1378,10 +1728,17 @@ impl Demand {
             }
             _ => return None,
         }
+        // The row before the page is gone, so nobody knows where the page
+        // begins. An empty page would say that the list ends here.
+        if seeking {
+            return None;
+        }
         for row in &mut output.rows {
             if let Some(label) = existence.remove(row.id.as_bytes()) {
-                for field in row.fields.values_mut() {
-                    field.labels = vec![label.clone()];
+                let columns = columns.remove(row.id.as_bytes()).unwrap_or_default();
+                for (id, field) in &mut row.fields {
+                    let own = columns.get(*id as usize - 1);
+                    field.labels = vec![own.unwrap_or(&label).clone()];
                 }
                 row.label = label;
             }
@@ -1394,6 +1751,11 @@ impl Demand {
             edits.get(&slot).map_or(&[], Vec::as_slice),
             delta,
         )?;
+        self.unchanged = self.view == 18
+            && delta
+            && self.more == more
+            && edits.get(&slot).is_none_or(Vec::is_empty);
+        self.more = more;
         self.image = next;
         tables.identifiers.extend(sub.to_le_bytes());
         tables.identifiers.extend(live.instance);
@@ -1401,6 +1763,16 @@ impl Demand {
         tables.identifiers.extend(self.view.to_le_bytes());
         tables.identifiers.push(more.into());
         Some(rows)
+    }
+}
+
+/// How many bytes of texts the rows of one page have, if there are two or more.
+const PAGE_BYTES: usize = commonfabric_core_protocol::MAX_FRAME_BYTES / 4;
+
+fn length(field: &views::Field) -> usize {
+    match &field.value {
+        Some(Value::Text(value) | Value::Bytes(value)) => value.len(),
+        _ => 0,
     }
 }
 

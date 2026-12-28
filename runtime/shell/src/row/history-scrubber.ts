@@ -146,7 +146,7 @@ type Active = {
 
 /** Coordinates a single app subscription and its owner-only timeline. */
 export class HistoryScrubberController extends EventTarget {
-  readonly #client: Client;
+  readonly #connected: () => Client;
   readonly #view: HistoryView;
   #ticks: readonly HistoryTick[] = [];
   #branches: readonly SpaceBranch[] = [];
@@ -159,11 +159,18 @@ export class HistoryScrubberController extends EventTarget {
   #owner = false;
   #error = "";
 
-  /** Constructs an instance with the app's authenticated session and view. */
-  constructor(client: Client, view: HistoryView) {
+  /**
+   * Constructs an instance with the app's view and a function that returns
+   * the authenticated session of the connection that is open now.
+   */
+  constructor(connected: () => Client, view: HistoryView) {
     super();
-    this.#client = client;
+    this.#connected = connected;
     this.#view = view;
+  }
+
+  get #client() {
+    return this.#connected();
   }
 
   /** Snapshot consumed by the toolbar on each change event. */
@@ -275,7 +282,8 @@ export class HistoryScrubberController extends EventTarget {
     if (this.#busy) await this.#busy;
     const active = this.#active;
     this.#active = undefined;
-    // Send the discard during pagehide, before the directory socket closes.
+    // Start the discard during pagehide, before the directory socket is told
+    // to close. The socket then waits for the discard's signature.
     await Promise.all([
       this.#closeView(),
       active?.preview && this.#client.discard(active.id),

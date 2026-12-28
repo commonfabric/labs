@@ -1108,6 +1108,67 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
 }
 
 #[tokio::test]
+async fn a_save_adds_a_field_to_an_entity_that_other_entities_refer_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    // The fields of `Body`, an extra one of `Post`, and what a new row gives them.
+    let frame = |[body, posted]: [&str; 2], [post, pinned]: [&str; 2], lock: Option<PlanLock>| {
+        let source = format!(
+            r#"import {{handler,pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
+interface Body {{ {body} }}
+interface Post {{ body?: Body; root?: Post; {post} }}
+interface State {{ bodies: Default<Body[], []>; posts: Default<Post[], []> }}
+const add = handler<{{text: string}}, State>(({{text}}, s) => {{
+  s.bodies.push({{text, {posted}}});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.posts.push({{body, {pinned}}});
+}});
+export const Room = pattern((s: PatternState<State>) => ({{count: s.posts.length, add: add(s)}}));"#
+        );
+        let mut request = compiler::request(&source);
+        if lock.is_some() {
+            request.lock_mode = LockMode::Update;
+        }
+        request.lock = lock;
+        request.encode().unwrap()
+    };
+    let first = service
+        .save(owner, &frame(["text: string;", ""], ["", ""], None))
+        .await
+        .unwrap();
+
+    // `Post` refers to `Body` and to itself. A new field without a value is
+    // refused in either, as it is in an entity that nothing refers to.
+    for (body, post) in [
+        (["text: string; posted: number;", "posted: 1"], ["", ""]),
+        (["text: string;", ""], ["pinned: boolean;", "pinned: true"]),
+    ] {
+        let refused = service
+            .save(owner, &frame(body, post, Some(first.lock.clone())))
+            .await;
+        assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
+    }
+    // Both take an optional one, and a required field can become optional.
+    let both = service
+        .save(
+            owner,
+            &frame(
+                ["text?: string; posted?: number;", "posted: 1"],
+                ["pinned?: boolean;", "pinned: true"],
+                Some(first.lock.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(both.source.plan_hash, first.source.plan_hash);
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn recompiling_with_another_compiler_replaces_the_plan_and_keeps_the_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);
@@ -1529,7 +1590,7 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     gesture.extend(binding.to_le_bytes());
     gesture.extend(5u32.to_le_bytes());
     gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
-    gesture.extend([0; 8]);
+    gesture.extend([0; 12]);
     let reply = core.submit(&gesture);
     // Both bindings wait for confirmation. The successful reply has no
     // speculative templates or changes and one event on subscription 1.
@@ -1537,7 +1598,8 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     assert_eq!(&payload[..8], &[0; 8]);
     assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
     let len = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    assert_eq!(payload[17 + len..], [0; 4]);
+    // It names no earlier event that it can run before, and no presence.
+    assert_eq!(payload[17 + len..], [0; 8]);
     let message = ClientMessage::decode(&payload[17..17 + len]).unwrap();
     let ClientMessage::Event(event) = &message else {
         panic!()
@@ -1985,14 +2047,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
 }
 
 #[tokio::test]
-async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart() {
-    use commonfabric_core_kernel::trusted::Endorsement;
-    use commonfabric_core_server::{
-        plans::ReviewCrypto,
-        source::succession::{History, record},
-    };
-    use commonfabric_core_verify::succession::SuccessionError;
-
+async fn t_life_15_recompile_and_upgrade_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let pool = pool(CompileMode::InProcess);
@@ -2021,64 +2076,15 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
         .source;
     space.shutdown().await.unwrap();
 
-    let lineage = first.lineage;
-    let links = [(first, second, 1), (second, third, 2)].map(|(from, to, seed)| {
-        from.succession_to(&to, principal(seed).0)
-            .unwrap()
-            .sign(|bytes| (key(seed).try_sign(bytes).unwrap(), *key(seed).public_key()))
-            .unwrap()
-    });
-    assert_eq!(links[0].claim.bundle_hash, Some(first.bundle_hash));
-    assert_eq!(links[1].claim.bundle_hash, None);
-    let mut store = Store::open(&path).unwrap();
-    let mut forged = links[0].clone();
-    forged.signature[0] ^= 1;
-    assert!(record(&mut store, &ReviewCrypto, &forged).is_err());
-    record(&mut store, &ReviewCrypto, &links[1]).unwrap();
-    let from = first.plan_hash;
-    let to = third.plan_hash;
-    assert_eq!(
-        History::load(&store, lineage)
-            .unwrap()
-            .verify(&ReviewCrypto, from, to),
-        Err(SuccessionError::MissingLink)
-    );
-    record(&mut store, &ReviewCrypto, &links[0]).unwrap();
-    store.park().unwrap();
+    assert_eq!(first.bundle_hash, second.bundle_hash);
+    assert_ne!(second.bundle_hash, third.bundle_hash);
     start(dir.path()).shutdown().await.unwrap();
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.successions(lineage).unwrap(), links);
-    let history = History::load(&store, lineage).unwrap();
-    let signers = history.verify(&ReviewCrypto, from, to).unwrap();
     assert_eq!(
-        history
-            .verify(&ReviewCrypto, second.plan_hash, to)
-            .unwrap()
-            .len(),
-        1
+        store.succession_history(first.lineage).unwrap(),
+        [first, second, third].map(|p| (p.plan_hash, p.bundle_hash))
     );
-    assert_eq!(
-        signers.iter().map(|s| s.key()).collect::<Vec<_>>(),
-        [owner.0, principal(2).0]
-    );
-    let delegates = [principal(2).0];
-    let mut endorsements = [Endorsement {
-        plan_hash: from.0,
-        issuer: owner.0,
-        succession_signers: &delegates,
-        revoked: false,
-    }];
-    let mut trust = history.trust(&endorsements);
-    assert!(!trust.successor_trust);
-    assert!(trust.endorses(&ReviewCrypto, from.0));
-    assert!(!trust.endorses(&ReviewCrypto, to.0));
-    trust.successor_trust = true;
-    assert!(trust.endorses(&ReviewCrypto, to.0));
-    endorsements[0].revoked = true;
-    let mut revoked = history.trust(&endorsements);
-    revoked.successor_trust = true;
-    assert!(!revoked.endorses(&ReviewCrypto, to.0));
 }
 
 #[path = "../../compiler/tests/fixtures/composites.rs"]
@@ -2669,11 +2675,12 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
         let field = FieldId(lock.fields[&relation].active[name]);
-        event.session_values.insert(
+        event.session_values.fields.insert(
             (key.clone(), field),
             Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
         );
@@ -2781,6 +2788,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: true,
+            session_values: vec![],
         });
         visitor
             .send(Message::Binary(request.encode().unwrap().into()))
@@ -3334,8 +3342,17 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 let [event] = batch.events.as_slice() else {
                     panic!("Expected one event in the creating batch")
                 };
+                // The log also keeps the place of the new row, which no answer
+                // states (CLIENT-46).
+                let mut logged = event.outcome.clone();
+                if let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } =
+                    &mut logged
+                    && let Disposition::Committed { minted, .. } = &mut receipt.disposition
+                {
+                    assert!(minted[0].place.take().is_some());
+                }
                 assert_eq!(
-                    event.outcome,
+                    logged,
                     commonfabric_core_store::log::EventOutcome::Invocation {
                         receipt: receipt.clone(),
                         applied: true,
@@ -3478,9 +3495,9 @@ export const Notes = pattern((s: PatternState<State>) => ({
     )
     .unwrap();
     installed::create(root, 7, &key(1), &plan);
-    // Half the WAL bound is available to one commit. On small stores, give
+    // One commit may write `COMMIT_PAGES`. On small stores, give
     // the argument log, row blob and search postings 8 MiB in this test space.
-    if commonfabric_core_store::binding::WAL_PAGE_BOUND / 2 * 4096 < 8 * 1024 * 1024 {
+    if i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096 < 8 * 1024 * 1024 {
         rusqlite::Connection::open(installed::path(root, 7))
             .unwrap()
             .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=16384; VACUUM;")

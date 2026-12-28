@@ -436,7 +436,7 @@ impl Snapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binding::{ParkedRead, Store};
+    use crate::binding::{ParkedRead, Store, is_unused};
     use crate::park::lock::sidecar;
     use std::fs;
 
@@ -689,6 +689,55 @@ mod tests {
             .read(|s| s.db().query(index, [], |r| r.get::<_, String>(0)))
             .unwrap();
         assert_eq!(found, ["waiting_batch"]);
+    }
+
+    #[test]
+    fn a_store_is_unused_until_a_batch_moves_its_positions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("space");
+        fs::write(&path, b"").unwrap();
+        assert!(is_unused(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        let mut store = Store::open(&path).unwrap();
+        assert!(is_unused(&path).unwrap());
+        for key in ["generation", "batch", "space_position"] {
+            let mut set = |value: u64| {
+                let sql = "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)";
+                let value = rusqlite::params![key, value.to_le_bytes()];
+                let set = store.write(|w| w.write_op(|db| db.execute(sql, value)));
+                set.unwrap();
+            };
+            set(1);
+            // The change is only in the WAL, and stays there.
+            let files = [path.clone(), sidecar(&path, "-wal")];
+            let before = files.each_ref().map(|file| fs::read(file).unwrap());
+            assert!(!is_unused(&path).unwrap(), "{key}");
+            assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+            set(0);
+        }
+        let sql = "INSERT INTO partitions (part, principal, position) VALUES (1, zeroblob(32), 0)";
+        store.write(|w| w.write_op(|db| db.batch(sql))).unwrap();
+        assert!(!is_unused(&path).unwrap());
+
+        // SQLite alone would read the commits before the one that is cut.
+        let copy = root.path().join("copy");
+        for file in ["", "-wal", "-synced"] {
+            // Not every platform has a record of what was synced.
+            if sidecar(&path, file).exists() {
+                fs::copy(sidecar(&path, file), sidecar(&copy, file)).unwrap();
+            }
+        }
+        assert!(!is_unused(&copy).unwrap());
+        let wal = fs::read(sidecar(&copy, "-wal")).unwrap();
+        fs::write(sidecar(&copy, "-wal"), &wal[..wal.len() - 1]).unwrap();
+        assert!(matches!(
+            is_unused(&copy),
+            Err(crate::binding::Error::WalCorrupt { .. })
+        ));
+        drop(store);
+        let other = root.path().join("other");
+        fs::write(&other, b"This is not a database").unwrap();
+        assert!(is_unused(&other).is_err());
     }
 
     #[test]

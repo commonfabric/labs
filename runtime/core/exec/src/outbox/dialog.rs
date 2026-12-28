@@ -19,7 +19,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels, Store},
     events::{EventTarget, PrincipalId, pending_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     outbox::Outbox,
     schema::{Index, RelationKey, Value},
@@ -226,7 +226,6 @@ pub struct Budget {
 #[derive(Clone, Copy)]
 pub struct Destination {
     pub sink: SinkId,
-    pub grant: GrantId,
     pub site: SiteId,
     pub receiver: u32,
     pub expires_at_ms: i64,
@@ -289,6 +288,8 @@ pub struct Dialog<'a> {
     pub rule: u32,
     pub stop: u32,
     pub approve: u32,
+    /// Names a principal as the labels do.
+    pub subject: fn(&[u8; 32]) -> String,
     pub verify_gesture: Gesture,
 }
 
@@ -432,22 +433,31 @@ struct Reply {
     calls: Vec<(Call, String)>,
 }
 
+fn object(text: &str) -> Option<Vec<(Vec<u16>, Data)>> {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    match parse_json(&units, &mut Fuel::new(128 << 20), |_, _| Ok(true)).ok()? {
+        Data::Record(fields) => Some(fields),
+        _ => None,
+    }
+}
+
 fn decode(
     bytes: &[u8],
     pending: &Message,
     ingress: u64,
     tools: &BTreeMap<String, Tool<'_>>,
 ) -> Option<Reply> {
-    let units = std::str::from_utf8(bytes)
-        .ok()?
-        .encode_utf16()
-        .collect::<Vec<_>>();
-    let Data::Record(fields) =
-        parse_json(&units, &mut Fuel::new(128 << 20), |_, _| Ok(true)).ok()?
-    else {
-        return None;
-    };
-    let text = string(field(&fields, "text")?)?;
+    let mut fields = object(std::str::from_utf8(bytes).ok()?)?;
+    let mut text = string(field(&fields, "text")?)?;
+    // A service passes on everything that the model wrote as one text. The
+    // prompt asks the model to write such an object.
+    if fields.len() == 1
+        && let Some(written) = object(&text)
+        && let Some(inner) = field(&written, "text")
+    {
+        text = string(inner)?;
+        fields = written;
+    }
     let calls = match field(&fields, "calls") {
         None if fields.len() == 1 => vec![],
         Some(Data::Array(items)) if fields.len() == 2 => {
@@ -537,8 +547,22 @@ pub struct ToolResult {
     pub label: Label,
 }
 
-pub type StageTool<'a> =
-    dyn FnMut(&mut Store, &QueuedEvent, &Tool<'_>, &str, &Label) -> Result<Option<ToolResult>> + 'a;
+/// Evidence of the verified press on one pending tool call.
+pub struct Approval {
+    pub call: Id,
+    pub proof: LabelClassId,
+}
+
+/// Stages an export with the argument's label and any approval of this call.
+pub type StageTool<'a> = dyn FnMut(
+        &mut Store,
+        &QueuedEvent,
+        &Tool<'_>,
+        &str,
+        &Label,
+        Option<Approval>,
+    ) -> Result<Option<ToolResult>>
+    + 'a;
 
 /// A compiled binding supplies the model selection and clear verb separately
 /// from the standard dialog actions.
@@ -576,7 +600,7 @@ impl Dialog<'_> {
             check,
             event,
             Command::Action(action),
-            &mut |_, _, _, _, _| Ok(None),
+            &mut |_, _, _, _, _, _| Ok(None),
         )
     }
 
@@ -763,15 +787,11 @@ impl Turn<'_, '_> {
         Ok(dest.expires_at_ms > self.event.admitted_at_ms
             && sink.sink_id == dest.sink
             && (!external || !sink.repeatable)
-            && !sink.integrity.iter().any(IntegrityAtom::is_authorship)
+            && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && sink.fits(&label)
-            && self.check.authorized(
-                &self.labels,
+            && super::authorized(
                 &SpaceRoles::new(self.outbox.store().members()),
                 self.dialog.principal,
-                dest.sink,
-                dest.grant,
-                self.event.admitted_at_ms,
             ))
     }
 
@@ -783,7 +803,6 @@ impl Turn<'_, '_> {
             payload_bytes: payload,
             request_label: class,
             branch_label: class,
-            grant: dest.grant,
             expires_at_ms: dest.expires_at_ms,
             response_target: EventTarget {
                 instance: self.dialog.instance,
@@ -991,8 +1010,8 @@ impl Turn<'_, '_> {
                 .confidentiality
                 .extend(self.label(previous.label)?.confidentiality);
         }
-        let user = (self.check.subject)(&d.principal.0);
-        if approve {
+        let user = (d.subject)(&d.principal.0);
+        let approval = if approve {
             if !d.facts.contains(&Atom::User(user.clone())) {
                 return Err(invalid());
             }
@@ -1005,11 +1024,15 @@ impl Turn<'_, '_> {
             {
                 return Err(invalid());
             }
-            value.integrity = person.integrity;
             value.confidentiality.extend(person.confidentiality);
+            Some(Approval {
+                call: row.id,
+                proof,
+            })
         } else {
             self.event.retry_key = Some(call.retry_key().to_vec());
-        }
+            None
+        };
         value.confidentiality.sort();
         value.confidentiality.dedup();
         let class = self.intern(value.clone())?;
@@ -1031,6 +1054,7 @@ impl Turn<'_, '_> {
                     tool,
                     &row.text,
                     &value,
+                    approval,
                 )? {
                     Some(output)
                         if (view.is_none() || output.writes.is_empty())

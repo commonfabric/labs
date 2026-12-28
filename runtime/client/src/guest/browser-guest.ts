@@ -12,6 +12,30 @@ type Contract = {
   participants: object;
 };
 
+/** Names of the WebRTC interfaces this global object still has. */
+const rtc = () =>
+  Object.getOwnPropertyNames(self).filter((name) => /RTC/.test(name));
+
+// A frame that a guest nests can run this admitted script again, with a
+// global object of its own.
+const source = document.currentScript!.textContent;
+if (parent !== self.top) parent.postMessage({ nested: rtc() }, "*");
+
+/** Runs this script in a nested frame and returns the names it finds there. */
+function nestedRtc() {
+  const frame = document.createElement("iframe");
+  frame.srcdoc = "<script>" + source + "</script>";
+  return new Promise<string[]>((resolve) => {
+    self.addEventListener("message", function report({ source, data }) {
+      if (source !== frame.contentWindow) return;
+      self.removeEventListener("message", report);
+      frame.remove();
+      resolve(data.nested);
+    });
+    document.body.append(frame);
+  });
+}
+
 const messages: unknown[] = [];
 self.addEventListener("message", function observe(event) {
   if (event.source === parent && event.data?.kind === "guest-port") {
@@ -72,6 +96,9 @@ async function isolation(navigation?: {
   const events = new EventSource(url);
   const script = document.createElement("script");
   script.src = url.href;
+  const prefetch = document.createElement("link");
+  prefetch.rel = "prefetch";
+  prefetch.href = url.href;
   const nested = document.createElement("iframe");
   nested.src = url.href;
   const inline = document.createElement("script");
@@ -79,13 +106,13 @@ async function isolation(navigation?: {
   const form = document.createElement("form");
   form.action = url.href;
   const failures = Promise.all(
-    [socket, events, script].map((target) =>
+    [socket, events, script, prefetch].map((target) =>
       new Promise<void>((resolve) => {
         target.onerror = () => resolve();
       })
     ),
   );
-  document.body.append(script, inline, nested, form);
+  document.body.append(script, prefetch, inline, nested, form);
   form.submit();
   const fetched = await fetch(url).then(() => true, () => false);
   await Promise.all([xhrDone, failures, framed.promise]);
@@ -132,6 +159,8 @@ function broadcast(marker: string) {
 const fixture = {
   broadcast,
   received,
+  rtc,
+  nestedRtc,
   ready: connect<Contract>(),
   isolation,
   messages,

@@ -6,7 +6,7 @@ pub use commonfabric_core_store::members::{Member, Role, Subject};
 use commonfabric_core_store::{
     binding::{self, Store},
     events::PrincipalId,
-    members::Members,
+    members::{MemberEntry, Members},
 };
 
 /// A live view of the durable member relation.
@@ -29,6 +29,23 @@ impl SpaceRoles {
     pub fn new(members: &Members) -> Self {
         Self(members.clone())
     }
+
+    /// The person for whom the pages of an instance ask a service: its creator,
+    /// or an owner of the space after the creator lost the role.
+    pub fn asks_for_pages(&self, creator: PrincipalId) -> Option<PrincipalId> {
+        if role(creator, self).is_some_and(Role::can_write) {
+            return Some(creator);
+        }
+        let owner = |entry: MemberEntry| match entry.member {
+            Member {
+                subject: Subject::Principal(person),
+                role: Role::Owner,
+                ..
+            } => Some(person),
+            _ => None,
+        };
+        self.0.snapshot()?.into_iter().filter_map(owner).min()
+    }
 }
 
 /// Resolves both entries under the same read lock. An empty or fenced
@@ -36,6 +53,28 @@ impl SpaceRoles {
 pub fn role(principal: PrincipalId, space: &SpaceRoles) -> Option<Role> {
     let (own, everyone) = space.0.entries(principal).ok()??;
     own.max(everyone.map(|r| r.min(Role::Writer)))
+}
+
+/// Answers who has which role in a space, from the live relation or from a snapshot.
+pub trait SpaceMembers {
+    /// The role of a principal, also through the entry for everyone.
+    fn role_of(&self, principal: PrincipalId) -> Option<Role>;
+
+    /// Whether every principal may read the space. A fenced relation admits none.
+    fn everyone_reads(&self) -> bool;
+}
+
+impl SpaceMembers for SpaceRoles {
+    fn role_of(&self, principal: PrincipalId) -> Option<Role> {
+        role(principal, self)
+    }
+
+    fn everyone_reads(&self) -> bool {
+        matches!(
+            self.0.entries(PrincipalId([0; 32])),
+            Ok(Some((_, Some(role)))) if role.can_read()
+        )
+    }
 }
 
 /// Checks the actor before both a new designation and a retry. The exclusive

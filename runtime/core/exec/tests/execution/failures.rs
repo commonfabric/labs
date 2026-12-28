@@ -261,6 +261,8 @@ const total = (tasks: readonly { text: string }[]): number => {
   for (const task of tasks) n += first(task.text).length;
   return n;
 };
+const above = (tasks: readonly { rank: number }[], least: number): number =>
+  tasks.filter((task) => task.rank > least).length;
 "#;
     for (value, bad) in [
         ("total(s.tasks) + t.rank", None),
@@ -268,24 +270,30 @@ const total = (tasks: readonly { text: string }[]): number => {
         (r#"isUnavailable(total(s.tasks)) ? "?" : "ok""#, Some("?")),
     ] {
         let functions = format!("{FUNCTIONS}{TOTAL}");
-        // The first value uses the shared work in every case.
-        let list = format!(
-            "{{ [UI]: <main>{{s.tasks.map((t) => <i>{{{value}}}{{total(s.tasks)}}</i>)}}</main> }}"
-        );
-        let mut tasks = Tasks::with_functions(&functions, &list);
-        assert!(format!("{:?}", tasks.plan.queries).contains("Shared {"));
-        tasks.insert(1, PUBLIC, "fig", None);
-        tasks.insert(2, PUBLIC, "", None);
-        let rows = tasks.view().unwrap().rows;
-        assert_eq!(rows.len(), 2);
-        let Value::Record(fields) = &*rows[0].record.value else {
-            panic!("{:?}", rows[0].record)
-        };
-        assert_eq!(
-            shown(fields.values().next().unwrap()).as_deref(),
-            bad,
-            "{value}"
-        );
+        // Above 64 parameters, the rows receive the last values in one record.
+        for others in [0, 70] {
+            let numbers = (0..others).map(|k| format!("<b>{{above(s.tasks, {k}) + t.rank}}</b>"));
+            // The first and the last value use the shared work in every case.
+            let list = format!(
+                "{{ [UI]: <main>{{s.tasks.map((t) =>
+                    <i>{{{value}}}{}{{total(s.tasks)}}</i>)}}</main> }}",
+                numbers.collect::<String>()
+            );
+            let mut tasks = Tasks::with_functions(&functions, &list);
+            assert!(format!("{:?}", tasks.plan.queries).contains("Shared {"));
+            tasks.insert(1, PUBLIC, "fig", None);
+            tasks.insert(2, PUBLIC, "", None);
+            let rows = tasks.view().unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            let Value::Record(fields) = &*rows[0].record.value else {
+                panic!("{:?}", rows[0].record)
+            };
+            let mut fields = fields.values().map(shown);
+            assert_eq!(fields.next().unwrap().as_deref(), bad, "{value}");
+            assert_eq!(fields.next_back().unwrap(), None);
+            let expected = (0..others).map(|k| Some((3 - k.min(2)).to_string()));
+            assert!(fields.eq(expected), "{value} {others}");
+        }
     }
 }
 

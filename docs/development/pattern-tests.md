@@ -80,6 +80,18 @@ export const vote = test("a writer votes for the first flavor", (t) => {
 });
 ```
 
+A test draws the view of the pattern, but not the patterns that the view applies
+as elements, such as `<Card />`. It cannot press a control inside such a part.
+`lacks`, a `count` of zero and an empty `all` fail if a part of the page can show
+a control with this role and name, also if it does so only under a condition.
+The message names the part. This covers names that are fixed in the source. If
+the part computes the name, `lacks` passes. It also passes if the page selects
+the part from a value, as in `<Shown />` with a stored pattern reference, because
+the test does not look into such a part. A `count` above zero leaves out the
+controls in parts. If a step does not find a control and no part has one with
+this fixed name, the message lists all parts that can have it. Test the control
+in a test of the part itself.
+
 Each test has its own space and generated keys. Declare the founding
 `t.owner(name)` first. Add principals with `t.writer(name)`, `t.reader(name)`,
 `t.sender(name)`, or `t.stranger(name)`. A stranger has no membership.
@@ -95,6 +107,13 @@ It uses the core's admission, handler, commit, and labeled read paths.
   `const note = Note({ title: "Ideas" })`. The runner checks the provider's
   exports and the actor's read access for each instance, including those
   inside record and array literals.
+  An event has the label that the server gives it. What a page sends with
+  `fills` or `presses` names the person as its author and limits no reader, also
+  where the page took the value from a private field. What `sends` calls names
+  nobody, as a call from the command line. What an action shows for review keeps
+  its labels. The `PerSession` fields that a handler reads differ from the server.
+  There, a press sends the page's values of these fields along, and they name
+  the person too. In a test, they keep the label that they were stored with.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
   every row in order. State `undefined` for an absent field and `null` for a
   field that holds `null`. Import `including` to require a subset in any order.
@@ -219,17 +238,18 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   before the next step. It runs as the creator of the instance, who is the
   first owner that the test names. A call in the user scope runs as each person
   for themselves: after a step of that person, or when that person first reads
-  its value. A step of another person does not start it. After a step of a
-  person who may not write, no call runs. The calls that it made due run after
-  the next step of a person who may write.
+  its value or a view that shows it. A step of another person does not start
+  it, and no call runs as a person who may not write.
 - An `agent` call stays pending until a `wait`. The reply is the result as
   JSON, under the sink name `harness`. With no reply queued, the call stays
   pending, as it does in a space that no harness serves. Runs that one step
   starts for the rows of a list get their replies in row order. There is one run
   for a call, for the person whose step started it, and any person in the test
-  who may write can start it. With `agent<PerUser<Result>>` each of them has a
-  run. A test cannot show the label that a run's own reading would add to its
-  result, or that a deployment refuses to send a labeled prompt to its harness.
+  who may write can start it. What the step of somebody else makes due starts
+  after the next step of a person who may write. With `agent<PerUser<Result>>`
+  each of them has a run. A test cannot show the label that a run's own reading
+  would add to its result, or that a deployment refuses to send a labeled prompt
+  to its harness.
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

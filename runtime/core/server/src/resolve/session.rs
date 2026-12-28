@@ -10,7 +10,7 @@ use commonfabric_core_abi::{
     Core,
     resolve::{Kind, Resolved},
 };
-use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
+use commonfabric_core_exec::{Datum, Reference, RowKey, Value, World, client};
 use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
@@ -239,12 +239,13 @@ impl Delivered {
                 .any(|(_, view)| view.contains(id))
     }
 
-    /// Whether every identifier `value` names was sent to the session.
-    fn known(&self, space: Identifier, value: &Datum) -> bool {
-        let check = |v| self.known(space, v);
+    /// Whether every identifier `value` names was sent to the session, or
+    /// belongs to one of the `own` rows of the tab that the event states.
+    fn known(&self, space: Identifier, value: &Datum, own: &BTreeSet<RowKey>) -> bool {
+        let check = |v| self.known(space, v, own);
         match &*value.value {
             Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-                self.contains(space, *row.id.as_bytes())
+                own.contains(row) || self.contains(space, *row.id.as_bytes())
             }
             Value::Reference(Reference::ExternalInstance(target)) => {
                 target.0 != space && self.contains(target.0, *target.1.as_bytes())
@@ -352,16 +353,21 @@ impl SessionIds {
             return false;
         }
         let label = LabelDictionary::new().public();
-        let Some(inputs) = commonfabric_core_abi::Core::session_inputs(
-            &event.session_values,
-            &label,
-            &Default::default(),
-        ) else {
+        let Some(tab) = Core::tab_values(&event.session_values, &label, &Default::default()) else {
             return false;
         };
-        if !inputs
-            .iter()
-            .all(|((row, _), v)| table.contains(space, *row.id.as_bytes()) && table.known(space, v))
+        let own = tab.lists.iter().flat_map(|(&relation, rows)| {
+            rows.iter().map(move |row| RowKey {
+                relation,
+                id: row.id,
+            })
+        });
+        let own: BTreeSet<_> = own.collect();
+        let mut listed = tab.lists.values().flatten().flat_map(|r| r.fields.values());
+        if !listed.all(|value| table.known(space, value, &own))
+            || !tab.fields.iter().all(|((row, _), value)| {
+                table.contains(space, *row.id.as_bytes()) && table.known(space, value, &own)
+            })
         {
             return false;
         }
@@ -369,7 +375,7 @@ impl SessionIds {
             return true;
         }
         Core::pending_arguments(&event.arguments, &label)
-            .is_some_and(|args| table.known(space, &args))
+            .is_some_and(|args| table.known(space, &args, &own))
     }
 }
 
@@ -382,6 +388,36 @@ pub(crate) fn valid_principals(value: &Datum) -> bool {
             .is_some(),
         _ => value.children().all(valid_principals),
     }
+}
+
+/// Checks the tab's values that came with an event against the plan of its
+/// handler (CLIENT-53).
+pub(crate) fn valid_tab_values(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    policy: &client::BrowserPolicy,
+    world: &World,
+    values: &client::TabValues,
+) -> bool {
+    let declared = client::session_reads(plan, handler, policy);
+    let listed = values.lists.values().flatten();
+    listed
+        .flat_map(|row| row.fields.values())
+        .chain(values.fields.values())
+        .all(valid_principals)
+        && client::tab_lists::valid_lists(plan, handler, policy, &values.lists)
+        && values.fields.iter().all(|((row, field), value)| {
+            let slot = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            declared.contains(&slot)
+                && world
+                    .inputs
+                    .values()
+                    .any(|(key, of)| key == row && of == field)
+                && client::valid_input(plan, &plan.relations[&row.relation].fields[field].ty, value)
+        })
 }
 
 pub(crate) fn checked_event_arguments(bytes: &[u8]) -> Result<Datum, ReasonClass> {
@@ -407,10 +443,11 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
         installed: bool,
-        verified: Option<(PlanHash, &ExecutablePlan)>,
+        verified: Option<(PlanHash, PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
-        if self.access(store).is_none()
+        // Each reference among the arguments is resolved under `access`.
+        if self.writes_as(store).is_none()
             || event.space != self.space
             || !ids.permits_arguments(event, installed)
         {
@@ -421,16 +458,20 @@ impl Resolver<'_> {
         else {
             return Err(NotFound);
         };
-        if event.plan.is_some_and(|hash| hash != instance.plan.0) {
-            return Err(Invalid);
-        }
-        // The directory has already verified these exact installed bytes.
-        // Session identity, target visibility and reference checks still run.
+        // The directory verifies the path from the installed page to the
+        // handler. An applied handler declares its own argument types.
         let declarations;
         let plan = match verified {
-            Some((hash, plan)) if hash == instance.plan => plan,
+            Some((page, handler, plan))
+                if page == instance.plan && event.plan == Some(handler.0) =>
+            {
+                plan
+            }
             Some(_) => return Err(Invalid),
             None => {
+                if event.plan.is_some_and(|hash| hash != instance.plan.0) {
+                    return Err(Invalid);
+                }
                 declarations =
                     super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
                 &declarations.plan
@@ -714,7 +755,7 @@ impl Visible {
             let source = Source::View(view, slot);
             for edit in edits {
                 match edit {
-                    Edit::Existence(_) => (),
+                    Edit::Existence(_) | Edit::Reason(_) => (),
                     Edit::Remove(id) => {
                         self.remove((source, *id.as_bytes()));
                     }
@@ -778,6 +819,10 @@ impl Visible {
             let tag = if delta { input.byte()? } else { 0 };
             if tag == 3 {
                 self.edits(&mut input, delivered)?;
+                continue;
+            }
+            if tag == 4 {
+                delivered.extend(commonfabric_core_abi::resolve::session_rows(&mut input)?);
                 continue;
             }
             let key = (Source::Relation(input.u32()?), input.fixed()?);
@@ -1041,6 +1086,35 @@ mod visibility_tests {
     }
 
     #[test]
+    fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
+        let (chosen, stored) = ([5; 32], [6; 32]);
+        // One value without a label or a reference table, for one event.
+        let mut result = 1u32.to_le_bytes().to_vec();
+        result.push(8);
+        result.extend([3; 32]);
+        for word in [1u32, 2, 4] {
+            result.extend(word.to_le_bytes());
+        }
+        result.extend([0, 1, 6]);
+        result.extend(chosen);
+        result.extend([0; 8]);
+        // A stored row without fields follows in the same delta.
+        let mut delta = 2u32.to_le_bytes().to_vec();
+        delta.push(4);
+        delta.extend((result.len() as u32).to_le_bytes());
+        delta.extend(result);
+        delta.push(0);
+        delta.extend(7u32.to_le_bytes());
+        delta.extend(stored);
+        delta.extend([0; 18]);
+        let mut view = Visible::default();
+        let mut delivered = vec![];
+        view.apply(&delta, true, &mut delivered).unwrap();
+        assert_eq!(delivered, [chosen, stored]);
+        assert!(view.contains(stored));
+    }
+
+    #[test]
     fn directory_delivery_reuses_windows_only_for_one_complete_matching_policy() {
         // One policy with empty access, bindings and floors, one mounted
         // instance with no edits, and no inputs.
@@ -1141,13 +1215,17 @@ mod visibility_tests {
             handler: HandlerId(1),
             target: None,
             causes: Default::default(),
-            session_values: [(
-                (key, FieldId(1)),
-                Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
-            )]
-            .into(),
+            session_values: client::TabValues {
+                fields: [(
+                    (key, FieldId(1)),
+                    Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
+                )]
+                .into(),
+                ..Default::default()
+            },
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
@@ -1235,6 +1313,7 @@ mod visibility_tests {
             session_values: vec![0; 4],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         assert!(ids.permits(&event));
         let mut delta = 1u32.to_le_bytes().to_vec();

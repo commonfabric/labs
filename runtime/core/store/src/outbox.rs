@@ -9,7 +9,7 @@ use crate::{
     LabelClassId,
     binding::{Error, ReadOnlyDb, Result, Snapshot, Store, Writer},
     events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::LoggedArgument,
     schema::install_outbox,
     sequencer::{BatchLimits, queued_len},
@@ -223,15 +223,42 @@ pub enum OutboxResponse {
     Unknown,
 }
 
-/// Authority and response destination captured from the accepted event.
+/// How the answer is stored, captured from the accepted event.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "StoredBinding")]
 pub struct Binding {
-    pub grant: GrantId,
     pub idempotent: bool,
     pub response_label: Label,
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
+}
+
+/// Servers without services by name cannot read a request without the field
+/// `grant`, and then do not send the other requests of the space either. With the
+/// field they answer this one with `Destination`, because they do not know its
+/// service.
+#[derive(Serialize)]
+struct StoredBinding {
+    grant: [u8; 32],
+    idempotent: bool,
+    response_label: Label,
+    instance: [u8; 32],
+    handler: u32,
+    owning_row: Option<[u8; 32]>,
+}
+
+impl From<Binding> for StoredBinding {
+    fn from(binding: Binding) -> Self {
+        Self {
+            grant: [0; 32],
+            idempotent: binding.idempotent,
+            response_label: binding.response_label,
+            instance: binding.instance,
+            handler: binding.handler,
+            owning_row: binding.owning_row,
+        }
+    }
 }
 
 /// Completes a sequencer entry inside its own batch. Refused overlays have
@@ -323,6 +350,44 @@ pub struct Egress {
     pub retry: bool,
 }
 
+impl Egress {
+    /// What is left of this record once its request was removed.
+    fn emptied(&self) -> Self {
+        Self {
+            response: REMOVED,
+            ..self.clone()
+        }
+    }
+}
+
+/// The stored answer to a request that its person removed.
+const REMOVED: OutboxResponse = OutboxResponse::Error(Failure::Canceled);
+
+/// Deletes what a request says and what answered it. The keys, the times and
+/// the labels stay.
+pub(crate) fn empty(db: &crate::binding::Database, id: RequestId) -> Result<()> {
+    db.execute(
+        "UPDATE outbox SET payload=x'' WHERE idempotency_key=?",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE outbox_responses SET response=? WHERE request_id=?",
+        params![encode(&REMOVED)?, id],
+    )?;
+    let outcomes = db.query(
+        "SELECT attempt,outcome FROM outbox_egress WHERE request_id=?",
+        [id],
+        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )?;
+    for (attempt, outcome) in outcomes {
+        db.execute(
+            "UPDATE outbox_egress SET outcome=? WHERE request_id=? AND attempt=?",
+            params![encode(&decode::<Egress>(&outcome)?.emptied())?, id, attempt],
+        )?;
+    }
+    Ok(())
+}
+
 /// A response is a labeled argument of exactly one internal event.
 #[derive(Clone, Debug)]
 pub struct ResponseEvent {
@@ -347,6 +412,20 @@ pub struct Attempt {
     pub number: u32,
     pub reservation: Reservation,
     pub egress: Option<Egress>,
+}
+
+impl Attempt {
+    /// Whether two records of an attempt name the same end. The space forgets
+    /// the answer of a request that was removed, and the restore journal keeps
+    /// it until its own retention ends.
+    pub fn agrees(&self, other: &Self) -> bool {
+        self.number == other.number
+            && self.reservation == other.reservation
+            && match (&self.egress, &other.egress) {
+                (Some(a), Some(b)) => a == b || a.emptied() == *b || b.emptied() == *a,
+                (a, b) => a == b,
+            }
+    }
 }
 
 /// The requests that have ended and whose time was over at a given moment.
@@ -394,9 +473,9 @@ pub fn ended(store: &Store, id: RequestId) -> Result<Option<[i64; 2]>> {
     Ok(found.into_iter().next())
 }
 
-/// Whether a dispatcher has installed its tables. A space that never sent a
-/// request can be without them.
-fn dispatches(store: &Store) -> Result<bool> {
+/// Whether the space has the tables for its attempts. The first request
+/// installs them, and so does the first dispatcher.
+pub fn dispatches(store: &Store) -> Result<bool> {
     let tables = store.db().query(
         "SELECT 1 FROM sqlite_schema WHERE type='table'
             AND name IN ('outbox_attempts','outbox_egress')",
@@ -421,6 +500,24 @@ pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attem
                 number,
                 reservation: decode(&bytes)?,
                 egress: egress(store, id, number)?,
+            })
+        })
+        .transpose()
+}
+
+fn response(store: &Store, id: RequestId) -> Result<Option<ResponseEvent>> {
+    let mut rows = store.db().query(
+        "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
+        [id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
+    )?;
+    rows.pop()
+        .map(|(ingress, bytes, label)| {
+            Ok(ResponseEvent {
+                request_id: id,
+                ingress: ingress as u64,
+                response: decode(&bytes)?,
+                label,
             })
         })
         .transpose()
@@ -497,14 +594,21 @@ impl Outbox {
     }
 
     pub fn ready(&self) -> Result<Vec<RequestId>> {
+        let ready = self.ready_sinks()?;
+        Ok(ready.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The ready requests with their sinks. A caller can pass over the requests
+    /// of another sink without loading their payloads.
+    pub fn ready_sinks(&self) -> Result<Vec<(RequestId, SinkId)>> {
         if self.needs_reopen {
             return Err(Error::CommitOutcomeIndeterminate);
         }
         self.store().db().query(
-            "SELECT idempotency_key FROM outbox
+            "SELECT idempotency_key,sink_id FROM outbox
             WHERE binding IS NOT NULL AND state IN (0,1,2) ORDER BY batch,idempotency_key",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
 
@@ -554,8 +658,12 @@ impl Outbox {
     /// Resolves the input of a queued response without overloading the
     /// handler's instance or owning row with the request identifier.
     pub fn response_for_ingress(&self, ingress: u64) -> Result<Option<ResponseEvent>> {
-        let key = self
-            .store()
+        Self::lookup_response(self.store(), ingress)
+    }
+
+    /// Does the same during a writer turn without opening a second dispatcher.
+    pub fn lookup_response(store: &Store, ingress: u64) -> Result<Option<ResponseEvent>> {
+        let key = store
             .db()
             .query(
                 "SELECT request_id FROM outbox_responses WHERE ingress=?",
@@ -564,27 +672,13 @@ impl Outbox {
             )?
             .pop();
         match key {
-            Some(id) => self.response(id),
+            Some(id) => response(store, id),
             None => Ok(None),
         }
     }
 
     pub fn response(&self, id: RequestId) -> Result<Option<ResponseEvent>> {
-        let mut rows = self.store().db().query(
-            "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
-            [id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
-        )?;
-        rows.pop()
-            .map(|(ingress, bytes, label)| {
-                Ok(ResponseEvent {
-                    request_id: id,
-                    ingress: ingress as u64,
-                    response: decode(&bytes)?,
-                    label,
-                })
-            })
-            .transpose()
+        response(self.store(), id)
     }
 
     pub fn cancel(&mut self, id: RequestId) -> Result<bool> {
@@ -699,7 +793,7 @@ impl Outbox {
             if existing.reservation != record.reservation
                 || (existing.egress.is_some()
                     && record.egress.is_some()
-                    && existing.egress != record.egress)
+                    && !existing.agrees(record))
             {
                 return Err(Error::Format("Conflicting outbox history"));
             }
@@ -850,6 +944,7 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
             evidence: None,
             admitted_at_ms: 1000,
             random_seed: [5; 32],
+            provenance: None,
         };
         let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
             vec![event],
@@ -860,5 +955,160 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
         );
         assert_eq!(result.is_ok(), fits, "{:?}", result.err());
     }
+    Ok(())
+}
+
+/// The binding is stored with the request, with each reservation, and with each
+/// attempt in the restore journal.
+#[test]
+fn an_older_server_reads_a_stored_binding() -> Result<()> {
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct Older {
+        grant: [u8; 32],
+        idempotent: bool,
+        response_label: Label,
+        instance: [u8; 32],
+        handler: u32,
+        owning_row: Option<[u8; 32]>,
+    }
+    #[derive(Deserialize)]
+    struct Reserved {
+        binding: Older,
+    }
+    #[derive(Deserialize)]
+    struct Attempted {
+        reservation: Reserved,
+    }
+
+    let binding = Binding {
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let expected = Older {
+        grant: [0; 32],
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let reservation = Reservation {
+        idempotency_key: [4; 32],
+        sink_id: [5; 32],
+        digest: [6; 32],
+        principal: [7; 32],
+        binding: binding.clone(),
+        reserved_at_ms: 8,
+    };
+    let attempt = Attempt {
+        number: 1,
+        reservation: reservation.clone(),
+        egress: None,
+    };
+    assert_eq!(decode::<Older>(&encode(&binding)?)?, expected);
+    assert_eq!(
+        decode::<Reserved>(&encode(&reservation)?)?.binding,
+        expected
+    );
+    let journal = decode::<Attempted>(&encode(&attempt)?)?;
+    assert_eq!(journal.reservation.binding, expected);
+    assert_eq!(decode::<Attempt>(&encode(&attempt)?)?, attempt);
+    Ok(())
+}
+
+/// The directory's journal gives a restored space the attempts that it forgot.
+/// It refuses a record that does not follow from what the space holds.
+#[test]
+fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
+    let id: RequestId = [4; 32];
+    let binding = Binding {
+        idempotent: true,
+        response_label: Default::default(),
+        instance: [8; 32],
+        handler: 1,
+        owning_row: None,
+    };
+    let store = Store::open_in_memory()?;
+    let admission = EventAdmission::open(store, Default::default(), 0, |_| Ok(()))?;
+    let mut outbox = Outbox::open(admission)?;
+    outbox.store_mut().write(|w| {
+        w.write_op(|db| {
+            db.execute(
+                "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,
+                    principal,enqueued_at_ms,expires_at_ms,repeatable,state,binding)
+                 VALUES(?,1,?,?,?,0,?,500,9000,0,0,?)",
+                params![
+                    id,
+                    [5u8; 32],
+                    b"words",
+                    [6u8; 32],
+                    [1u8; 32],
+                    encode(&binding)?
+                ],
+            )
+        })
+    })?;
+    let record = |number, response: Option<OutboxResponse>| Attempt {
+        number,
+        reservation: Reservation {
+            idempotency_key: id,
+            sink_id: [5; 32],
+            digest: [6; 32],
+            principal: [1; 32],
+            binding: binding.clone(),
+            reserved_at_ms: 1000,
+        },
+        egress: response.map(|response| Egress {
+            retry: response == OutboxResponse::Error(Failure::Timeout),
+            response,
+            recorded_at_ms: 2000,
+        }),
+    };
+    let refused = |outbox: &mut Outbox, record: &Attempt, why: &str| {
+        let result = outbox.restore_attempt(record);
+        assert!(
+            matches!(&result, Err(Error::Format(found)) if *found == why),
+            "{why}: {result:?}"
+        );
+    };
+
+    refused(&mut outbox, &record(2, None), "Gap in outbox attempts");
+    let mut foreign = record(1, None);
+    foreign.reservation.digest = [9; 32];
+    refused(&mut outbox, &foreign, "Outbox reservation mismatch");
+    foreign.reservation.idempotency_key = [3; 32];
+    refused(&mut outbox, &foreign, "Missing request");
+
+    // The first attempt ended with a retry, and the second one was open.
+    let first = record(1, Some(OutboxResponse::Error(Failure::Timeout)));
+    outbox.restore_attempt(&first)?;
+    outbox.restore_attempt(&record(2, None))?;
+    let request = outbox.recover(id)?;
+    assert_eq!((request.state, request.attempt), (State::Reserved, 2));
+
+    let done = record(2, Some(OutboxResponse::Ok(b"done".to_vec())));
+    let other = record(2, Some(OutboxResponse::Ok(b"other".to_vec())));
+    for again in [&done, &done, &record(2, None), &first] {
+        outbox.restore_attempt(again)?;
+    }
+    assert_eq!(outbox.recover(id)?.state, State::Sent);
+    refused(&mut outbox, &other, "Conflicting outbox history");
+    let mut later = done.clone();
+    later.reservation.reserved_at_ms = 1001;
+    refused(&mut outbox, &later, "Conflicting outbox history");
+    assert_eq!(outbox.attempt(id, 2)?.as_ref(), Some(&done));
+
+    // The journal keeps the answer of a removed request for some time. It does
+    // not bring the answer back into the space.
+    outbox
+        .store_mut()
+        .write(|w| w.write_op(|db| empty(db, id)))?;
+    outbox.restore_attempt(&done)?;
+    let kept = outbox.attempt(id, 2)?.and_then(|attempt| attempt.egress);
+    assert_eq!(kept.map(|egress| egress.response), Some(REMOVED));
     Ok(())
 }

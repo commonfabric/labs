@@ -222,10 +222,7 @@ fn execute(
             "match" => push(&mut values, slice(input, entry.start, entry.end, fuel)?)?,
             "matchAll" => {
                 elements(values.len() + 1)?;
-                match_all_bytes = bytes_add(
-                    match_all_bytes,
-                    match_record_bytes(input.len(), &entry, &names),
-                )?;
+                match_all_bytes = bytes_add(match_all_bytes, match_record_bytes(&entry, &names))?;
                 values.push(match_record(input, &entry, &names, fuel)?);
             }
             "split" => {
@@ -301,14 +298,14 @@ fn captured(input: &[u16], bounds: Option<(usize, usize)>, fuel: &mut Fuel) -> R
 }
 
 /// Measures a match record from its capture bounds before allocating its values.
-fn match_record_bytes(input_len: usize, entry: &Match, names: &[Option<Vec<u16>>]) -> usize {
+fn match_record_bytes(entry: &Match, names: &[Option<Vec<u16>>]) -> usize {
     // Count the record, its four fields, and the full match inside the array.
     let mut bytes = (MATCH_RECORD_KEYS.len() + 2) * VALUE_HEADER
         + MATCH_RECORD_KEYS
             .iter()
             .map(|key| key.len() * 2)
             .sum::<usize>()
-        + (input_len + entry.end - entry.start) * 2;
+        + (entry.end - entry.start) * 2;
     for (part, name) in entry.captures.iter().zip(names) {
         let capture_bytes = VALUE_HEADER + part.map_or(0, |(first, last)| (last - first) * 2);
         bytes += capture_bytes;
@@ -319,12 +316,16 @@ fn match_record_bytes(input_len: usize, entry: &Match, names: &[Option<Vec<u16>>
     bytes
 }
 
+/// The match as JavaScript gives it, but without its `input`. The caller has the
+/// text, and a copy for each match would cost the square of its length.
 fn match_record(
     input: &[u16],
     entry: &Match,
     names: &[Option<Vec<u16>>],
     fuel: &mut Fuel,
 ) -> Result<Data> {
+    // A record needs memory also if the match is empty.
+    fuel.charge(match_record_bytes(entry, names) as u64 / 8)?;
     let mut captures = vec![slice(input, entry.start, entry.end, fuel)?];
     let mut named = Vec::new();
     for (part, name) in entry.captures.iter().zip(names) {
@@ -339,7 +340,7 @@ fn match_record(
     Ok(record([
         (match_key, Data::Array(captures)),
         (index_key, Data::number(entry.start as f64)),
-        (input_key, slice(input, 0, input.len(), fuel)?),
+        (input_key, UNDEFINED),
         (
             groups_key,
             if named.is_empty() {

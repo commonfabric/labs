@@ -715,3 +715,295 @@ fn an_operator_names_each_node_that_it_reads() {
         }
     }
 }
+
+fn row_get(row: u32, field: FieldId) -> Instruction {
+    let row = ValueId(row);
+    step(Operation::RowGet { row, field })
+}
+
+/// The columns that a function of a row with these steps reads.
+fn reads(steps: Vec<Instruction>) -> Option<PlanKeys<FieldId>> {
+    reads_of(steps, |_| {})
+}
+
+fn reads_of(
+    steps: Vec<Instruction>,
+    edit: impl FnOnce(&mut ExecutablePlan),
+) -> Option<PlanKeys<FieldId>> {
+    let mut plan = searching(by_index(), search_index(), indexed(text_spec()));
+    plan.functions.push(function(1, steps, 0));
+    edit(&mut plan);
+    plan.row_fields(FunctionId(2), RELATION, |_| true)
+}
+
+fn yielding(steps: Vec<Instruction>) -> Box<Arm> {
+    arm(1, steps, Exit::Yield { value: None })
+}
+
+#[test]
+fn t_search_38_a_function_of_a_row_names_the_columns_that_it_reads() {
+    let first = Some(PlanKeys::from([FIELD]));
+    let read = || vec![row_get(0, FIELD)];
+    let both = Some(PlanKeys::from([FIELD, FieldId(2)]));
+    assert_eq!(reads(vec![]), Some(PlanKeys::new()));
+    assert_eq!(reads(vec![constant(UNIT)]), Some(PlanKeys::new()));
+    assert_eq!(reads(columns(&[FieldId(2), FIELD]).body.instructions), both);
+
+    // The row is followed into every block that an operation may run.
+    let condition = ValueId(0);
+    let other = || yielding(vec![row_get(0, FieldId(2))]);
+    let nested = Operation::Block {
+        arm: yielding(read()),
+    };
+    assert_eq!(reads(vec![step(nested)]), first);
+    let branch = Operation::If {
+        condition,
+        yes: yielding(read()),
+        no: other(),
+    };
+    assert_eq!(reads(vec![step(branch)]), both);
+    let switch = Operation::Switch {
+        value: condition,
+        arms: PlanTable::from([(0, *yielding(read()))]),
+        default: Some(other()),
+    };
+    assert_eq!(reads(vec![step(switch)]), both);
+    let repeat = Operation::Loop {
+        initial: slots(1),
+        body: Box::new(block(read(), Exit::Yield { value: None })),
+    };
+    assert_eq!(reads(vec![step(repeat)]), first);
+
+    // It is followed into a call, and not into the comparison of a sort.
+    let call = |row| Operation::Call {
+        function: COLUMNS,
+        arguments: vec![ValueId(row)],
+    };
+    assert_eq!(reads(vec![step(call(0)), step(call(0))]), both);
+    assert_eq!(reads(vec![constant(UNIT), step(call(1))]), None);
+    let sort = |compare| {
+        let array = ValueId(0);
+        let captures = vec![];
+        step(Operation::ArraySort {
+            array,
+            compare,
+            captures,
+        })
+    };
+    assert_eq!(reads(vec![sort(COLUMNS)]), None);
+    let compared = reads_of(vec![sort(FunctionId(3))], |plan| {
+        plan.functions.push(function(2, vec![constant(UNIT)], 2));
+    });
+    assert_eq!(compared, Some(PlanKeys::new()));
+}
+
+#[test]
+fn t_search_38_a_row_is_found_again_in_a_record_that_holds_it() {
+    let held = |field| {
+        reads(vec![
+            constant(UNIT),
+            record([(0, 0), (1, 1), (2, 1)]),
+            record([(0, 1), (1, 2), (2, 1)]),
+            get(3, 1),
+            get(4, field),
+            row_get(5, FIELD),
+        ])
+    };
+    assert_eq!(held(0), Some(PlanKeys::from([FIELD])));
+    assert_eq!(held(1), None);
+    assert_eq!(
+        reads(vec![constant(UNIT), get(1, 0), row_get(2, FIELD)]),
+        None
+    );
+
+    // A record that holds the row in too many places is not followed.
+    let wide = |places| {
+        let fields = (0..places).map(|field| RecordEntry {
+            field,
+            value: ValueId(0),
+        });
+        let fields = fields.collect();
+        reads(vec![
+            step(Operation::RecordNew { fields }),
+            get(1, 0),
+            row_get(2, FIELD),
+        ])
+    };
+    assert_eq!(wide(15), Some(PlanKeys::from([FIELD])));
+    assert_eq!(wide(16), None);
+}
+
+#[test]
+fn t_search_38_a_function_that_needs_more_than_its_row_names_no_columns() {
+    let library = |op| Operation::Library {
+        op,
+        arguments: vec![ValueId(0)],
+        regex: None,
+    };
+    assert_eq!(
+        reads(vec![step(library(LibraryOpId(1)))]),
+        Some(PlanKeys::new())
+    );
+    assert_eq!(
+        reads(vec![step(library(LibraryOpId::JSON_PARSE))]),
+        Some(PlanKeys::new())
+    );
+    for operation in [
+        library(LibraryOpId::SPACE_MEMBERS),
+        Operation::RowExists { row: ValueId(0) },
+        Operation::RowScan { relation: RELATION },
+        Operation::RowResolve {
+            relation: RelationId(9),
+            row: ValueId(0),
+        },
+        Operation::MyRole {
+            viewer: ValueId(0),
+            reference: None,
+        },
+        Operation::Call {
+            function: FunctionId(9),
+            arguments: vec![],
+        },
+    ] {
+        assert_eq!(reads(vec![step(operation.clone())]), None, "{operation:?}");
+    }
+
+    let read = |edit: fn(&mut ExecutablePlan)| reads_of(vec![row_get(0, FIELD)], edit);
+    let column = |edit: fn(&mut FieldDef)| {
+        reads_of(vec![row_get(0, FIELD)], |plan| {
+            edit(relation(plan).fields.get_mut(&FIELD).unwrap());
+        })
+    };
+    assert!(read(|_| {}).is_some());
+    assert!(column(|field| field.storage = StorageClass::Packed).is_some());
+    assert_eq!(column(|field| field.storage = StorageClass::Presence), None);
+    assert_eq!(
+        column(|field| field.ty.requires_integrity = Some(POLICY)),
+        None
+    );
+    assert_eq!(
+        read(|plan| drop(relation(plan).fields.remove(&FIELD))),
+        None
+    );
+    // A field that each person sets has no value in the row.
+    let personal = read(|plan| {
+        let column = FieldUse {
+            relation: RELATION,
+            field: FIELD,
+        };
+        plan.interface.field_scopes.insert(column, Scope::PerUser);
+    });
+    assert_eq!(personal, None);
+}
+
+#[test]
+fn a_walk_over_a_function_ends_when_its_steps_are_not_paid_for() {
+    let mut plan = searching(by_index(), search_index(), indexed(text_spec()));
+    let call = Operation::Call {
+        function: COLUMNS,
+        arguments: vec![ValueId(0)],
+    };
+    let calls = |n| vec![step(call.clone()); n];
+    let mut cost = |n| {
+        plan.functions.truncate(2);
+        plan.functions.push(function(1, calls(n), 0));
+        let mut paid = 0;
+        let fields = plan.row_fields(FunctionId(2), RELATION, |steps| {
+            paid += steps;
+            true
+        });
+        assert!(fields.is_some());
+        for limit in 0..paid {
+            let mut left = limit;
+            let fields = plan.row_fields(FunctionId(2), RELATION, |steps| {
+                let enough = steps <= left;
+                left = left.saturating_sub(steps);
+                enough
+            });
+            assert_eq!(fields, None, "with {limit} of {paid} steps");
+        }
+        paid
+    };
+    let (one, two, three) = (cost(1), cost(2), cost(3));
+    // A call with the same arguments is walked once.
+    assert_eq!(three - two, two - one);
+    assert!(two - one < columns(&[FieldId(2), FIELD]).body.instructions.len());
+}
+
+#[test]
+fn a_function_that_returns_an_array_literal_names_its_length() {
+    let mut plan = searching(by_index(), search_index(), indexed(text_spec()));
+    assert_eq!(plan.literal_length(COLUMNS), Some(2));
+    assert_eq!(plan.literal_length(SEARCH), None);
+    assert_eq!(plan.literal_length(FunctionId(9)), None);
+    let whole = plan.functions[0].body.clone();
+    plan.functions[0].body.exit = Exit::Return {
+        value: Some(ValueId(0)),
+    };
+    assert_eq!(plan.literal_length(COLUMNS), None);
+    plan.functions[0].body = whole;
+    plan.functions[0].body.instructions.clear();
+    assert_eq!(plan.literal_length(COLUMNS), None);
+}
+
+#[test]
+fn t_search_39_a_search_over_filtered_rows_names_the_functions_of_its_index() {
+    let (key, admits, compared, shown) = (COLUMNS, FunctionId(2), FunctionId(3), FunctionId(4));
+    let value = QueryArgument::Parameter { id: ParameterId(1) };
+    let mut operator = by_index();
+    if let Operator::IndexedSearch { sources, .. } = &mut operator {
+        sources[0].parts = vec![value.clone()];
+        sources[0].project = Some(shown);
+    }
+    let mut index = search_index();
+    if let IndexDef::Search { filter, parts, .. } = &mut index {
+        *filter = Some(admits);
+        *parts = vec![compared];
+    }
+    let plan = searching(operator, index, indexed(text_spec()));
+    let search = plan
+        .computed_text_search(&plan.queries[&QUERY])
+        .expect("a computed search");
+    assert_eq!(search.relation, RELATION);
+    assert_eq!((search.key, search.filter), (key, Some(admits)));
+    assert_eq!(search.parts, [(compared, &value)]);
+    assert_eq!(search.project, Some(shown));
+    assert_eq!(*search.spec, text_spec());
+    assert_eq!(*search.target, target());
+
+    let refused = |edit: &dyn Fn(&mut ExecutablePlan)| {
+        let mut plan = plan.clone();
+        edit(&mut plan);
+        let search = plan.computed_text_search(&plan.queries[&QUERY]);
+        assert!(search.is_none());
+    };
+    refused(&|plan| query(plan).row_set_mode = RowSetMode::Skip);
+    refused(&|plan| query(plan).nodes[1].operator = native());
+    refused(&|plan| {
+        relation(plan).source = RelationSource::Occurrences {
+            member: FIELD,
+            order: FieldId(2),
+        };
+    });
+    refused(&|plan| *relation(plan).indexes.get_mut(&INDEX).unwrap() = text_index());
+    refused(&|plan| {
+        if let Operator::IndexedSearch { sources, .. } = &mut query(plan).nodes[1].operator {
+            sources.push(sources[0].clone());
+        }
+    });
+    refused(&|plan| {
+        if let IndexDef::Search { spec, .. } = relation(plan).indexes.get_mut(&INDEX).unwrap() {
+            let metric = Metric::Cosine;
+            *spec = SearchSpec::Vector { metric };
+        }
+    });
+    // The query's own function must rank by the same rule as the index.
+    refused(&|plan| {
+        plan.functions[1] = indexed(SearchSpec::Text {
+            weights: None,
+            any: true,
+            prefix: false,
+        });
+    });
+    refused(&|plan| plan.functions[1].body.instructions.clear());
+}

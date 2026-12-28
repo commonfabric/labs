@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "lineage": "981de3f3f514dd7e94e1df418e97f80814918bc7fdfa77b04109c0b0bca3a28a",
+  "relations": {
+    "active": {
+      "entry#Notes/PerSpace": 600891826,
+      "entry#Notes/request/0": 375658232
+    },
+    "retired": []
+  },
+  "fields": {
+    "375658232": {
+      "active": {},
+      "retired": []
+    },
+    "600891826": {
+      "active": {
+        "copy": 3490452071,
+        "done": 1764398414,
+        "note": 271120028
+      },
+      "retired": []
+    }
+  },
+  "derivedSites": {
+    "active": {
+      "entry#Notes.asked/apply": 1965803930,
+      "entry#Notes.isDone/apply": 936424503,
+      "entry#Notes.readCopy/apply": 1645429238,
+      "entry#Notes.readNote/apply": 1806815569,
+      "entry#Notes/request/0": 285873573
+    },
+    "retired": []
+  },
+  "handlers": {
+    "active": {
+      "entry#Notes/request/0": 4074804714,
+      "entry#Notes/request/0/receive": 2433318365,
+      "entry#flip": 1093158692,
+      "entry#take": 3625020400,
+      "entry#tell": 1483557784,
+      "entry#write": 3348967794
+    },
+    "retired": []
+  },
+  "views": {
+    "active": {
+      "entry#Notes.asked": 2959294123,
+      "entry#Notes.isDone": 2379886678,
+      "entry#Notes.readCopy": 95917043,
+      "entry#Notes.readNote": 2402396622,
+      "entry#Notes/request/0": 878205543
+    },
+    "retired": []
+  },
+  "templates": {
+    "active": {},
+    "retired": []
+  },
+  "exports": {
+    "active": {
+      "event:[\"verb:entry#Notes.send\",\"text\"]": 1278611776,
+      "input:entry#Notes.copy": 106681210,
+      "input:entry#Notes.done": 4131672722,
+      "input:entry#Notes.note": 4005342165,
+      "output:entry#Notes.asked": 1659045831,
+      "output:entry#Notes.isDone": 2096228728,
+      "output:entry#Notes.readCopy": 31450857,
+      "output:entry#Notes.readNote": 2158774693,
+      "state:entry#Notes.copy": 1487012639,
+      "state:entry#Notes.done": 1900983018,
+      "state:entry#Notes.note": 1507278459,
+      "verb:entry#Notes.flip": 1814775406,
+      "verb:entry#Notes.send": 2319687097,
+      "verb:entry#Notes.take": 3416580299,
+      "verb:entry#Notes.write": 1107324516
+    },
+    "retired": []
+  },
+  "policies": {
+    "active": {
+      "entry#Notes.copy:floor": 2120317606,
+      "entry#Notes.done:floor": 616494079,
+      "entry#Notes.isDone:floor": 1488251045,
+      "entry#Notes.note:floor": 1257196664,
+      "entry#Notes.readCopy:floor": 3061532119,
+      "entry#Notes.readNote:floor": 3752858029
+    },
+    "retired": []
+  }
+}

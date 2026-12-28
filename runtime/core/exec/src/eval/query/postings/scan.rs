@@ -66,6 +66,7 @@ impl Read<'_, '_> {
         &mut self,
         source: &Postings,
         site: &Site,
+        parts: &[(FunctionId, Datum)],
         terms: &[ranking::Term],
         options: &Options,
         spans: bool,
@@ -76,7 +77,7 @@ impl Read<'_, '_> {
             .range(RowKey::start(site.relation)..)
             .take_while(|(key, _)| key.relation == site.relation);
         let mut candidates = Candidates::default();
-        let mut totals = vec![0usize; site.fields.len()];
+        let mut totals = vec![0usize; site.index.fields];
         let mut documents = vec![0usize; terms.len()];
         let mut population = 0usize;
         if let Some(trace) = &mut self.counts.observations {
@@ -88,8 +89,13 @@ impl Read<'_, '_> {
             }
             self.counts.rows_scanned += 1;
             self.charge(1)?;
-            self.scan_row(key, row, true)?;
-            let doc = self.search_document(site, key, terms, spans)?;
+            let item = self.scan_row(key, row, true)?;
+            let Some(fields) = self.row_texts(site, &item, parts)? else {
+                continue;
+            };
+            self.charge(terms.len().saturating_mul(fields.len()))?;
+            let doc =
+                ranking::analyze(&fields, terms, spans, &mut self.fuel).map_err(search::fault)?;
             population += 1;
             for (total, length) in totals.iter_mut().zip(&doc.lengths) {
                 *total += length;
@@ -139,7 +145,7 @@ impl Read<'_, '_> {
             return Ok(results);
         }
         options
-            .validate_weights(site.fields.len())
+            .validate_weights(site.index.fields)
             .map_err(search::fault)?;
         let mut matches: Vec<_> = candidates
             .rare
@@ -157,10 +163,10 @@ impl Read<'_, '_> {
         let inverse =
             ranking::inverse_frequencies_with_fuel(population, &documents, &mut self.fuel)
                 .map_err(search::fault)?;
-        let defaults = vec![1.; site.fields.len()];
+        let defaults = vec![1.; site.index.fields];
         let weights = options.weights.as_deref().unwrap_or(&defaults);
         let mut winners = BinaryHeap::new();
-        let zeros = vec![0; site.fields.len()];
+        let zeros = vec![0; site.index.fields];
         let mut frequencies = vec![zeros.as_slice(); terms.len()];
         for (index, doc) in matches.iter().enumerate() {
             let key = doc.key;
@@ -202,22 +208,49 @@ impl Read<'_, '_> {
         Ok(results)
     }
 
-    fn search_document(
+    /// The searched texts of a row, unless the filter leaves the row out.
+    pub(super) fn row_texts(
         &mut self,
         site: &Site,
-        key: &RowKey,
-        terms: &[ranking::Term],
-        spans: bool,
-    ) -> Result<ranking::Frequencies, Refusal> {
+        item: &OutputRow,
+        parts: &[(FunctionId, Datum)],
+    ) -> Result<Option<Vec<Text>>, Refusal> {
+        let functions = match &site.texts {
+            Texts::Functions(functions) => functions,
+            Texts::Columns(columns) => return self.column_texts(site, item.id, columns).map(Some),
+        };
+        if let Some(filter) = functions.filter
+            && !self.predicate(filter, item)?
+        {
+            return Ok(None);
+        }
+        if !self.matches_parts(item, parts)? {
+            return Ok(None);
+        }
+        let texts = self.unary(functions.key, &item.record)?;
+        self.value(&texts)?;
+        if let Some(project) = functions.project {
+            self.unary(project, &item.record)?;
+        }
+        document::search_texts(&texts.value, site.index.fields).map(Some)
+    }
+
+    fn column_texts(
+        &mut self,
+        site: &Site,
+        id: Id,
+        columns: &[FieldId],
+    ) -> Result<Vec<Text>, Refusal> {
         let world = self.evaluator.world;
-        let row = &world.rows[key];
-        let relation = &self.evaluator.plan.relations[&site.relation];
-        let mut fields = Vec::with_capacity(site.fields.len());
-        for &field in &site.fields {
+        let relation = site.relation;
+        let row = &world.rows[&RowKey { relation, id }];
+        let definition = &self.evaluator.plan.relations[&relation];
+        let mut fields = Vec::with_capacity(columns.len());
+        for &field in columns {
             let value = cfc::project_field(
                 world,
-                (site.relation, field),
-                &relation.fields[&field].ty,
+                (relation, field),
+                &definition.fields[&field].ty,
                 row.fields.get(&field),
                 self.labels,
             )?;
@@ -227,7 +260,6 @@ impl Read<'_, '_> {
             };
             fields.push(t.clone());
         }
-        self.charge(terms.len().saturating_mul(fields.len()))?;
-        ranking::analyze(&fields, terms, spans, &mut self.fuel).map_err(search::fault)
+        Ok(fields)
     }
 }

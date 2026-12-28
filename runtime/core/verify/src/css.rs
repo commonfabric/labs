@@ -1,5 +1,7 @@
 //! Validates style declarations against the row renderer’s CSS subset.
 
+use crate::plan::is_svg_number;
+
 fn property(name: &str) -> bool {
     const PROPERTIES: &[&str] = &[
         "align-items",
@@ -74,6 +76,8 @@ fn property(name: &str) -> bool {
         "text-overflow",
         "text-transform",
         "top",
+        "transform",
+        "transform-origin",
         "transition",
         "user-select",
         "vertical-align",
@@ -147,6 +151,99 @@ fn arithmetic(mut s: &str) -> bool {
             _ => return false,
         }
         s = &s[1..];
+    }
+}
+
+/// Accepts a number with one of the units. Zero needs no unit.
+fn quantity(s: &str, units: &[&str]) -> bool {
+    let unit = |unit: &&str| {
+        let (number, end) = s.split_at_checked(s.len().wrapping_sub(unit.len()))?;
+        (end.eq_ignore_ascii_case(unit) && is_svg_number(number)).then_some(())
+    };
+    units.iter().find_map(unit).is_some()
+        || is_svg_number(s)
+            && s.split(['e', 'E'])
+                .next()
+                .is_some_and(|digits| !digits.contains(|c: char| matches!(c, '1'..='9')))
+}
+
+fn length(s: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "%", "px", "em", "rem", "ch", "ex", "vw", "vh", "vmin", "vmax", "dvh", "dvw", "pt",
+    ];
+    quantity(s, UNITS)
+}
+
+/// Accepts a length or a calculation of one.
+fn distance(s: &str) -> bool {
+    length(s)
+        || s.starts_with("calc(")
+            && !s.contains("var(")
+            && reduce(s, false, false, 0).as_deref() == Some("1")
+}
+
+/// Whether `text` is one to eight calls that `accepts` knows by the name and
+/// the text of the arguments.
+pub(crate) fn calls(
+    mut text: &str,
+    separator: fn(char) -> bool,
+    accepts: fn(&str, &str) -> bool,
+) -> bool {
+    for count in 0..=8 {
+        text = text.trim_start_matches(separator);
+        if text.is_empty() {
+            return count > 0;
+        }
+        let Some((name, rest)) = text.split_once('(') else {
+            return false;
+        };
+        let mut nesting = 1;
+        let Some(end) = rest.bytes().position(|b| {
+            nesting += i32::from(b == b'(') - i32::from(b == b')');
+            nesting == 0
+        }) else {
+            return false;
+        };
+        if !accepts(name, &rest[..end]) {
+            return false;
+        }
+        text = &rest[end + 1..];
+    }
+    false
+}
+
+fn space(c: char) -> bool {
+    c.is_ascii_whitespace()
+}
+
+/// Accepts moving, scaling and turning in the plane.
+fn transform(s: &str) -> bool {
+    s == "none"
+        || calls(s, space, |name, arguments| {
+            let (most, accepts): (_, fn(&str) -> bool) = match name {
+                "translate" => (2, distance),
+                "translateX" | "translateY" => (1, distance),
+                "scale" => (2, is_svg_number),
+                "scaleX" | "scaleY" => (1, is_svg_number),
+                "rotate" => (1, |s| quantity(s, &["deg", "turn", "rad"])),
+                _ => return false,
+            };
+            let mut arguments = arguments.split(',').map(|s| s.trim_matches(space));
+            arguments.by_ref().take(most).all(accepts) && arguments.next().is_none()
+        })
+}
+
+/// Accepts one or two places. A keyword names the axis it belongs to.
+fn transform_origin(s: &str) -> bool {
+    let across = |s: &str| matches!(s, "left" | "center" | "right");
+    let down = |s: &str| matches!(s, "top" | "center" | "bottom");
+    let mut words = s.split_ascii_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some(one), None, None) => across(one) || down(one) || length(one),
+        (Some(a), Some(b), None) => {
+            (across(a) || length(a)) && (down(b) || length(b)) || down(a) && across(b)
+        }
+        _ => false,
     }
 }
 
@@ -297,6 +394,8 @@ fn safe_value(name: &str, value: &str) -> bool {
             return digits(magnitude) && magnitude.parse::<u16>().is_ok_and(|n| n <= 1000);
         }
         "transition" => return transition(value),
+        "transform" => return transform(value),
+        "transform-origin" => return transform_origin(value),
         "cursor" => {
             return matches!(
                 value,
@@ -409,4 +508,24 @@ fn literal_color(value: &str) -> bool {
     ) || value.strip_prefix('#').is_some_and(|hex| {
         matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_style;
+
+    #[test]
+    fn transforms_have_the_values_that_the_renderer_accepts() {
+        // The client's test reads the same list.
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../vectors/css.json")).unwrap();
+        for (property, values) in vectors.as_object().unwrap() {
+            for (key, valid) in [("accepted", true), ("refused", false)] {
+                for value in values[key].as_array().unwrap() {
+                    let style = format!("{property}: {}", value.as_str().unwrap());
+                    assert_eq!(safe_style(&style), valid, "{style:?}");
+                }
+            }
+        }
+    }
 }

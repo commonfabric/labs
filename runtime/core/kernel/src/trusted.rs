@@ -16,10 +16,6 @@ use commonfabric_core_cose as cose;
 
 pub mod interaction;
 
-// RULING-PENDING(LABEL-97).
-mod succession;
-pub use succession::{Endorsement, PlanTrust, SuccessionEvidence, VerifiedSigner};
-
 pub type Values = BTreeMap<String, String>;
 pub type Positions = BTreeMap<String, u64>;
 
@@ -219,13 +215,6 @@ pub trait SessionCrypto {
 pub trait Transaction {
     fn review(&self, nonce: &str) -> Option<NonceRecord>;
     fn current(&self, record: &NonceRecord) -> Option<ReviewState>;
-
-    /// RULING-PENDING(LABEL-97). Loads the policy, live statements and
-    /// succession evidence under the same write lock as `current`.
-    fn plan_trust(&self, _record: &NonceRecord) -> PlanTrust<'_> {
-        PlanTrust::default()
-    }
-
     fn authorize(&self, action: &Action<'_>, state: &ReviewState) -> bool;
     fn consume_and_apply(&mut self, action: &Action<'_>) -> Result<(), Refusal>;
 }
@@ -268,7 +257,9 @@ pub fn commit(
     {
         return Err(Refusal::Session);
     }
-    if e.gesture_time < r.issued_at || e.gesture_time > request.now || request.now > r.expires_at {
+    // Both times of the record are the server's, and so is `now`. The signed
+    // `gesture_time` is the device's and decides nothing here (CLIENT-68).
+    if !(r.issued_at..=r.expires_at).contains(&request.now) {
         return Err(Refusal::Time);
     }
     if e.instance != r.instance
@@ -297,12 +288,7 @@ pub fn commit(
     {
         return Err(Refusal::Position);
     }
-    // RULING-PENDING(LABEL-97). Only endorsement can follow succession.
-    // The gesture, nonce and current target still name the same exact plan.
-    if !state.endorsements.contains(&r.plan_hash)
-        && !succession::review_hash(&r.plan_hash)
-            .is_some_and(|hash| tx.plan_trust(&r).endorses(crypto, hash))
-    {
+    if !state.endorsements.contains(&r.plan_hash) {
         return Err(Refusal::Endorsement);
     }
     if state.requires_presence && !request.presence.is_some_and(|verify| verify(&e)) {

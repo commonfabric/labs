@@ -94,6 +94,7 @@ export const shellStyles = `
 .row-shell {
   display:flex; flex-direction:column;
   font:16px/1.6 system-ui; overflow-wrap:anywhere;
+  &, > [role=status] { &:has(~ .row-interruption) { display:none } }
   > main, > header, > section {
     width:100%; max-width:64rem; margin-inline:auto; padding-inline:clamp(12px, 3vw, 32px)
   }
@@ -109,12 +110,11 @@ export const shellStyles = `
   ) {
     padding-block:12px
   }
-  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+  > main:not(.row-panel):not(:has(> :not(cf-theme))):has(
     > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
   ) {
     max-width:none; padding:0; flex:1 0 0; min-height:min(32rem, calc(100dvh - 58px));
-    & > p[role=alert] { padding:12px clamp(12px, 3vw, 32px) }
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
@@ -133,13 +133,20 @@ export const shellStyles = `
     }
     & [data-cf-sized] > cf-iframe { flex:1 1 0; min-height:0 }
   }
-  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
+  > main:not(.row-panel):not(:has(> :not(cf-theme))) {
     & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     & > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
       flex:1 1 0; min-height:0
     }
   }
-  > :where(nav, aside, section, .row-panel) {
+  > [role=status] {
+    position:fixed; inset:auto 0 16px; z-index:4; box-sizing:border-box;
+    width:fit-content; max-width:calc(100vw - 24px); margin:0 auto; padding:8px 14px;
+    color:var(--font-color); background:var(--shell-surface);
+    border:1px solid var(--shell-divider); border-radius:8px; font:14px/1.5 system-ui;
+    &:empty { padding:0; border:0 }
+  }
+  > :where(nav, aside, section, .row-messages, .row-panel, [role=status]) {
     color:var(--font-color); font:14px/1.5 system-ui;
     & a { color:inherit; text-decoration:none }
     & button, & input, & select, & textarea {
@@ -172,6 +179,15 @@ export const shellStyles = `
     & bdi:empty { display:none }
     & a:not(:first-of-type):is([aria-current],[aria-expanded=true]) { color:var(--shell-accent); background:var(--shell-highlight) }
     & a:hover { color:var(--font-color) }
+  }
+  > .row-messages {
+    flex:none; display:flex; align-items:flex-start; gap:12px;
+    position:sticky; top:58px; z-index:2; padding:10px clamp(12px, 3vw, 32px);
+    color:var(--shell-danger); background:var(--shell-surface);
+    border-bottom:1px solid var(--shell-divider);
+    & > [role=alert] { flex:1; min-width:0; max-height:30dvh; overflow:auto }
+    & p + p { margin-top:6px }
+    & > button { flex:none; margin:0; padding:2px 10px }
   }
   > :is(nav,aside) svg { display:block }
   > :is(nav,aside) :is(button,a) > svg {
@@ -246,11 +262,12 @@ export const shellStyles = `
   }
   @media (max-width:700px) {
     > nav { gap:0; min-height:54px }
+    > .row-messages { top:54px }
     > nav a { padding:0 10px; min-height:40px }
     > nav a:not(:first-of-type) span, > nav a:has(bdi:not(:empty)) span { display:none }
     > nav a > svg { width:19px }
     > main { padding-block:16px 32px }
-    > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+    > main:not(.row-panel):not(:has(> :not(cf-theme))):has(
       > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
       > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
     ) { padding:0; min-height:min(32rem, calc(100dvh - 54px)) }

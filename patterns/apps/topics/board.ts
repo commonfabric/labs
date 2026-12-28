@@ -103,7 +103,12 @@ type Filings = {
     title: string;
   }[];
 };
-export const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
+type NewTopic = Filing & Pick<Board, "title" | "body">;
+/** Files topics and empties the caller's form for a new one. */
+export const file: (state: NewTopic) => Verb<Filings> = handler<
+  Filings,
+  NewTopic
+>(
   ({ rows }, state, { issuer, time }) => {
     state.revision = (state.revision ?? 0) + 1;
     let number = state.lastNumber;
@@ -127,6 +132,8 @@ export const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
     }
     state.lastNumber = number;
     state.filedCount += rows.length;
+    state.title = "";
+    state.body = "";
   },
 );
 
@@ -191,9 +198,11 @@ export const retractComment: (state: Discussion) => Verb<RemoveComment> =
     },
   );
 
-export const comment: (state: Discussion) => Verb<Replies> = handler<
+type NewComment = Discussion & Pick<Board, "commentDraft">;
+/** Posts comments and empties the caller's comment field. */
+export const comment: (state: NewComment) => Verb<Replies> = handler<
   Replies,
-  Discussion
+  NewComment
 >(
   ({ rows }, state, { issuer, time }) => {
     state.revision = (state.revision ?? 0) + 1;
@@ -215,6 +224,7 @@ export const comment: (state: Discussion) => Verb<Replies> = handler<
       if (!row.removed) topic.commentCount += 1;
       topic.lastActivityAt = time;
     }
+    state.commentDraft = "";
   },
 );
 
@@ -248,9 +258,11 @@ export const retractLink: (state: Resources) => Verb<RemoveLink> = handler<
   },
 );
 
-export const link: (state: Resources) => Verb<Links> = handler<
+type NewLink = Resources & Pick<Board, "url">;
+/** Adds links and empties the caller's URL field. */
+export const link: (state: NewLink) => Verb<Links> = handler<
   Links,
-  Resources
+  NewLink
 >(
   ({ rows }, state, { issuer, time }) => {
     state.revision = (state.revision ?? 0) + 1;
@@ -272,6 +284,7 @@ export const link: (state: Resources) => Verb<Links> = handler<
       });
       topic.lastActivityAt = time;
     }
+    state.url = "";
   },
 );
 

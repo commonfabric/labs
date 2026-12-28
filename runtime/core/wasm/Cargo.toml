@@ -11,5 +11,5 @@ crate-type = ["cdylib", "rlib"]
 default = ["tooling"]
 tooling = ["commonfabric-core-abi/tooling"]
 
-[dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 commonfabric-core-abi = { path = "../abi", default-features = false }

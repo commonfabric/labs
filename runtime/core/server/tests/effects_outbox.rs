@@ -7,6 +7,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, exit},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Wake, Waker},
+    time::Duration,
 };
 
 use commonfabric_core_exec::outbox::{
@@ -19,14 +25,14 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_server::{
     auth::did,
-    connectors::{Connector, Delivery, Frame, OutboxDispatcher, Progress, Reply},
+    connectors::{Connector, Delivery, Frame, OutboxDispatcher, Progress, Registry, Reply},
 };
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{self, Store},
     events::{
         Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal,
     },
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     log::{EventOutcome, RefusalReason},
     members::{Role, Subject},
     outbox::Attempt,
@@ -40,7 +46,6 @@ use tokio_util::sync::CancellationToken;
 const OWNER: PrincipalId = PrincipalId([1; 32]);
 const WRITER: PrincipalId = PrincipalId([2; 32]);
 const SINK: SinkId = [3; 32];
-const GRANT: [u8; 32] = [4; 32];
 const SITE: SiteId = SiteId([5; 32]);
 const DEADLINE: i64 = 2000;
 
@@ -61,6 +66,8 @@ struct Record {
 enum Mode {
     Immediate,
     Deferred,
+    /// Deferred, with a response that has arrived.
+    Arrived,
     Error(Failure),
     Throw,
     Malformed,
@@ -133,6 +140,11 @@ impl Connector for TestSink {
                 self.sender = Some(tx);
                 Reply::Deferred(rx)
             }
+            Mode::Arrived => {
+                let (tx, rx) = mpsc::channel(1);
+                tx.try_send(Frame::End(Ok(b"ok".to_vec()))).unwrap();
+                Reply::Deferred(rx)
+            }
         }
     }
 
@@ -169,6 +181,7 @@ fn spec(idempotent: bool) -> SinkSpec {
         idempotent,
         max_retries: 0,
         max_response_bytes: 4096,
+        recipient: Default::default(),
     }
 }
 
@@ -198,13 +211,6 @@ fn setup(dir: &Path) {
                     message_id: None,
                 }],
                 ..restricted()
-            })?;
-            tx.record_grant(Grant {
-                id: GRANT,
-                kind: "send".into(),
-                resource: SINK,
-                grantee: Atom::User(did(&WRITER.0)),
-                deadline: None,
             })
         })
         .unwrap();
@@ -233,7 +239,6 @@ fn request() -> OutboxRequest {
         payload_bytes: b"/value".to_vec(),
         request_label: 2,
         branch_label: 0,
-        grant: GRANT,
         expires_at_ms: DEADLINE,
         response_target: EventTarget {
             instance: [6; 32],
@@ -254,6 +259,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 1000,
         random_seed: [8; 32],
+        provenance: None,
     }
 }
 
@@ -264,10 +270,7 @@ fn submit(
     requests: Vec<OutboxRequest>,
 ) -> BatchReport {
     let sinks = BTreeMap::from([(SINK, spec)]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
     check
         .submit(
@@ -412,21 +415,6 @@ fn a_tightened_ceiling_stops_dispatch() {
 }
 
 #[test]
-fn revoking_the_grant_stops_dispatch() {
-    stopped(
-        |d, _| {
-            let store = d.store_mut();
-            LabelStore::open(store)
-                .unwrap()
-                .write(store, |tx| tx.record_revocation(GRANT))
-                .unwrap();
-        },
-        1010,
-        Failure::Denied,
-    );
-}
-
-#[test]
 fn losing_the_writer_role_stops_dispatch() {
     stopped(
         |d, _| {
@@ -435,7 +423,7 @@ fn losing_the_writer_role_stops_dispatch() {
                 .unwrap()
         },
         1010,
-        Failure::Denied,
+        Failure::Canceled,
     );
 }
 
@@ -665,10 +653,7 @@ fn paired_worlds_send_identical_bytes_keys_and_ticks_to_the_sink() {
                 label: 1,
             });
         let sinks = BTreeMap::from([(SINK, public.clone())]);
-        let check = OutboxCheck {
-            sinks: &sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &sinks };
         let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
         let report = check
             .submit(
@@ -777,6 +762,131 @@ fn a_sink_that_never_replies_times_out_once() {
     );
 }
 
+/// The chunks in front of the end frame are read as well.
+#[test]
+fn a_response_that_arrived_counts_after_its_deadline() {
+    for (complete_end_frame, end) in [(false, "llo"), (true, "hello")] {
+        let (_dir, mut d, id, mut sink) = fixture();
+        sink.mode = Mode::Deferred;
+        sink.complete_end_frame = complete_end_frame;
+        d.dispatch(&mut sink, 1010).unwrap();
+        sink.reply(Frame::Chunk(b"he".to_vec()));
+        sink.reply(Frame::End(Ok(end.into())));
+        d.dispatch(&mut sink, DEADLINE).unwrap();
+        assert_settled(&d, id, State::Completed, OutboxResponse::Ok("hello".into()));
+    }
+}
+
+/// EFFECT-83. Each is several durable writes, and other events of the space
+/// wait until they are done.
+#[tokio::test]
+async fn a_turn_without_time_sends_one_request_and_records_one_response() {
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    for registered in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        setup(dir.path());
+        let mut d = open(dir.path(), spec(true));
+        let request = |ordinal| OutboxRequest {
+            ordinal,
+            ..request()
+        };
+        submit(&mut d, spec(true), 1, (0..3).map(request).collect());
+        // Without a service a request ends when it expires.
+        let now = if registered { 1010 } else { DEADLINE };
+        let mut registry = Registry::default();
+        if registered {
+            let mut sink = TestSink::new(dir.path(), true);
+            sink.mode = Mode::Arrived;
+            registry
+                .register("service", Duration::from_secs(60), spec(true), sink)
+                .unwrap();
+        }
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        for done in 1..=3 {
+            woken.0.store(false, Ordering::Relaxed);
+            d.drive([0; 32], &registry, now, &waker, Duration::ZERO)
+                .unwrap();
+            let sent = TestSink::new(dir.path(), true).record().received.len();
+            assert_eq!(sent, if registered { done } else { 0 });
+            assert_eq!(d.outbox().ready().unwrap().len(), 3 - done);
+            assert!(done == 3 || woken.0.load(Ordering::Relaxed));
+        }
+    }
+}
+
+/// The operator can bring back a service that this server no longer has.
+#[tokio::test]
+async fn a_request_waits_for_its_service_until_it_expires() {
+    for (sent, back) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (dir, mut d, id, mut sink) = fixture();
+        if sent {
+            sink.mode = Mode::Deferred;
+            d.dispatch(&mut sink, 1010).unwrap();
+        }
+        drop(d);
+        let store = Store::open(dir.path().join("space")).unwrap();
+        let mut d = OutboxDispatcher::open(store, BTreeMap::new()).unwrap();
+        let drive = |d: &mut OutboxDispatcher, now| {
+            let registry = Registry::default();
+            let driven = d.drive([0; 32], &registry, now, Waker::noop(), Duration::ZERO);
+            assert_eq!(driven.unwrap(), (None, false));
+        };
+        drive(&mut d, DEADLINE - 1);
+        assert_eq!(d.outbox().ready().unwrap(), [id]);
+        if back {
+            drop(d);
+            let mut d = open(dir.path(), spec(true));
+            sink.mode = Mode::Immediate;
+            d.dispatch(&mut sink, DEADLINE - 1).unwrap();
+            assert_eq!(sink.record().effects, [id]);
+            let answer = OutboxResponse::Ok(b"ok".to_vec());
+            assert_settled(&d, id, State::Completed, answer);
+            continue;
+        }
+        drive(&mut d, DEADLINE);
+        // The page of a request that was never sent asks again.
+        let (state, reason) = match sent {
+            true => (State::Expired, Failure::Expired),
+            false => (State::Canceled, Failure::Canceled),
+        };
+        assert_settled(&d, id, state, OutboxResponse::Error(reason));
+    }
+}
+
+/// A turn records the timeout of one request and still sends another one.
+#[tokio::test]
+async fn a_timeout_does_not_take_the_turn_of_a_waiting_request() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(true));
+    let mut sink = TestSink::new(dir.path(), true);
+    sink.mode = Mode::Deferred;
+    let mut registry = Registry::default();
+    registry
+        .register("service", Duration::from_secs(60), spec(true), sink)
+        .unwrap();
+    for (ingress, now) in [(1, 1010), (2, DEADLINE)] {
+        let request = OutboxRequest {
+            expires_at_ms: DEADLINE + 1000 * (ingress as i64 - 1),
+            ..request()
+        };
+        submit(&mut d, spec(true), ingress, vec![request]);
+        let (_, unsent) = d
+            .drive([0; 32], &registry, now, Waker::noop(), Duration::ZERO)
+            .unwrap();
+        assert!(!unsent);
+        let sent = TestSink::new(dir.path(), true).record().received.len();
+        assert_eq!(sent, ingress as usize);
+    }
+}
+
 #[test]
 fn closing_the_channel_before_end_records_a_failure() {
     let (_dir, mut d, id, mut sink) = fixture();
@@ -824,6 +934,22 @@ fn retry_policy_bounds_attempts_and_preserves_each_egress() {
     );
     assert_eq!(sink.record().received.len(), 2);
     assert_eq!(sink.record().effects, [id]);
+}
+
+/// The operator can say between two attempts that the service does not recognize
+/// a repeated request.
+#[test]
+fn a_failed_request_is_not_repeated_for_a_service_that_stopped_recognizing_repeats() {
+    let (_dir, mut d, id, mut sink) = fixture();
+    d.sinks_mut().get_mut(&SINK).unwrap().max_retries = 1;
+    sink.mode = Mode::Error(Failure::Closed);
+    d.dispatch(&mut sink, 1010).unwrap();
+    assert!(d.outbox().egress(id, 1).unwrap().unwrap().retry);
+    d.sinks_mut().get_mut(&SINK).unwrap().idempotent = false;
+    d.dispatch(&mut sink, 1020).unwrap();
+    assert_eq!(sink.record().received.len(), 1);
+    let response = OutboxResponse::Error(Failure::Destination);
+    assert_settled(&d, id, State::Canceled, response);
 }
 
 /// The store writes the payload again when the attempt number grows.
@@ -880,12 +1006,16 @@ fn restoring_a_pre_send_backup_recovers_egress_without_a_second_effect() {
 }
 
 #[test]
-fn a_changed_idempotency_contract_requires_a_new_request() {
-    stopped(
-        |d, _| d.sinks_mut().get_mut(&SINK).unwrap().idempotent = false,
-        1010,
-        Failure::Denied,
-    );
+fn a_waiting_request_is_sent_once_to_a_service_that_stopped_recognizing_repeats() {
+    let (dir, mut d, id, mut sink) = fixture();
+    d.sinks_mut().get_mut(&SINK).unwrap().idempotent = false;
+    sink.mode = Mode::Deferred;
+    d.dispatch(&mut sink, 1010).unwrap();
+    drop(d);
+    let mut d = open(dir.path(), spec(false));
+    d.dispatch(&mut sink, 1020).unwrap();
+    assert_eq!(sink.record().received.len(), 1);
+    assert_settled(&d, id, State::Fenced, OutboxResponse::Unknown);
 }
 
 #[test]
@@ -910,10 +1040,7 @@ fn a_handler_can_commit_before_the_first_dispatcher_opens() {
     setup(dir.path());
     let mut store = Store::open(dir.path().join("space")).unwrap();
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let report = check
         .submit(&mut seq, vec![event(1)], BatchOptions::default(), |_, _| {
@@ -947,10 +1074,7 @@ fn the_second_check_rejects_a_payload_that_no_longer_matches_its_digest() {
     let mut altered = d.outbox().request(id).unwrap().unwrap();
     altered.payload_bytes.push(1);
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     assert_eq!(
         check
             .verify(d.outbox().store(), &altered, 1010)
@@ -976,7 +1100,7 @@ fn an_interrupted_idempotent_attempt_rechecks_authority_before_resending() {
         &d,
         id,
         State::Canceled,
-        OutboxResponse::Error(Failure::Denied),
+        OutboxResponse::Error(Failure::Canceled),
     );
 }
 
@@ -986,10 +1110,7 @@ fn a_refusal_by_another_commit_check_discards_the_outbox_entry() {
     setup(dir.path());
     let mut d = open(dir.path(), spec(true));
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
     let mut deny =
         |_: &QueuedEvent,
@@ -1013,6 +1134,51 @@ fn a_refusal_by_another_commit_check_discards_the_outbox_entry() {
         .unwrap();
     assert_eq!(report.refused, 1);
     assert!(d.outbox().ready().unwrap().is_empty());
+}
+
+/// The batch commits without an event that does not fit into the log, and
+/// without its requests. The events before it keep theirs.
+#[test]
+fn an_event_that_does_not_fit_takes_only_its_own_requests_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(true));
+    let sinks = BTreeMap::from([(SINK, spec(true))]);
+    let check = OutboxCheck { sinks: &sinks };
+    let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
+    let report = check
+        .submit(
+            &mut seq,
+            vec![event(1), event(2)],
+            BatchOptions {
+                coarse_time_ms: 1000,
+                ..Default::default()
+            },
+            |event, _| {
+                let large = (0..=binding::COMMIT_PAGES as u64 / 256).map(|ordinal| OutboxRequest {
+                    ordinal,
+                    payload_bytes: [b"/".as_slice(), &[b'a'; 1024 * 1024]].concat(),
+                    ..request()
+                });
+                Ok((
+                    EventOverlay::new(EventOutcome::Accepted(vec![])),
+                    if event.ingress == 1 {
+                        vec![request()]
+                    } else {
+                        large.collect()
+                    },
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        report.outcomes[1].1,
+        EventOutcome::Refused(RefusalReason::CommitPages)
+    );
+    let [entry] = report.outbox.as_slice() else {
+        panic!("{} requests", report.outbox.len());
+    };
+    assert_eq!(d.outbox().ready().unwrap(), [entry.idempotency_key]);
 }
 
 #[test]

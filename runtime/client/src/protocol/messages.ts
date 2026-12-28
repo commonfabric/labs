@@ -4,7 +4,11 @@
  */
 
 import type { Bytes, Session } from "./binary.ts";
-import type { EditorDelivery, EditorRequest } from "./collaborative.ts";
+import type {
+  EditorDeliveries,
+  EditorDelivery,
+  EditorRequest,
+} from "./collaborative.ts";
 import type { Bound, Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
@@ -40,6 +44,13 @@ export interface SubscribeMessage extends Session {
   readonly rows?: boolean;
   /** Permanent field identifiers of the exported row. */
   readonly projection?: readonly number[];
+  /**
+   * The tab's values of the fields that the view reads, encoded as in an event.
+   * A new session starts without them (CLIENT-7).
+   */
+  readonly sessionValues?: Bytes;
+  /** What the core states about the origin of `sessionValues`. */
+  readonly provenance?: Bytes;
 }
 
 /** Moves a subscription's window. */
@@ -75,6 +86,12 @@ export interface EventMessage extends Session {
   readonly sessionValues: Bytes;
   readonly dependencies: readonly string[];
   readonly evidence?: Bytes;
+  /**
+   * What the core states about the control and the origin of the values. Only
+   * the core and the server read it. It starts with the number of the delivery
+   * that the page showed.
+   */
+  readonly statement?: Bytes;
 }
 
 /** One event's outcome, carried in the same frame as its confirmed effects. */
@@ -135,7 +152,11 @@ export type RefusalMessage =
     readonly requestId: number;
   }
   & (
-    | { readonly reason: "refused"; readonly code?: "not-found" }
+    | {
+      readonly reason: "refused";
+      /** An unavailable instance exists, and the server cannot run its plan. */
+      readonly code?: "not-found" | "unavailable";
+    }
     | {
       readonly reason: "refused";
       readonly code: "budget";
@@ -331,7 +352,8 @@ export type KnownServerMessage =
   | ViewMessage
   | SavePatternResult
   | SourceReply
-  | EditorDelivery;
+  | EditorDelivery
+  | EditorDeliveries;
 
 /** A length-checked envelope whose body the receiver skips. */
 export interface UnknownMessage {

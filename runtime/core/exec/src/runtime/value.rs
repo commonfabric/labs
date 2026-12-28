@@ -7,11 +7,15 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{
+    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
+};
 
 use super::QueryCursor;
 
-/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// The evidence of how a file came into its space, bound to its digest. For a
+/// picture that was added by its address it says so, and not from where.
+/// RULING-PENDING(LABEL-105) The channel of an upload binds the server's
 /// receipt identifier to this digest and space across same-space copies.
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
@@ -26,7 +30,12 @@ pub fn file_evidence(
     }
     let upload = file.upload.as_ref()?;
     Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel: format!("upload/{}", hex(&upload.id)),
+        channel: if upload.from_address {
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
+            "picture-address".into()
+        } else {
+            format!("upload/{}", hex(&upload.id))
+        },
         audience: hex(&file.space),
         received_at: upload.received_at.to_string(),
         value_digest: hex(&file.hash),
@@ -256,6 +265,31 @@ impl Datum {
         }
     }
 
+    /// The same value with another label.
+    pub(super) fn with_label(&self, label: TimedLabel) -> Self {
+        Self {
+            value: self.value.clone(),
+            label,
+            query_cursor: self.query_cursor.clone(),
+            height: self.height,
+            nested_aliases: self.nested_aliases,
+            alias: self.alias.clone(),
+        }
+    }
+
+    /// Labels a value that has no parts, and that other data can share.
+    pub(super) fn leaf(value: Rc<Value>, label: TimedLabel) -> Self {
+        debug_assert!(value.children().next().is_none());
+        Self {
+            value,
+            label,
+            query_cursor: None,
+            height: 0,
+            nested_aliases: false,
+            alias: None,
+        }
+    }
+
     /// Record a projected occurrence without retaining provider sort fields.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
@@ -296,23 +330,36 @@ impl Datum {
         self.alias.is_some() || self.nested_aliases
     }
 
+    /// The instance that this reference names, if it is one and is present.
+    pub fn instance(&self) -> Option<Id> {
+        match &*self.value {
+            Value::Reference(Reference::Handle(id)) => Some(*id),
+            Value::Some(value) => value.instance(),
+            _ => None,
+        }
+    }
+
+    /// Every instance that this value names, at any depth.
+    pub fn instances(&self) -> Vec<Id> {
+        let mut found = vec![];
+        let mut parts = vec![self];
+        while let Some(part) = parts.pop() {
+            match &*part.value {
+                Value::Reference(Reference::Handle(id)) => found.push(*id),
+                _ => parts.extend(part.children()),
+            }
+        }
+        found
+    }
+
     /// Visits the children in the value's deterministic structural order.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
 
     /// Joins the labels of this value and of every value that it holds.
-    pub fn joined_label(
-        &self,
-        labels: &mut LabelDictionary,
-    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
-        let mut label = self.label.clone();
-        let mut parts: Vec<_> = self.children().collect();
-        while let Some(part) = parts.pop() {
-            label = labels.join_ids(&label, &part.label)?;
-            parts.extend(part.children());
-        }
-        Ok(label)
+    pub fn joined_label(&self, labels: &mut LabelDictionary) -> Result<TimedLabel, KernelFault> {
+        join_nested_labels(self.label.clone(), self.children(), labels)
     }
 
     /// Whether this value is a failed computation, which a view goes on
@@ -416,26 +463,58 @@ impl Value {
         }
         full {
             /// Visits the children in the value's deterministic structural order.
-            pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
+            pub(crate) fn children(&self) -> Children<'_> {
                 match self {
-                    Value::Record(fields) => Box::new(fields.values()),
-                    Value::Object(fields) => Box::new(fields.iter().map(|(_, value)| value)),
-                    Value::Array(values) | Value::Set(values) => Box::new(values.iter()),
-                    Value::Map(entries) => Box::new(entries.iter().flat_map(|(k, v)| [k, v])),
+                    Value::Record(fields) => Children::Fields(fields.values()),
+                    Value::Object(fields) => Children::Named(fields.iter()),
+                    Value::Array(values) | Value::Set(values) => Children::Items(values.iter()),
+                    Value::Map(entries) => Children::Entries(None, entries.iter()),
                     Value::Union { payload, .. } | Value::Some(payload) => {
-                        Box::new(std::iter::once(payload))
+                        Children::One(Some(payload))
                     }
-                    Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
-                    _ => Box::new(std::iter::empty()),
+                    Value::Reference(Reference::Pattern { bindings, .. }) => {
+                        Children::Bindings(bindings.values())
+                    }
+                    _ => Children::One(None),
                 }
             }
         }
     }
+}
 
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
+commonfabric_core_oplib::select_build! {
+    browser {}
+    full {
+        /// The parts of one value. Most values have none, and finding that out
+        /// allocates nothing.
+        pub(crate) enum Children<'a> {
+            One(Option<&'a Datum>),
+            Items(std::slice::Iter<'a, Datum>),
+            Fields(std::collections::btree_map::Values<'a, u32, Datum>),
+            Named(std::slice::Iter<'a, (Text, Datum)>),
+            /// A value whose key was the last part, and the entries after it.
+            Entries(Option<&'a Datum>, std::slice::Iter<'a, (Datum, Datum)>),
+            Bindings(std::collections::btree_map::Values<'a, InputId, Datum>),
+        }
+
+        impl<'a> Iterator for Children<'a> {
+            type Item = &'a Datum;
+
+            fn next(&mut self) -> Option<&'a Datum> {
+                match self {
+                    Self::One(part) => part.take(),
+                    Self::Items(items) => items.next(),
+                    Self::Fields(fields) => fields.next(),
+                    Self::Named(fields) => fields.next().map(|(_, value)| value),
+                    Self::Entries(value, entries) => value.take().or_else(|| {
+                        let (key, next) = entries.next()?;
+                        *value = Some(next);
+                        Some(key)
+                    }),
+                    Self::Bindings(bindings) => bindings.next(),
+                }
+            }
+        }
     }
 }
 
@@ -444,6 +523,24 @@ impl Value {
 /// per-node charge includes the child pointers, metadata, and alignment.
 pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
     (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
+}
+
+/// Joins to `label` the labels of `values` and of every value that they hold.
+pub(crate) fn join_nested_labels<'a>(
+    mut label: TimedLabel,
+    values: impl IntoIterator<Item = &'a Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, KernelFault> {
+    let mut pending = Vec::from_iter(values);
+    // A list can hold one value many times. What that holds is read once.
+    let mut shared = super::Seen::default();
+    while let Some(value) = pending.pop() {
+        label = labels.join_ids(&label, &value.label)?;
+        if Rc::strong_count(&value.value) == 1 || shared.insert(Rc::as_ptr(&value.value)) {
+            pending.extend(value.children());
+        }
+    }
+    Ok(label)
 }
 
 /// Portable function values. An optional carries its shape separately from its payload.
@@ -517,9 +614,10 @@ impl Value {
         value
     }
 
-    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Compares key contents with SameValueZero, and does not compare labels.
+    /// A caller whose result depends on the comparison observes them itself.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
-    pub(crate) fn same_key(&self, other: &Self) -> bool {
+    pub fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
@@ -845,6 +943,30 @@ fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
 }
 
 #[test]
+fn the_evidence_of_a_picture_from_an_address_does_not_name_the_upload() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+    let channel = |from_address| {
+        let file = BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 5,
+            upload: Some(Box::new(Upload {
+                id: [3; 32],
+                received_at: 7,
+                from_address,
+            })),
+        };
+        match file_evidence(&file) {
+            Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel { channel, .. })) => channel,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(channel(false), format!("upload/{}", "03".repeat(32)));
+    assert_eq!(channel(true), "picture-address");
+}
+
+#[test]
 fn same_key_uses_blob_identity_without_upload_evidence() {
     use commonfabric_core_store::schema::{BlobRef, Upload};
 
@@ -856,6 +978,7 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let blob = |file| Value::Blob(Box::new(file));

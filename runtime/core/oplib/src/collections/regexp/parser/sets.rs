@@ -3,7 +3,8 @@
 use super::{Atom, ClassPart, Fault, Node, Parser, Result, SetOp};
 
 impl ClassPart {
-    fn contains_strings(&self) -> bool {
+    /// Whether the class can match more or less than one character.
+    pub(in super::super) fn contains_strings(&self) -> bool {
         match self {
             Self::Emoji(_) => true,
             Self::String(s) => s.len() != 1,

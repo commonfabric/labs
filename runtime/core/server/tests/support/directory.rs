@@ -161,11 +161,14 @@ async fn open_with_anchor(
     requires: Vec<String>,
     understands: Vec<String>,
 ) -> (Socket, Control, [u8; 32]) {
-    open_enrolled(addr, n, chain, scope, requires, understands, None).await
+    let kind = ClientKind::Row;
+    open_enrolled(addr, n, kind, chain, scope, requires, understands, None).await
 }
+#[allow(clippy::too_many_arguments)]
 async fn open_enrolled(
     addr: SocketAddr,
     n: u8,
+    kind: ClientKind,
     chain: Vec<Vec<u8>>,
     scope: Option<Vec<u8>>,
     requires: Vec<String>,
@@ -193,7 +196,7 @@ async fn open_enrolled(
     assert!(requires.iter().all(|name| offers.contains(name)));
     let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     let open = Control::Open(Open {
-        kind: ClientKind::Row,
+        kind,
         understands,
         requires,
         client_nonce: [8; 16],
@@ -291,6 +294,7 @@ fn subscription(space: [u8; 32], instance: [u8; 32], view: u32) -> Vec<u8> {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap()
@@ -300,8 +304,9 @@ type Space = ([u8; 32], [u8; 32]);
 
 async fn subscribe(s: &mut Socket, (space, instance): Space, view: u32) -> FirstMessage {
     let result = exchange(s, subscription(space, instance, view)).await;
-    let ServerMessage::First(m) = ServerMessage::decode(&result).unwrap() else {
-        panic!("Subscription refused")
+    let result = ServerMessage::decode(&result).unwrap();
+    let ServerMessage::First(m) = result else {
+        panic!("Subscription refused: {result:?}")
     };
     assert_eq!(&m.dictionaries.identifiers[4..36], &instance);
     assert_eq!(m.sub_id, view);
@@ -355,9 +360,7 @@ fn evidence_on(
         gesture_time_ms: now() as i64,
         surface,
     });
-    let signature = key(signer)
-        .try_sign_cose(&payload)
-        .unwrap();
+    let signature = key(signer).try_sign_cose(&payload).unwrap();
     commonfabric_core_identity::cose::SignedRecord {
         statement: &payload,
         signature: &signature,
@@ -385,6 +388,7 @@ fn event(
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     }
 }
 
@@ -411,13 +415,29 @@ async fn signed(
 }
 
 async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
-    let bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
-    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-    assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
-    frame
+    let mut bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
+    loop {
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        if let Some(outcome) = frame.outcomes.first() {
+            assert_eq!(outcome.client_event_id, m.client_event_id);
+            return frame;
+        }
+        // A frame for a view that was read before can come first.
+        bytes = receive(s).await;
+    }
 }
 async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
-    let m = signed(s, target, n, verb, 1).await;
+    commit_as(s, target, n, verb, 1).await
+}
+/// The same for a session of the person `signer`.
+async fn commit_as(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> FrameMessage {
+    let m = signed(s, target, n, verb, signer).await;
     let f = invoke(s, m).await;
     assert!(
         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),

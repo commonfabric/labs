@@ -1,14 +1,17 @@
 /**
- * Compiles the patterns of the base commit with that commit's compiler and
- * with this checkout's, and reports how the plans differ. The source is the
- * same on both sides, so every difference comes from the compiler.
+ * Compiles the patterns of the base commit, and those of the language survey
+ * that tests install, with that commit's compiler and with this checkout's,
+ * and reports how the plans differ. The source is the same on both sides, so
+ * every difference comes from the compiler.
  *
  * A difference fails nothing by itself. A compiler change may relax a label,
  * and a reviewer has to see that it does. The task fails where it cannot
  * compare, where the comparison finds something and the compiler has no higher
- * version, and where an earlier version no longer has its line. Only the
- * version tells whether an installed plan comes from an earlier compiler, also
- * where the change is in the verifier.
+ * version, where it finds an urgent kind or a refusal that the change's file in
+ * the compiler's `plan-changes/` does not name, and where the file or the line
+ * of an earlier change is missing or changed.
+ * Only the version tells whether an installed plan comes from an earlier
+ * compiler, also where the change is in the verifier.
  *
  *   deno task compare-row-plans [BASE]
  *
@@ -77,8 +80,37 @@ export interface Compilers {
   comparer: string;
 }
 
-/** The list whose length is the compiler's version. */
+/** What the compiler counts for its version. */
+export interface PlanChanges {
+  /** The lines of the closed list, for the changes that have no file. */
+  closed: string[];
+
+  /** The line of each file, by the file's name. */
+  files: Map<string, string>;
+}
+
+/** The closed list of changes of plans. */
 const VERSIONS = "runtime/core/compiler/src/version.rs";
+
+/** The folder with one file for each change of plans that is not listed. */
+const CHANGES = "runtime/core/compiler/plan-changes";
+
+/** The name of a refusal in the line of a change of plans. */
+const REFUSED = "refused";
+
+/**
+ * Said where a label of stored data became looser.
+ *
+ * TODO(seefeldb): Remove this once a handler that reads a value and writes it
+ * back is no longer refused because of the label that the value was stored
+ * with.
+ */
+const LOOSER =
+  "This change loosens a label of stored data. Do not merge it before " +
+  "handlers can write back values stored under the old label.";
+
+/** The parts of a plan whose labels are stored with the data. */
+const STORED = ["existence", "field type", "floor", "scope", "write ceiling"];
 
 /** The kind of a difference that the comparison did not look into. */
 const CODE = "code";
@@ -98,7 +130,7 @@ async function run(
 }
 
 /** Runs a command that has to succeed, and returns what it prints. */
-async function must(command: string, args: string[], cwd?: string) {
+export async function must(command: string, args: string[], cwd?: string) {
   const result = await run(command, args, { cwd });
   if (!result.success) {
     throw new Error(`${command} ${args.join(" ")} failed\n${result.stderr}`);
@@ -129,7 +161,7 @@ async function compareEntry(
   await Deno.copyFile(join(old, "root.lock"), shared);
   const later = (mode: string) =>
     run(after, [...args, "--out-dir", next, mode, shared]);
-  let compiled = await later("--check-lock");
+  let compiled = await later("--stored-lock");
   let relocked;
   if (!compiled.success) {
     relocked = { relocked: compiled.stderr.trim() };
@@ -142,12 +174,42 @@ async function compareEntry(
   return { ...nothing, ...found, ...relocked };
 }
 
+const SURVEY_DIR = "base/pattern-language/survey";
+
+/** The directories to compare. The compiler refuses the rest of the survey. */
+const SURVEYED = [
+  "chat-extensions",
+  "fabrichat",
+  "home",
+  "lunch-poll",
+  "topics",
+];
+
+/** Lists the entries of the language survey in the source tree at `root`. */
+async function surveyEntries(root: string): Promise<RowEntry[]> {
+  const entries = [];
+  for (const name of SURVEYED) {
+    const dir = join(SURVEY_DIR, name);
+    if (!await exists(join(root, dir))) continue;
+    for await (const { name } of Deno.readDir(join(root, dir))) {
+      // The interfaces hold no pattern. The entries import them.
+      if (!/\.tsx?$/.test(name) || name === "interfaces.ts") continue;
+      const file = join(dir, name);
+      entries.push({ file, args: ["--compile", join(root, file)] });
+    }
+  }
+  return entries;
+}
+
 /** Compares every entry of the source tree at `root`. */
 export async function compareRowPlans(
   root: string,
   compilers: Compilers,
 ): Promise<Compared[]> {
-  const { entries } = await rowEntries(root);
+  const entries = [
+    ...(await rowEntries(root)).entries,
+    ...await surveyEntries(root),
+  ];
   const temp = await Deno.makeTempDir({ prefix: "row-plans-" });
   try {
     const compared: Compared[] = [];
@@ -246,8 +308,8 @@ export function report(
     "## Plans of unchanged patterns",
     "",
     `The compilers of \`${base}\` and of this change compiled the ` +
-    `${compared.length} entries under \`${ROW_PATTERNS_DIR}/\` as they are ` +
-    `at that commit. ${
+    `${compared.length} entries under \`${ROW_PATTERNS_DIR}/\` and ` +
+    `\`${SURVEY_DIR}/\` as they are at that commit. ${
       found.length === 0
         ? "Every plan is the same."
         : `The plans of ${changed.length} differ.`
@@ -290,26 +352,54 @@ export function report(
   return lines.join("\n") + "\n";
 }
 
+/** Returns a list that names the first five of `files`. */
+function firstFew(files: Iterable<string>): string {
+  const all = [...files];
+  return all.slice(0, 5).join(", ") +
+    (all.length > 5 ? ` and ${all.length - 5} more` : "");
+}
+
 /** Returns a warning for each group that a reviewer has to look at. */
 export function warnings(compared: Compared[]): string[] {
   return groups(compared)
     .filter(({ urgent }) => urgent)
     .map(({ kind, part, files }) =>
       `${kind}${part === "" ? "" : ` (${part})`} in ${files.size} unchanged ` +
-      `${files.size === 1 ? "pattern" : "patterns"}: ` +
-      [...files.keys()].slice(0, 5).join(", ") +
-      (files.size > 5 ? ", …" : "")
+      `${files.size === 1 ? "pattern" : "patterns"}: ${firstFew(files.keys())}`
     );
 }
 
 /**
- * Returns the lines of the compiler's version list in the sources under `root`,
- * one for each change of plans. Sources from before the list have none. Refuses
- * a list that holds anything else, since a comment there could pass for a line.
+ * Returns the effects that a change has to name, by name, with the patterns of
+ * each: the kinds of difference to look at first, and a refusal.
  */
-export async function planChanges(root: string): Promise<string[]> {
+function effects(compared: Compared[]): Map<string, Set<string>> {
+  const found = new Map<string, Set<string>>();
+  const add = (name: string, file: string) =>
+    found.getOrInsertComputed(name, () => new Set()).add(file);
+  for (const entry of compared) {
+    for (const { kind, urgent } of entry.differences) {
+      if (urgent) add(kind, entry.file);
+    }
+    if (isRefused(entry)) add(REFUSED, entry.file);
+  }
+  return new Map([...found].sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** Whether the changed compiler or its verifier refuses the entry. */
+function isRefused({ refused, failure, relocked }: Compared): boolean {
+  return refused.length > 0 || failure !== undefined || relocked !== undefined;
+}
+
+/**
+ * Returns the changes of plans that the compiler's sources under `root` name.
+ * Sources from before the list or the folder have none there. Refuses anything
+ * else in either place, since the compiler might count it, or might not.
+ */
+export async function planChanges(root: string): Promise<PlanChanges> {
+  const files = await changeFiles(join(root, CHANGES));
   const path = join(root, VERSIONS);
-  if (!await exists(path)) return [];
+  if (!await exists(path)) return { closed: [], files };
   const source = await Deno.readTextFile(path);
   const list = source.match(
     /const PLAN_CHANGES[^=]*= &\[\n([^]*?)\n\];/,
@@ -317,42 +407,110 @@ export async function planChanges(root: string): Promise<string[]> {
   if (list === undefined) {
     throw new Error(`\`${VERSIONS}\` has no \`PLAN_CHANGES\``);
   }
-  return list.split("\n").map((line) => {
+  const closed = list.split("\n").map((line) => {
     const change = line.match(/^ {4}"((?:[^"\\]|\\.)*)",$/)?.[1];
     if (change === undefined) {
       throw new Error(
         `\`PLAN_CHANGES\` in \`${VERSIONS}\` holds \`${line.trim()}\`. ` +
-          "Write each change as one string on one line, and nothing else.",
+          "It has one string on each line, and nothing else.",
       );
     }
     return change;
   });
+  return { closed, files };
+}
+
+/** Returns the line of each file in `folder`, by name and in its order. */
+async function changeFiles(folder: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  if (!await exists(folder)) return files;
+  const names = (await Array.fromAsync(Deno.readDir(folder)))
+    .map(({ name }) => name)
+    // A file manager or an editor can leave a hidden file here.
+    .filter((name) => name !== "README.md" && !name.startsWith("."));
+  for (const name of names.sort()) {
+    if (!/^[a-z0-9-]+\.txt$/.test(name)) {
+      throw new Error(
+        `\`${CHANGES}/${name}\` is not a name for a change of plans. Use ` +
+          "lowercase letters, digits and hyphens, and end it with `.txt`.",
+      );
+    }
+    const text = await Deno.readTextFile(join(folder, name));
+    const line = text.match(/^(\S.*)\n$/)?.[1];
+    if (line === undefined) {
+      throw new Error(
+        `\`${CHANGES}/${name}\` has to hold one line that says what changes, ` +
+          "and nothing else.",
+      );
+    }
+    files.set(name, line);
+  }
+  return files;
 }
 
 /**
- * Returns what is wrong with the version list `after` of a change to a compiler
- * with the list `before`, or `undefined`.
+ * Returns what is wrong with the changes of plans `after` that a compiler
+ * names, where the compiler it was made from names `before`, or `undefined`.
  */
 export function versionFault(
-  before: string[],
-  after: string[],
+  before: PlanChanges,
+  after: PlanChanges,
   compared: Compared[],
 ): string | undefined {
-  const lost = before.find((line, index) => after[index] !== line);
+  const { closed } = before;
+  const lost = closed.find((line, index) => after.closed[index] !== line);
   if (lost !== undefined) {
     return `The line "${lost}" of \`PLAN_CHANGES\` in \`${VERSIONS}\` is ` +
-      "missing, changed or moved. Stored plans can name its version, so lines " +
-      "are only ever added at the end, also by a revert.";
+      "missing, changed or moved. Stored plans name these versions, so the " +
+      "list stays as it is.";
+  }
+  // A base from before the list has none to compare with.
+  const extra = closed.length > 0 ? after.closed[closed.length] : undefined;
+  if (extra !== undefined) {
+    return `\`PLAN_CHANGES\` in \`${VERSIONS}\` is closed. Move the line ` +
+      `"${extra}" to a file of its own, as \`${CHANGES}/README.md\` says.`;
+  }
+  for (const [name, line] of before.files) {
+    if (after.files.get(name) === line) continue;
+    return `\`${CHANGES}/${name}\` is missing or changed. It held "${line}". ` +
+      "Stored plans name the versions, so a file is never removed, renamed or " +
+      "changed. A revert adds a file.";
   }
   const found = compared.some((entry) =>
-    entry.differences.length > 0 || entry.refused.length > 0 ||
-    entry.failure !== undefined || entry.relocked !== undefined
+    entry.differences.length > 0 || isRefused(entry)
   );
-  if (found && after.length === before.length) {
-    return "This change gives other plans for unchanged patterns, or refuses " +
-      "them. If that is not intended, correct the compiler. If it is, add a " +
-      `line to \`PLAN_CHANGES\` in \`${VERSIONS}\` that says what changes.`;
-  }
+  const added = [...after.files].filter(([name]) => !before.files.has(name));
+  const all = effects(compared);
+  const names = / \[([^\]]*)\]$/;
+  const named = (files: [string, string][]) =>
+    new Set(
+      files.flatMap(([, line]) => line.match(names)?.[1].split(", ") ?? []),
+    );
+  const missing = [...all].filter(([name]) => !named(added).has(name));
+  if (!found || added.length > 0 && missing.length === 0) return;
+  const looser = compared.some(({ differences }) =>
+    differences.some(({ kind, part }) =>
+      kind === "confidentiality relaxed" && STORED.includes(part)
+    )
+  );
+  const [file, text] = added[0] ??
+    ["<pull request or short name>.txt", "<What changes.>"];
+  const line = text.replace(names, "") +
+    (all.size === 0 ? "" : ` [${[...all.keys()].join(", ")}]`);
+  const paths = added.map(([name]) => `\`${CHANGES}/${name}\``).join(", ");
+  return [
+    "This change gives other plans for unchanged patterns, or refuses them, " +
+    (added.length === 0
+      ? "and the compiler has no new version."
+      : "and the line of the change does not name:"),
+    ...missing.map(([name, files]) => `- ${name}: ${firstFew(files)}`),
+    "If that is not intended, correct the compiler. If it is, " +
+    (added.length > 1
+      ? `name each effect in the file of the change that has it: ${paths}`
+      : `${added.length === 0 ? "add" : "correct"} the file ` +
+        `\`${CHANGES}/${file}\`, with this line:\n${line}`),
+    ...(looser ? [LOOSER] : []),
+  ].join("\n");
 }
 
 /** Throws where `versionFault()` finds one between two trees of sources. */
@@ -370,11 +528,42 @@ export async function checkVersion(
 }
 
 /**
+ * Calls `use` with a directory that holds the sources of the compiler and of
+ * the patterns at the commit `base`, and removes it afterwards.
+ */
+export async function withBaseTree(
+  base: string,
+  use: (tree: string) => Promise<void>,
+) {
+  const tree = await Deno.makeTempDir({ prefix: "row-plans-base-" });
+  try {
+    const archive = join(tree, "base.tar");
+    await git(
+      "archive",
+      `--output=${archive}`,
+      base,
+      "--",
+      "runtime/core",
+      "base/pattern-language",
+      ROW_PATTERNS_DIR,
+    );
+    await must("tar", ["-xf", archive, "-C", tree]);
+    await Deno.remove(archive);
+    await use(tree);
+  } finally {
+    await Deno.remove(tree, { recursive: true });
+  }
+}
+
+/**
  * Returns the compiler of the commit `base`, whose sources are in `tree`.
  * The program is kept under a hash of what it is built from, so a base commit
  * with the same compiler needs no build.
  */
-async function baseCompiler(base: string, tree: string): Promise<string> {
+export async function baseCompiler(
+  base: string,
+  tree: string,
+): Promise<string> {
   // The base's own list, which can name a crate that this checkout moved.
   const sources = await compilerSources(tree);
   const listing = await git("ls-tree", "-r", base, "--", ...sources);
@@ -382,7 +571,11 @@ async function baseCompiler(base: string, tree: string): Promise<string> {
   const kept = join(REPO_ROOT, ".ci-cache/build/row-compiler-base");
   const program = join(kept, key, "commonfabric-compiler");
   if (await exists(program)) return program;
-  const built = await buildCompiler(tree, join(tree, "target"));
+  const built = await buildCompiler(tree, join(tree, "target")).catch(
+    (error) => {
+      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
+    },
+  );
   if (await exists(kept)) await Deno.remove(kept, { recursive: true });
   await Deno.mkdir(dirname(program), { recursive: true });
   // An interrupted copy must not be taken for the program.
@@ -399,24 +592,9 @@ async function main() {
     console.log(`The compiler is the one of ${base.slice(0, 10)}.`);
     return;
   }
-  const tree = await Deno.makeTempDir({ prefix: "row-plans-base-" });
-  try {
-    const archive = join(tree, "base.tar");
-    await git(
-      "archive",
-      `--output=${archive}`,
-      base,
-      "--",
-      "runtime/core",
-      "base/pattern-language",
-      ROW_PATTERNS_DIR,
-    );
-    await must("tar", ["-xf", archive, "-C", tree]);
-    await Deno.remove(archive);
+  await withBaseTree(base, async (tree) => {
     const after = await compilerPath();
-    const before = await baseCompiler(base, tree).catch((error) => {
-      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
-    });
+    const before = await baseCompiler(base, tree);
     const compared = await compareRowPlans(tree, {
       before,
       after,
@@ -431,9 +609,7 @@ async function main() {
       }
     }
     await checkVersion(tree, REPO_ROOT, compared);
-  } finally {
-    await Deno.remove(tree, { recursive: true });
-  }
+  });
 }
 
 if (import.meta.main) await main();

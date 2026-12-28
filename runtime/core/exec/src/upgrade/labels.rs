@@ -1,5 +1,6 @@
-//! Verifies carried evidence before applying declarations. The same class
-//! numbers are used across the space and its private layouts.
+//! Checks the evidence that stored rows carry against the declarations of a new
+//! plan. A declaration is not written into a row, because each read adds it.
+//! The same class numbers are used across the space and its private layouts.
 
 use commonfabric_core_kernel::{
     Atom, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, integrity_satisfies_floor,
@@ -60,85 +61,6 @@ impl Classes {
         Ok(())
     }
 
-    pub fn defaults(&mut self, plan: &ExecutablePlan) -> Result<()> {
-        for relation in plan.relations.values() {
-            for field in relation.fields.values().filter(|f| f.default.is_some()) {
-                self.intern(declaration(plan, field.floor)?)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Projects permanent field identifiers. An omitted default receives
-    /// only the field's confidentiality, even on an authenticated row.
-    pub fn project(
-        &self,
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        row: &mut Row,
-    ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| {
-            self.ids
-                .get(&label)
-                .copied()
-                .ok_or(Error::InvalidGeneration)
-        })
-    }
-
-    /// Releases resolve default labels only for values they materialize.
-    /// A session-dependent default elsewhere has no principal during migration.
-    pub fn project_for_migration(
-        &mut self,
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        row: &mut Row,
-    ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| self.intern(label))
-    }
-
-    fn project_with(
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        row: &mut Row,
-        mut class: impl FnMut(FactoredLabel) -> Result<u32>,
-    ) -> Result<()> {
-        let def = &plan.relations[&relation];
-        row.fields
-            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
-        row.field_labels
-            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
-        row.reference_labels
-            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
-        row.visibility.retain(|index, _| match index {
-            Index::Declared(i) => def.indexes.contains_key(&SearchIndexId(*i)),
-            Index::Inverse(i) => def.fields.contains_key(&FieldId(*i)),
-            Index::Owner => true,
-        });
-        for (id, field) in &def.fields {
-            if row.fields.contains_key(&id.0) || row.field_labels.contains_key(&id.0) {
-                continue;
-            }
-            let Some(default) = field.default else {
-                continue;
-            };
-            let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
-                return Err(Error::InvalidGeneration);
-            };
-            let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
-            if !matches!(*datum.value, crate::Value::Undefined)
-                || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
-            {
-                row.fields.insert(
-                    id.0,
-                    crate::client::encode_field(plan, field.ty.ty, &datum)?,
-                );
-            }
-            let label = declaration(plan, field.floor)?;
-            row.field_labels.insert(id.0, class(label)?);
-        }
-        Ok(())
-    }
-
     /// Carries the evidence of the unchanged slot, without copying any
     /// evidence from the confidentiality bound.
     pub fn restrict(&mut self, class: u32, bound: u32) -> Result<u32> {
@@ -164,42 +86,69 @@ impl Classes {
         )
     }
 
+    /// Restricts who may know of `row` by the rules of the relation that it
+    /// comes from. A stored row does not hold them, and the relation that it
+    /// moves to can state others (LIFE-7).
+    pub fn keep_existence(
+        &mut self,
+        plan: &ExecutablePlan,
+        source: RelationId,
+        row: &mut Row,
+    ) -> Result<()> {
+        for id in existence_rules(plan, source) {
+            let bound = self.intern(declaration(plan, Some(id))?)?;
+            row.labels.existence = self.restrict(row.labels.existence, bound)?;
+        }
+        Ok(())
+    }
+
+    /// Projects `row` for `plan` and checks the evidence its rules require.
+    ///
+    /// A copy under an unchanged rule keeps its labels and evidence (LIFE-7).
+    /// Reads apply the rule (LABEL-72), even when it names the current
+    /// principal and the migration has none. A default that the installed
+    /// plan already gives the row is copied without evidence (LIFE-6).
+    /// A new default, a computed row or a changed rule requires a fresh check,
+    /// but not in a field that has neither a value nor a label in this row. A
+    /// nested field is always checked, because its value is in another field.
     pub fn apply(
         &mut self,
+        current: &ExecutablePlan,
         plan: &ExecutablePlan,
         relation: RelationId,
         row: &mut Row,
+        copied: bool,
         indexes: &[Index],
     ) -> Result<()> {
-        self.project_for_migration(plan, relation, row)?;
+        let defaults = project(plan, relation, row)?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
-        let mut base = row.labels.declared;
-        for id in [
-            p.declared_floor,
-            p.write_ceiling,
-            p.authorship,
-            p.authorized_writers,
-            p.represented_principal,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.verify(
-                plan,
-                id,
-                Target::Relation(relation),
-                row.id,
-                row.labels.integrity,
-            )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
-            base = self.restrict(base, bound)?;
+        let installed = current.relations.get(&relation).filter(|_| copied);
+        let rules = installed.map(|r| r.policies.clone()).unwrap_or_default();
+        let kept = |before: Option<PolicyId>, id: PolicyId| {
+            before == Some(id) && current.policies.get(&id) == plan.policies.get(&id)
+        };
+        for (id, before) in [
+            (p.declared_floor, rules.declared_floor),
+            (p.write_ceiling, rules.write_ceiling),
+            (p.authorship, rules.authorship),
+            (p.authorized_writers, rules.authorized_writers),
+            (p.represented_principal, rules.represented_principal),
+        ] {
+            let Some(id) = id else { continue };
+            if !kept(before, id) {
+                self.verify(
+                    plan,
+                    id,
+                    Target::Relation(relation),
+                    row.id,
+                    row.labels.integrity,
+                )?;
+            }
         }
-        row.labels.declared = base;
-        row.labels.derived = self.restrict(row.labels.derived, base)?;
-        row.labels.link = self.restrict(row.labels.link, base)?;
-        row.labels.existence = self.restrict(row.labels.existence, base)?;
-        if let Some(id) = p.existence {
+        if let Some(id) = p.existence
+            && !kept(rules.existence, id)
+        {
             self.verify(
                 plan,
                 id,
@@ -207,27 +156,45 @@ impl Classes {
                 row.id,
                 row.labels.existence,
             )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
-            row.labels.existence = self.restrict(row.labels.existence, bound)?;
+        }
+
+        // A label of the whole row restricts each part of it.
+        let declared = row.labels.declared;
+        for class in [
+            &mut row.labels.derived,
+            &mut row.labels.link,
+            &mut row.labels.existence,
+        ] {
+            *class = self.restrict(*class, declared)?;
         }
         for (&field, slot) in &def.fields {
-            let mut class = row.field_labels.get(&field.0).copied().unwrap_or(
-                if row.fields.contains_key(&field.0) {
-                    row.labels.derived
-                } else {
-                    0
-                },
-            );
-            class = self.restrict(class, base)?;
-            for id in [slot.floor, slot.write_ceiling, slot.ty.requires_integrity]
-                .into_iter()
-                .flatten()
-            {
-                self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
-                let bound = self.intern(declaration(plan, Some(id))?)?;
-                class = self.restrict(class, bound)?;
+            let stored = row.fields.contains_key(&field.0);
+            let label = row.field_labels.get(&field.0).copied();
+            let class = label.unwrap_or(if stored { row.labels.derived } else { 0 });
+            // A row that has no value in the field claims nothing. The value of
+            // a nested field is in another field.
+            let claims = slot.nested_path.is_some() || stored || label.is_some();
+            let before = installed.and_then(|r| r.fields.get(&field));
+            // An `undefined` default has a label but no stored value. Both
+            // plans can project it for the same row.
+            let default = defaults.contains(&field.0)
+                && (row.fields.contains_key(&field.0)
+                    || before.is_none_or(|f| f.default.is_none()));
+            for (id, before) in [
+                (slot.floor, before.and_then(|f| f.floor)),
+                (slot.write_ceiling, before.and_then(|f| f.write_ceiling)),
+                (
+                    slot.ty.requires_integrity,
+                    before.and_then(|f| f.ty.requires_integrity),
+                ),
+            ] {
+                let Some(id) = id else { continue };
+                if (default || !kept(before, id)) && claims {
+                    self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+                }
             }
-            if class != row.labels.derived || row.field_labels.contains_key(&field.0) {
+            if label.is_some() {
+                let class = self.restrict(class, declared)?;
                 row.field_labels.insert(field.0, class);
             }
         }
@@ -266,6 +233,44 @@ impl Classes {
     }
 }
 
+/// Reduces `row` to the fields and indexes of `plan` and supplies omitted
+/// defaults. A default comes from the source, so it has neither a label nor the
+/// evidence of the row's writer (LIFE-6). Each read adds the field's rule.
+/// Returns the identifiers of the fields that took a default.
+pub(super) fn project(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    row: &mut Row,
+) -> Result<BTreeSet<u32>> {
+    let def = &plan.relations[&relation];
+    row.fields
+        .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+    row.field_labels
+        .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+    row.reference_labels
+        .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+    row.visibility.retain(|index, _| match index {
+        Index::Declared(i) => def.indexes.contains_key(&SearchIndexId(*i)),
+        Index::Inverse(i) => def.fields.contains_key(&FieldId(*i)),
+        Index::Owner => true,
+    });
+    let missing = missing_defaults(plan, relation, |id| {
+        // A required field has a label and no value if a wish or a link
+        // supplied it. If it has a default now, that is its value.
+        row.fields.contains_key(&id)
+            || row.field_labels.contains_key(&id) && def.fields[&FieldId(id)].ty.optional
+    })?;
+    let mut defaults = BTreeSet::new();
+    for given in missing {
+        defaults.insert(given.field);
+        if let Some(value) = given.value {
+            row.fields.insert(given.field, value);
+        }
+        row.field_labels.insert(given.field, 0);
+    }
+    Ok(defaults)
+}
+
 fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
     match expr {
         IntegrityExpr::None => true,
@@ -295,6 +300,56 @@ fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
             integrity_satisfies_floor(evidence, &[pattern], &Default::default())
         }
     }
+}
+
+/// The rules of a relation that restrict who may know of its rows. Every read
+/// of a row adds them, and its ceiling is one (LABEL-80).
+pub(super) fn existence_rules(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> impl Iterator<Item = PolicyId> {
+    let policies = &plan.relations[&relation].policies;
+    let ids = [
+        policies.declared_floor,
+        policies.existence,
+        policies.write_ceiling,
+    ];
+    ids.into_iter().flatten()
+}
+
+/// The default that a plan declares for a field. A row stores it without a
+/// label (LIFE-6).
+pub struct FieldDefault {
+    pub field: u32,
+    /// A default of `undefined` has no value.
+    pub value: Option<Stored>,
+}
+
+/// The defaults that `plan` declares for the fields that a row lacks.
+pub fn missing_defaults(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    has: impl Fn(u32) -> bool,
+) -> Result<Vec<FieldDefault>> {
+    let mut missing = vec![];
+    for (id, field) in &plan.relations[&relation].fields {
+        let Some(default) = field.default.filter(|_| !has(id.0)) else {
+            continue;
+        };
+        let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
+            return Err(Error::InvalidGeneration);
+        };
+        let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
+        let value = if !matches!(*datum.value, crate::Value::Undefined)
+            || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
+        {
+            Some(crate::client::encode_field(plan, field.ty.ty, &datum)?)
+        } else {
+            None
+        };
+        missing.push(FieldDefault { field: id.0, value });
+    }
+    Ok(missing)
 }
 
 pub(super) fn declaration(

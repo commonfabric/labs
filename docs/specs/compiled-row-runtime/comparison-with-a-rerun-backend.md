@@ -493,7 +493,8 @@ depends on nothing the reader may not read.
   handler as the server (CLIENT-43 to CLIENT-45), and an event's outcome
   arrives in the frame that holds its writes (CLIENT-16), which is the
   guarantee the reference system gets from the commit timestamp in a
-  write's response. Already covered.
+  write's response. Only while another space that the page reads is in use
+  does the outcome come first. Already covered.
 - **Sending nothing for an unchanged result, and dropping a slow client's
   backlog.** The reference system compares a hash of each rerun result and
   moves a slow client to the latest timestamp. VIEW-50 and CONN-18 state

@@ -173,6 +173,66 @@ describe("T-CLIENT-25", () => {
     expect(events.map((e) => e.payload)).toEqual([{ value: did }]);
   });
 
+  it("passes a finder's pick only when it is one reference, whatever the handler takes of it", () => {
+    const did = didFromDigest(new Uint8Array(32));
+    for (const takes of [true, false]) {
+      const events: RenderEvent[] = [];
+      const { root, renderer } = fixture({
+        components: componentBindings,
+        onEvent: (e) => events.push(e),
+      });
+      const pick = (name: string) => ({
+        ...binding(),
+        arguments: new Map(
+          takes ? [[0, { kind: "Payload", name } as const]] : [],
+        ),
+      });
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: "cf-person-input",
+          children: [],
+          properties: new Map(),
+          events: new Map([
+            ["cf-pick-principal", pick("value")],
+            ["cf-pick-address", pick("address")],
+          ]),
+        }),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      const [finder] = root.elements("cf-person-input");
+      for (const value of ["", "not a DID", did + " ", 7, did]) {
+        finder.dispatch(
+          new CustomEvent("cf-pick-principal", { detail: { value } }),
+        );
+      }
+      for (const address of ["", 7, undefined, "ada@example.com"]) {
+        finder.dispatch(
+          new CustomEvent("cf-pick-address", { detail: { address } }),
+        );
+      }
+      // A pick with nothing in it, or the other kind's field, is no pick.
+      finder.dispatch(new CustomEvent("cf-pick-address", { detail: {} }));
+      finder.dispatch(
+        new CustomEvent("cf-pick-address", { detail: { value: did } }),
+      );
+      finder.dispatch(
+        new CustomEvent("cf-pick-principal", {
+          detail: { address: "ada@example.com" },
+        }),
+      );
+      expect(events.map((e) => [e.eventType, e.payload])).toEqual(
+        takes
+          ? [
+            ["cf-pick-principal", { value: did }],
+            ["cf-pick-address", { address: "ada@example.com" }],
+          ]
+          : [["cf-pick-principal", undefined], ["cf-pick-address", undefined]],
+      );
+    }
+  });
+
   it("delivers only the declared cf-scroll measurements for cf-vscroll", () => {
     const events: RenderEvent[] = [];
     const { root, renderer } = fixture({

@@ -1,8 +1,10 @@
-//! Native lifecycle and trust tests with the workspace compiler and identity
-//! service. A child exits without destructors at the durable cutover.
+//! Native lifecycle tests. A child exits without destructors at the durable cutover.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod link;
 
 use std::path::Path;
 #[cfg(test)]
@@ -16,23 +18,8 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     fn host(dir: &Path) -> PathBuf {
-        let output = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--locked",
-                "--message-format=json",
-                "--workspace",
-                "--lib",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
         let program = dir.join("host");
-        let mut rustc = Command::new("rustc");
+        let mut rustc = link::rustc();
         rustc
             .args([
                 "--edition=2024",
@@ -41,30 +28,6 @@ mod tests {
                 "-o",
             ])
             .arg(&program);
-        for line in output
-            .stdout
-            .split(|&b| b == b'\n')
-            .filter(|s| !s.is_empty())
-        {
-            let record: serde_json::Value = serde_json::from_slice(line).unwrap();
-            let Some(name) = record["target"]["name"].as_str() else {
-                continue;
-            };
-            let Some(file) = record["filenames"][0].as_str() else {
-                continue;
-            };
-            if name.starts_with("commonfabric_core_") && file.ends_with(".rlib") {
-                rustc.arg("--extern").arg(format!("{name}={file}"));
-                // Cargo lists a library's metadata in `deps`, beside the crates it
-                // depends on, and copies its archive elsewhere when asked for it.
-                for listed in record["filenames"].as_array().unwrap() {
-                    let directory = Path::new(listed.as_str().unwrap()).parent().unwrap();
-                    rustc
-                        .arg("-L")
-                        .arg(format!("dependency={}", directory.display()));
-                }
-            }
-        }
         assert!(rustc.status().unwrap().success());
         program
     }
@@ -92,11 +55,6 @@ mod tests {
     fn t_life_15_recompilation() {
         run("life");
     }
-
-    #[test]
-    fn t_label_32_endorsed_actions() {
-        run("trust");
-    }
 }
 
 #[cfg(not(test))]
@@ -117,10 +75,7 @@ mod native {
         space_instance::{SpaceMessageKind, admits_message, role},
         upgrade::{Error, UpgradeEngine, UpgradeEvent, UpgradeSpace, succession::*},
     };
-    use commonfabric_core_identity::{PublicKey, SigningKey};
     use commonfabric_core_ir::{identity::Id, plan::*};
-    use commonfabric_core_kernel::succession::SuccessionSettings;
-    use commonfabric_core_server::plans::ReviewCrypto as Host;
     use commonfabric_core_store::{
         binding::{Row, SourceFiles, SourcePlan, Store},
         events::PrincipalId,
@@ -562,222 +517,10 @@ mod native {
         assert!(store.succession_history(f.key.lineage).unwrap().is_empty());
     }
 
-    /// Returns the signature alone and the key that made it.
-    fn signed(key: &SigningKey, bytes: &[u8]) -> (SuccessionSignature, PublicKey) {
-        (key.try_sign(bytes).unwrap(), *key.public_key())
-    }
-
-    fn sign(root: &PlanEndorsement, key: &SigningKey) -> (SuccessionSignature, PublicKey) {
-        signed(
-            key,
-            &commonfabric_core_identity::cose::to_be_signed(&root.signing_bytes()),
-        )
-    }
-
-    fn trust(f: &Fixture, path: &Path) {
-        let lineage = f.key.lineage;
-        let issuer = SigningKey::from_seed(&[7; 32]);
-        let delegate = SigningKey::from_seed(&[8; 32]);
-        let other = SigningKey::from_seed(&[9; 32]);
-        let first = executable_hash(&f.first).unwrap();
-        let root = PlanEndorsement {
-            lineage,
-            plan_hash: first,
-            issuer: issuer.did().digest(),
-            succession_delegates: [delegate.did().digest()].into(),
-        };
-        let issuer_only = PlanEndorsement {
-            succession_delegates: Default::default(),
-            ..root.clone()
-        };
-        let on = SuccessionSettings {
-            successor_trust: true,
-        };
-        let off = SuccessionSettings::default();
-        let action =
-            |space: &UpgradeSpace<'_>, requirement: &PlanEndorsement, settings, expected| {
-                let result = space.require_endorsement(&Host, requirement, settings);
-                if expected {
-                    result.unwrap();
-                } else {
-                    assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
-                }
-            };
-        let link = |from, to, key: &SigningKey, lineage| {
-            Succession {
-                lineage,
-                predecessor_plan_hash: from,
-                successor_plan_hash: to,
-                signer: key.did().digest(),
-                bundle_hash: None,
-            }
-            .sign(|bytes| signed(key, bytes))
-            .unwrap()
-        };
-        let reopen = |check: &dyn Fn(&UpgradeSpace<'_>)| {
-            let mut store = Store::open(path).unwrap();
-            let space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            check(&space);
-        };
-        f.install(path, true);
-        let second;
-        let denied = |space: &UpgradeSpace<'_>| {
-            action(space, &root, off, false);
-            action(space, &root, on, false);
-        };
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            let signature = sign(&root, &issuer);
-            assert!(space.endorse(&Host, &issuer_only, &signature).is_err());
-            space.endorse(&Host, &root, &signature).unwrap();
-            space
-                .endorse(&Host, &issuer_only, &sign(&issuer_only, &issuer))
-                .unwrap();
-            action(&space, &root, off, true);
-            second = f.recompile(&mut space, 2);
-            // The LIFE-62 fact alone carries no trust, even with the setting on.
-            denied(&space);
-            let mut bad = link(first, second, &issuer, lineage);
-            bad.signature[2222] ^= 1;
-            assert!(matches!(
-                space.record_succession(&Host, &bad),
-                Err(Error::InvalidSignature)
-            ));
-            assert!(
-                space
-                    .record_succession(&Host, &link(first, second, &issuer, LineageId([6; 32])))
-                    .is_err()
-            );
-            space
-                .record_succession(&Host, &link(first, second, &other, lineage))
-                .unwrap();
-            denied(&space);
-        }
-        reopen(&denied);
-        let delegated = |space: &UpgradeSpace<'_>| {
-            action(space, &root, on, true);
-            action(space, &root, off, false);
-            action(space, &issuer_only, on, false);
-        };
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            space
-                .record_succession(&Host, &link(first, second, &delegate, lineage))
-                .unwrap();
-            delegated(&space);
-        }
-        reopen(&delegated);
-        let direct = PlanEndorsement {
-            plan_hash: second,
-            ..issuer_only.clone()
-        };
-        let issued = |space: &UpgradeSpace<'_>| {
-            action(space, &issuer_only, on, true);
-            action(space, &issuer_only, off, false);
-            action(space, &direct, off, true);
-        };
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            let mut hop = link(first, second, &issuer, lineage).claim;
-            hop.bundle_hash = Some(f.files.record("v1").unwrap().bundle_hash);
-            space
-                .record_succession(&Host, &hop.sign(|bytes| signed(&issuer, bytes)).unwrap())
-                .unwrap();
-            action(&space, &direct, off, false);
-            space
-                .endorse(&Host, &direct, &sign(&direct, &issuer))
-                .unwrap();
-            issued(&space);
-        }
-        reopen(&issued);
-        let third;
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            third = f.recompile(&mut space, 3);
-            assert!(
-                space
-                    .record_succession(&Host, &link(PlanHash([9; 32]), third, &issuer, lineage))
-                    .is_err()
-            );
-            denied(&space);
-        }
-        reopen(&denied);
-        let chain = |space: &UpgradeSpace<'_>| {
-            delegated(space);
-            for plan in [first, second, third] {
-                assert!(space.endorsement_holds(&Host, &root, plan, on).unwrap());
-            }
-        };
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            space
-                .record_succession(&Host, &link(second, third, &delegate, lineage))
-                .unwrap();
-            assert!(
-                space
-                    .revoke_endorsement(
-                        &Host,
-                        &root,
-                        &signed(
-                            &other,
-                            &commonfabric_core_identity::cose::to_be_signed(
-                                &root.revocation_bytes()
-                            )
-                        )
-                    )
-                    .is_err()
-            );
-            chain(&space);
-        }
-        reopen(&chain);
-        let revoked = |space: &UpgradeSpace<'_>| {
-            denied(space);
-            for plan in [first, second, third] {
-                assert!(!space.endorsement_holds(&Host, &root, plan, on).unwrap());
-            }
-        };
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            space
-                .revoke_endorsement(
-                    &Host,
-                    &root,
-                    &signed(
-                        &issuer,
-                        &commonfabric_core_identity::cose::to_be_signed(&root.revocation_bytes()),
-                    ),
-                )
-                .unwrap();
-            revoked(&space);
-            space.endorse(&Host, &root, &sign(&root, &issuer)).unwrap();
-        }
-        reopen(&revoked);
-        {
-            let mut store = Store::open(path).unwrap();
-            let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
-            f.change_source(&mut space);
-        }
-        reopen(&|space| {
-            let chain = space.succession_chain().unwrap();
-            assert_eq!(
-                chain.iter().map(|i| i.same_bundle).collect::<Vec<_>>(),
-                [true, true, false]
-            );
-            revoked(space);
-        });
-    }
-
     pub fn run(case: &str, dir: &Path) {
         let f = Fixture::new();
         let path = dir.join("space");
         match case {
-            "trust" => trust(&f, &path),
             "life" => life(&f, &path),
             "recover" => recover(&f, &path),
             _ => panic!(),

@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_protocol::{
     describe::{DESCRIBED, Described},
     outcome_query::{SETTLED, Settled},
-    protocol::{ClientMessage, FrameMessage, UnsubscribeMessage},
+    protocol::{ClientMessage, FrameMessage, SUBSCRIBE, UnsubscribeMessage},
     resolve::{RESOLVED, ResolvedMessage},
     space::{CREATED, Created, NONCE, Nonce},
     wire::Reader,
@@ -14,6 +14,12 @@ use std::sync::{
     Mutex,
     atomic::{AtomicU32, Ordering},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// How many requests of one session may wait for their first reply. A server
+/// ends a session whose mailbox is full, and that holds 32 messages. The rest
+/// is left for messages without a reply, such as renewals and unsubscribes.
+pub(super) const MAX_UNANSWERED: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Key {
@@ -34,10 +40,20 @@ impl Key {
 
 type Packet = Result<Bytes>;
 
-#[derive(Default)]
 pub(super) struct Routes {
     next: AtomicU32,
     state: Mutex<State>,
+    unanswered: Arc<Semaphore>,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            next: AtomicU32::default(),
+            state: Mutex::default(),
+            unanswered: Arc::new(Semaphore::new(MAX_UNANSWERED)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -55,6 +71,7 @@ impl Routes {
         }
         state.closed = true;
         state.failure = failure.cloned();
+        self.unanswered.close();
         for (_, tx) in std::mem::take(&mut state.pending) {
             if let Some(f) = failure {
                 let _ = tx.try_send(Err(f.clone().into()));
@@ -78,6 +95,7 @@ impl Routes {
                 json!({"status":"busy","retry_after_ms":retry_after_ms})
             }
             Refusal::NotFound => json!({"status":"refused","class":"not-found"}),
+            Refusal::Unavailable => json!({"status":"refused","class":"unavailable"}),
             Refusal::Limit { limit, value } => json!({
                 "status":"refused", "class":"budget",
                 "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
@@ -149,12 +167,22 @@ pub(crate) struct Inbox {
     routes: Arc<Routes>,
     key: Key,
     rx: mpsc::Receiver<Packet>,
+    /// Sent when this is dropped. A read of one answer has it until then, so
+    /// that the deployment does not evaluate a view for nobody.
     unsubscribe: Option<(mpsc::Sender<Command>, Command, tokio::runtime::Handle)>,
+    follow: bool,
+    /// Held until the first reply.
+    unanswered: Option<OwnedSemaphorePermit>,
 }
 
 impl Inbox {
     pub(crate) async fn receive(&mut self) -> Packet {
-        self.rx.recv().await.ok_or_else(|| {
+        let packet = self.rx.recv().await;
+        if !self.follow {
+            self.unsubscribe = None;
+        }
+        self.unanswered = None;
+        packet.ok_or_else(|| {
             if self.routes.state.lock().unwrap().closed {
                 crate::ClientError::Unreachable("Session ended".into())
             } else {
@@ -205,7 +233,7 @@ impl Client {
         // Exhaustion requires a fresh session. A late reply must never match a new request.
         self.routes
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map(|n| n + 1)
             .map_err(|_| "Session request IDs exhausted".into())
     }
@@ -233,10 +261,13 @@ impl Client {
         bytes: Vec<u8>,
         follow: bool,
     ) -> Result<Inbox> {
+        let opens_view = session::kind(&bytes) == Some(SUBSCRIBE);
         let command = self.command(bytes)?;
+        // This fails once the session has closed, which is reported below.
+        let unanswered = self.routes.unanswered.clone().acquire_owned().await.ok();
         let permit = self.commands.reserve().await.map_err(|_| disconnected())?;
         let unsubscribe = match key {
-            Key::Request(sub_id) if follow => Some((
+            Key::Request(sub_id) if opens_view => Some((
                 self.commands.clone(),
                 self.command(ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id }).encode()?)?,
                 tokio::runtime::Handle::current(),
@@ -261,6 +292,8 @@ impl Client {
             key,
             rx,
             unsubscribe,
+            follow,
+            unanswered,
         })
     }
 
@@ -325,4 +358,33 @@ fn routes_burst_failures_and_receipts_without_padding() {
         .unwrap();
     assert!(rx.try_recv().unwrap().is_err());
     assert!(rx.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn a_refused_request_says_why() {
+    use commonfabric_core_protocol::protocol::RefusalMessage;
+    for (reason, expected) in [
+        (Refusal::Refused, json!({"status":"refused"})),
+        (
+            Refusal::NotFound,
+            json!({"status":"refused","class":"not-found"}),
+        ),
+        (
+            Refusal::Unavailable,
+            json!({"status":"refused","class":"unavailable"}),
+        ),
+    ] {
+        let routes = Routes::default();
+        let mut reply = routes.listen_for_close();
+        let refusal = RefusalMessage {
+            seq: 1,
+            sub_id: 0,
+            request_id: 1,
+            reason,
+        };
+        let message = ServerMessage::Refusal(refusal).encode().unwrap();
+        routes.dispatch(message.into(), &mut 0).unwrap();
+        let error = reply.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.downcast_ref::<Failure>().unwrap().0, expected);
+    }
 }

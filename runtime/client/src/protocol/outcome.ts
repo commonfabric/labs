@@ -2,6 +2,7 @@
 
 import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
 import { type BlobRef, readBlobRef, writeBlobRef } from "./blob.ts";
+import { limits } from "./limits.ts";
 import type { Positions } from "./messages.ts";
 
 /** Typed return values. Numeric field IDs retain the plan's record layout. */
@@ -64,23 +65,46 @@ const classes = [
   "budget",
   "unavailable",
   "stale-render",
+  "role",
+  "session",
+  "unsupported",
 ] as const;
+
+/**
+ * What the last three classes state beside their name, in wire order. It
+ * follows from the plan, the session or the server's build, and says nothing
+ * about data.
+ */
+const cases = {
+  role: ["sender", "reader", "writer", "owner"],
+  session: ["ended", "scope"],
+  unsupported: [
+    "branch",
+    "call",
+    "argument",
+    "tab-value",
+    "file",
+    "linked",
+    "instance",
+    "tables",
+    "service",
+    "agent-queue",
+    "proposal",
+  ],
+} as const;
+
+/** A class of refusal that states a case without a label. */
+type Stated = {
+  readonly [C in keyof typeof cases]: {
+    readonly class: C;
+    /** Missing if this client does not know the case. */
+    readonly case?: typeof cases[C][number];
+    readonly detail?: never;
+  };
+}[keyof typeof cases];
 
 /** Static identifier for a rejection or refusal. */
 export type ReasonClass = typeof classes[number];
-
-/** The bounds a `budget` reason can name, in wire order. */
-export const limits = [
-  "event-bytes",
-  "fuel",
-  "commit-pages",
-  "elements",
-  "value-bytes",
-  "rows",
-  "hops",
-  "call-depth",
-  "value-depth",
-] as const;
 
 /** A bound that was reached and its value. */
 export interface Bound {
@@ -106,6 +130,7 @@ export type Reason =
     };
   }
   | { readonly class: "budget"; readonly detail?: Bound }
+  | Stated
   | {
     readonly class: "not-found" | "unavailable" | "stale-render";
     readonly detail?: never;
@@ -189,6 +214,16 @@ function checkLabel(bytes: Bytes) {
       case 3:
       case 4:
         return text();
+      case 5:
+        text();
+        return text();
+      case 6:
+        text();
+        text();
+        text();
+        text();
+        r.bytes(32);
+        return;
       default:
         return invalid();
     }
@@ -395,6 +430,11 @@ function readReason(
   }
   if (!bytes.length) return { reason: { class: code }, present: false };
   const d = new FrameReader(bytes, "payload");
+  if (code === "role" || code === "session" || code === "unsupported") {
+    const stated = { class: code, case: cases[code][d.u8()] } as Stated;
+    d.end();
+    return { reason: stated, present: false };
+  }
   let reason: Reason;
   switch (code) {
     case "handler":
@@ -447,7 +487,14 @@ function writeReason(
 ): void {
   w.u8(classes.indexOf(reason.class));
   const d = new FrameWriter("payload");
-  if (reason.detail !== undefined) {
+  if (
+    reason.class === "role" || reason.class === "session" ||
+    reason.class === "unsupported"
+  ) {
+    const known: readonly string[] = cases[reason.class];
+    // A case that this client does not know stays unknown to the next reader.
+    d.u8(reason.case === undefined ? 255 : known.indexOf(reason.case));
+  } else if (reason.detail !== undefined) {
     switch (reason.class) {
       case "handler":
         d.text(reason.detail);

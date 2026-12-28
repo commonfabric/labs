@@ -269,6 +269,13 @@ pub struct ExportRevision {
     pub instance: [u8; 32],
     pub plan: commonfabric_core_ir::plan::PlanHash,
     pub export_rev: u64,
+
+    /// The batch at which the supplier last loaded its image. A load can
+    /// follow a change that no row write reports, such as a new value for an
+    /// input that no row holds yet. A producer counts `export_rev` on its own,
+    /// so the two numbers have no common order.
+    pub loaded: u64,
+
     pub authority: commonfabric_core_kernel::MemoPosition,
     pub roles: u64,
     pub clock: u64,

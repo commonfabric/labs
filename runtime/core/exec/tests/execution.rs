@@ -10,7 +10,7 @@ use commonfabric_core_exec::{
     subs::{Delta, FrameSnapshot, Subscription, SubscriptionManager, ViewWindow},
 };
 use commonfabric_core_ir::{
-    identity::{Cause, SpaceIdentity, mint},
+    identity::{Cause, SpaceIdentity, mint, mint_in_event},
     plan::*,
 };
 use commonfabric_core_kernel::{
@@ -21,7 +21,10 @@ use commonfabric_core_reference::plan_exec::{
 };
 
 fn oracle_world(world: &World) -> oracle::World {
+    let public = LabelDictionary::new().public();
+    let time = oracle::Datum::new(oracle::Value::Time(0), public);
     let mut result = oracle::World {
+        context: [(ContextValue::Time, time)].into(),
         existence: BTreeMap::clone(&world.existence),
         policies: world
             .policies
@@ -354,6 +357,7 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
             allocations: vec![],
         }],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: None,
             request_id: None,
@@ -434,6 +438,147 @@ fn withheld_group_contributions_produce_the_same_refusal() {
             &mut EvalCounters::default(),
         );
         assert!(matches!(result, Err(Refusal::Refused)));
+    }
+}
+
+/// The compiler makes no such plan. A plan can group by a record that it does
+/// not read, and which rows share a group still depends on what is in it.
+#[test]
+fn a_group_has_the_labels_of_the_values_in_its_key() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+    let mut plan = fixture();
+    let author = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(INT))].into(),
+        },
+    );
+    let note = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(author))].into(),
+        },
+    );
+    let notes = plan_type(&mut plan, TypeDef::Array { element: note });
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(author)), (COUNT, field(INT))].into(),
+        },
+    );
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: notes,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let mut by = PureBody::new(vec![note]);
+    let value = by.add(
+        author,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: KEY.0,
+        },
+    );
+    let by = by.finish(&mut plan, author, value);
+    let count = Aggregate {
+        kind: AggregateKind::Count,
+        value: None,
+        predicate: None,
+        empty: None,
+    };
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: note,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                },
+                QueryNode {
+                    row_type: group,
+                    operator: Operator::Group {
+                        from: edge(0, note),
+                        key: by,
+                        aggregates: [(COUNT, count)].into(),
+                        site: SiteId([35; 32]),
+                    },
+                },
+            ],
+            output: edge(1, group),
+            inputs: [ViewInput::Binding { input }].into(),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let reader = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let authority = Default::default();
+    let public = labels.public();
+    let mut owned_by = |user: &str| {
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(user.into())]],
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (own, other) = (owned_by("reader"), owned_by("other"));
+    let record = |value: Datum| Datum::new(Value::Record([(KEY.0, value)].into()), public.clone());
+    for (label, authors, counts) in [
+        (&public, [7, 7], vec![2]),
+        (&own, [7, 7], vec![2]),
+        (&own, [7, 8], vec![1, 1]),
+        // Nobody learns whether two values are equal that they may not read.
+        (&other, [7, 7], vec![]),
+        (&other, [7, 8], vec![]),
+    ] {
+        let rows = authors.iter().enumerate().map(|(i, &author)| {
+            let id = key(&identity, i as u64).id;
+            OutputRow {
+                id,
+                order: std::rc::Rc::new(QueryOrder::Ordinal(i as u64)),
+                record: record(record(Datum::new(Value::Int(author), label.clone()))),
+            }
+        });
+        let bindings = [(input, rows.collect())].into();
+        let evaluator =
+            Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
+        let result = evaluator.query(query, &[], &mut labels, 65_536, &mut Default::default());
+        if counts.is_empty() {
+            assert!(matches!(result, Err(Refusal::Refused)), "{authors:?}");
+            continue;
+        }
+        let output = result.unwrap();
+        let mut found: Vec<_> = output
+            .rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row.record.label, *label, "{authors:?}");
+                let count = row.field(COUNT).unwrap();
+                assert_eq!(count.label, *label, "{authors:?}");
+                let Value::Int(count) = *count.value else {
+                    panic!("expected a count");
+                };
+                count
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, counts, "{authors:?}");
+        assert_eq!(output.existence, *label, "{authors:?}");
     }
 }
 
@@ -1065,6 +1210,7 @@ fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_event
     assert_eq!(event.subscription, 1);
 
     let delta = |subscription, row| ConfirmedDelta {
+        session: vec![],
         subscription,
         request_id: None,
         policy: None,
@@ -1148,6 +1294,13 @@ fn a_reply_encoding_failure_preserves_pending_and_rendered_state() {
 
 fn click(instance: u32) -> Gesture {
     click_on(InstanceRef::Explicit(instance))
+}
+
+/// Checks that a press on an element that the page removed sends nothing.
+fn assert_gone(core: &mut BrowserCore, instance: u32, now: f64) {
+    let submission = core.submit(click(instance), now).unwrap();
+    assert_eq!(submission.render.changes, [Change::Outdated]);
+    assert!(submission.event.is_none());
 }
 
 fn click_on(instance: InstanceRef) -> Gesture {
@@ -1266,7 +1419,7 @@ fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     core.first(baseline(&fixture())).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
     assert!(matches!(
-        core.gesture_with(click(instance), 0., true, Ok),
+        core.gesture_with(click(instance), 0., GestureMode::Preview, Ok),
         Err(Refusal::Refused)
     ));
     let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
@@ -1570,12 +1723,14 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
     for _ in 0..2 {
-        let preview = core.gesture_with(click(instance), 1., true, Ok).unwrap();
+        let preview = core
+            .gesture_with(click(instance), 1., GestureMode::Preview, Ok)
+            .unwrap();
         assert!(preview.render.changes.is_empty() && preview.children.is_empty());
         assert!(preview.event.unwrap().id.ends_with(&1u64.to_le_bytes()));
     }
     assert!(matches!(
-        core.gesture_with(click(instance), 1000., true, Ok),
+        core.gesture_with(click(instance), 1000., GestureMode::Preview, Ok),
         Err(Refusal::Refused)
     ));
     let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
@@ -1730,6 +1885,7 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(denied),
             request_id: None,
@@ -1785,6 +1941,7 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 subscription: 1,
                 space_position: 2,
@@ -2000,6 +2157,48 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
             oracle::interpret_handler(&plan, HANDLER, expected, &env, &mut labels, 64).unwrap(),
         );
     }
+}
+
+// DATA-17. The store keeps rows in the order of their identifiers.
+#[test]
+fn the_rows_of_an_event_follow_those_of_an_earlier_second() {
+    use commonfabric_core_exec::runtime::{self, Staged};
+
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let mut ids = Vec::new();
+    for time in 1_790_000_000..1_790_000_032 {
+        let viewer = Session::authenticated(
+            "reader".into(),
+            labels.public(),
+            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+            vec![0],
+            vec![],
+            time,
+        );
+        let (bindings, writers) = Default::default();
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let key = Datum::new(Value::Int(1), labels.public());
+        let event = Datum::new(Value::Record([(KEY.0, key)].into()), labels.public());
+        let ingress = u64::MAX - time as u64;
+        let run = evaluator.run_handler(HANDLER, vec![event], ingress, &mut labels, 64);
+        let changes = run.unwrap().changes;
+        let [
+            Staged {
+                change: runtime::Change::Create(row, _),
+                ..
+            },
+        ] = changes.as_slice()
+        else {
+            panic!("{changes:?}")
+        };
+        assert_eq!(row.id.as_bytes()[..5], time.to_be_bytes()[3..]);
+        ids.push(row.id);
+    }
+    assert!(ids.is_sorted());
 }
 
 fn request(verified: &commonfabric_core_exec::VerifiedPlan, viewer: Session) -> Subscription {
@@ -3132,8 +3331,32 @@ fn mounted_references_route_both_field_and_verb_gestures() {
     }
 }
 
+/// CLIENT-46: the server compares the place that a page predicted with its own.
 #[test]
-fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependents() {
+fn each_run_of_one_plan_gives_a_new_row_the_same_place() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut other = plan.clone();
+    other.header.lineage = LineageId([7; 32]);
+    let place = |plan: &ExecutablePlan| {
+        let mut first = baseline(plan);
+        first.rows.clear();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!()
+        };
+        core.submit(click(instance), 1.).unwrap();
+        let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        let (_, cause) = follow.causes.iter().next().unwrap();
+        cause.creation.place.unwrap()
+    };
+    assert_eq!(place(&plan), place(&plan));
+    assert_ne!(place(&plan), place(&other));
+}
+
+#[test]
+fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_event() {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     for allocated in [false, true] {
@@ -3150,14 +3373,10 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
         assert_eq!(follow.causes.len(), 1);
         let (provisional, cause) = follow.causes.iter().next().unwrap();
         assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
-        assert_eq!(
-            cause,
-            &AllocationCause {
-                event: create.id.clone(),
-                site: SiteId([3; 32]),
-                ordinal: 0
-            }
-        );
+        assert_eq!(cause.event, create.id);
+        let made = &cause.creation;
+        assert_eq!((made.site, made.ordinal), (SiteId([3; 32]), 0));
+        assert!(made.place.is_some());
         let mut allocations = vec![Allocation {
             site: SiteId([4; 32]),
             ordinal: 0,
@@ -3170,17 +3389,24 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 confirmed: [8; 32],
             });
         }
-        let settlement = Settlement {
+        let created = Settlement {
             id: create.id,
             outcome: Outcome::Committed,
             allocations,
         };
-        for sequence in 2..=3 {
+        // The server can find the row by its place although the answer lists
+        // no row with the predicted ordinal.
+        let refused = Settlement {
+            id: follow.id.clone(),
+            outcome: Outcome::Refused,
+            allocations: vec![],
+        };
+        for (sequence, settlement) in (2..).zip([created.clone(), created, refused]) {
             core.frame(Frame {
                 sequence,
                 plans: vec![],
                 deltas: vec![],
-                settlements: vec![settlement.clone()],
+                settlements: vec![settlement],
             })
             .unwrap();
             let batch = core.tick(3.).unwrap();
@@ -3188,10 +3414,59 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 batch.changes.iter().any(
                     |change| matches!(change,Change::Refused{event:Some(id)} if id==&follow.id)
                 ),
-                !allocated && sequence == 2
+                sequence == 4
             );
         }
     }
+}
+
+// DATA-17. The browser cannot compute the server's identifiers, whatever the
+// time. It names its row by its own key and the time of the click, and the
+// receipt replaces that name.
+#[test]
+fn a_row_predicted_in_one_second_takes_the_identifier_of_a_commit_in_the_next() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut first = baseline(&plan);
+    first.rows.clear();
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let [Change::Mount { instance, .. }] = core.tick(1_000.).unwrap().changes[..] else {
+        panic!()
+    };
+    let create = core.submit(click(instance), 1_900.).unwrap().event.unwrap();
+    // A repaint in the next second runs the prediction again.
+    core.tick(2_100.).unwrap();
+    let follow = core.submit(click(instance), 2_100.).unwrap().event.unwrap();
+    let (&predicted, cause) = follow.causes.iter().next().unwrap();
+    assert_eq!(cause.event, create.id);
+    assert_eq!(predicted.as_bytes()[..5], [0, 0, 0, 0, 1]);
+    assert_eq!(follow.owning_row, Some(*predicted.as_bytes()));
+
+    let site = SiteId([3; 32]);
+    let server = SpaceIdentity::new(&[9; 32]);
+    let created = Cause::Created {
+        ingress: 12,
+        site,
+        ordinal: 0,
+    };
+    let stored = *mint_in_event(&server, 2, &created).as_bytes();
+    let mut row = confirmed(2, 2);
+    row.row.id = stored;
+    let mut commit = settled(2, create.id.clone(), Outcome::Committed);
+    commit.settlements[0].allocations.push(Allocation {
+        site,
+        ordinal: 0,
+        confirmed: stored,
+    });
+    commit.deltas = delta(2, vec![RowEdit::Put(Box::new(row))]).deltas;
+    core.frame(commit).unwrap();
+    let batch = core.tick(2_200.).unwrap();
+    let refused = |change: &Change| matches!(change, Change::Refused { .. });
+    assert!(!batch.changes.iter().any(refused), "{batch:?}");
+    let next = core.submit(click(instance), 2_300.).unwrap().event.unwrap();
+    assert_eq!(next.owning_row, Some(stored));
+    assert!(!next.dependencies.contains(&create.id));
 }
 
 #[test]
@@ -3269,6 +3544,7 @@ fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             subscription: 1,
             space_position: sequence,
@@ -3321,7 +3597,7 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
         );
         core.unsubscribe(2);
         assert!(core.tick(2.).unwrap().changes.is_empty());
-        assert!(core.submit(click(old), 2.).is_err());
+        assert_gone(&mut core, old, 2.);
         let mut independent = baseline(&plan);
         independent.subscription.id = 3;
         independent.subscription.space = vec![2];
@@ -3403,7 +3679,7 @@ fn tick_composed_removes_only_the_expired_child() {
             instance: Id::from_bytes([4; 32]),
             plan: hash,
             view: VIEW,
-            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()).into(),
         }
     };
     first.policy.mounts = Some(vec![
@@ -3499,7 +3775,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         instance: id,
         plan: first.subscription.plan,
         view: first.subscription.view,
-        changes: [((first.subscription.view, 0), edits)].into(),
+        changes: views::Changes::from([((first.subscription.view, 0), edits)]).into(),
     }]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
@@ -3513,6 +3789,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(BrowserPolicy {
                 mounts: Some(vec![]),
@@ -3876,36 +4153,11 @@ fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
     first.session.id = vec![2];
     core.first(first).unwrap();
     let renewed = core.tick(1000.).unwrap();
-    assert!(
-        renewed.changes.is_empty(),
-        "expected no DOM teardown on identical renewal baseline, got {:?}",
-        renewed.changes
-    );
-}
-
-#[test]
-fn retained_mounts_accept_gestures_only_after_the_replacement_is_published() {
-    let mut core = BrowserCore::default();
-    let mut first = baseline(&fixture());
-    core.first(first.clone()).unwrap();
-    let instance = hole(&core.tick(0.).unwrap(), 1);
-    first.sequence = 2;
-    core.first(first).unwrap();
-    assert!(matches!(
-        core.submit(click(instance), 0.),
-        Err(Refusal::Refused)
-    ));
     assert_eq!(
-        core.tick_with(0., |_| Err::<(), _>(Refusal::Limit)),
-        Err(Refusal::Limit)
+        renewed.changes,
+        [Change::Baseline],
+        "expected no DOM teardown on identical renewal baseline"
     );
-    assert!(matches!(
-        core.submit(click(instance), 0.),
-        Err(Refusal::Refused)
-    ));
-    core.tick(0.).unwrap();
-    let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
-    assert!(event.id.ends_with(&1u64.to_le_bytes()));
 }
 
 #[test]
@@ -4119,6 +4371,87 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
     }
 }
 
+/// A browser can tell a row that it gets from one that it does not get. So the
+/// row must have nothing that its person may not read: no stored label, no label
+/// that the plan declares, and no private field that the row lacks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
+    let public = fixture();
+    let mut private = fixture();
+    let readers = |value: &str| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind: atom_kind::USER,
+                    parameters: vec![AtomParameter::Principal {
+                        value: value.into(),
+                    }],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        authorized_writers: None,
+        represented_principal: None,
+    };
+    private.policies.insert(PolicyId(11), readers("ada"));
+    let relation = private.relations.get_mut(&REL).unwrap();
+    relation.fields.get_mut(&KEY).unwrap().floor = Some(PolicyId(11));
+
+    let plain = confirmed(1, 1);
+    let mut empty = plain.clone();
+    empty.row.fields.clear();
+    let mut labeled = plain.clone();
+    labeled.row.field_labels.insert(KEY.0, 1);
+    let mut unknown = plain.clone();
+    unknown.row.labels.existence = 2;
+    let mut evidence = plain.clone();
+    evidence.row.labels.integrity = 1;
+    let mut expired = plain.clone();
+    expired.row.expiry = Some(-1);
+    let class = |id| {
+        (id == 1).then(|| Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            integrity: vec![],
+        })
+    };
+    // The answers for Ada and for Ben.
+    for (plan, row, expected) in [
+        (&public, &plain, [true, true]),
+        (&public, &empty, [true, true]),
+        (&public, &labeled, [true, false]),
+        (&public, &unknown, [false, false]),
+        (&public, &evidence, [false, false]),
+        (&public, &expired, [false, false]),
+        (&private, &plain, [true, false]),
+        (&private, &empty, [true, false]),
+        (&private, &labeled, [true, false]),
+    ] {
+        let verified = verify_plan(plan).unwrap();
+        let mut first = baseline(plan);
+        for (person, expected) in ["ada", "ben"].into_iter().zip(expected) {
+            first.session.principal = person.into();
+            let release = release::Release {
+                plan: &verified,
+                policy: &first.policy,
+                session: &first.session,
+            };
+            let labels = LabelDictionary::new();
+            let (viewer, display) = first.policy.session(&first.session, 0, &labels).unwrap();
+            let clearances = [viewer.clearance(), &display];
+            let mut admission = release.admission(clearances, class).unwrap();
+            for _ in 0..2 {
+                assert_eq!(admission.admits(row), expected, "{person}, {row:?}");
+            }
+        }
+    }
+}
+
 fn linked_plan() -> ExecutablePlan {
     let mut plan = fixture();
     let ty = TypeId(9);
@@ -4217,6 +4550,31 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
     });
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_ok());
     assert!(CheckedFrame::check(&commit, &[], &removed, &releases).is_err());
+
+    // Without a policy, a frame brings only values of the session. The
+    // recipient keeps its rows.
+    let mut values = delta(3, vec![]);
+    values.deltas[0].policy = None;
+    let kept = CheckedFrame::check(&values, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    assert!(CheckedFrame::check(&commit, &[], &kept, &releases).is_ok());
+    assert!(CheckedFrame::check(&values, &[], &state, &foreign).is_err());
+    let mut later = first.policy.clone();
+    later.time += 1;
+    let release = Release {
+        plan: &verified,
+        policy: &later,
+        session: &first.session,
+    };
+    assert!(CheckedFrame::check(&values, &[], &state, &[(1, release)].into()).is_err());
+    // Such a frame does not answer a request for a window.
+    values.deltas[0].request_id = Some(2);
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+    values.deltas[0].request_id = None;
+    values.deltas[0].edits = vec![RowEdit::Put(Box::new(linked(3, 1)))];
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+
     commit.settlements[0].id = vec![2];
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_err());
 }
@@ -4817,13 +5175,48 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         BytesSha256,
     ];
     [
+        (MathAbs, LibraryOp::Numeric("abs")),
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSplit, LibraryOp::String("split")),
+        (StringSubstring, LibraryOp::String("substring")),
+        (StringCharAt, LibraryOp::String("charAt")),
+        (StringIndex, LibraryOp::String("index")),
+        (StringAt, LibraryOp::String("at")),
+        (StringCharCodeAt, LibraryOp::String("charCodeAt")),
+        (StringCodePointAt, LibraryOp::String("codePointAt")),
+        (StringIndexOf, LibraryOp::String("indexOf")),
+        (StringLastIndexOf, LibraryOp::String("lastIndexOf")),
+        (StringIncludes, LibraryOp::String("includes")),
+        (StringStartsWith, LibraryOp::String("startsWith")),
+        (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
+        (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
+        (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
+        (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
+        (
+            ArrayToSpliced,
+            LibraryOp::Collection(Family::Array, "toSpliced"),
+        ),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
     ]
     .into_iter()
     .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
@@ -6257,6 +6650,7 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             subscription: 1,
             request_id: Some(2),
             policy: None,
@@ -6447,15 +6841,40 @@ mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    try_compile_pattern(source).unwrap_or_else(|refused| panic!("{refused}"))
+}
+
+/// Compiles a pattern, or says why the compiler refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_compile_pattern(
+    source: &str,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
+    compile_version(source, None)
+}
+
+/// Compiles a new pattern or updates the pattern with this lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_version(
+    source: &str,
+    lock: Option<commonfabric_core_compiler::PlanLock>,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+    let mut modules = BTreeMap::from([("main.tsx".into(), source.into())]);
+    if source.contains("./guest.js") {
+        modules.insert("guest.js".into(), "// Guest SDK".into());
+        modules.insert("index.html".into(), "<main></main>".into());
+    }
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
+        modules,
+        lock_mode: match lock {
+            Some(_) => LockMode::Update,
+            None => LockMode::Init,
+        },
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -6463,9 +6882,9 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
         ..
     } = response
     else {
-        panic!("{response:?}")
+        return Err(format!("{response:?}"));
     };
-    compiled
+    Ok(compiled)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6477,20 +6896,51 @@ mod derived_requests;
 mod handler_admission;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failed_statements.rs"]
+mod failed_statements;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/public_first.rs"]
+mod public_first;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/updated_pattern.rs"]
+mod updated_pattern;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/arrays.rs"]
+mod arrays;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]
 mod json;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/texts.rs"]
+mod texts;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]
 mod bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/new_rows.rs"]
+mod new_rows;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]
 mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generic_helpers.rs"]
+mod generic_helpers;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/statements.rs"]
+mod statements;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
@@ -6508,12 +6958,26 @@ mod foreign_files;
 #[path = "execution/lookups.rs"]
 mod lookups;
 
+#[path = "execution/new_baseline.rs"]
+mod new_baseline;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provenance.rs"]
+mod provenance;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provider_calls.rs"]
+mod provider_calls;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/unions.rs"]
 mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
+
+#[path = "execution/elements.rs"]
+mod elements;
 
 #[test]
 fn dynamic_style_checks_the_whole_declaration_list() {
@@ -6807,7 +7271,7 @@ fn t_label_4_participant_changes_and_expiry_gate_row_and_field_delivery() {
 }
 
 #[test]
-fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
+fn instance_readers_resolve_as_alternatives_and_a_missing_role_refuses() {
     use commonfabric_core_exec::cfc::resolve_readers;
     let role = |input| PolicyAtom {
         kind: atom_kind::USER,
@@ -6833,8 +7297,10 @@ fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
     for name in ["sender", "recipient", "delegate"] {
         assert!(clauses[0].contains(&Atom::User(name.into())))
     }
+    // A role without people adds nobody.
     roles.insert(InputId(2), vec![]);
-    assert!(resolve_readers(&policy, "viewer", &roles).is_err());
+    let clauses = resolve_readers(&policy, "viewer", &roles).unwrap();
+    assert_eq!(clauses, [[Atom::User("sender".into())]]);
     roles.remove(&InputId(2));
     assert!(resolve_readers(&policy, "viewer", &roles).is_err());
 }

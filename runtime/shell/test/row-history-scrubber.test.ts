@@ -178,7 +178,7 @@ function fixture() {
       views.push("closed");
     },
   };
-  const controller = new HistoryScrubberController(client, view);
+  const controller = new HistoryScrubberController(() => client, view);
   return {
     client,
     controller,
@@ -381,7 +381,7 @@ describe("HistoryScrubberController", () => {
         );
         expect(joined.kind).toBe("committed");
         let readable = false;
-        const controller = new HistoryScrubberController(driver, {
+        const controller = new HistoryScrubberController(() => driver, {
           async show() {
             readable = (await driver.read(1, { instance })).edits.some((e) =>
               e.kind === "place"

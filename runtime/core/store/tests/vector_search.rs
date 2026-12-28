@@ -779,6 +779,7 @@ fn text_and_vector_memberships_preserve_the_same_row_number() {
         contribution: 0,
         equality: &[],
         fields: &[Text::from("shared")],
+        tested: &[],
     };
     store
         .write(|w| {

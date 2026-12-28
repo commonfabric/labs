@@ -133,11 +133,45 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `failed-parts`, the policy of a browser delivery also names the places
+  of sub-patterns that the server could not draw
+  ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
+  session without it, those places stay empty except at the depth limit
+  (XSPACE-59), where every session gets the same text.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
+  With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
+  page that does not list it receives the refusal of the whole view instead,
+  because a list without rows would look empty. A server that opens a view of
+  another server for a page does not list it either.
+  The optional `parts` feature says that the page opens the instances it shows
+  with subscriptions of their own. The server then sends the address of each
+  instance and draws none of them (CLIENT-41).
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
-  including on replay. The optional `replica` feature covers the fields
-  and the message that [Client replica](30-client-replica.md) adds: a
+  including on replay. The optional `editor-occurrence` feature adds the
+  space, the instance, the nested patterns, the plan, the template, the row
+  and the client's number of an editor to its address, and the reason to the
+  message that closes one
+  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). With it, one
+  message holds the updates for many editors of the session. It has each
+  update once, with the addresses of the editors that get it, and the
+  updates of an editor are in their order. So a change of a text that a page
+  shows in a thousand editors is one message. The server divides a large
+  set of updates into several messages. Without the feature, a message
+  has one update for one editor, an address names an editor in the page's own
+  view and in no part of it, and the server refuses it if a part has an
+  editor at the same hole. The optional `event-provenance` feature adds
+  what the client states about the origin of the values to an event and to a
+  subscription ([CLIENT-140](09-client-and-rendering.md)). A server without the
+  feature ignores the field of an unsigned event. A signed event carries it only
+  if the server offers the feature. The optional `replica` feature covers the
+  fields and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
@@ -176,6 +210,12 @@ and the initial session on a connection deterministically uses
 and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
+
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
 
 | Message | Direction | Carries |
 | --- | --- | --- |
@@ -238,13 +278,15 @@ reads them only after it has sent `welcome`.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
-  unrestricted, expiring `represents` link that names this server, with no
-  additional session scope or `reads-for` grant. The server verifies the
-  device signature and delegation before using the genesis. It creates a
-  home space only for a missing local registration, under the ordinary
-  creation policy and quota. It must establish that the delegation is
-  unrevoked before it sends `welcome`. There is no separate reply to the
-  embedded `create`.
+  expiring `represents` link that names this server, with every space and
+  verb in scope and the `owner` role, and no additional session scope or
+  `reads-for` grant. The link may forbid further delegation, as a device's
+  does ([IDENT-10](22-identity-and-delegation.md#representing-a-principal)).
+  The server verifies the device signature and delegation before using the
+  genesis. It creates a home space only for a missing local registration,
+  under the ordinary creation policy and quota. It must establish that the
+  delegation is unrevoked before it sends `welcome`. There is no separate
+  reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -303,7 +345,8 @@ reads them only after it has sent `welcome`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. It asks for a change list if the session listed
+     `first-drawing`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -517,7 +560,11 @@ struct Welcome {
   replaces itself it writes its unsettled events to storage that the new
   build reads, or, where it cannot, it tells the person which actions
   were not confirmed and waits for the person. It never discards an
-  unsettled event without one of the two.
+  unsettled event without one of the two. An engine client whose core
+  cannot read a plan the server sends does the same, if the newest build
+  has another core. Each page does so at most once for each build, and
+  otherwise tells the person that it needs another version. A page that
+  embeds a pattern gets this message as an error and shows it itself.
 - **CONN-22.** What a client keeps between sessions, and when it stops
   being usable, is this and nothing more:
 
@@ -531,6 +578,7 @@ struct Welcome {
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
+  | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
@@ -638,7 +686,10 @@ struct Welcome {
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
   once. With storage unavailable, the client shows the three actions and
-  does not reload until the person chooses.
+  does not reload until the person chooses. A client whose core refuses a
+  plan with a section it does not know loads the newest build once. It
+  stays and reports a message when that build has the same core, or when the
+  build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

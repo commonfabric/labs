@@ -397,12 +397,13 @@ fn host_server() -> Server {
 
 /// The routes a host's page reads from its own origin, and the session
 /// routes that keep refusing every request from another origin.
-const SHARED: [&str; 7] = [
+const SHARED: [&str; 8] = [
     "/spaces/00/plans/01/files/images/icon.png",
     "/.well-known/cf-server",
     "/build-manifest.json",
     "/assets/00/main.js",
     "/api/upload",
+    "/api/upload/address",
     "/api/fetch",
     "/spaces/00/api/bootstrap",
 ];
@@ -507,6 +508,7 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
             };
             let reply = server.request(method, path, &address, &[origin]);
             assert_eq!(reply.all("access-control-allow-origin"), [origin], "{path}");
+            assert_eq!(reply.all("access-control-expose-headers"), ["retry-after"]);
             assert!(reply.varies_by_origin(), "{path}");
             let preflight = server.request("OPTIONS", path, &address, &[origin]);
             assert_eq!(preflight.status, 204, "{path}");

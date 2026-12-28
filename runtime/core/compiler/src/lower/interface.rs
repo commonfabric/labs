@@ -21,25 +21,25 @@ fn contract_shape(t: &Ty) -> String {
                         })
                         .collect::<Vec<_>>();
                     wrappers.sort();
-                    format!("{n:?}:{wrappers:?}{}", contract_shape(&f.ty))
+                    format!("{}:{}{}", quoted(n), list(&wrappers), contract_shape(&f.ty))
                 })
                 .collect::<Vec<_>>();
             format!("{{{}}}", parts.join(","))
         }
         Ty::AnyOf(items) => format!(
-            "any{:?}",
-            items.iter().map(contract_shape).collect::<Vec<_>>()
+            "any{}",
+            list(&items.iter().map(contract_shape).collect::<Vec<_>>())
         ),
         Ty::Tuple(items) => format!(
-            "tuple{:?}",
-            items.iter().map(contract_shape).collect::<Vec<_>>()
+            "tuple{}",
+            list(&items.iter().map(contract_shape).collect::<Vec<_>>())
         ),
         Ty::Literal(s) => format!("literal{:?}", s.index_key()),
         Ty::Numeric(n) => format!("number{n}"),
         Ty::Boolean(b) => b.to_string(),
         Ty::Function(args, result, effect) => format!(
-            "function({:?},{})->{}",
-            args.iter().map(contract_shape).collect::<Vec<_>>(),
+            "function({},{})->{}",
+            list(&args.iter().map(contract_shape).collect::<Vec<_>>()),
             *effect != crate::types::Effect::PURE,
             contract_shape(result)
         ),
@@ -53,11 +53,19 @@ fn contract_shape(t: &Ty) -> String {
     }
 }
 
-/// An input keeps its identity when earlier inputs are bound.
-pub(super) fn contract_input(name: &str) -> ExportFieldId {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(name.as_bytes());
-    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+pub(super) use crate::lock::contract_input;
+
+/// Quotes as JSON, whose escapes, unlike `Debug`'s, do not depend on the
+/// toolchain's Unicode tables. The two agree for text without control or
+/// unassigned characters.
+fn quoted(text: &str) -> String {
+    serde_json::Value::String(text.into()).to_string()
+}
+
+/// Lists quoted items in the layout of `Debug` for a list of strings.
+fn list(items: &[String]) -> String {
+    let items: Vec<_> = items.iter().map(|item| quoted(item)).collect();
+    format!("[{}]", items.join(", "))
 }
 
 fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
@@ -413,9 +421,6 @@ impl<'a> Lower<'a, '_> {
             return Err(fail());
         }
         let Some(local) = web.or(default.map(ViewId)) else {
-            if field.is_none() {
-                return Err(fail());
-            }
             self.plan.interface.provides.insert(id, def);
             return Ok(());
         };
@@ -496,12 +501,28 @@ impl<'a> Lower<'a, '_> {
         ty: TypeId,
         c: &'a CallExpression<'a>,
     ) -> Result<Map<FieldId, Value>> {
-        let names = &self.event_names[&(interface, verb)].clone();
         let TypeDef::Row { fields } = self.plan.types[ty.0 as usize].clone() else {
             return Err(f.fail("expected an event row"));
         };
         let mut args = Map::new();
-        match c.arguments.as_slice() {
+        let names = &self.event_names[&(interface, verb)];
+        for (field, value) in self.event_expressions(f, names, &c.arguments)? {
+            let want = self.read_type(&fields[&field]);
+            args.insert(field, self.expected(f, value, want)?);
+        }
+        Ok(args)
+    }
+
+    /// The expression that a call of a verb writes for each field of its event.
+    /// `names` are those that `verb_row` returns.
+    pub(super) fn event_expressions(
+        &self,
+        f: &Frame,
+        names: &[String],
+        arguments: &'a [Argument<'a>],
+    ) -> Result<Vec<(FieldId, &'a Expression<'a>)>> {
+        let mut args = vec![];
+        match arguments {
             [] if names.is_empty() => {}
             [Argument::ObjectExpression(o)] => {
                 for prop in &o.properties {
@@ -512,23 +533,18 @@ impl<'a> Lower<'a, '_> {
                         .key
                         .static_name()
                         .ok_or_else(|| f.fail("expected a named event argument"))?;
-                    let field = FieldId(
-                        names
-                            .iter()
-                            .position(|n| n == &key)
-                            .ok_or_else(|| f.fail("unknown event field"))?
-                            as u32,
-                    );
-                    let want = self.read_type(&fields[&field]);
-                    args.insert(field, self.expected(f, &p.value, want)?);
+                    let field = names
+                        .iter()
+                        .position(|n| n == &key)
+                        .ok_or_else(|| f.fail("unknown event field"))?;
+                    args.push((FieldId(field as u32), &p.value));
                 }
             }
             [arg] if names.len() == 1 => {
                 let e = arg
                     .as_expression()
                     .ok_or_else(|| f.fail("expected an event argument"))?;
-                let want = self.read_type(&fields[&FieldId(0)]);
-                args.insert(FieldId(0), self.expected(f, e, want)?);
+                args.push((FieldId(0), e));
             }
             _ => return Err(f.fail("expected a scalar, record, or void event")),
         }
@@ -595,4 +611,49 @@ fn a_presentation_does_not_change_the_contract_identity() {
         contract_path(Some(&original), &Ty::Record(fields.into())),
         path
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(name: &str) -> String {
+        contract_shape(&Ty::record([(name, Ty::Number)]))
+    }
+
+    #[test]
+    fn contract_shapes_quote_names_whatever_the_toolchain() {
+        // Ordinary names keep the shape, and so the contract ID, they had
+        // when names were quoted with `Debug`.
+        let number = contract_shape(&Ty::Number);
+        assert_eq!(shape("count"), format!("{{{:?}:[]{number}}}", "count"));
+        assert_eq!(shape("é\"\\"), format!("{{{:?}:[]{number}}}", "é\"\\"));
+        // U+0558 is unassigned before Unicode 18. It stays unescaped, and a
+        // control character takes JSON's escape.
+        assert_eq!(shape("a\u{558}"), format!("{{\"a\u{558}\":[]{number}}}"));
+        assert_eq!(shape("a\u{1}"), format!("{{\"a\\u0001\":[]{number}}}"));
+    }
+
+    #[test]
+    fn function_shapes_quote_arguments_whatever_the_toolchain() {
+        let function = |name| {
+            let args = Rc::new(vec![Ty::record([(name, Ty::Number)])]);
+            contract_shape(&Ty::Function(
+                args,
+                Rc::new(Ty::Number),
+                crate::types::Effect::PURE,
+            ))
+        };
+        let number = contract_shape(&Ty::Number);
+        assert_eq!(
+            function("count"),
+            format!("function({:?},false)->{number}", [shape("count")])
+        );
+        // The argument's shape is quoted again. U+0378 is unassigned, and
+        // stays unescaped.
+        assert_eq!(
+            function("a\u{378}"),
+            format!("function([\"{{\\\"a\u{378}\\\":[]{number}}}\"],false)->{number}")
+        );
+    }
 }

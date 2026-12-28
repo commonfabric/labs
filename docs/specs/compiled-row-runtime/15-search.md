@@ -120,11 +120,11 @@ placeholders that
   an argument, and its components are not read by index. A component that
   is not finite is a fault where the vector is made. A vector value also
   holds its _origin_: for a vector from a sink, the digest of the model and
-  the dimension the sink's binding names (SEARCH-30), and for one from
-  `toVector`, its dimension. The type cannot name these, because a sink is
-  bound after the pattern is compiled, and a vector stored in a field under
-  one binding is still there under the next. Two vectors are compared only
-  when their origins are equal (SEARCH-23).
+  the dimension the sink's service names (SEARCH-30), and for one from
+  `toVector`, its dimension. The type cannot name these, because a
+  deployment can change its service after the pattern is compiled, and a
+  vector stored in a field under one service is still there under the next.
+  Two vectors are compared only when their origins are equal (SEARCH-23).
 
 ### Tokens
 
@@ -395,8 +395,8 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
 - **SEARCH-30.** `embed({ sink, text })` is a request from a derived value
   ([Effects and agents](10-effects-and-agents.md#requests-from-derived-values)).
   Its sink is declared repeatable, and its response type is
-  `Vector<sink>`. The sink's binding names the model and the dimension, and
-  both are part of the request's digest, so binding the sink to another
+  `Vector<sink>`. The sink's service names the model and the dimension, and
+  both are part of the request's digest, so a service with another
   model requests new embeddings and no vector from one model is compared
   with a vector from another.
 - **SEARCH-31.** The per-row derived relation that holds a call site's keys
@@ -405,9 +405,8 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   when the row's text is written and not when someone first searches. The
   requests of many rows are one firing (EFFECT-28), are coalesced
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
-  charged to the configured payer (EFFECT-53). No viewer's demand fires
-  these requests, so their payer is not a viewer. Until a row's response
-  is `ok`, the row is left out of the search (SEARCH-2).
+  charged to the payer of EFFECT-53. Until a row's response is `ok`, the
+  row is left out of the search (SEARCH-2).
 - **SEARCH-32.** The label of the text has to flow to the sink's ceiling
   (EFFECT-23). A row whose text does not is never sent, its embedding reads
   as an error that says so, and the row is left out. A vector carries the
@@ -470,20 +469,33 @@ export default pattern((state: PatternState<Input>) => {
   and there is one element per row, so the statistics are those of the
   collection mapped. The result's elements are the mapped ones.
 - **SEARCH-39.** A search over a `filter` of a collection reads the
-  collection's index, divided into parts, when the predicate is a
-  conjunction by `&&` of terms of two kinds: a term computed from the row
-  alone, and a comparison by `===` of a value computed from the row alone
-  with a parameter. A _parameter_ is a value that is the same for every row
-  the filter tests, such as an input, a session-scope field, or a field of
-  one row the query looked up. A row is indexed only where its terms of the
-  first kind are true, and its part is its contribution class with the
-  values its comparisons compute. The class also joins the labels of the
-  values the predicate reads, as the filtered row's existence label does
-  (VIEW-4). A search for one viewer reads the parts whose values equal the
-  parameters' (SEARCH-19). The statistics are sums over those parts, so
-  each score equals the score over the filtered collection, and the work is
-  that of SEARCH-20 and SEARCH-26 over those parts. A filter and a map
-  compose in either order, with SEARCH-38.
+  collection's index, divided into parts, when the predicate is a conjunction
+  by `&&` of terms of two kinds: a term computed from the row alone, and a
+  comparison by `===` of a value computed from the row alone with a parameter.
+  A _parameter_ is a value that is the same for every row the filter tests,
+  such as an input, a session-scope field, the viewer, or a field of one row
+  the query looked up. A row is indexed only where its terms of the first kind
+  are true, and its part is its contribution class with the values its
+  comparisons compute. The class also joins the labels of the values the
+  predicate reads, as the filtered row's existence label does (VIEW-4). A
+  search for one viewer reads the parts whose values equal the parameters'
+  (SEARCH-19). The statistics are sums over those parts, so each score equals
+  the score over the filtered collection, and the work is that of SEARCH-20 and
+  SEARCH-26 over those parts. A filter and a map compose in either order, with
+  SEARCH-38.
+  The predicate reads every row of the collection, so a strict search is
+  refused where the viewer may not read a value that decided about a row
+  outside the filter (SEARCH-13, LABEL-39). The store keeps the label classes
+  of those values with the values they were compared with, and a search reads
+  the classes that stand under its own. A term of the first kind that follows
+  a comparison in the predicate is itself a comparison, with `true`. The
+  terms then run in the order of the predicate, and a search reads and fails
+  on the rows that the predicate reads. Where a function of a row fails, the
+  store keeps that it failed, and a search whose earlier comparisons hold for
+  such a row runs on the recomputing evaluator, which gives the failure. A
+  mapped value that neither the search nor a filter reads is computed only
+  for the rows that the filter admits. Because it can fail, the class of such
+  a row also joins the labels of the values that the map reads.
 - **SEARCH-40.** A search over any other computed collection reads an
   index only when the collection is kept (LANG-83). That includes a map
   whose function follows a reference or reads another collection, a filter

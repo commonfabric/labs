@@ -81,7 +81,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   ([STORE-70](06-store-and-commit.md)), and last its directory entry. A
   space with no directory entry does not exist to any message. A server
   that stops before the entry is written removes the file when it starts,
-  so a second `create` finds nothing in its way.
+  so a second `create` finds nothing in its way. Without a recorded deletion
+  (SPACE-22) it removes only a file that holds what these steps write and
+  nothing later. A server that has to build its index from the entries, and
+  finds any other file without an entry, does not start. It removes nothing
+  and reports how many entries are missing.
 - **SPACE-7.** `create` is idempotent by the space's identifier. The same
   genesis sent again, on any session of the first owner, returns `created`
   with the same content and changes nothing. A server knows a genesis by
@@ -118,8 +122,11 @@ enum CreateResult {
 ### Members and roles
 
 - **SPACE-9.** A space's _member relation_ holds its members. Each entry has
-  a subject, which is one principal or `everyone`, and one role. A subject
-  has at most one entry. The relation is the access-control list of
+  one subject and one role. A subject is a principal, `everyone`, or a group.
+  A group names the members of a space at or above a role, or a list in
+  an instance. Servers read group entries in the relation and its journal.
+  Such an entry gives nobody a role. A subject has at most one entry.
+  The relation is the access-control list of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation): it is part of
   the monotone plane, and no recovery, undo, restore, or upgrade reverts it.
   An entry has an identifier, 16 bytes that the core mints when the entry is
@@ -130,21 +137,25 @@ enum CreateResult {
 
   | Role | Admits |
   | --- | --- |
-  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and rows whose label names it, and nothing else |
+  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and, by address, individual rows whose label names it and permits the read |
   | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
   | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
-  A role admits a message. It never decides a read or a write that labels
-  decide. The `sender` role is proposed, behind the setting `sender_role`,
+  A role admits a message. A label that names a principal gives that
+  principal no role. Losing the last role closes access to a private note
+  even for its named reader. The role check adds nothing to the label of a
+  copy in another space, which has its own role check. The `sender` role is
+  proposed, behind the setting `sender_role`,
   and is a row of [Rulings needed](#rulings-needed).
 - **SPACE-11.** A principal's role in a space is the greater of the role in
   its own entry and the role in the `everyone` entry. A principal with
   neither has no role, and every message it sends that names the space
   gets the refusal a missing space gets
-  ([DATA-61](05-data-model.md#references)), except a redemption and a
-  preview of an invitation
-  ([SHARE-8](23-sharing-and-invitations.md#redemption)). `everyone` covers
+  ([DATA-61](05-data-model.md#references)), except for redemption,
+  an invitation preview ([SHARE-8](23-sharing-and-invitations.md#redemption))
+  and a read of a publication for `everyone`
+  ([FOLLOW-2](25-releases-and-following.md#publishing)). `everyone` covers
   every authenticated principal, holds at most `writer`, and never holds
   `owner`.
 - **SPACE-12.** Wherever a module of this specification says "the space's
@@ -182,7 +193,12 @@ enum CreateResult {
 
 ```rust
 // Shown for illustration only.
-enum Subject { Principal(PrincipalId), Everyone }
+enum Subject { Principal(PrincipalId), Everyone, Group(Group) }
+enum Group {
+    Members { space: SpaceId, at_least: Role },
+    List { space: SpaceId, instance: InstanceId, side: Side, list: FieldId },
+}
+enum Side { Input, State, Output }
 enum Role { Sender, Reader, Writer, Owner }
 
 struct Member { subject: Subject, role: Role, changed_at: Position }
@@ -221,17 +237,19 @@ struct MembershipChange {
   [Sharing and invitations](23-sharing-and-invitations.md) adds
   `invitations` and `redemptions`, and
   [Lifecycle and migration](13-lifecycle-and-migration.md#administration)
-  adds `lineages` and `instances`, and
+  adds `lineages`, `instances`, and `runtimeUpdateStatements`, and
   [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
   adds `publications`, `releases`, and `follows`, with the verbs that
-  change them. None of those verbs is a reviewed action.
+  change them. [Effects and agents](10-effects-and-agents.md) adds `requests`,
+  the requests that the caller made to a harness of their own, with its verbs
+  (EFFECT-84). None of those verbs is a reviewed action.
 - **SPACE-17.** The space instance exports these verbs. Each is admitted
   only from an owner, except `leave`:
 
   | Verb | Arguments | Effect |
   | --- | --- | --- |
-  | `grant` | Subject, role | Sets the subject's entry to the role, adding the entry when there is none |
-  | `revoke` | Subject | Removes the subject's entry |
+  | `grant` | Principal or `everyone`, role | Sets the subject's entry to the role, adding the entry when there is none |
+  | `revoke` | Principal or `everyone` | Removes the subject's entry |
   | `leave` | None | Removes the acting principal's own entry |
   | `delete` | The space's identifier | Ends the space (SPACE-22) |
 
@@ -261,8 +279,13 @@ struct MembershipChange {
   the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
   permanent identifier, the digest of the event's arguments in the encoding
   of the `abi` crate, the client event identifier, the per-space event
-  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
-  kind of surface that showed the arguments. The tags are 1 for `shell`, 2
+  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture on the
+  device's clock, which is no more than `render_validity_ms` behind the
+  server's and no further ahead of it than
+  [CALL-6](20-invocation-and-outcomes.md) lets any event be, and the
+  kind of surface that showed the arguments. An answer to a challenge that
+  the server issued has the life of the challenge on the server's clock in
+  place of that bound. The tags are 1 for `shell`, 2
   for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
   `review` or `nonce` message is sent, and no space-instance verb carries a
   `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md): any
@@ -402,7 +425,10 @@ struct MembershipChange {
   limit, and for an identifier that has a space, is each refused, the last
   with the reason that a message naming an identifier no space has gets
   (SPACE-7). The server is stopped between the file and the directory entry:
-  after a restart no file remains and a `create` succeeds.
+  after a restart no file remains and a `create` succeeds. The entries of two
+  spaces with members are taken away, together with the index: the server
+  does not start, both files remain, and with the entries back it serves both
+  spaces.
 - **T-SPACE-2. Nothing else creates.** A subscribe, a resolve, a describe,
   an event, and an `outcome` query, each naming an identifier with no
   space, return the refusal of DATA-61, and the directory and the data
@@ -413,7 +439,7 @@ struct MembershipChange {
   `writer` writes. After `leave` it still writes, and its own entry is
   gone. `everyone` is refused the `owner` role. In two worlds that differ
   only in whether a space exists, a principal with no role receives equal
-  bytes for every message kind.
+  bytes for every message kind outside the exceptions in SPACE-11.
 - **T-SPACE-4. No role from outside the relation.** The operator's
   principal, a principal the configuration names for any purpose, and a
   session authenticated with a retained copy of the key that names a
@@ -481,10 +507,11 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, under another session's anchor, outside the retry window,
-  replayed under a second client event identifier, or signed by a key that
+  space, under another session's anchor, outside the retry window, created
+  more than `render_validity_ms` ago (SPACE-25), replayed under a second client event identifier, or signed by a key that
   is not the session's signing key is refused, and each is refused again
-  after a restart. Changing the signed surface also fails. A native
+  after a restart. Changing the signed surface also fails. A `grant` from a
+  device whose clock is ahead by less than the bound of CALL-6 commits. A native
   confirmation of `grant`, `revoke`, `invite`, or `delete` commits in one
   message with zero pre-flight round trips and its log record retains
   `native` across reopening. For `delete`, the test reopens the final batch

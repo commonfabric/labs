@@ -12,6 +12,7 @@ const crates = [
   "cf",
   "client",
   "address",
+  "fetch",
   "cose",
   "identity",
   "kernel",
@@ -123,7 +124,7 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     if (path === "runtime/core/compiler/src/types/jsx.rs") {
       source = source.replace('"profiles".into(),', '"".into(),');
     }
-    if (path === "runtime/core/exec/src/client/views.rs") {
+    if (path === "runtime/core/verify/src/plan/viewer.rs") {
       source = source.replace('b"highlights" | b"profiles"', 'b"highlights"');
     }
     // Retirement reads the home space's lists that SPACE-24 names.
@@ -131,6 +132,11 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
       source = source
         .replace('first_texts(client, home, "profiles")', "first_texts()")
         .replace("a row of `profiles`", "a row of the other");
+    }
+    // The patterns of these tests wish for a value of the person's Home, and the
+    // language names that source with the same word (LANG-113).
+    if (path === "runtime/core/server/src/directory/remote/tests.rs") {
+      source = source.replaceAll('Wish<string,"home",', "Wish<string,,");
     }
     if (path === "runtime/client/src/bindings/collaborative.ts") {
       source = source.replace('case "profiles":', 'case "":');
