@@ -11933,6 +11933,9 @@ export const Page = pattern(({card,note}:PatternState<State>)=>({...card,[UI]:<p
         hold_ms: 0,
         keeps_source: false,
     };
+    // The owner who follows has no role in the publishing space.
+    commit(&mut owner, far, 5, SpaceVerb::Grant(person(3), Role::Owner)).await;
+    let mut client = client_of(&server, dir.path(), 3).await;
     client
         .follow_releases(&base(far), Some(&source), settings, [3; 32])
         .await
