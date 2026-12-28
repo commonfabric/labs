@@ -171,6 +171,8 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     /// Whether the browser can read the rows that a policy names as removed.
     pub(crate) removed_rows: bool,
+    /// Whether the browser can show that a sub-pattern is not drawn.
+    pub(crate) failed_parts: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     /// Bytes the transport appends after the directory encodes a description.
@@ -293,6 +295,7 @@ pub(crate) fn direct(
         restore_gap: false,
         mount_reuse: false,
         removed_rows: false,
+        failed_parts: false,
         list_reason: false,
         parts: false,
         description_suffix_bytes: 0,
@@ -490,6 +493,7 @@ pub(crate) fn verify_delegated(
         restore_gap: false,
         mount_reuse: false,
         removed_rows: false,
+        failed_parts: false,
         list_reason: false,
         parts: false,
         description_suffix_bytes: 0,

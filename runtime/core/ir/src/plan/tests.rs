@@ -1267,6 +1267,33 @@ fn a_type_is_a_text_if_one_of_its_values_is() {
     assert!(!is_text(TypeDef::Optional { value: TypeId(99) }));
 }
 
+// DATA-82. A page names an editor by the template and the hole of its value.
+#[test]
+fn a_shared_editor_is_found_by_the_template_and_the_hole_of_its_value() {
+    let mut plan = generated_plan(0).executable;
+    let [main, part, unlisted] = [0, 1, 2].map(TemplateId);
+    let template = plan.templates[&main].clone();
+    plan.templates.insert(part, template.clone());
+    plan.templates.insert(unlisted, template);
+    let editor = |hole, input| PlanMap::from([(HoleId(hole), InputId(input))]);
+    plan.interface.text_editors.insert(VIEW, editor(0, 4));
+    plan.interface.region_editors.insert(part, editor(1, 5));
+
+    let all: Vec<_> = plan.shared_editors().collect();
+    let expected = [(main, HoleId(0), InputId(4)), (part, HoleId(1), InputId(5))];
+    assert_eq!(all, expected);
+    for (template, hole, input) in expected {
+        assert_eq!(plan.shared_editor(template, hole), Some(input));
+    }
+    // An editor of the view belongs to the template of the view alone.
+    for (template, hole) in [(main, 1), (part, 0), (unlisted, 0), (TemplateId(9), 0)] {
+        assert_eq!(plan.shared_editor(template, HoleId(hole)), None);
+    }
+
+    plan.interface.text_editors.clear();
+    assert_eq!(plan.shared_editor(main, HoleId(0)), None);
+}
+
 // DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
 // other list as a reference to the rows of a collection.
 #[test]
@@ -2097,77 +2124,6 @@ fn enforces_depth_and_total_entry_limits_on_both_paths() {
     }
     bytes.splice(CONSTANTS..CONSTANTS + 1, section);
     assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
-}
-
-// T-LIFE-15. RULING-PENDING(LABEL-97).
-fn succession(bundle_hash: Option<[u8; 32]>) -> Succession {
-    Succession {
-        lineage: LineageId([1; 32]),
-        predecessor_plan_hash: PlanHash([2; 32]),
-        successor_plan_hash: PlanHash([3; 32]),
-        bundle_hash,
-        signer: [5; 32],
-    }
-}
-
-#[test]
-fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
-    for bundle in [None, Some([4; 32])] {
-        let mut expected = b"cf-succession-v2\n".to_vec();
-        expected.extend([1; 32]);
-        expected.extend([2; 32]);
-        expected.extend([3; 32]);
-        if bundle.is_some() {
-            expected.push(1);
-            expected.extend([4; 32]);
-        } else {
-            expected.push(0);
-        }
-        expected.extend([5; 32]);
-        let statement = succession(bundle)
-            .sign(|message| {
-                assert_eq!(message, commonfabric_core_cose::to_be_signed(&expected));
-                ([6; 3_309], [7; 1_952])
-            })
-            .unwrap();
-        let expected = commonfabric_core_cose::SignedRecord {
-            statement: &expected,
-            signature: &[6; 3_309],
-            key: &[7; 1_952],
-        }
-        .encode();
-        assert_eq!(statement.encode().unwrap(), expected);
-        assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
-    }
-}
-
-#[test]
-fn t_life_15_succession_rejects_noncanonical_frames() {
-    let mut frame = succession(None)
-        .sign(|_| ([0; 3_309], [0; 1_952]))
-        .unwrap()
-        .encode()
-        .unwrap();
-    for end in 0..frame.len() {
-        assert!(SuccessionStatement::decode(&frame[..end]).is_err());
-    }
-    frame.push(0);
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::TrailingBytes)
-    );
-    frame.pop();
-    // The payload follows eight bytes of `COSE_Sign1` and a two-byte head.
-    frame[10 + b"cf-succession-v2\n".len() + 96] = 2;
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::UnknownTag(codec::detail(2)))
-    );
-    frame[0] ^= 1;
-    assert_eq!(
-        SuccessionStatement::decode(&frame),
-        Err(CodecError::InvalidMagic)
-    );
 }
 
 #[test]

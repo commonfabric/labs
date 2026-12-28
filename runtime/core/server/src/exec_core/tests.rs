@@ -287,6 +287,74 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A handler can make instances of a pattern that keeps fields. The page shows
+/// them through references, and they are no parts of it. So they do not decide
+/// whether the server composes the page, and it still follows what they look up.
+#[test]
+fn a_pattern_that_only_a_handler_makes_is_no_part_of_the_page() {
+    const PAGE: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+interface Marks {marks:Default<number,0>;WISH}
+const Form = pattern((s:PatternState<{text:PerSession<Default<string,"">>}>)=>({[UI]:<i>{s.text}</i>}));
+export const Extra = pattern((s:PatternState<{more:Default<number,0>}>)=>({title:"Extra",[UI]:<p>{s.more}</p>}));
+const copy = handler<void,{marks:number}>(()=>{const extra:InstanceRef<Shown>=Extra({});});
+export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",COPY[UI]:<p>{s.marks}INNER</p>}));
+interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<Shown>}[],[]>}
+const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
+const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
+const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
+const Page = pattern((s:PatternState<State>)=>({MAKE[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+export default Page;
+"#;
+    let composed = |parts: &[(&str, &str)]| {
+        let mut source = PAGE.to_owned();
+        for name in ["OUTER", "INNER", "WISH", "MAKE", "COPY"] {
+            let part = parts.iter().find(|(n, _)| *n == name);
+            source = source.replace(name, part.map_or("", |(_, code)| code));
+        }
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        for link in &compiled.links {
+            write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
+        }
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let hash = write(dir.path(), &page);
+        let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        let subscription = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: hash,
+            view: ViewId(compiled.updated_lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let policy = BrowserPolicy::default();
+        let demand = Demand::new(&assets, &page, subscription, &policy, false, false).unwrap();
+        let asset = &assets.entries[&hash];
+        assert!(asset.parts.lookups.is_empty());
+        (demand.project_children, asset.wishes().count())
+    };
+    // The handler that makes them is in the page, in a part of the page, or in
+    // an instance that the page shows.
+    let page = ("MAKE", "make:make(s),");
+    let part = ("OUTER", "<Maker title={s.title}/>");
+    let shown = ("COPY", "copy:copy(s),");
+    for parts in [&[page][..], &[part], &[shown], &[page, part, shown]] {
+        assert_eq!(composed(parts), (true, 0), "{parts:?}");
+    }
+    // What they show can have a part with a field, and they can have a wish.
+    let form = ("INNER", "<Form/>");
+    let wish = ("WISH", r#"name?:Wish<string,"space","name">"#);
+    for made_in in [page, part] {
+        assert_eq!(composed(&[made_in, form]), (true, 0), "{made_in:?}");
+        assert_eq!(composed(&[made_in, wish]), (true, 1), "{made_in:?}");
+    }
+    // Only the browser has what a part of the page keeps.
+    assert_eq!(composed(&[page, ("OUTER", "<Form/>")]), (false, 0));
+}
+
 pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
@@ -397,6 +465,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
                 evidence: None,
                 dependencies: vec![],
                 session_values: vec![],
+                statement: vec![],
             };
             queue.request(session, ClientMessage::Event(event), 1)?;
             Some(queue.take_step().unwrap().batch().unwrap())
@@ -1591,6 +1660,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
             evidence: None,
             dependencies: vec![],
             session_values: vec![],
+            statement: vec![],
         };
         queue.request(session.clone(), ClientMessage::Event(event), 1)?;
         sessions.push((session, output));
@@ -1696,6 +1766,38 @@ export default pattern((s:PatternState<State>)=>({
         if let Ok((bound, rows)) = made {
             assert!(bound.is_empty() && rows.contains_key(&relation));
         }
+    }
+}
+
+// Only an event that can write the list of a role ends its batch. A message that
+// holds its author does not.
+#[test]
+fn an_event_that_can_change_a_role_ends_its_batch() {
+    use crate::directory::application::inputs::may_change_a_role;
+    let compiled = compile(
+        r#"
+import {handler,pattern,UI,type Confidential,type Default,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={bakers:Principal[];title:Default<string,"">;
+ notes:Default<{author:Principal;text:Confidential<string,readonly [UserRole<"bakers">]>}[],[]>};
+const join=handler<void,State>((_,s,{issuer})=>{s.bakers=[...s.bakers,issuer];});
+const rename=handler<void,State>((_,s)=>{s.title="New";});
+const say=handler<void,State>((_,s,{issuer})=>{s.notes.push({author:issuer,text:"Hello"});});
+export const Page=pattern((s:PatternState<State>)=>({join:join(s),rename:rename(s),say:say(s),
+ [UI]:<div>{s.title}{s.notes.map(note=><p>{note.text}</p>)}</div>}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let place = FieldUse {
+        relation: RelationId(relation),
+        field: FieldId(lock.fields[&relation].active["bakers"]),
+    };
+    for (name, expected) in [("join", true), ("rename", false), ("say", false)] {
+        let handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let ends = may_change_a_role(&plan, handler, |field| field == place);
+        assert_eq!(ends, expected, "{name}");
+        assert!(!may_change_a_role(&plan, handler, |_| false), "{name}");
     }
 }
 

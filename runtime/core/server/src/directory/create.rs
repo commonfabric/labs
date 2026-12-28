@@ -109,11 +109,6 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub require_plan_endorsement: bool,
 
-    /// Record an `AuthoredFor` claim on what a
-    /// delegate writes into a field that declares authorship.
-    #[serde(default)]
-    pub record_delegate_authors: bool,
-
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
     pub endorsed_plans: BTreeSet<String>,
@@ -122,9 +117,6 @@ pub struct CreationPolicy {
     pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
     pub max_unspent_reviews: Option<usize>,
-    /// CALL-15 ceilings keyed by the hex-encoded invocation target.
-    #[serde(default)]
-    pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,10 +141,10 @@ pub(super) struct Live {
     pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    /// In a box, because each step of an evaluation moves this value.
+    // The large parts are in boxes, because each step of an evaluation moves this
+    // value.
     pub application: Box<super::application::Worker>,
-
-    pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
+    pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
     pub journal_gap_gen: u64,
@@ -207,7 +199,7 @@ impl Live {
             core,
             application: Box::new(application),
 
-            reader: std::cell::RefCell::new(reader),
+            reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
             generation,
             journal_gap_gen: 0,
@@ -315,7 +307,16 @@ impl SpaceSlot {
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
-        match apply(*live) {
+        // Any publication can end a subscription. Send the departed
+        // editors' carets after that turn has released its subscriber locks.
+        let updated = apply(*live).and_then(|live| {
+            if !live.core.deleted() && live.owes_carets() {
+                live.send_carets()
+            } else {
+                Ok(live)
+            }
+        });
+        match updated {
             Ok(mut live) => {
                 if let Some(engine) = &mut live.engine {
                     engine.queue_missing_requests(&mut live.application);
@@ -1286,13 +1287,6 @@ impl Directory {
             {
                 return Err("Invalid reviewed action".into());
             }
-        }
-        if policy
-            .outcome_policies
-            .keys()
-            .any(|k| decode_hex::<32>(k).is_none())
-        {
-            return Err("Invalid outcome target".into());
         }
         if policy
             .creators
@@ -3645,4 +3639,13 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
         assert!(!data.exists());
     }
     Ok(())
+}
+
+/// The functions that evaluate take a space and return it, and call each other.
+/// Each call keeps room on the stack for several copies. The size differs between
+/// platforms. With 6,176 bytes, tests reached the end of a test thread's stack.
+#[test]
+fn a_space_that_each_step_moves_is_small() {
+    let size = size_of::<Live>();
+    assert!(size <= 4096, "{size}");
 }

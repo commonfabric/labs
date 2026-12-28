@@ -8,6 +8,8 @@ pub mod chain;
 pub(crate) mod interaction;
 #[path = "../exec_core/live_root.rs"]
 pub mod live_root;
+#[path = "statement.rs"]
+pub(crate) mod statement;
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod tests;
@@ -115,6 +117,7 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | "removed-rows"
+                    | "failed-parts"
                     | FIRST_DRAWING
                     | "list-reason"
                     | PARTS
@@ -502,6 +505,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let removed_rows = supports("removed-rows");
+        let failed_parts = supports("failed-parts");
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
@@ -604,6 +608,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             removed_rows,
+            failed_parts,
             first_drawing,
             list_reason,
             release_session,
@@ -801,6 +806,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             removed_rows: false,
+            failed_parts: false,
             first_drawing: false,
             list_reason: false,
             release_session: false,
@@ -832,6 +838,7 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub removed_rows: bool,
+    pub failed_parts: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,
