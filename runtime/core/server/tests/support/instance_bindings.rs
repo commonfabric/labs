@@ -10673,16 +10673,29 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine}
         front.show(front.app, later, 21).await;
         // The server may end the page instead, and the browser then opens it again.
         let updated = async {
-            while let Some(Ok(Message::Binary(bytes))) = reader.next().await {
-                let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
-                    return false;
+            loop {
+                let bytes = match reader.next().await {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Binary(bytes))) => bytes,
+                    None | Some(Ok(Message::Close(_))) => return false,
+                    other => panic!("Unexpected page message: {other:?}"),
                 };
-                let mut deltas = frame.deltas.iter();
-                if deltas.any(|d| contains_value(&d.delta, text("later mine"))) {
+                if let Some(Control::Closing { .. }) = Control::decode(&bytes) {
+                    return false;
+                }
+                let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+                if ended
+                    .iter()
+                    .any(|end| end.sub_id == first.sub_id && end.request_id == first.request_id)
+                {
+                    return false;
+                }
+                if frame.deltas.iter().any(|d| {
+                    d.sub_id == first.sub_id && contains_value(&d.delta, text("later mine"))
+                }) {
                     return true;
                 }
             }
-            false
         };
         if !timeout(LIMIT, updated)
             .await
