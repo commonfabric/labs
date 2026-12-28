@@ -13,8 +13,12 @@ pub(super) struct Demand {
     pub mounted: BTreeSet<ViewId>,
     // Only a selected arm in the renderer's checked walk needs these collections.
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
+    /// The relations of `deferred` that nothing else on the page needs whole.
+    pub optional: BTreeSet<RelationId>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
+    /// Whether the page shows instances and opens them itself (CLIENT-41).
+    pub opens_parts: bool,
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
@@ -26,6 +30,7 @@ pub(super) struct Demand {
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
+    pub holds: holds::Holds,
     pub prediction: BTreeSet<RelationId>,
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
@@ -33,6 +38,9 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
+    /// The labels of the policies in the last projection. They change with the
+    /// people of a role, and that changes no position.
+    pub policies: PlanTable<PolicyId, u32>,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
     pub links: links::LinkWindow,
@@ -43,6 +51,8 @@ pub(super) struct Demand {
     /// projection are current.
     pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
+    /// What the last projection read. `None` if something else can change it.
+    pub read: Option<Box<projection::Basis>>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -87,7 +97,7 @@ impl ProjectedEditor {
     }
 }
 
-fn checked_destinations(plan: &ExecutablePlan) -> bool {
+pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|t| t.holes.values())
@@ -166,6 +176,53 @@ pub(crate) fn passes_collection<'a>(
     passes
 }
 
+/// Why the server computes every view of a page, so that the browser gets
+/// finished views and not the rows that they read.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Finished {
+    /// A reviewed control needs confirmed view labels and provenance for its
+    /// disclosure set, even on a locally editable root.
+    ReviewedWriter,
+    /// The page opens instances or the server composes its embedded patterns.
+    Parts,
+    /// The instance was not created as the root of its space.
+    NotRoot,
+    /// A field has a scope of its own within a shared row, or a value that each
+    /// person has declares its readers.
+    Private,
+    /// The page has a link, a title or an image, and the kernel checks where
+    /// its address leads.
+    Destination,
+    /// The page requires or provides text that several people edit.
+    TextContract,
+}
+
+/// Lists the reasons that apply to a page of `plan`. Each is examined only when
+/// the caller asks for it.
+pub(super) fn finished(
+    plan: &ExecutablePlan,
+    project_children: bool,
+    directory: bool,
+) -> impl Iterator<Item = Finished> {
+    let applies = move |reason: &Finished| match reason {
+        Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
+        Finished::Parts => project_children,
+        Finished::NotRoot => directory,
+        Finished::Private => columns::private(plan),
+        Finished::Destination => checked_destinations(plan),
+        Finished::TextContract => !plan.interface.text_contracts.is_empty(),
+    };
+    let reasons = [
+        Finished::ReviewedWriter,
+        Finished::Parts,
+        Finished::NotRoot,
+        Finished::Private,
+        Finished::Destination,
+        Finished::TextContract,
+    ];
+    reasons.into_iter().filter(applies)
+}
+
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
@@ -182,6 +239,16 @@ pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// The relations of which the browser gets rows beside the finished views.
+    pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
+        let editors = self.projected_editors.values();
+        self.prediction
+            .iter()
+            .copied()
+            .chain(self.holds.relations())
+            .chain(editors.map(|editor| editor.field.relation))
+    }
+
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
@@ -341,6 +408,7 @@ impl Demand {
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
         directory: bool,
+        opens_parts: bool,
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
@@ -369,8 +437,8 @@ impl Demand {
             }
             let template = &plan.templates[&id];
 
-            // An ordinary property can refuse text that the viewer may read.
-            // Send a checked projection so a local query cannot refill the hole.
+            // The server checks a text property against the display. A view
+            // can replace it locally only with fully admitted inputs.
             for (&hole_id, hole) in &template.holes {
                 if matches!(
                     hole.sink,
@@ -378,15 +446,11 @@ impl Demand {
                 ) {
                     display_views.insert(template.view);
                 }
-                if let Some(input) = plan
-                    .interface
-                    .text_editors
-                    .get(&template.view)
-                    .and_then(|map| map.get(&hole_id))
-                    && let Some(field) = policy.inputs.get(input)
+                if let Some(input) = plan.shared_editor(id, hole_id)
+                    && let Some(field) = policy.inputs.get(&input)
                 {
                     projected_editors
-                        .entry(*input)
+                        .entry(input)
                         .or_insert_with(|| ProjectedEditor {
                             field: field.clone(),
                             copies: Default::default(),
@@ -485,7 +549,14 @@ impl Demand {
                         }
                     }
                     TemplateNode::MemberView { interface, .. } => {
-                        member_interfaces.insert(*interface);
+                        // A reference that the person may not read leaves its
+                        // own place empty.
+                        display_views.insert(template.view);
+                        // The page needs nothing of an instance that it opens
+                        // itself.
+                        if !opens_parts {
+                            member_interfaces.insert(*interface);
+                        }
                     }
                     TemplateNode::Guest { .. }
                     | TemplateNode::Text { .. }
@@ -556,6 +627,7 @@ impl Demand {
                 })
             })
             .collect();
+        // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
@@ -592,8 +664,16 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
-        let shows_members = shows_members(plan)
-            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
+        let shows = |plan: &ExecutablePlan| {
+            let mut templates = plan.templates.values();
+            if opens_parts {
+                templates.any(|t| client::projected::member_holes(t).next().is_some())
+            } else {
+                shows_members(plan)
+            }
+        };
+        let shows_members =
+            shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {
@@ -608,14 +688,10 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        // A reviewed control needs confirmed view labels and provenance
-        // for its disclosure set, even on a locally editable root.
-        let projected_only = !plan.interface.reviewed_writers.is_empty()
-            || project_children
-            || directory
-            || columns::private(plan)
-            || checked_destinations(plan)
-            || !plan.interface.text_contracts.is_empty();
+        let opens_parts = opens_parts && shows_members;
+        let projected_only = finished(plan, opens_parts || project_children, directory)
+            .next()
+            .is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -626,9 +702,9 @@ impl Demand {
         }
         let join_responses = mounted.iter().any(|&id| window::needs_responses(plan, id));
         if join_responses
-            || mounted
-                .iter()
-                .any(|v| plan.interface.text_editors.contains_key(v))
+            || plan
+                .shared_editors()
+                .any(|(template, ..)| mounted.contains(&plan.templates[&template].view))
         {
             // The server joins responses for the viewer and delivers editor
             // columns as version steps. Every mounted reader uses that image.
@@ -653,18 +729,21 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
-        Ok(Self {
+        let mut demand = Self {
+            holds: Default::default(),
             join_responses,
             missing_requests: vec![],
             wishes,
             children: children_plans,
             project_children,
+            opens_parts,
             captures,
             applied: BTreeMap::new(),
             member_interfaces,
             slots,
             mounted,
             deferred: BTreeMap::new(),
+            optional: BTreeSet::new(),
             targets,
             projected_editors,
             display_views,
@@ -694,6 +773,7 @@ impl Demand {
             controls: Default::default(),
             waiting: Default::default(),
             position: policy.position,
+            policies: policy.bindings.clone(),
             viewer_role: policy.viewer_role,
             role_revision: 0,
             links: Default::default(),
@@ -701,6 +781,7 @@ impl Demand {
             targets_read: Default::default(),
             expiry: Default::default(),
             leaves: Default::default(),
+            read: None,
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             request_id: 0,
@@ -710,7 +791,9 @@ impl Demand {
             } else {
                 relations
             },
-        })
+        };
+        demand.holds = holds::Holds::new(&verified, policy, &demand);
+        Ok(demand)
     }
 }
 
@@ -822,6 +905,9 @@ fn type_targets(
     Some(instances)
 }
 
+/// Maximum number of relation and row lookups in one support walk.
+pub(super) const SUPPORT_LOOKUPS: usize = 1024;
+
 impl Demand {
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
@@ -843,7 +929,7 @@ impl Demand {
         }
         let mut seen = rows.iter().map(|row| row.row.id).collect::<BTreeSet<_>>();
         let mut result = Vec::new();
-        let mut remaining = 1024usize;
+        let mut remaining = SUPPORT_LOOKUPS;
         while let Some(id) = pending.pop_first() {
             if !seen.insert(id) {
                 continue;
@@ -929,22 +1015,65 @@ pub(crate) fn dependencies(
     visited
 }
 
+/// The views that a page of `root` evaluates, if one of them reads the rows of
+/// an input: the members of a collection, or a list over an array field. The
+/// evaluator needs a provider for them.
+pub(crate) fn input_views(plan: &ExecutablePlan, root: ViewId) -> Option<BTreeSet<ViewId>> {
+    let is_collection = |input: &InputId| {
+        matches!(
+            plan.types[plan.inputs[input].ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        )
+    };
+    let is_stored = |input: &InputId| plan.inputs[input].wish.is_none();
+    let collections = plan.inputs.keys().any(is_collection);
+    let lists = |input: &InputId| is_stored(input) && plan.is_list(plan.inputs[input].ty);
+    if !collections && !plan.inputs.keys().any(lists) {
+        return None;
+    }
+    let (mut views, _) = super::cursor::mounted(plan, root, false)?;
+    views.insert(root);
+    let reads_rows = views.iter().any(|id| {
+        let query = &plan.queries[&plan.views[id].query];
+        query.nodes.iter().any(|node| {
+            matches!(&node.operator, Operator::Input { input, arguments }
+                if arguments.is_empty() && is_stored(input))
+        })
+    });
+    let reads_members = || {
+        let views = views.iter().map(|&view| ViewInput::View { view });
+        dependencies(plan, views).iter().any(|input| match input {
+            ViewInput::Binding { input }
+            | ViewInput::Members {
+                collection: CollectionSource::Binding { input },
+                ..
+            } => is_collection(input),
+            _ => false,
+        })
+    };
+    (reads_rows || collections && reads_members()).then_some(views)
+}
+
+/// Adds every row and instance identifier in `value`.
 pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+    collect_up_to(value, ids, usize::MAX);
+}
+
+/// Stops as soon as the pending identifiers exceed the lookup budget.
+pub(super) fn collect_up_to(value: &Stored, ids: &mut BTreeSet<[u8; 32]>, limit: usize) -> bool {
     match value {
         Stored::Ref(id) => {
             ids.insert(*id);
+            ids.len() <= limit
         }
-        Stored::Array(items) => {
-            for item in items.iter().flatten() {
-                collect(item, ids)
-            }
-        }
-        Stored::Record(fields) => {
-            for item in fields.values() {
-                collect(item, ids)
-            }
-        }
-        Stored::Union(_, Some(item)) => collect(item, ids),
-        _ => {}
+        Stored::Array(items) => items
+            .iter()
+            .flatten()
+            .all(|item| collect_up_to(item, ids, limit)),
+        Stored::Record(fields) => fields.values().all(|item| collect_up_to(item, ids, limit)),
+        Stored::Union(_, Some(item)) => collect_up_to(item, ids, limit),
+        _ => true,
     }
 }

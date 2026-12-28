@@ -2,7 +2,11 @@
 //! the row key, so recovery can resume a reservation after either commit.
 
 use super::*;
-use crate::{auth::hex, directory::system::REQUESTS, protocol::ReasonClass};
+use crate::{
+    auth::hex,
+    directory::system::REQUESTS,
+    protocol::{ReasonClass, Unsupported},
+};
 use commonfabric_core_exec::{RowKey, World, runtime::Destination};
 use commonfabric_core_ir::{
     identity::Id,
@@ -19,7 +23,6 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
     sequencer::{BatchOptions, EventOverlay, OverlayView, Sequencer},
 };
-use std::collections::BTreeSet;
 
 /// The destination is a local instance of the bundled requests plan.
 /// Workers sign requests on behalf of the originating person.
@@ -221,6 +224,7 @@ fn answered(store: &Store, request: &Request) -> HostResult<bool> {
 }
 
 /// The single row covered by a verified harness reservation.
+#[derive(Clone)]
 pub(crate) struct RequestWrite {
     pub row: RowKey,
     response: Label,
@@ -265,12 +269,14 @@ impl RequestWrite {
 }
 
 impl Registry {
-    /// Binds a non-repeatable effect to a recoverable, single-insert queue.
+    /// Delivers the requests of the effects with this `name` to a recoverable,
+    /// single-insert queue. Without a queue, a request for an agent is refused.
     pub fn register_harness(
         &mut self,
+        name: &str,
+        lifetime: Duration,
         spec: SinkSpec,
         target: Harness,
-        bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         if spec.repeatable
             || !spec.idempotent
@@ -283,7 +289,7 @@ impl Registry {
             return Err("Invalid harness binding".into());
         }
         let id = spec.sink_id;
-        self.register_sites(spec, bindings)?;
+        self.name(name, lifetime, spec)?;
         self.harnesses.insert(id, target);
         Ok(())
     }
@@ -310,10 +316,10 @@ impl Registry {
         let lock = &REQUESTS.compiled.updated_lock;
         let verbs = lock.verb_fields();
         let Some(names) = verbs.get(&verb) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
         };
         let Some(args) = commonfabric_core_abi::space::read_arguments(arguments) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let argument = |name: &str| {
             names
@@ -322,28 +328,31 @@ impl Registry {
                 .and_then(|slot| args.get(&(slot as u32)))
         };
         let Some(Value::Text(key)) = argument("requestId") else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(id) = std::str::from_utf8(key)
             .ok()
             .and_then(crate::auth::decode_hex)
         else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(request) = Outbox::lookup(store, id)? else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
         let Some(target) = self.harnesses.get(&request.sink_id) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
+        if target.instance != instance || request.principal != actor {
+            return Ok(Err(ReasonClass::NotFound));
+        }
         if verb == REQUESTS.verb("claim") || verb == REQUESTS.verb("renew") {
             let lease = match argument("leaseMs") {
                 None => 30_000.0,
                 Some(Value::Number(bits)) => f64::from_bits(*bits),
-                _ => return Ok(Err(ReasonClass::Policy)),
+                _ => return Ok(Err(ReasonClass::Invalid)),
             };
             if !(lease > 0.0 && lease <= target.max_lease_ms as f64) {
-                return Ok(Err(ReasonClass::Policy));
+                return Ok(Err(ReasonClass::Invalid));
             }
         }
         // RULING-PENDING(IDENT-26) A run with no declared ceiling may
@@ -359,28 +368,24 @@ impl Registry {
             );
         }
         let own = ends_request(verb);
-        if target.instance != instance
-            || !own && request.state != State::Reserved
-            || request.principal != actor
-            || floor.is_some_and(|bound| !can_write(bound, &response))
-        {
+        if !own && request.state != State::Reserved {
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
+        }
+        if floor.is_some_and(|bound| !can_write(bound, &response)) {
             return Ok(Err(ReasonClass::Policy));
         }
         let relation = requests();
         let fields = &lock.fields[&relation.relation.0].active;
         let Some(row) = store.reader()?.read(|s| s.get(relation, &id))? else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
         if row.owner != instance
             || row.fields.get(&fields["requestId"]) != argument("requestId")
             || row.fields.get(&fields["requester"]) != Some(&requester(actor))
         {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         }
-        let check = OutboxCheck {
-            sinks: &self.specs,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.specs };
         if own {
             // `harness` inserts a missing row while its request is reserved,
             // and the response reads the result's label from this row.
@@ -430,7 +435,8 @@ impl OutboxDispatcher {
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
-            if r.state != State::Reserved || !registry.is_harness(&r.sink_id) {
+            let gone = !registry.specs().contains_key(&r.sink_id);
+            if !gone && (r.state != State::Reserved || !registry.is_harness(&r.sink_id)) {
                 return Ok(false);
             }
             *deadline = Some(deadline.map_or(r.expires_at_ms, |d| d.min(r.expires_at_ms)));
@@ -493,10 +499,7 @@ impl OutboxDispatcher {
         mut request: Request,
         now: i64,
     ) -> HostResult<bool> {
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
             self.outbox
                 .settle(&request, OutboxResponse::Error(reason))?;

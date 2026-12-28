@@ -214,6 +214,10 @@ impl SourcePlan for commonfabric_core_verify::InstalledPlan {
     }
 }
 
+/// Where the queries of one instance are answered, or why this reader gets no answer,
+/// as in [`World::member_unavailable`].
+pub type QuerySources = PlanTable<Member, Result<Rc<QuerySource>, Datum>>;
+
 /// The provider's rows, identities and policy snapshot have the lifetime
 /// of this reader's projection. A new projection replaces the whole source.
 pub struct QuerySource {
@@ -610,29 +614,16 @@ pub fn rename(value: &mut Datum, space: &[u8; 32]) {
     if !names_row(value) {
         return;
     }
-    match Rc::make_mut(&mut value.value) {
-        Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
+    let identity = SpaceIdentity::new(space);
+    crate::instances::rename_references(value, &|reference| {
+        if let Reference::Row(key) | Reference::Field { row: key, .. } = reference {
             let cause = Cause::Derived {
                 site: SiteId(*b"commonfabric/another-space/row/1"),
                 from: Derivation::Input(key.id),
             };
-            key.id = mint(&SpaceIdentity::new(space), &cause);
+            key.id = mint(&identity, &cause);
         }
-        Value::Record(fields) => fields.values_mut().for_each(|v| rename(v, space)),
-        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| rename(v, space)),
-        Value::Array(items) | Value::Set(items) => {
-            items.iter_mut().for_each(|v| rename(v, space));
-        }
-        Value::Map(items) => items.iter_mut().for_each(|(k, v)| {
-            rename(k, space);
-            rename(v, space);
-        }),
-        Value::Union { payload, .. } | Value::Some(payload) => rename(payload, space),
-        Value::Reference(Reference::Pattern { bindings, .. }) => {
-            bindings.values_mut().for_each(|v| rename(v, space));
-        }
-        _ => {}
-    }
+    });
 }
 
 /// A cross-space transfer rebuilds nested values, even where the provider
@@ -901,10 +892,23 @@ mod tests {
             field,
             datum(Value::Some(row(1))),
             record,
+            datum(Value::Object(vec![("line".into(), row(1))])),
+            datum(Value::Set(vec![row(1)])),
+            datum(Value::Map(vec![(row(1), row(2))])),
+            datum(Value::Union {
+                tag: 0,
+                payload: row(1),
+            }),
+            datum(Value::Reference(Reference::Pattern {
+                use_id: SubPlanUseId(0),
+                bindings: [(InputId(0), row(1))].into_iter().collect(),
+            })),
         ]));
-        let named = |space: u8| {
+        let named = |route: &[u8]| {
             let mut value = value.clone();
-            rename(&mut value, &[space; 32]);
+            for &space in route {
+                rename(&mut value, &[space; 32]);
+            }
             let (mut keys, mut stack) = (vec![], vec![&value]);
             while let Some(item) = stack.pop() {
                 if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
@@ -920,11 +924,12 @@ mod tests {
             assert_eq!(keys.len(), 2, "{keys:?}");
             keys
         };
-        assert_eq!(named(8), named(8));
-        let mut all = [named(8), named(9), vec![key(1).id, key(2).id]].concat();
+        assert_eq!(named(&[8]), named(&[8]));
+        // A row passed to another server and back stays a foreign row.
+        let mut all = [named(&[]), named(&[8]), named(&[9]), named(&[8, 9])].concat();
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 6, "{all:?}");
+        assert_eq!(all.len(), 8, "{all:?}");
     }
 
     #[test]

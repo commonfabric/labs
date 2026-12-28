@@ -279,6 +279,16 @@ impl BrowserMounts {
         }
     }
 
+    /// The texts that the person entered in the fields of the page.
+    pub(crate) fn typed(&self) -> &render::Typed {
+        &self.renderer.typed
+    }
+
+    /// Counts texts together with the rest of the page.
+    pub(crate) fn share_typed(&mut self, page: &Self) {
+        self.renderer.typed = page.renderer.typed.clone();
+    }
+
     /// Moves the mounts of one subscription out.
     pub(crate) fn take(&mut self, id: u32) -> Self {
         let taken = self.entries.remove(&id).map(|it| (id, it));
@@ -433,6 +443,43 @@ impl<'a> Frame<'a> {
         output
     }
 
+    /// Reads the rows of one list of a page.
+    fn list(
+        &mut self,
+        evaluator: &Evaluator<'_>,
+        query: QueryId,
+        window: Option<&Window>,
+        args: &[Datum],
+    ) -> Result<Rc<QueryOutput>, Refusal> {
+        if let Some(window) = window
+            && let Some(output) = evaluator.delivered_window(
+                query,
+                window,
+                args,
+                self.labels,
+                self.fuel,
+                self.counters,
+            )?
+        {
+            return Ok(Rc::new(output.clone()));
+        }
+        let output = self.query(evaluator, query, args)?;
+        let Some(window) = window else {
+            return Ok(output);
+        };
+        evaluator
+            .window_from_rows(
+                query,
+                window,
+                args,
+                &output,
+                self.labels,
+                self.fuel,
+                self.counters,
+            )
+            .map(Rc::new)
+    }
+
     fn check_view(
         &mut self,
         evaluator: &Evaluator<'_>,
@@ -515,26 +562,29 @@ impl<'a> Frame<'a> {
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
                     let mut allowed = true;
+                    let mut blank = true;
                     if let Some((template_id, template, targets)) = &template {
-                        for (hole_id, _) in
+                        for (hole_id, hole) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
-                            allowed &= target
-                                .display(
-                                    *template_id,
-                                    *hole_id,
-                                    value,
-                                    evaluator,
-                                    display,
-                                    self.labels,
-                                )?
-                                .is_some();
+                            let shown = target.display(
+                                *template_id,
+                                *hole_id,
+                                value,
+                                evaluator,
+                                display,
+                                self.labels,
+                            )?;
+                            if shown.is_none() {
+                                allowed = false;
+                                blank &= target.text_control(evaluator.plan(), hole);
+                            }
                         }
                     }
                     if allowed {
                         continue;
-                    } else if self.releasing {
+                    } else if self.releasing && !blank {
                         return Err(Refusal::Refused);
                     }
                 }
@@ -673,42 +723,26 @@ fn evaluate(
                 &[]
             };
             frame.check_view(evaluator, view, args, &request.display)?;
-            let output = if let Some(window) = window
-                && let Some(output) = evaluator.delivered_window(
-                    view.query,
-                    window,
-                    args,
-                    frame.labels,
-                    frame.fuel,
-                    frame.counters,
-                )? {
-                Rc::new(output.clone())
-            } else {
-                let output = frame.query(evaluator, view.query, args)?;
-                match window {
-                    Some(window) => Rc::new(evaluator.window_from_rows(
-                        view.query,
-                        window,
-                        args,
-                        &output,
-                        frame.labels,
-                        frame.fuel,
-                        frame.counters,
-                    )?),
-                    None => output,
-                }
+            let output = frame.list(evaluator, view.query, window, args);
+            let readers = [evaluator.session.clearance(), &request.display];
+            let output = match frame.counters.listed(output, readers, frame.labels)? {
+                Ok(output) => output,
+                Err(failure) => return Ok(Err(failure)),
             };
-            frame.project(
-                &output,
-                evaluator.session.clearance(),
-                &request.display,
-                &ViewWindow::default(),
-                evaluator,
-                view,
-            )
+            frame
+                .project(
+                    &output,
+                    readers[0],
+                    readers[1],
+                    &ViewWindow::default(),
+                    evaluator,
+                    view,
+                )
+                .map(Ok)
         },
         &mut |template, id, target, datum| {
             let mut frame = frame.borrow_mut();
+            let hole = &plan.templates[&template].holes[&id];
             if let Some(shown) = target.display(
                 template,
                 id,
@@ -717,7 +751,6 @@ fn evaluate(
                 &request.display,
                 frame.labels,
             )? {
-                let hole = &plan.templates[&template].holes[&id];
                 if let SinkClass::Trusted { policy } = hole.sink
                     && let Value::Text(text) = &*datum.value
                 {
@@ -727,7 +760,7 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(shown))
-            } else if frame.releasing {
+            } else if frame.releasing && !target.text_control(plan, hole) {
                 Err(Refusal::Refused)
             } else {
                 Ok(None)

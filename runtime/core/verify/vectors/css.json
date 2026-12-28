@@ -1,0 +1,100 @@
+{
+  "transform": {
+    "accepted": [
+      "none",
+      "rotate(45deg)",
+      "rotate(1.125turn)",
+      "rotate(-.5rad)",
+      "rotate(0)",
+      "rotate(405DEG)",
+      "rotate(1e2deg)",
+      "translate(3px)",
+      "translate(-2000px, 50%)",
+      "translate(0,0)",
+      "translateX(-1.5em) translateY(2dvh)",
+      "translate(calc(50% - 3px), calc(2 * (1px + 1em)))",
+      "scale(50)",
+      "scale(-1, .5)scaleX(2) scaleY(0)",
+      "rotate(\n45deg\n)",
+      "scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1)"
+    ],
+    "refused": [
+      "rotate(45)",
+      "rotate(45grad)",
+      "rotate(1deg, 2deg)",
+      "rotate(1.deg)",
+      "rotate(1e309deg)",
+      "rotate(calc(1deg))",
+      "rotate(var(--turn))",
+      "translate(var(--far))",
+      "translate(calc(var(--far) * 1px))",
+      "translate(3)",
+      "translate(1px 2px)",
+      "translate(1px, 2px, 3px)",
+      "translate()",
+      "translate(1px,)",
+      "translate(calc(1px)calc(1px))",
+      "translateX(1px, 2px)",
+      "translate3d(1px, 1px, 1px)",
+      "translateZ(1px)",
+      "scale(2px)",
+      "scale(1, 2, 3)",
+      "scale3d(1, 1, 1)",
+      "rotateX(1deg)",
+      "skew(1deg)",
+      "skewX(1deg)",
+      "perspective(1px)",
+      "matrix(1, 0, 0, 1, 0, 0)",
+      "Rotate(1deg)",
+      "rotate (1deg)",
+      "rotate(1deg",
+      "rotate(1deg))",
+      "rotate(1deg), scale(2)",
+      "rotate(1deg) none",
+      "var(--turn)",
+      "inherit",
+      "scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1)"
+    ]
+  },
+  "transform-origin": {
+    "accepted": [
+      "center",
+      "left",
+      "top",
+      "left top",
+      "bottom right",
+      "center center",
+      "50% 100%",
+      "0 0",
+      "3px",
+      "left 20px",
+      "10% bottom"
+    ],
+    "refused": [
+      "left right",
+      "top bottom",
+      "20px left",
+      "top 20px",
+      "1px 2px 3px",
+      "middle",
+      "3",
+      "var(--x)",
+      "left, top",
+      "calc(var(--x) + 1px)",
+      "calc(1px)",
+      "calc(50% - 1px) top"
+    ]
+  },
+  "transition": {
+    "accepted": [
+      "transform 0.6s",
+      "transform 1s ease-in-out .2s, opacity 1s",
+      "transform-origin 1s"
+    ],
+    "refused": [
+      "transform",
+      "rotate 1s",
+      "transform var(--slow)"
+    ]
+  }
+}
