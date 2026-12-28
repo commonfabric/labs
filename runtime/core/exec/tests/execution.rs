@@ -6946,6 +6946,10 @@ mod lookups;
 mod new_baseline;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provenance.rs"]
+mod provenance;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/provider_calls.rs"]
 mod provider_calls;
 

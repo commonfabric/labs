@@ -113,6 +113,30 @@ pub(super) async fn instance(
     (target.0, id.as_slice().try_into().unwrap())
 }
 
+/// Makes the root of a space that `save_first` created with one. The queue of
+/// the space draws the pages of its root, also if they show instances.
+pub(super) async fn root_instance(
+    owner: &mut Socket,
+    target: Space,
+    lock: &PlanLock,
+    n: u8,
+) -> Space {
+    let lineage = hex::decode(&lock.lineage).unwrap();
+    let args = [
+        (1, Value::Bytes(lineage)),
+        (2, Value::Record(Default::default())),
+        (3, Value::Bool(true)),
+    ];
+    let args = arguments(&args.into()).unwrap();
+    let mut request = event(target, 2, SpaceVerbId::Instantiate, args, None);
+    request.client_event_id = vec![n; 32];
+    let reply = invoke_when_free(owner, request).await;
+    let Value::Bytes(id) = result(&reply) else {
+        panic!("{reply:?}")
+    };
+    (target.0, id.as_slice().try_into().unwrap())
+}
+
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
 pub(super) async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
@@ -310,7 +334,7 @@ pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
         .unwrap()
 }
 
-async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
+pub(super) async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
     let target = space_for_root(&mut owner).await;
@@ -1264,6 +1288,41 @@ async fn a_call_with_other_argument_names_than_its_verb_fails() {
     connected.server.stop().await;
 }
 
+#[tokio::test]
+async fn saving_changed_source_keeps_the_value_and_author_and_installs_the_new_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {pattern, handler, principalOf, type PatternState, type AuthoredByCurrentUser,
+    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type State = {name?: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>>};
+const add = handler<void,State>((_,s)=>{ s.name = "Ada"; });
+export const Page = pattern((s: PatternState<State>, {viewer}) => ({
+    add: add(s), name: `${s.name ?? "none"} ${principalOf(s.name, "authored-by") === viewer}`
+}));
+"#;
+    let lock = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &lock, 2, &[]).await;
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let mut writer = server.connect(2).await;
+    invoke_unit(&mut writer, app, "add", 3).await;
+    let changed = source.replace("Ada", "Grace");
+    let next = accepted(upgrade(&mut owner, target, &changed, &lock, 4, 1).await);
+    let view = next.views.active["entry#Page.name"];
+    assert_value(&rows(&mut writer, app, view, None).await, text("Ada true"));
+    assert_value(&rows(&mut owner, app, view, None).await, text("Ada false"));
+    invoke_unit(&mut owner, app, "add", 5).await;
+    assert_value(&rows(&mut owner, app, view, None).await, text("Grace true"));
+    server.stop().await;
+}
+
 // A computed value has no author, even if it equals the stored one.
 #[tokio::test]
 async fn an_optional_export_keeps_its_author_only_if_it_is_unchanged() {
@@ -1832,8 +1891,9 @@ import {
 type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: P}];
 type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
+const visit = handler<void, State>((_, s, {issuer}) => { s.guest = issuer; });
 export const Page = pattern((s: PatternState<State>) => ({
-    write: write(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
+    write: write(s), visit: visit(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
 }));
 "#;
 
@@ -1861,6 +1921,15 @@ struct LinkedPage {
 
 /// Declares the list with the type `items`. `private` labels the instance that has it.
 async fn linked_page(items: &str, private: bool) -> LinkedPage {
+    linked_page_with_lender(items, private, false).await.0
+}
+
+/// A second instance can supply a collection whose role also limits the linked field.
+async fn linked_page_with_lender(
+    items: &str,
+    private: bool,
+    borrow: bool,
+) -> (LinkedPage, Option<Space>) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -1869,8 +1938,24 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
         commit(&mut owner, target, 8 + writer, grant).await;
     }
     let source = ITEMS.replace("ITEMS", items).replace("OWNER", &did(&id(1)));
+    let source = if borrow {
+        source.replace(
+            "guest: Principal;",
+            "guest: Principal; notes: {text: string}[];",
+        )
+    } else {
+        source
+    };
     let page = pattern(&mut owner, target, &source, 1).await;
-    let guest = [("guest", text(&did(&id(2))))];
+    let mut guest = vec![("guest", text(&did(&id(2))))];
+    let lender = if borrow {
+        guest.push(("notes", Value::Array(vec![])));
+        let lender = instance(&mut owner, target, &page, 12, &guest).await;
+        guest[1].1 = Value::Ref(lender.1);
+        Some(lender)
+    } else {
+        None
+    };
     let app = instance(&mut owner, target, &page, 2, &guest).await;
     send_text(&mut owner, app, "write", "item", 3).await;
     let reader = pattern(&mut owner, target, COPY, 4).await;
@@ -1908,7 +1993,7 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
     let (_, linked) = linked_instance(store, &reader, Label::default(), field);
     let server = Server::start(dir.path(), 99).await;
     let owner = server.connect(1).await;
-    LinkedPage {
+    let linked = LinkedPage {
         server,
         owner,
         target,
@@ -1917,7 +2002,8 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
         linked: (target.0, linked),
         reader,
         _dir: dir,
-    }
+    };
+    (linked, lender)
 }
 
 /// A row stores the labels that its values brought along, and not what its pattern
@@ -2086,11 +2172,33 @@ async fn a_stricter_label_withdraws_the_value_from_a_page_that_links_to_it() {
 }
 
 /// The role is an input of the page that has the list. A page that only links to
-/// a field of the list follows a change of it.
+/// a field of the list follows a change of it, by whoever may administer the
+/// instance or by a handler.
 #[tokio::test]
 async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
+    linked_field_follows_the_guest(ChangeGuest::Binding).await;
+}
+
+#[tokio::test]
+async fn an_open_page_loses_a_linked_field_when_a_handler_changes_the_role() {
+    linked_field_follows_the_guest(ChangeGuest::Handler).await;
+}
+
+#[tokio::test]
+async fn a_linked_field_follows_the_role_of_the_instance_that_lends_a_list() {
+    linked_field_follows_the_guest(ChangeGuest::Lender).await;
+}
+
+enum ChangeGuest {
+    Binding,
+    Handler,
+    Lender,
+}
+
+async fn linked_field_follows_the_guest(change: ChangeGuest) {
     let items = r#"Default<{title: Confidential<string, readonly [UserRole<"guest">]>}[], []>"#;
-    let mut test = linked_page(items, false).await;
+    let borrow = matches!(change, ChangeGuest::Lender);
+    let (mut test, lender) = linked_page_with_lender(items, false, borrow).await;
     let url = format!("ws://{}/ws", test.server.addr);
     let mut open_page = socket::authenticate_url(url, 2).await;
     let view = test.reader.views.active["entry#Page.[UI]"];
@@ -2098,11 +2206,16 @@ async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
     let first = open_view(&mut open_page, request).await;
     assert!(gives(&first, "item"), "{first:?}");
 
-    let guest = test.page.exports.active["input:entry#Page.guest"];
-    let other = text(&did(&id(3)));
-    bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    if !matches!(change, ChangeGuest::Binding) {
+        let mut other = test.server.connect(3).await;
+        invoke_unit(&mut other, lender.unwrap_or(test.app), "visit", 30).await;
+    } else {
+        let guest = test.page.exports.active["input:entry#Page.guest"];
+        let other = text(&did(&id(3)));
+        bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    }
     assert!(loses(&mut open_page, "item").await, "the connection ended");
-    for (person, reads) in [(2, false), (3, true)] {
+    for (person, reads) in [(2, false), (3, !borrow)] {
         let answer = open(&test.server, person, test.linked, &test.reader).await;
         assert_eq!(gives(&answer, "item"), reads, "person {person}: {answer:?}");
     }
@@ -10242,7 +10355,7 @@ export const Page = pattern((s:PatternState<State>)=>{
 
 /// A page over a state with a field that only the first person may read, and
 /// with a text editor if `editing`.
-fn owned_page(state: &str, content: &str, editing: bool) -> String {
+pub(super) fn owned_page(state: &str, content: &str, editing: bool) -> String {
     let source = r#"
 import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
@@ -10948,41 +11061,154 @@ export const Page=pattern((s:PatternState<State>)=>({
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-// A handler could store the instance that an event names where others can read it,
-// so an event cannot name one that only some people may know of.
+// LABEL-32. An event can name an instance that only some people may know of, if the
+// sender is one of them. The reference in the argument then has the label of the
+// instance's existence, also inside of a list. So the handler can keep the reference
+// and what it reads through it only where that label allows it. To anybody else the
+// answer is the one for an instance that does not exist.
 #[tokio::test]
-async fn an_event_does_not_pass_a_protected_instance() {
+async fn an_event_passes_a_protected_instance_with_its_label() {
+    use super::{
+        cross_space_verbs::described,
+        part_lookups::{send, verb_reply},
+    };
+    use commonfabric_core_protocol::{argument::Argument, describe::Type};
     let source = r#"
-import {handler,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
-type Titled = {title:string};
-type State = {card?:InstanceRef<Titled>};
-const connect = handler<{card:InstanceRef<Titled>},State>(({card},s)=>{s.card=card;});
-export const Page = pattern((s:PatternState<State>)=>({connect:connect(s), [UI]:<p>page</p>}));
-"#;
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Card = InstanceRef<{title:string}>;
+type State = {
+    shown?:Card; rows:Default<{card:Card}[],[]>; log:Default<string,"empty">;
+    mine?:Confidential<Card,Owner>; note:Confidential<Default<string,"empty">,Owner>;
+};
+type Event = {card:Card;cards:{card:Card}[]};
+const show = handler<Event,State>(({card},s)=>{s.shown=card;});
+const list = handler<Event,State>(({card},s)=>{s.rows.push({card});});
+const tell = handler<Event,State>(({card},s)=>{s.log=card.title;});
+const each = handler<Event,State>(({cards},s)=>{for(const c of cards){s.log=c.card.title;}});
+const nested = handler<Event,State>(({cards},s)=>{for(const c of cards){s.shown=c.card;}});
+const other = handler<Event,State>((_,s)=>{s.log="called";});
+const write = handler<Event,State>(({card},s)=>{s.note=card.title;});
+const keep = handler<Event,State>(({card},s)=>{s.mine=card;});
+const recall = handler<void,State>((_,s)=>{s.note=s.mine===undefined?"none":s.mine.title;});
+const clear = handler<void,State>((_,s)=>{s.note="cleared";});
+export const Page = pattern((s:PatternState<State>)=>({
+    show:show(s), list:list(s), tell:tell(s), each:each(s), nested:nested(s), other:other(s),
+    write:write(s), keep:keep(s), recall:recall(s), clear:clear(s),
+    [UI]:<div><p>{s.log}</p><p>{s.note}</p></div>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let public = ["show", "list", "tell", "each", "nested"];
     for protected in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let place = space_for_root(&mut owner).await;
+        let writer = SpaceVerb::Grant(person(2), Role::Writer);
+        commit(&mut owner, place, 10, writer).await;
         let lock = pattern(&mut owner, place, TITLED, 11).await;
         let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
-        let page = pattern(&mut owner, place, source, 13).await;
+        let page = pattern(&mut owner, place, &source, 13).await;
         let app = instance(&mut owner, place, &page, 14, &[]).await;
         drop(owner);
         server.stop().await;
         if protected {
             protect(dir.path(), note);
         }
+
         let server = Server::start(dir.path(), 99).await;
-        let reply = connect_reply(&server, dir.path(), place, app, note).await;
-        // The answer to the event itself, not an error from looking up its argument.
-        let answer = reply.as_ref().unwrap();
-        if protected {
-            assert_eq!(answer["status"], "rejected", "{answer}");
-            assert_eq!(answer["class"], "not-found", "{answer}");
-        } else {
-            assert_eq!(answer["status"], "committed", "{answer}");
+        let mut owner = server.connect(1).await;
+        let mut writer = server.connect(2).await;
+        // A session can name only what the server has sent to it.
+        for (socket, finds) in [(&mut owner, true), (&mut writer, !protected)] {
+            for (instance, found) in [(app, true), (note, finds)] {
+                let (space, row) = (did(&instance.0), hex::encode(instance.1));
+                let address = format!("cf://{}/{space}/cfrow1:{row}", server.addr);
+                let answer = lookup_address(socket, address).await;
+                assert_eq!(
+                    matches!(answer, Resolved::Found { .. }),
+                    found,
+                    "{answer:?}"
+                );
+            }
         }
+        let exports = described(&mut owner, app).await.exports;
+        let export = exports.iter().find(|e| e.name == "each").unwrap();
+        let Some(Type::Record(fields)) = &export.event else {
+            panic!("{export:?}")
+        };
+        let cards = fields.iter().find(|field| field.name == "cards").unwrap();
+        let Type::Array(item) = &cards.ty else {
+            panic!("{cards:?}")
+        };
+        let Type::Record(item) = &**item else {
+            panic!("{item:?}")
+        };
+        let card = item[0].id;
+        let named = |instance| {
+            let row = Argument::Record([(card, Argument::Handle(instance))].into());
+            vec![
+                ("card", Argument::Handle(instance)),
+                ("cards", Argument::Array(vec![row])),
+            ]
+        };
+
+        let mut wrong = vec![];
+        // The store does not withhold such a value from the other readers of a public
+        // place, so the whole write is refused.
+        for (n, verb) in (20..).zip(public) {
+            let answer = send(&mut owner, app, verb, n, named(note.1)).await;
+            if answer != protected.then_some(ReasonClass::Policy) {
+                wrong.push((verb, 1, answer));
+            }
+        }
+        // The page does not hold the instance yet. A person who may not know of it
+        // gets the same answer as for one that does not exist.
+        for (n, verb) in (30..).zip(["other", "write", "tell"]) {
+            let absent = verb_reply(&mut writer, app, verb, n, named([9; 32])).await;
+            let missing = &absent.replies[0].kind;
+            assert!(
+                matches!(missing, Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
+                "{missing:?}"
+            );
+            let reply = verb_reply(&mut writer, app, verb, n + 10, named(note.1)).await;
+            if protected {
+                assert_eq!(&reply.replies[0].kind, missing, "{verb}");
+            } else if verb != "write" {
+                let answer = &reply.outcomes[0].kind;
+                assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+            }
+        }
+        for (n, verb) in (50..).zip(["other", "write"]) {
+            let answer = send(&mut owner, app, verb, n, named(note.1)).await;
+            if answer.is_some() {
+                wrong.push((verb, 1, answer));
+            }
+        }
+        assert!(wrong.is_empty(), "protected: {protected}, {wrong:?}");
+
+        let shows = |reply: &ServerMessage, value| match reply {
+            ServerMessage::First(first) => [&first.rows, &first.support_rows]
+                .into_iter()
+                .any(|rows| contains_value(rows, text(value))),
+            _ => false,
+        };
+        let reply = open(&server, 1, app, &page).await;
+        assert!(shows(&reply, "first"), "{reply:?}");
+        assert!(shows(&reply, "called"), "{reply:?}");
+        invoke_unit(&mut owner, app, "clear", 60).await;
+        let reply = open(&server, 1, app, &page).await;
+        assert!(shows(&reply, "cleared"), "{reply:?}");
+        assert!(!shows(&reply, "first"), "{reply:?}");
+        // The reference that the handler kept still leads to the title.
+        let answer = send(&mut owner, app, "keep", 61, named(note.1)).await;
+        assert_eq!(answer, None);
+        invoke_unit(&mut owner, app, "recall", 62).await;
+        let reply = open(&server, 1, app, &page).await;
+        assert!(shows(&reply, "first"), "{reply:?}");
+        let reply = open(&server, 2, app, &page).await;
+        assert!(!shows(&reply, "first"), "{reply:?}");
         server.stop().await;
     }
 }

@@ -291,7 +291,33 @@ impl Spaces {
 
     /// The same event from a page that holds a draft.
     fn submit(&mut self, page: &Socket, name: &str, draft: f64) -> EventMessage {
-        use commonfabric_core_exec::{Datum, Value, client};
+        use commonfabric_core_exec::Value;
+        self.submit_with(page, name, "draft", Value::Number(Number::new(draft)))
+    }
+
+    /// The same event from a page that holds the board in its field `open`.
+    fn submit_open(&mut self, page: &Socket, name: &str) -> EventMessage {
+        use commonfabric_core_exec::{Reference, Value};
+        let (space, instance) = self.board;
+        let instance = Id::from_bytes(instance);
+        let board = ExternalInstance { space, instance }.handle();
+        self.submit_with(
+            page,
+            name,
+            "open",
+            Value::Reference(Reference::Handle(board)),
+        )
+    }
+
+    /// The same event of person 2 from a page that holds `value` in `field`.
+    fn submit_with(
+        &mut self,
+        page: &Socket,
+        name: &str,
+        field: &str,
+        value: commonfabric_core_exec::Value,
+    ) -> EventMessage {
+        use commonfabric_core_exec::{Datum, client};
         use commonfabric_core_ir::plan::{FieldId, HandlerId, RelationId};
         let pressed = self.press(name);
         let plan = self.view_shape.plan_hash;
@@ -300,15 +326,12 @@ impl Spaces {
         event.handler = HandlerId(pressed.handler);
         event.arguments.clear();
         let relation = self.view_lock.relations.active["entry#View/PerSession"];
-        let field = self.view_lock.fields[&relation].active["draft"];
+        let field = self.view_lock.fields[&relation].active[field];
         let partition = u32::from_le_bytes(id(2)[..4].try_into().unwrap()).max(1);
         let row = client::session_key(self.view.1, RelationId(relation), partition);
         let public = commonfabric_core_kernel::LabelDictionary::new().public();
-        let draft = Datum::new(Value::Number(Number::new(draft)), public);
-        event
-            .session_values
-            .fields
-            .insert((row, FieldId(field)), draft);
+        let value = Datum::new(value, public);
+        (event.session_values.fields).insert((row, FieldId(field)), value);
         let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
         match ClientMessage::decode(&bytes).unwrap() {
             ClientMessage::Event(event) => event,
@@ -681,6 +704,103 @@ async fn a_draft_changes_only_with_a_call_that_commits() {
         spaces.count(4.0).await;
         spaces.stop().await;
     }
+}
+
+/// The view with a button that reads the board which the tab holds. The other
+/// one could read it too, and does not.
+fn opening() -> String {
+    VIEW.replace("type Default,", "type Default,type PerSession,")
+        .replace(
+            "saved:Default<number,5>};",
+            "saved:Default<number,5>;passed:Default<number,0>;open?:PerSession<Board>};",
+        )
+        .replace(
+            "const reset =",
+            r#"const look = handler<void,State>((_,s)=>{
+                if (s.open!==undefined) s.saved=s.open.n;
+            });
+            const pass = handler<void,State>((_,s)=>{
+                if (s.saved>100 && s.open!==undefined) s.saved=s.open.n;
+                s.passed+=1;
+            });
+            const reset ="#,
+        )
+        .replace(
+            "<button onClick={addOne(s)}>Handler</button>",
+            "<button onClick={look(s)}>Look</button><button onClick={pass(s)}>Pass</button>",
+        )
+        .replace("reset:reset(s),", "reset:reset(s), passed:s.passed,")
+}
+
+/// Only a read of the instance that a tab holds needs its space.
+#[tokio::test]
+async fn a_press_reads_the_board_that_its_tab_holds() {
+    let mut spaces = Spaces::new(&opening()).await;
+    // The view stores a number of the board where more people can read it.
+    spaces.restart(|s| s.open(s.board)).await;
+    let by = Argument::Number(Number::new(3.0));
+    let called = spaces.direct("add", vec![by]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let mut page = spaces.page(2).await;
+    let look = spaces.submit_open(&page, "look");
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), None, "{looked:?}");
+    view_shows(&mut spaces, "saved", 3.0).await;
+
+    // The server holds the space of the board, and cannot open it.
+    let file = spaces.file(spaces.board);
+    let aside = file.with_extension("aside");
+    let close = |_: &Spaces| {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    spaces.restart(close).await;
+    let mut page = spaces.page(2).await;
+    let pass = spaces.submit_open(&page, "pass");
+    let passed = reply(&mut page, pass).await;
+    assert_eq!(refused(&passed), None, "{passed:?}");
+    let look = spaces.submit_open(&page, "look");
+    let mut frame = invoke(&mut page, look.clone()).await;
+    let waits = frame.replies.pop();
+    let waits = waits.unwrap_or_else(|| frame.outcomes.remove(0)).kind;
+    assert!(matches!(waits, Outcome::Busy { .. }), "{waits:?}");
+    view_shows(&mut spaces, "saved", 3.0).await;
+
+    let reopen = |_: &Spaces| {
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+    };
+    spaces.restart(reopen).await;
+    let mut page = spaces.page(2).await;
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), None, "{looked:?}");
+    view_shows(&mut spaces, "passed", 1.0).await;
+    spaces.stop().await;
+}
+
+/// A person who lost their access to the board can still use the buttons that
+/// do not read it.
+#[tokio::test]
+async fn a_press_does_not_read_a_board_that_is_closed_to_the_person() {
+    let mut spaces = Spaces::new(&opening()).await;
+    let mut page = spaces.page(2).await;
+    spaces.role(None).await;
+    let pass = spaces.submit_open(&page, "pass");
+    let passed = reply(&mut page, pass).await;
+    assert_eq!(refused(&passed), None, "{passed:?}");
+    let look = spaces.submit_open(&page, "look");
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), Some(ReasonClass::NotFound), "{looked:?}");
+    view_shows(&mut spaces, "passed", 1.0).await;
+    view_shows(&mut spaces, "saved", 5.0).await;
+    spaces.stop().await;
+}
+
+/// Checks a number that the view exports.
+async fn view_shows(spaces: &mut Spaces, name: &str, value: f64) {
+    let view = export(&spaces.view_shape, name).id;
+    let shown = read_rows(&mut spaces.owner, spaces.view, view).await;
+    assert_value(&shown, Value::Number(value.to_bits()));
 }
 
 #[tokio::test]
@@ -1563,7 +1683,7 @@ fn recorded(spaces: &Spaces) -> Option<Vec<commonfabric_core_kernel::Clause>> {
 
 /// The label of a refusal's text can name what the verb read.
 #[tokio::test]
-async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
+async fn a_call_records_the_label_of_refusal_text_the_person_may_read() {
     let board = board_that_reads_homes().replace("s.alias===undefined", "s.alias!==undefined");
     let mut spaces = Spaces::with(&board, VIEW).await;
     let home = HOME
@@ -1582,27 +1702,15 @@ async fn a_call_does_not_bring_the_label_of_a_text_that_the_board_withholds() {
     let event = spaces.exported("addOne", []);
     let called = reply(&mut spaces.owner, event).await;
     assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
-    let add = spaces.call(true, "add", vec![Argument::Number(Number::new(1.0))]);
-    let site = hex::encode(add.outcome_target().unwrap());
-    let mut shown = None;
-    let withhold = |s: &Spaces| {
-        shown = recorded(s);
-        let file = s.dir.path().join("creation.json");
-        let mut settings: serde_json::Value =
-            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        let policy = serde_json::json!({"detail": {"grant": vec![0; 32]}});
-        settings["outcome_policies"] = serde_json::json!({(site): policy});
-        fs::write(file, settings.to_string()).unwrap();
-    };
-    spaces.restart(withhold).await;
-    let event = spaces.exported("addOne", []);
-    let called = reply(&mut spaces.owner, event).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
     spaces.stop().await;
-    let labeled = shown.as_ref().is_some_and(|clauses| !clauses.is_empty());
-    assert!(labeled, "{shown:?}");
-    let withheld = recorded(&spaces);
-    assert!(withheld.is_none_or(|clauses| clauses.is_empty()));
+    let clauses = recorded(&spaces).unwrap();
+    let owner = commonfabric_core_kernel::Atom::User(did(&id(1)));
+    assert!(
+        clauses
+            .iter()
+            .any(|clause| clause.as_slice() == std::slice::from_ref(&owner)),
+        "{clauses:?}"
+    );
 }
 
 /// A board with a field that only the person who wrote it can read.
