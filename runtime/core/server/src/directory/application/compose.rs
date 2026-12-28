@@ -26,7 +26,7 @@ pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
 /// A provider that could be read itself, but not the spaces behind it.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::directory) struct Blocked {
     /// Every space the provider asked for, also through another one.
     pub asked: std::collections::BTreeSet<Space>,
@@ -3834,6 +3834,8 @@ pub(super) struct Effects {
     pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The other instances whose lists this event changes, with their plans.
+    pub lenders: Vec<([u8; 32], InstancePlan)>,
     /// A call into another space, which is the event's only change.
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
@@ -3906,6 +3908,9 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
+        fn lenders(effects: &Effects) -> impl Iterator<Item = ([u8; 32], PlanHash)> {
+            effects.lenders.iter().map(|(id, plan)| (*id, plan.hash))
+        }
         self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
@@ -3917,6 +3922,12 @@ impl Effects {
             && self.flags == other.flags
             && self.call == other.call
             && destination(self) == destination(other)
+            && lenders(self).eq(lenders(other))
+    }
+
+    /// The instances beside the event's own that it changes.
+    pub(super) fn others(&self) -> impl Iterator<Item = &([u8; 32], InstancePlan)> {
+        self.destination.iter().chain(&self.lenders)
     }
 
     /// The instance that this event creates, with its plan.
@@ -6627,6 +6638,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 
