@@ -427,6 +427,20 @@ fn t_agent_7_screenshot_bytes_are_attachments_only_within_the_profile_limit() {
         releases(&world, json!(Label::default()));
         let (_, export) = turn(&world, false);
         let visible = limit >= PNG.len();
+        let report: Value = serde_json::from_slice(&export["reports.jsonl"]).unwrap();
+        let sources: Vec<_> = report["sources"]["listed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|source| json!([source["kind"], source["digest"], source["whole"]]))
+            .collect();
+        if visible {
+            // A picture shows a part of its page.
+            let digest = harness_records::Digest::of(PNG);
+            assert_eq!(json!(sources), json!([["page", digest, false]]));
+        } else {
+            assert!(sources.is_empty());
+        }
         assert_eq!(host.recorded().is_empty(), limit == 0);
         assert_eq!(export.values().any(|data| data == PNG), visible);
         assert_eq!(

@@ -57,6 +57,8 @@ describe("native", () => {
       ]);
       const [native, webkit] = suites;
       expect(webkit?.units).toEqual([
+        "runtime/client/src/guest/t-client-16.browser.test.ts",
+        "runtime/client/src/identity/device-key.browser.test.ts",
         "runtime/shell/test/row-entry.test.ts",
         "runtime/shell/test/row-host-browser.test.ts",
       ]);
@@ -66,6 +68,18 @@ describe("native", () => {
       expect(native?.units).not.toContain(
         "runtime/shell/test/row-host-browser.test.ts",
       );
+    });
+
+    it("runs each test that asks for WebKit where WebKit is installed", async () => {
+      const suites = await loadNativeSuites(ROOT);
+      const asking = [];
+      for (const file of suites.flatMap(({ units }) => units)) {
+        if (!/\.test\.m?ts$/.test(file)) continue;
+        const source = await Deno.readTextFile(`${ROOT}/${file}`);
+        if (source.includes('playwrightInstalled("webkit")')) asking.push(file);
+      }
+      const webkit = suites.find(({ id }) => id === "native-webkit");
+      expect(asking.sort()).toEqual([...webkit!.units].sort());
     });
 
     it("reaches the tests that start the compiler through its sources", async () => {

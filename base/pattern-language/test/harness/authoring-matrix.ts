@@ -37,7 +37,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       });
       `,
       `cyd.sends(app.send, { amount: 3 }), ada.sees(app.count, 5),
-      cyd.sends(app.set, { amount: 3 }).refused("policy"), ada.sees(app.count, 5)`,
+      cyd.sends(app.set, { amount: 3 }).refused("not-found"), ada.sees(app.count, 5)`,
       { inputs: "{ count: 2 }" },
     ),
   },
@@ -230,6 +230,16 @@ export const authoringMatrix: readonly AuthoringCase[] = [
     `,
       { match: "plum", end: 4, ordered: ["plum", "pear"] },
     ),
+  },
+  {
+    exports: "PatternOptions",
+    test: typed(`
+      import { pattern, type PatternOptions, type PatternState } from "@commonfabric/pattern-language";
+      export const view = pattern(
+        (state: PatternState<{ text: string }>) => ({ text: state.text }),
+        { runtimeUpdates: "never-relax" } satisfies PatternOptions,
+      );
+    `),
   },
 ];
 

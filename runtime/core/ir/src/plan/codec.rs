@@ -23,6 +23,10 @@ const MAX_ENTRIES: usize = 262_144;
 const MAX_DEPTH: usize = 64;
 const FORMAT_VERSION: u32 = 1;
 
+/// The most bytes from the start of an executable to the end of its header:
+/// the magic bytes, two integers of at most five bytes, and two hashes.
+pub const MAX_HEADER_BYTES: usize = MAGIC.len() + 2 * 5 + 2 * 32;
+
 // Browser install failures report only the rule. Keep large diagnostic
 // payloads out of the result returned by every nested wire reader.
 commonfabric_core_oplib::select_build! {
@@ -177,7 +181,7 @@ pub fn decode_hashed_executable(
 }
 
 /// Reads the lineage from the header of an executable, also of one with a part
-/// that this build cannot decode.
+/// that this build cannot decode. The first `MAX_HEADER_BYTES` are enough.
 pub fn executable_lineage(bytes: &[u8]) -> Result<LineageId> {
     let mut reader = header_reader(bytes).map_err(|error| error.rule)?;
     Ok(reader.decode::<Header>()?.lineage)
@@ -920,87 +924,6 @@ impl Wire for Component {
 
     fn read(reader: &mut Reader<'_>) -> Read<Self> {
         Self::new(f32::from_be_bytes(Wire::read(reader)?)).map_err(|e| reader.fail(e))
-    }
-}
-
-// RULING-PENDING(LABEL-97). The wire frame is a `COSE_Sign1` that carries the
-// payload, and then the signer's key. The prefix separates the payload from
-// gestures.
-const SUCCESSION_DOMAIN: &[u8] = b"cf-succession-v2\n";
-// The purpose of the earlier version, whose frame opened with it and held no
-// `COSE_Sign1`.
-const EARLIER_SUCCESSION_DOMAIN: &[u8] = b"cf-succession\n";
-
-impl super::Succession {
-    /// Returns what a principal signs and a verifier checks: the
-    /// `Sig_structure` of the `COSE_Sign1` whose payload is
-    /// [`Self::signing_bytes`].
-    pub fn to_be_signed(&self) -> Result<Vec<u8>> {
-        Ok(commonfabric_core_cose::to_be_signed(&self.signing_bytes()?))
-    }
-
-    /// Returns the domain-separated payload of the statement's `COSE_Sign1`.
-    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let mut writer = Writer {
-            bytes: SUCCESSION_DOMAIN.to_vec(),
-            budget: Budget::default(),
-        };
-        self.write(&mut writer)?;
-        Ok(writer.bytes)
-    }
-
-    /// Signs with the host's key for `signer`.
-    pub fn sign(
-        self,
-        sign: impl FnOnce(&[u8]) -> (super::SuccessionSignature, super::SuccessionKey),
-    ) -> Result<super::SuccessionStatement> {
-        let (signature, key) = sign(&self.to_be_signed()?);
-        Ok(super::SuccessionStatement {
-            claim: self,
-            signature,
-            key,
-        })
-    }
-}
-
-// RULING-PENDING(LABEL-97).
-impl super::SuccessionStatement {
-    /// Encodes a single statement for storage or transport.
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        Ok(commonfabric_core_cose::SignedRecord {
-            statement: &self.claim.signing_bytes()?,
-            signature: &self.signature,
-            key: &self.key,
-        }
-        .encode())
-    }
-
-    /// Whether `bytes` open as the earlier version of a statement does.
-    /// `decode` refuses one, and a host that reads stored statements uses
-    /// this to say why.
-    pub fn is_earlier_version(bytes: &[u8]) -> bool {
-        bytes.starts_with(EARLIER_SUCCESSION_DOMAIN)
-    }
-
-    /// Reads exactly one canonical statement, leaving authentication to the kernel.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (payload, signature, rest) =
-            commonfabric_core_cose::read_sign1_with(bytes).ok_or(CodecError::InvalidMagic)?;
-        if rest.len() > commonfabric_core_cose::KEY_ITEM_BYTES {
-            return Err(CodecError::TrailingBytes);
-        }
-        let key = commonfabric_core_cose::read_key(rest).ok_or(CodecError::UnexpectedEnd)?;
-        let body = payload
-            .strip_prefix(SUCCESSION_DOMAIN)
-            .ok_or(CodecError::InvalidMagic)?;
-        let mut reader = Reader::new(body);
-        let claim = reader.decode::<super::Succession>()?;
-        reader.finish()?;
-        Ok(Self {
-            claim,
-            signature: *signature,
-            key: *key,
-        })
     }
 }
 

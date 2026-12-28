@@ -336,6 +336,7 @@ impl MountedAction {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 
@@ -519,6 +520,72 @@ export default pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+// The mounted control stays the same while the plan gains an output.
+#[tokio::test]
+async fn t_label_32_an_endorsement_covers_only_its_plan_after_a_save_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, mut browser, mut action) = mount(dir.path(), false, endorse_plan).await;
+    action.payload(&mut browser).await;
+    drop(browser);
+    let source = SOURCE.replace("saved: s.saved,", "saved: s.saved, version: 2,");
+    let save = SourceMessage::SavePattern {
+        request_id: 6,
+        space: action.review.space_id.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(action.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let options = Options {
+        condition: Some(Condition::ExpectedRevision(1)),
+        client_event_id: Some(vec![6; 32]),
+        ..Default::default()
+    };
+    let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+    let (response, _) = SourceMessage::decode_with(&reply).unwrap();
+    let SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { plan_hash, .. },
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_ne!(plan_hash, action.hash);
+    action.hash = plan_hash;
+    drop(owner);
+    server.stop().await;
+
+    for listed in [false, true] {
+        if listed {
+            let path = dir.path().join("creation.json");
+            let mut settings: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            settings["endorsed_plans"] = json!([hex::encode(action.hash)]);
+            fs::write(path, settings.to_string()).unwrap();
+        }
+        let server = Server::start(dir.path(), 99).await;
+        let browser = socket::authenticate(server.addr, 10, 1).await;
+        let (mut browser, first) = socket::subscription(
+            browser,
+            action.review.space_id.to_vec(),
+            action.binding.owning_row.to_vec(),
+            true,
+            action.view,
+        )
+        .await;
+        action.binding.positions = first.positions;
+        if listed {
+            action.assert_commit(&mut browser, &server).await;
+        } else {
+            action.assert_refused(&mut browser).await;
+        }
+        server.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn t_client_12_strict_mode_refuses_unlisted_plans() {
     for settings in [
@@ -596,7 +663,7 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
         .find(|(_, fields)| fields.active.contains_key("draft"))
         .unwrap();
     let partition = u32::from_le_bytes(id(1)[..4].try_into().unwrap()).max(1);
-    event.session_values.insert(
+    event.session_values.fields.insert(
         (
             session_key(action.binding.owning_row, RelationId(relation), partition),
             FieldId(fields.active["draft"]),

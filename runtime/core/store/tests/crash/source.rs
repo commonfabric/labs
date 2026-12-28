@@ -2,11 +2,9 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::bundle::{SourceBundle, SourceManifest};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, Succession, SuccessionStatement, encode_executable,
-    executable_hash,
+    ExecutablePlan, LineageId, PlanHash, encode_executable, executable_hash,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -97,6 +95,71 @@ fn reclaim(store: &mut Store) {
 }
 
 #[test]
+fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locks");
+    let mut store = Store::open(&path).unwrap();
+    let original = plan();
+    let hash = hash(&original);
+    store.install_plan(&original).unwrap();
+    store.take_work();
+    assert_eq!(store.source_lock(hash).unwrap(), None);
+    assert_eq!(store.take_work().rows_read, 0);
+    let mut source = files();
+    for lock in [b"first".as_slice(), b"second"] {
+        source.lock = lock.to_vec();
+        store
+            .install_plans_with_source(
+                &[root(&original)],
+                &source.record("compiler").unwrap(),
+                Some(&source),
+            )
+            .unwrap();
+        store.take_work();
+        assert_eq!(store.source_lock(hash).unwrap().as_deref(), Some(lock));
+        assert_eq!(store.take_work().rows_read, 3);
+        assert_eq!(store.source_lock(hash).unwrap().as_deref(), Some(lock));
+        assert_eq!(store.take_work().rows_read, 1);
+        assert!(store.source_bundle(hash).unwrap().is_some());
+        let cold = store.take_work().rows_read;
+        assert_eq!(
+            store.retained_source_lock(hash).unwrap().as_deref(),
+            Some(lock)
+        );
+        assert_eq!(store.take_work().rows_read, cold);
+        assert_eq!(
+            store.retained_source_lock(hash).unwrap().as_deref(),
+            Some(lock)
+        );
+        assert_eq!(store.take_work().rows_read, 1);
+    }
+    let other = Connection::open(&path).unwrap();
+    // A durable virtual table must not supply a fixed data version.
+    other
+        .execute_batch(
+            "CREATE VIRTUAL TABLE pragma_data_version USING fts5(data_version);
+         INSERT INTO pragma_data_version VALUES (999);",
+        )
+        .unwrap();
+    let before = store.plan_cache_position().unwrap();
+    assert_eq!(store.source_lock(hash).unwrap(), Some(source.lock.clone()));
+    let corrupt = |bytes: &[u8]| {
+        assert_eq!(
+            other
+                .execute("UPDATE blobs SET bytes=x'ff' WHERE bytes=?", [bytes])
+                .unwrap(),
+            1
+        );
+    };
+    corrupt(&source.modules["child.ts"]);
+    assert_ne!(store.plan_cache_position().unwrap(), before);
+    assert_eq!(store.source_lock(hash).unwrap(), Some(source.lock.clone()));
+    assert!(store.retained_source_lock(hash).is_err());
+    corrupt(&source.lock);
+    assert!(store.source_lock(hash).is_err());
+}
+
+#[test]
 fn one_bundle_per_compile_and_one_reference_per_plan() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
@@ -111,6 +174,8 @@ fn one_bundle_per_compile_and_one_reference_per_plan() {
         .unwrap();
     store.install_plan_with_source(&sub, Some(&second)).unwrap();
     store.install_plan_with_source(&sub, Some(&second)).unwrap();
+    // This source has no files, and so no lock.
+    assert_eq!(store.source_lock(hash(&sub)).unwrap(), None);
     store.install_plan(&original).unwrap();
     assert_eq!(
         references(&store),
@@ -223,6 +288,10 @@ fn two_manifests_share_four_of_five_modules_and_verify_every_digest() {
     assert_eq!(saved.debug.as_deref(), Some(b"debug".as_slice()));
     assert_eq!(saved.files, Some(first.clone()));
     assert_eq!(saved.bytes, record.bytes);
+    let lock = Some(first.lock.clone());
+    assert_eq!(store.source_lock(hash(&sub)).unwrap(), lock);
+    let read = store.read(|snapshot| snapshot.source_lock(hash(&original)));
+    assert_eq!(read.unwrap(), lock);
     let before = references(&store);
     assert_eq!(before.len(), 8);
     assert_eq!(before[&record.bundle_hash], 2);
@@ -381,7 +450,8 @@ fn replacing_a_comment_erases_the_old_source_and_preserves_rows() {
     let plan = plan();
     let secret = b"// private comment 13059d6ca02b4da69d75b66b16cf2442\n";
     let old = bundle(secret.repeat(4096));
-    let new = bundle(b"// public comment\n".to_vec());
+    let mut new = bundle(b"// public comment\n".to_vec());
+    new.compiler_version = "compiler-2".into();
     store.install_plan_with_source(&plan, Some(&old)).unwrap();
     store
         .write(|writer| writer.upsert(RELATION, &row(2, 0)))
@@ -391,6 +461,9 @@ fn replacing_a_comment_erases_the_old_source_and_preserves_rows() {
     assert!(before.windows(secret.len()).any(|w| w == secret));
     let mut store = Store::open(&path).unwrap();
     store.install_plan_with_source(&plan, Some(&new)).unwrap();
+    let version = |bundle| store.compiler_version(hash(&plan), bundle).unwrap();
+    assert_eq!(version(old.bundle_hash), None);
+    assert_eq!(version(new.bundle_hash).as_deref(), Some("compiler-2"));
     assert_eq!(references(&store), BTreeMap::from([(new.bundle_hash, 1)]));
     reclaim(&mut store);
     assert!(fs::metadata(&path).unwrap().len() < before.len() as u64);
@@ -674,7 +747,7 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
     let path = dir.path().join("space.sqlite");
     let lineage = plan().header.lineage;
     let mut store = Store::open(&path).unwrap();
-    assert!(store.successions(lineage).unwrap().is_empty());
+    assert!(store.succession_history(lineage).unwrap().is_empty());
     let versions = [1, 2, 3].map(|version| {
         let mut next = plan();
         next.header.language_version = version;
@@ -685,28 +758,6 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
         (hash(&next), source.bundle_hash)
     });
     assert_eq!(store.succession_history(lineage).unwrap(), versions);
-    let key = SigningKey::from_seed(&[7; 32]);
-    let statement = |from: usize, to: usize| {
-        Succession {
-            lineage,
-            predecessor_plan_hash: versions[from].0,
-            successor_plan_hash: versions[to].0,
-            bundle_hash: (versions[from].1 == versions[to].1).then_some(versions[from].1),
-            signer: key.did().digest(),
-        }
-        .sign(|bytes| {
-            (
-                key.try_sign_deterministic(bytes).unwrap(),
-                *key.public_key(),
-            )
-        })
-        .unwrap()
-    };
-    let links = [statement(0, 1), statement(1, 2)];
-    assert!(store.record_succession(&statement(0, 2)).is_err());
-    let mut wrong = links[1].clone();
-    wrong.claim.bundle_hash = Some(versions[1].1);
-    assert!(store.record_succession(&wrong).is_err());
     store.park().unwrap();
 
     let cold = || {
@@ -719,31 +770,16 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
     cold();
     Store::open(&path).unwrap().park().unwrap();
     let baseline = cold();
-    let mut store = Store::open(&path).unwrap();
-    for link in links.iter().rev() {
-        store.record_succession(link).unwrap();
-        store.record_succession(link).unwrap();
-    }
-    store.park().unwrap();
-    eprintln!("Cold wake without signatures {baseline:?}");
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE plan_history SET statement = x'ff' WHERE position = 1",
+        [],
+    )
+    .unwrap();
+    drop(db);
     assert_eq!(cold(), baseline);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.successions(lineage).unwrap(), links);
-    assert!(
-        store
-            .successions(child().header.lineage)
-            .unwrap()
-            .is_empty()
-    );
-    let bytes = store
-        .db()
-        .query(
-            "SELECT statement FROM plan_history WHERE position = 1",
-            [],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .unwrap();
-    assert_eq!(bytes, [links[0].encode().unwrap()]);
+    assert_eq!(store.succession_history(lineage).unwrap(), versions);
 }
 
 #[test]
@@ -848,93 +884,8 @@ fn upgrades() -> [(ExecutablePlan, SourceBundleRecord); 4] {
     })
 }
 
-fn statements(versions: &[(ExecutablePlan, SourceBundleRecord); 4]) -> [SuccessionStatement; 3] {
-    std::array::from_fn(|index| {
-        let (prior, before) = &versions[index];
-        let (next, after) = &versions[index + 1];
-        let key = SigningKey::from_seed(&[index as u8; 32]);
-        Succession {
-            lineage: prior.header.lineage,
-            predecessor_plan_hash: hash(prior),
-            successor_plan_hash: hash(next),
-            bundle_hash: (before.bundle_hash == after.bundle_hash).then_some(before.bundle_hash),
-            signer: key.did().digest(),
-        }
-        // The child and the recovery check must produce byte-identical proofs.
-        .sign(|bytes| {
-            (
-                key.try_sign_deterministic(bytes).unwrap(),
-                *key.public_key(),
-            )
-        })
-        .unwrap()
-    })
-}
-
 #[test]
-#[ignore = "child entry point for an interrupted succession write"]
-fn succession_child() {
-    let Some(directory) = child_directory() else {
-        return;
-    };
-    let mut store = Store::open(directory.join("space.sqlite")).unwrap();
-    let versions = upgrades();
-    for (plan, source) in &versions {
-        store.install_plan_with_source(plan, Some(source)).unwrap();
-    }
-    let links = statements(&versions);
-    store.record_succession(&links[2]).unwrap();
-    store.record_succession(&links[0]).unwrap();
-    fault::arm();
-    store.record_succession(&links[1]).unwrap();
-    panic!("Missed the succession crash point");
-}
-
-#[test]
-fn three_hops_survive_an_interrupted_middle_signature_and_park() {
-    let versions = upgrades();
-    let lineage = versions[0].0.header.lineage;
-    let links = statements(&versions);
-    for point in ["before batch commit", "during WAL write", "during WAL sync"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("space.sqlite");
-        kill_test_at("crash_tests::source::succession_child", dir.path(), point);
-        let mut store = Store::open(&path).unwrap();
-        let recovered = store.successions(lineage).unwrap();
-        if point == "during WAL sync" {
-            assert_eq!(recovered, links);
-        } else {
-            assert_eq!(recovered, [links[0].clone(), links[2].clone()]);
-        }
-        store.record_succession(&links[1]).unwrap();
-        let mut forged = links[1].clone();
-        forged.signature[0] ^= 1;
-        assert!(store.record_succession(&forged).is_err());
-        // A source-only save of the same executable cannot invalidate its signed hop.
-        assert!(
-            store
-                .install_plan_with_source(&versions[3].0, Some(&versions[0].1))
-                .is_err()
-        );
-        reclaim(&mut store);
-        store.park().unwrap();
-
-        let store = Store::open(&path).unwrap();
-        assert_eq!(store.successions(lineage).unwrap(), links);
-        assert_eq!(
-            store.succession_history(lineage).unwrap(),
-            versions.each_ref().map(|(p, b)| (hash(p), b.bundle_hash))
-        );
-        for (plan, source) in &versions {
-            let saved = store.source_bundle(hash(plan)).unwrap().unwrap();
-            assert_eq!(saved.compiler_version, source.compiler_version);
-            assert_eq!(saved.bytes, source.bytes);
-        }
-    }
-}
-
-#[test]
-fn succession_reads_reject_displaced_statements_and_gaps_in_history() {
+fn succession_reads_reject_gaps_in_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let versions = upgrades();
@@ -943,33 +894,7 @@ fn succession_reads_reject_displaced_statements_and_gaps_in_history() {
     for (plan, source) in &versions {
         store.install_plan_with_source(plan, Some(source)).unwrap();
     }
-    let links = statements(&versions);
-    for link in &links {
-        store.record_succession(link).unwrap();
-    }
     store.park().unwrap();
-
-    let mut wrong_bundle = links[1].clone();
-    wrong_bundle.claim.bundle_hash = links[0].claim.bundle_hash;
-    for bytes in [
-        links[0].encode().unwrap(),
-        wrong_bundle.encode().unwrap(),
-        vec![0],
-    ] {
-        let db = Connection::open(&path).unwrap();
-        assert_eq!(
-            db.execute(
-                "UPDATE plan_history SET statement = ? WHERE position = 2",
-                [bytes]
-            )
-            .unwrap(),
-            1
-        );
-        drop(db);
-        let store = Store::open(&path).unwrap();
-        assert!(store.successions(lineage).is_err());
-        store.park().unwrap();
-    }
     let db = Connection::open(&path).unwrap();
     assert_eq!(
         db.execute("DELETE FROM plan_history WHERE position = 2", [])
@@ -979,5 +904,4 @@ fn succession_reads_reject_displaced_statements_and_gaps_in_history() {
     drop(db);
     let store = Store::open(&path).unwrap();
     assert!(store.succession_history(lineage).is_err());
-    assert!(store.successions(lineage).is_err());
 }

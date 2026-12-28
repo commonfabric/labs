@@ -10,7 +10,7 @@ use commonfabric_core_exec::{
     subs::{Delta, FrameSnapshot, Subscription, SubscriptionManager, ViewWindow},
 };
 use commonfabric_core_ir::{
-    identity::{Cause, SpaceIdentity, mint},
+    identity::{Cause, SpaceIdentity, mint, mint_in_event},
     plan::*,
 };
 use commonfabric_core_kernel::{
@@ -21,7 +21,10 @@ use commonfabric_core_reference::plan_exec::{
 };
 
 fn oracle_world(world: &World) -> oracle::World {
+    let public = LabelDictionary::new().public();
+    let time = oracle::Datum::new(oracle::Value::Time(0), public);
     let mut result = oracle::World {
+        context: [(ContextValue::Time, time)].into(),
         existence: BTreeMap::clone(&world.existence),
         policies: world
             .policies
@@ -435,6 +438,147 @@ fn withheld_group_contributions_produce_the_same_refusal() {
             &mut EvalCounters::default(),
         );
         assert!(matches!(result, Err(Refusal::Refused)));
+    }
+}
+
+/// The compiler makes no such plan. A plan can group by a record that it does
+/// not read, and which rows share a group still depends on what is in it.
+#[test]
+fn a_group_has_the_labels_of_the_values_in_its_key() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+    let mut plan = fixture();
+    let author = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(INT))].into(),
+        },
+    );
+    let note = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(author))].into(),
+        },
+    );
+    let notes = plan_type(&mut plan, TypeDef::Array { element: note });
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(author)), (COUNT, field(INT))].into(),
+        },
+    );
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: notes,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let mut by = PureBody::new(vec![note]);
+    let value = by.add(
+        author,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: KEY.0,
+        },
+    );
+    let by = by.finish(&mut plan, author, value);
+    let count = Aggregate {
+        kind: AggregateKind::Count,
+        value: None,
+        predicate: None,
+        empty: None,
+    };
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: note,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                },
+                QueryNode {
+                    row_type: group,
+                    operator: Operator::Group {
+                        from: edge(0, note),
+                        key: by,
+                        aggregates: [(COUNT, count)].into(),
+                        site: SiteId([35; 32]),
+                    },
+                },
+            ],
+            output: edge(1, group),
+            inputs: [ViewInput::Binding { input }].into(),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let reader = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let authority = Default::default();
+    let public = labels.public();
+    let mut owned_by = |user: &str| {
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(user.into())]],
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (own, other) = (owned_by("reader"), owned_by("other"));
+    let record = |value: Datum| Datum::new(Value::Record([(KEY.0, value)].into()), public.clone());
+    for (label, authors, counts) in [
+        (&public, [7, 7], vec![2]),
+        (&own, [7, 7], vec![2]),
+        (&own, [7, 8], vec![1, 1]),
+        // Nobody learns whether two values are equal that they may not read.
+        (&other, [7, 7], vec![]),
+        (&other, [7, 8], vec![]),
+    ] {
+        let rows = authors.iter().enumerate().map(|(i, &author)| {
+            let id = key(&identity, i as u64).id;
+            OutputRow {
+                id,
+                order: std::rc::Rc::new(QueryOrder::Ordinal(i as u64)),
+                record: record(record(Datum::new(Value::Int(author), label.clone()))),
+            }
+        });
+        let bindings = [(input, rows.collect())].into();
+        let evaluator =
+            Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
+        let result = evaluator.query(query, &[], &mut labels, 65_536, &mut Default::default());
+        if counts.is_empty() {
+            assert!(matches!(result, Err(Refusal::Refused)), "{authors:?}");
+            continue;
+        }
+        let output = result.unwrap();
+        let mut found: Vec<_> = output
+            .rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row.record.label, *label, "{authors:?}");
+                let count = row.field(COUNT).unwrap();
+                assert_eq!(count.label, *label, "{authors:?}");
+                let Value::Int(count) = *count.value else {
+                    panic!("expected a count");
+                };
+                count
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, counts, "{authors:?}");
+        assert_eq!(output.existence, *label, "{authors:?}");
     }
 }
 
@@ -2015,6 +2159,48 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
     }
 }
 
+// DATA-17. The store keeps rows in the order of their identifiers.
+#[test]
+fn the_rows_of_an_event_follow_those_of_an_earlier_second() {
+    use commonfabric_core_exec::runtime::{self, Staged};
+
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let mut ids = Vec::new();
+    for time in 1_790_000_000..1_790_000_032 {
+        let viewer = Session::authenticated(
+            "reader".into(),
+            labels.public(),
+            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+            vec![0],
+            vec![],
+            time,
+        );
+        let (bindings, writers) = Default::default();
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let key = Datum::new(Value::Int(1), labels.public());
+        let event = Datum::new(Value::Record([(KEY.0, key)].into()), labels.public());
+        let ingress = u64::MAX - time as u64;
+        let run = evaluator.run_handler(HANDLER, vec![event], ingress, &mut labels, 64);
+        let changes = run.unwrap().changes;
+        let [
+            Staged {
+                change: runtime::Change::Create(row, _),
+                ..
+            },
+        ] = changes.as_slice()
+        else {
+            panic!("{changes:?}")
+        };
+        assert_eq!(row.id.as_bytes()[..5], time.to_be_bytes()[3..]);
+        ids.push(row.id);
+    }
+    assert!(ids.is_sorted());
+}
+
 fn request(verified: &commonfabric_core_exec::VerifiedPlan, viewer: Session) -> Subscription {
     Subscription {
         space: vec![1],
@@ -3234,6 +3420,55 @@ fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_even
     }
 }
 
+// DATA-17. The browser cannot compute the server's identifiers, whatever the
+// time. It names its row by its own key and the time of the click, and the
+// receipt replaces that name.
+#[test]
+fn a_row_predicted_in_one_second_takes_the_identifier_of_a_commit_in_the_next() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut first = baseline(&plan);
+    first.rows.clear();
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let [Change::Mount { instance, .. }] = core.tick(1_000.).unwrap().changes[..] else {
+        panic!()
+    };
+    let create = core.submit(click(instance), 1_900.).unwrap().event.unwrap();
+    // A repaint in the next second runs the prediction again.
+    core.tick(2_100.).unwrap();
+    let follow = core.submit(click(instance), 2_100.).unwrap().event.unwrap();
+    let (&predicted, cause) = follow.causes.iter().next().unwrap();
+    assert_eq!(cause.event, create.id);
+    assert_eq!(predicted.as_bytes()[..5], [0, 0, 0, 0, 1]);
+    assert_eq!(follow.owning_row, Some(*predicted.as_bytes()));
+
+    let site = SiteId([3; 32]);
+    let server = SpaceIdentity::new(&[9; 32]);
+    let created = Cause::Created {
+        ingress: 12,
+        site,
+        ordinal: 0,
+    };
+    let stored = *mint_in_event(&server, 2, &created).as_bytes();
+    let mut row = confirmed(2, 2);
+    row.row.id = stored;
+    let mut commit = settled(2, create.id.clone(), Outcome::Committed);
+    commit.settlements[0].allocations.push(Allocation {
+        site,
+        ordinal: 0,
+        confirmed: stored,
+    });
+    commit.deltas = delta(2, vec![RowEdit::Put(Box::new(row))]).deltas;
+    core.frame(commit).unwrap();
+    let batch = core.tick(2_200.).unwrap();
+    let refused = |change: &Change| matches!(change, Change::Refused { .. });
+    assert!(!batch.changes.iter().any(refused), "{batch:?}");
+    let next = core.submit(click(instance), 2_300.).unwrap().event.unwrap();
+    assert_eq!(next.owning_row, Some(stored));
+    assert!(!next.dependencies.contains(&create.id));
+}
+
 #[test]
 fn mixed_scope_commits_finalize_session_rows_and_refusals_discard_them() {
     let mut plan = fixture();
@@ -3444,7 +3679,7 @@ fn tick_composed_removes_only_the_expired_child() {
             instance: Id::from_bytes([4; 32]),
             plan: hash,
             view: VIEW,
-            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()).into(),
         }
     };
     first.policy.mounts = Some(vec![
@@ -3540,7 +3775,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         instance: id,
         plan: first.subscription.plan,
         view: first.subscription.view,
-        changes: [((first.subscription.view, 0), edits)].into(),
+        changes: views::Changes::from([((first.subscription.view, 0), edits)]).into(),
     }]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
@@ -4947,6 +5182,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSplit, LibraryOp::String("split")),
         (StringSubstring, LibraryOp::String("substring")),
         (StringCharAt, LibraryOp::String("charAt")),
         (StringIndex, LibraryOp::String("index")),
@@ -4961,6 +5197,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (RegExpMatch, LibraryOp::RegExp("match")),
         (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (
             ArrayToSorted,
@@ -6601,15 +6841,40 @@ mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    try_compile_pattern(source).unwrap_or_else(|refused| panic!("{refused}"))
+}
+
+/// Compiles a pattern, or says why the compiler refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_compile_pattern(
+    source: &str,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
+    compile_version(source, None)
+}
+
+/// Compiles a new pattern or updates the pattern with this lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_version(
+    source: &str,
+    lock: Option<commonfabric_core_compiler::PlanLock>,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+    let mut modules = BTreeMap::from([("main.tsx".into(), source.into())]);
+    if source.contains("./guest.js") {
+        modules.insert("guest.js".into(), "// Guest SDK".into());
+        modules.insert("index.html".into(), "<main></main>".into());
+    }
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
+        modules,
+        lock_mode: match lock {
+            Some(_) => LockMode::Update,
+            None => LockMode::Init,
+        },
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -6617,9 +6882,9 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
         ..
     } = response
     else {
-        panic!("{response:?}")
+        return Err(format!("{response:?}"));
     };
-    compiled
+    Ok(compiled)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6631,8 +6896,19 @@ mod derived_requests;
 mod handler_admission;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failed_statements.rs"]
+mod failed_statements;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/public_first.rs"]
+mod public_first;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/updated_pattern.rs"]
+mod updated_pattern;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]
@@ -6684,6 +6960,10 @@ mod lookups;
 
 #[path = "execution/new_baseline.rs"]
 mod new_baseline;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provenance.rs"]
+mod provenance;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/provider_calls.rs"]
@@ -6991,7 +7271,7 @@ fn t_label_4_participant_changes_and_expiry_gate_row_and_field_delivery() {
 }
 
 #[test]
-fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
+fn instance_readers_resolve_as_alternatives_and_a_missing_role_refuses() {
     use commonfabric_core_exec::cfc::resolve_readers;
     let role = |input| PolicyAtom {
         kind: atom_kind::USER,
@@ -7017,8 +7297,10 @@ fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
     for name in ["sender", "recipient", "delegate"] {
         assert!(clauses[0].contains(&Atom::User(name.into())))
     }
+    // A role without people adds nobody.
     roles.insert(InputId(2), vec![]);
-    assert!(resolve_readers(&policy, "viewer", &roles).is_err());
+    let clauses = resolve_readers(&policy, "viewer", &roles).unwrap();
+    assert_eq!(clauses, [[Atom::User("sender".into())]]);
     roles.remove(&InputId(2));
     assert!(resolve_readers(&policy, "viewer", &roles).is_err());
 }

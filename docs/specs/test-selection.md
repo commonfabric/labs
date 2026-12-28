@@ -712,7 +712,8 @@ Two rules force a test in.
   mandatory. A changed file holding tests that no identity of the unit is
   written in may hold tests nothing has recorded, which run only where the
   unit does, so where nothing else of the unit is mandatory it makes the
-  unit's cheapest identity mandatory.
+  unit's cheapest identity mandatory. Where a declaration of the suite, as
+  described next, makes such a unit mandatory, all its identities are.
   Everything else a change forces in goes through one
   rule, and there is no second rule beside it: a declaration names the
   paths a change reaches something by, and what a change reaches is what

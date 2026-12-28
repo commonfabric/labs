@@ -66,7 +66,12 @@ fn compiled(response: CompileResponse) -> Box<CompiledPlan> {
             executable: Some(plan),
             diagnostics,
             ..
-        } if diagnostics.iter().all(|d| d.rule == "VIEW-11") => plan,
+        } if diagnostics
+            .iter()
+            .all(|d| ["VIEW-11", "DATA-36"].contains(&&*d.rule)) =>
+        {
+            plan
+        }
         response => panic!("{response:?}"),
     }
 }
@@ -705,6 +710,16 @@ fn calls_that_change_places_keep_their_numbers() {
             assert!(next.derived_sites.retired.contains(id));
         }
     }
+}
+
+/// The name that a handler gives a list of its state does not matter.
+#[test]
+fn a_call_in_a_push_has_the_name_of_the_field() {
+    let base = first(&calls(MAKE, &[])).updated_lock;
+    assert_eq!(numbers(&base, MAKE_SITE).len(), 1);
+    let named = "const {cards: list} = s; list.push({card: s.make({title})});";
+    let named = compiled(compile(&calls(named, &[]), Some(&base), LockMode::Check));
+    assert_eq!(named.updated_lock, base);
 }
 
 #[test]

@@ -20,7 +20,7 @@ export const scene =
       a.sends(p.act, { id: "y", turn: 1, type: "advance-turn", tileId: "" }),
       r.sees(p.actions, [{ type: "water" }, { type: "advance-turn" }]),
       r.sends(p.act, { id: "z", turn: 2, type: "water", tileId: "tile-1-2" })
-        .refused("policy"),
+        .refused("role"),
 
       a.sends(p.crew, { name: "West", color: "blue", tool: "bogus" }).refused(
         "handler",

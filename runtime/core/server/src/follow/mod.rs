@@ -5,8 +5,9 @@ mod carry;
 mod compare;
 mod event;
 mod exchange;
+pub(super) mod recompile;
 mod stage;
-pub(super) use carry::{permits, sink};
+pub(super) use carry::permits;
 
 use super::{
     SpaceId,
@@ -66,6 +67,7 @@ pub(crate) struct Service {
     proofs: Mutex<Proofs>,
     plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
     compared: compare::Compared,
+    answers: recompile::Answers,
 }
 
 /// A parked destination keeps its follows. Pin proofs by the active

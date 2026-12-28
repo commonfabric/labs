@@ -4,19 +4,21 @@
  */
 
 import {
+  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
   type EndSession,
-  type FileSession,
   fileSession,
   FrameReader,
+  isUnseenReview,
   openWorkerCore,
   type Reason,
   type RendererOptions,
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
+  type WorkerCore,
 } from "@commonfabric/client";
 import {
   formatAddress,
@@ -38,6 +40,7 @@ import {
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
+import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { Backoff } from "./backoff.ts";
 import {
@@ -46,6 +49,8 @@ import {
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
+import { pageNotice } from "./notice.ts";
+import { unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -63,16 +68,87 @@ export type {
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 
-/** Only public handler text carries displayable detail. */
+/** Shortens a value to what fits into a message. */
+function excerpt(value: string) {
+  const letters = [...value.trim().replace(/\s+/g, " ")];
+  return letters.length > 60
+    ? letters.slice(0, 59).join("") + "…"
+    : letters.join("");
+}
+
+/** Says who may do what a role is needed for. */
+const holders = {
+  sender: "Only members of this space can do this.",
+  reader: "Only people who can read this space can do this.",
+  writer: "Only people who can edit this space can do this.",
+  owner: "Only an owner of this space can do this.",
+};
+
+/** Says why a session cannot do something, whoever its person is. */
+const sessions = {
+  ended: "You were signed out. Sign in to continue.",
+  scope: "The access that this session was given does not cover this action.",
+};
+
+/**
+ * Says why an action was refused. From the server, only the public text of a
+ * handler and the name of a limit are shown. The message is drawn outside the
+ * pattern's box, so it says that the handler's text comes from the pattern. A
+ * value that a person could not see comes from their own page, which already
+ * holds it.
+ */
 export function refusalMessage(reason: Reason): string {
-  if (reason.class === "handler" && reason.detail) return reason.detail;
-  if (reason.class === "policy") {
-    return "This action is not allowed by the space’s policy.";
+  if (reason === changedReview) {
+    return "The page changed while you pressed. Look again and press once more.";
   }
-  if (reason.class === "evidence") {
-    return "The page changed before this action arrived. Check the page and try again.";
+  if (isUnseenReview(reason)) {
+    const value = excerpt(reason.value ?? "");
+    const part = value ? `“${value}”` : "a part of this control";
+    return reason.unseen === "covered"
+      ? `Nothing happened, because ${part} is hidden or hard to read. Your press would confirm it.`
+      : `Nothing happened, because ${part} was out of view. Look at it and press once more.`;
   }
-  return "The action could not be completed (" + reason.class + ").";
+  switch (reason.class) {
+    case "handler":
+      return reason.detail
+        ? "The pattern says: " + reason.detail
+        : "The pattern refused this action.";
+    case "policy":
+      return "This action is not allowed by the space’s policy.";
+    case "role":
+      return reason.case
+        ? holders[reason.case]
+        : "Your role in this space does not allow this.";
+    case "session":
+      return reason.case
+        ? sessions[reason.case]
+        : "This session cannot do this.";
+    case "unsupported":
+      return "This action is not supported yet.";
+    case "not-found":
+      return "What this action needs does not exist, or you cannot open it.";
+    case "invalid":
+      return "This action does not accept what the page sent.";
+    case "expired":
+      return "This action arrived too late. Try it again.";
+    case "dependency":
+      return "An earlier action did not succeed, so this one was not done.";
+    case "guard":
+      return "Something changed at the same time. Look again and try once " +
+        "more.";
+    case "evidence":
+    case "stale-render":
+      return "The page changed before this action arrived. Check the page and " +
+        "try again.";
+    case "budget":
+      return reason.detail
+        ? `This action reached the limit “${reason.detail.limit}” ` +
+          `(${reason.detail.value}).`
+        : "This action reached a limit of the server.";
+    case "unavailable":
+      return "Something that this action needs cannot be reached now. Try it " +
+        "again later.";
+  }
 }
 
 /** Requests for the embedding application. Only it may navigate or open a tab. */
@@ -111,6 +187,12 @@ export interface PatternAssets {
    * guest itself.
    */
   guestHolder?: string;
+
+  /**
+   * Hands over a worker that the page started before a view needed it, once.
+   * Without one, or after that, a view starts its own.
+   */
+  startedWorker?: () => WorkerCore | undefined;
 }
 
 /** Locates the document that holds a guest frame, on the page's own origin. */
@@ -118,6 +200,19 @@ export function holderLocation({ guestHolder }: PatternAssets) {
   return guestHolder === undefined
     ? undefined
     : new URL(guestHolder, location.origin);
+}
+
+/** Reads the current connection token on each request for this view. */
+export function filesForView(
+  base: URL,
+  token: () => string,
+  { space, instance, branch }: Pick<
+    ViewSubscription,
+    "space" | "instance" | "branch"
+  >,
+) {
+  if (!instance || branch !== undefined) return;
+  return fileSession(base, token, space, instance);
 }
 
 /**
@@ -144,8 +239,13 @@ export async function mountPattern(
   onSpaceAct?: (
     input: Readonly<Record<string, unknown>>,
     planHash: string,
+    view: ViewSubscription,
+    pageSubId: number,
   ) => Promise<void>,
-  callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
+  callbacks: MountCallbacks & {
+    onWithdrawn?: () => void;
+    unsaved?: ReturnType<typeof unsavedNotices>;
+  } = {},
 ) {
   // The events that this view has issued, on any of its connections.
   const issued = new Set<string>();
@@ -158,7 +258,8 @@ export async function mountPattern(
     }
     session.settle(outcome).catch(report);
   };
-  const { socket, engine } = connection;
+  const { socket, engine, welcome } = connection;
+  sub = drawingFor(sub, welcome.offers);
   const first = engine.takeFirst(sub, settleDetached);
   let view = first?.view ?? engine.mount(undefined, settleDetached);
   sub = { ...sub, subId: view.subId };
@@ -166,7 +267,7 @@ export async function mountPattern(
   let current = connection;
   let closed = false;
   const startWorker = () =>
-    openWorkerCore(
+    assets.startedWorker?.() ?? openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
@@ -193,22 +294,11 @@ export async function mountPattern(
     registerComponents();
     live.connect(socket, view);
     worker ??= startWorker();
-    // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string): FileSession => {
-      const files = () =>
-        fileSession(
-          server.base,
-          current.welcome.token.toHex(),
-          sub.space,
-          instance,
-        );
-      return {
-        upload: (file, signal) => files().upload(file, signal),
-        read: (location, signal) => files().read(location, signal),
-      };
+    const notice = new RefusalNotice(pageNotice(root));
+    const refused = (reason: Reason) => {
+      if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
-    const notice = new RefusalNotice(root, document.createElement("p"));
-    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
       sub.space,
@@ -245,6 +335,10 @@ export async function mountPattern(
       codec: browserCoreCodec,
       confirmReview: (review) =>
         device.reviewPattern(() => Promise.resolve(review)),
+      onSpaceAct: onSpaceAct &&
+        ((input, plan, origin) => onSpaceAct(input, plan, origin, sub.subId)),
+      files: (view) =>
+        filesForView(server.base, () => current.welcome.token.toHex(), view),
       renderer: {
         onOpenAddress(address, newTab) {
           if (!closed && root.isConnected) {
@@ -267,12 +361,10 @@ export async function mountPattern(
             }
           },
         },
-        onSpaceAct,
+        onPress: () => notice.hide(),
         components: componentBindings,
         guests,
-        files: sub.instance && sub.branch === undefined
-          ? currentFiles(sub.instance)
-          : undefined,
+
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {
@@ -292,7 +384,7 @@ export async function mountPattern(
         get welcome() {
           return current.welcome;
         },
-        send(bytes) {
+        send(bytes, _createdAtMs, independentOf) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return live.send(bytes);
           // The journal owns retransmission after a busy reply.
@@ -311,6 +403,7 @@ export async function mountPattern(
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",
+              independentOf,
             );
           }
           return true;
@@ -336,14 +429,25 @@ export async function mountPattern(
           console.error("Cannot update saved actions", error)
         );
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
-          refused(outcome.reason);
+          if (!session.discarded(outcome.clientEventId)) {
+            refused(outcome.reason);
+          }
         } else if (outcome.kind === "committed") {
           callbacks.onCommit?.();
         }
       },
-      onError: report,
+      onUnsavedText(notice) {
+        unsaved.show(notice);
+      },
+      onError: session.errors(
+        assets.wasm,
+        () => closed ? undefined : current,
+        report,
+      ),
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
+      onRedrawn: () =>
+        console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound) {
         report(new Error(viewRefusalMessage(bound)));
         if (request === "subscribe" && !closed) withdraw();
@@ -354,8 +458,9 @@ export async function mountPattern(
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
+    const detach = session.attach((outcome) => drawing.settle(outcome));
     drawing.subscribe(sub);
-    root.replaceChildren(provider);
+    unsaved.replaceView(provider);
     return {
       /** The socket of the session the view is on now. */
       get socket() {
@@ -374,7 +479,9 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
-        notice.remove();
+        detach();
+        notice.hide();
+        if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;
       },
@@ -403,6 +510,21 @@ export async function mountPattern(
     view.close();
     throw error;
   }
+}
+
+/**
+ * Asks for the changes of the first screen only if the server knows that a page
+ * draws them before its core has rendered. Another server can fail the whole
+ * delivery when it cannot make them.
+ */
+export function drawingFor(
+  sub: ViewSubscription,
+  offers: readonly string[] = [],
+): ViewSubscription {
+  return {
+    ...sub,
+    includeChanges: sub.includeChanges && offers.includes("first-drawing"),
+  };
 }
 
 /** A view `mountPattern` drew. */
@@ -435,7 +557,7 @@ export function interfaceView(
     subId: 1,
     parameters: new Uint8Array(),
     window: { cursor: new Uint8Array(), count: 65536 },
-    includeChanges: false,
+    includeChanges: true,
   };
 }
 
@@ -451,7 +573,7 @@ export type MountEnd =
    */
   | { kind: "ended"; message: EndSession }
   /**
-   * The deployment requires a newer build, which is verified here. The host
+   * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
    * under it again. `unconfirmed` lists actions that could not be saved.
    */
@@ -479,8 +601,9 @@ export interface MountOptions extends MountCallbacks {
   assets: PatternAssets;
 
   /**
-   * Receives a failure that does not end the mount, such as a render error.
-   * It defaults to `reportError`.
+   * Receives a failure that does not end the mount, such as a render error. If
+   * no build can read the pattern's plan, the element stays empty and only this
+   * error says why. It defaults to `reportError`.
    */
   onError?: (error: unknown) => void;
 
@@ -526,8 +649,9 @@ export interface Mount {
  * interface it designates in `element`. An address that names only a space
  * opens the space's root. The mount leaves the page's location, history and
  * title alone. Beyond `element`, it defines the custom elements patterns
- * draw with, unless the page has, and shows a pattern's review in a dialog
- * on the page. Several mounts can share a page.
+ * draw with, unless the page has, shows a pattern's review in a dialog on
+ * the page, and shows why an action was refused at the top of the window.
+ * Several mounts can share a page.
  *
  * A renewed delegation, a lost connection, a session the server did not
  * renew, and a server restart each move the view onto a new session. The view
@@ -562,6 +686,7 @@ export async function mountAddress(
     ? address
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
+  const unsaved = unsavedNotices(element);
   let pattern: Mounted | undefined;
   let current: { connection: DeviceConnection; retire(): void } | undefined;
   let theme = options.theme;
@@ -596,6 +721,7 @@ export async function mountAddress(
     stopRenewals();
     session.close();
     const closing = release();
+    unsaved.close();
     element.replaceChildren();
     ended.resolve(end);
     return closing;
@@ -654,7 +780,7 @@ export async function mountAddress(
       connection,
       retire() {
         retired = true;
-        connection.socket.close();
+        closeInOrder(connection.socket);
       },
     };
     return connection;
@@ -808,7 +934,7 @@ export async function mountAddress(
             connection,
             report,
             undefined,
-            { ...options, theme, onWithdrawn: reopen },
+            { ...options, theme, onWithdrawn: reopen, unsaved },
           );
           if (!active) {
             // A fresh subscription the session asked for mounted instead,
@@ -841,12 +967,12 @@ export async function mountAddress(
       report,
       queryOutcome(event) {
         if (!current) throw new Error("Missing active pattern");
-        return current.connection.driver.queryOutcome(event);
+        return current.connection.driver.askOutcome(event);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {
         release();
-        element.replaceChildren();
+        unsaved.replaceView();
       },
       replace(build) {
         finish({ kind: "update", build, journal, unconfirmed });
