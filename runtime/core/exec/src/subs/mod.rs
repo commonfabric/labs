@@ -562,26 +562,29 @@ impl<'a> Frame<'a> {
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
                     let mut allowed = true;
+                    let mut blank = true;
                     if let Some((template_id, template, targets)) = &template {
-                        for (hole_id, _) in
+                        for (hole_id, hole) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
-                            allowed &= target
-                                .display(
-                                    *template_id,
-                                    *hole_id,
-                                    value,
-                                    evaluator,
-                                    display,
-                                    self.labels,
-                                )?
-                                .is_some();
+                            let shown = target.display(
+                                *template_id,
+                                *hole_id,
+                                value,
+                                evaluator,
+                                display,
+                                self.labels,
+                            )?;
+                            if shown.is_none() {
+                                allowed = false;
+                                blank &= target.text_control(evaluator.plan(), hole);
+                            }
                         }
                     }
                     if allowed {
                         continue;
-                    } else if self.releasing {
+                    } else if self.releasing && !blank {
                         return Err(Refusal::Refused);
                     }
                 }
@@ -739,6 +742,7 @@ fn evaluate(
         },
         &mut |template, id, target, datum| {
             let mut frame = frame.borrow_mut();
+            let hole = &plan.templates[&template].holes[&id];
             if let Some(shown) = target.display(
                 template,
                 id,
@@ -747,7 +751,6 @@ fn evaluate(
                 &request.display,
                 frame.labels,
             )? {
-                let hole = &plan.templates[&template].holes[&id];
                 if let SinkClass::Trusted { policy } = hole.sink
                     && let Value::Text(text) = &*datum.value
                 {
@@ -757,7 +760,7 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(shown))
-            } else if frame.releasing {
+            } else if frame.releasing && !target.text_control(plan, hole) {
                 Err(Refusal::Refused)
             } else {
                 Ok(None)
