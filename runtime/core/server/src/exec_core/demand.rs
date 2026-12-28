@@ -260,6 +260,7 @@ pub(crate) fn needs_mounted_window(
     });
     nested_verb
         || child.reads_membership()
+        || !child.interface.reviewed_writers.is_empty()
         || checked_destinations(child)
         || child.templates.values().any(|template| {
             template.has_reviewed_event()

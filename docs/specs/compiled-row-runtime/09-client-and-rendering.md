@@ -1036,8 +1036,10 @@ server's durable store (DATA-24).
   control, because they limit the fact that the event happened. A `subscribe`
   that returns session-scope values to the server states the same for them. The
   number of the delivery is valid on its connection only. A client that sends
-  the event again on another one leaves the number out. The server decides
-  nothing with the statement. A statement is a claim of the client: a person
+  the event again on another one leaves the number out. The server checks
+  the stated place against the evidence of a press and resolves each applied
+  pattern in the view of the person who pressed. The limits and provenance
+  are claims of the client. A person
   who states fewer limits gains only what they could do by typing the value
   themselves.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
@@ -1403,6 +1405,9 @@ collaboration were compared against the real-time targets:
   evidence without a fresh gesture by the person.
 - **CLIENT-65.** The shell produces evidence on activation of a control
   drawn from a verified template or on a separate confirmation (CLIENT-90).
+  A press names the subscription and view that drew the control. Within that
+  instance, it names the template, row and slot of each applied pattern from
+  the root to the control, including a pattern passed as a value.
   The browser cancels a direct pointer or Space press when the mounted
   control, owning row or disclosed slice (values, labels and provenance)
   changes between press and activation, even if the original value
