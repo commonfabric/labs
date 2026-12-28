@@ -50,7 +50,7 @@ impl Relays {
     async fn new(
         peer: &Arc<Peer>,
         code: &str,
-        count: usize,
+        count: u8,
         effects: Option<u32>,
     ) -> HostResult<Self> {
         let dir = tempfile::tempdir()?;
@@ -73,8 +73,7 @@ impl Relays {
             events: Default::default(),
         };
         let mut turn = this.turn(&first).await?;
-        let others =
-            (1..count).map(|n| first.another(&mut turn, peer, u8::try_from(40 + n).unwrap_or(255)));
+        let others = (1..count).map(|n| first.another(&mut turn, peer, 40 + n));
         let others = others.collect::<HostResult<Vec<_>>>()?;
         this.instances.push(first);
         this.instances.extend(others);
@@ -94,7 +93,7 @@ impl Relays {
     async fn send(&self, to: usize, verb: &str, argument: Option<Argument>) -> HostResult<()> {
         let to = &self.instances[to];
         let mut turn = self.turn(to).await?;
-        self.events.set(self.events.get().saturating_add(1));
+        self.events.set(self.events.get() + 1);
         let event = (self.events.get(), &self.peer);
         to.submit_with(&self.directory.shared, &mut turn, event, verb, argument)
     }
@@ -160,6 +159,25 @@ fn a_change_reaches_the_calls_that_read_it_through_other_instances() {
     });
 }
 
+#[test]
+fn independent_readers_do_not_add_hops_to_each_other_after_a_restart() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let count = HOP_LIMIT as u8 + 3;
+        let relays = Relays::new(&peer, RELAY, count, Some(1000)).await?;
+        for reader in 1..count {
+            relays.link(reader.into(), 0).await?;
+        }
+        relays.directory.park_idle(std::time::Duration::ZERO)?;
+        relays.send(0, "next", None).await?;
+        let mut expected = vec![2; count.into()];
+        expected[0] = 1;
+        assert_eq!(relays.counts().await?, expected);
+        Ok(())
+    });
+}
+
 /// An event that a handler passes on to another instance changes that one.
 #[test]
 fn a_change_that_another_instance_makes_reaches_the_calls() {
@@ -190,6 +208,38 @@ fn an_instance_that_reads_several_changed_ones_is_evaluated_after_them() {
         assert_eq!(relays.counts().await?, [1, 2, 2, 2, 2, 3]);
         // The four rows of the last instance each send their event once.
         assert_eq!(relays.sent().await?, sent + 8);
+        Ok(())
+    });
+}
+
+/// The key comes from the first link. A stale count from the second link
+/// cannot be repaired by sending another event for the same key.
+#[test]
+fn after_a_restart_a_reader_waits_for_both_inputs_before_using_its_key() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let code = RELAY
+            .replace("sent:s.from.map", "sent:s.from.slice(0,1).map")
+            .replace(
+                "row.relay.count+1",
+                "row.relay.count+1+s.from.filter(r=>r.relay.count>1).length",
+            );
+        let relays = Relays::new(&peer, &code, 3, None).await?;
+        // Put the dependent first in the order of instance IDs.
+        let [last, middle] = if relays.instances[1].instance < relays.instances[2].instance {
+            [1, 2]
+        } else {
+            [2, 1]
+        };
+        relays.link(middle, 0).await?;
+        relays.link(last, 0).await?;
+        relays.link(last, middle).await?;
+        relays.directory.park_idle(std::time::Duration::ZERO)?;
+        relays.send(0, "next", None).await?;
+        let counts = relays.counts().await?;
+        assert_eq!(counts[middle], 2);
+        assert_eq!(counts[last], 3);
         Ok(())
     });
 }
@@ -249,51 +299,4 @@ fn a_reader_over_its_allowance_goes_on_later() {
         assert_eq!(relays.counts().await?, [2, 3, 4]);
         Ok(())
     });
-}
-
-/// TEMPORARY: the cost of a commit in a space with reading instances.
-#[test]
-fn measure_readers() {
-    on_worker_stack(|| async {
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_a, peer, _out) = connect(&host);
-        for readers in [1usize, 10, 100, 300] {
-            for all in [false, true] {
-                if all && readers > 300 {
-                    continue;
-                }
-                // The first instance changes. The second is read by the others.
-                let relays = Relays::new(&peer, RELAY, readers + 2, Some(10_000)).await?;
-                for n in 0..readers {
-                    let read = if all || n == 0 { 0 } else { 1 };
-                    relays.link(n + 2, read).await?;
-                }
-                let affected = if all { readers } else { 1 };
-                let mut line = format!("MEASURED {readers} readers, {affected} affected");
-                for (what, count) in [("known", 10), ("after a load", 1), ("nobody reads", 10)] {
-                    if what == "after a load" {
-                        relays.directory.park_idle(std::time::Duration::ZERO)?;
-                    }
-                    let to = if what == "nobody reads" { 2 } else { 0 };
-                    drop(relays.turn(&relays.instances[0]).await?);
-                    use crate::directory::application::tally;
-                    tally::take(1.0);
-                    let start = std::time::Instant::now();
-                    for _ in 0..count {
-                        relays.send(to, "next", None).await?;
-                    }
-                    let time = start.elapsed().as_secs_f64() * 1e3 / f64::from(count);
-                    let tally = tally::take(f64::from(count));
-                    let counts = relays.counts().await?;
-                    let read = if all { &counts[2..] } else { &counts[2..3] };
-                    let current = read.iter().filter(|c| **c == counts[0] + 1).count();
-                    line +=
-                        &format!("\nMEASURED   {what} {time:.2} ms ({current} current): {tally}");
-                }
-                eprintln!("{line}");
-            }
-        }
-        Ok(())
-    });
-    panic!("MEASURED all");
 }

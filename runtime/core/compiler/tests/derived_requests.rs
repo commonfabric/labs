@@ -506,6 +506,7 @@ export const Reader=pattern((s:PatternState<State>)=>{{
     accepted(&source(own, "once<PerUser<boolean>>"));
     let refused = format!("{:?}", compile(&source(own, "once")));
     assert!(refused.contains("LANG-136"), "{refused}");
+    assert!(refused.contains("PerUser"), "{refused}");
 }
 
 #[test]
@@ -593,6 +594,64 @@ fn once_asks_for_the_export_of_its_verb() {
         .position(|l| l.contains("once(send"))
         .unwrap();
     assert_eq!(error.line, line + 1);
+}
+
+#[test]
+fn once_reads_shared_instance_fields_and_refuses_session_fields() {
+    for (field, event, shared) in [
+        (
+            "source: InstanceRef<Source>",
+            "{ text: s.source.title }",
+            true,
+        ),
+        (
+            r#"near: Wish<InstanceRef<Source>, "space", "near">"#,
+            "isReady(s.near) ? { text: s.near.title } : undefined",
+            true,
+        ),
+        (
+            r#"draft: PerSession<Default<string, "">>"#,
+            "{ text: s.draft }",
+            false,
+        ),
+    ] {
+        let source = r#"import { handler, isReady, once, pattern, type Default, type InstanceRef, type PatternState, type PerSession, type Wish } from "@commonfabric/pattern-language";
+interface Source { title: string }
+interface State { saved: Default<string, "">; FIELD }
+const save = handler<{ text: string }, State>(({ text }, s) => { s.saved = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const sent = once(save(s), EVENT);
+    return { save: save(s), waits: sent.pending };
+});"#
+            .replace("FIELD", field)
+            .replace("EVENT", event);
+        let mut imported = request("export { Work as default } from './other.tsx';");
+        imported.modules.insert("other.tsx".into(), source.clone());
+        for req in [request(&source), imported] {
+            let result = compile_in_process(&req);
+            if shared {
+                assert!(
+                    matches!(
+                        result,
+                        CompileResponse::Analyzed {
+                            executable: Some(_),
+                            ..
+                        }
+                    ),
+                    "{result:?}"
+                );
+                continue;
+            }
+            let CompileResponse::Rejected(errors) = result else {
+                panic!("accepted {event}")
+            };
+            let [error] = errors.as_slice() else {
+                panic!("{errors:?}")
+            };
+            assert_eq!((error.rule.as_str(), error.line), ("LANG-136", 6));
+            assert!(error.message.contains("session"), "{error:?}");
+        }
+    }
 }
 
 #[test]

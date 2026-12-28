@@ -14,7 +14,7 @@ export const scene =
     return [
       a.sends(p.start, undefined),
       b.sends(p.start, undefined),
-      r.sends(p.start, undefined).refused("policy"),
+      r.sends(p.start, undefined).refused("role"),
       a.sees(p.tempoBpm, 96),
       b.sends(p.setTempo, { bpm: 132 }),
       a.sees(p.tempoBpm, 132),

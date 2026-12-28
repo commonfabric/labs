@@ -264,6 +264,39 @@ fn a_call_keeps_the_rows_of_another_space_until_they_change() {
     });
 }
 
+/// Sealing a space for a move leaves the same published head.
+#[test]
+fn a_call_drops_the_rows_of_a_sealed_space() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, creator, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let (directory, gate) = open_gated(dir.path())?;
+        let shelf = RuleSpace::install(&directory, &creator, SHELF, |_| {}).await?;
+        let reader = RuleSpace::install_seeded(&directory, &creator, 9, READER, |_| {}).await?;
+        let shelves = Shelves {
+            _dir: dir,
+            directory,
+            shelf,
+            reader,
+        };
+        shelves.add(&creator, 1).await?;
+        shelves
+            .link(&creator, 9, (&shelves.reader, &shelves.shelf))
+            .await?;
+        shelves.next(&creator, 1).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        let name = crate::auth::did(&shelves.shelf.id);
+        gate.table.seal(&name);
+        assert_eq!(shelves.kept().await?, 0);
+        gate.table.open(&name, 2);
+        shelves.next(&creator, 2).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        assert_eq!(shelves.sent().await?, 1);
+        Ok(())
+    });
+}
+
 /// The values of a list are not kept where the other pattern has calls itself.
 #[test]
 fn a_list_of_a_pattern_with_calls_is_loaded_each_time() {

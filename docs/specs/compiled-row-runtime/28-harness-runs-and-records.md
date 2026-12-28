@@ -150,14 +150,18 @@ agent's work
   event's _label_ is the label of the prompt part or of the model view it holds,
   and an event that holds neither has none of its own and is tested by the
   conversation's label. A caller that follows may state a ceiling of its own,
-  and an event whose label is above it is sent with its content withheld. An
+  and an event whose label is above it is sent with its content withheld. The
+  outcome of a tool call is also withheld where the conversation's label is
+  above the ceiling, because the event names the tool and the input that the
+  model chose from the conversation. An
   event of a decision says what was decided and not what it was decided on
   (AGENT-34). A terminal report as a caller is sent it names each resource of
   TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
-  is found, and it holds a failure's class, boundary, and message and not the
-  operator's detail (AGENT-14). A session's state as `session.get` returns it
-  holds the session's ceiling, which the profile states, and no other label. Raw
-  records are reached by `export` alone.
+  is found. It does not say what the run read, and it holds a failure's class,
+  boundary, and message and not the operator's detail (AGENT-14). A session's
+  state as `session.get` returns it holds the session's ceiling, which the
+  profile states, and no other label. Raw records are reached by `export`
+  alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The
@@ -251,7 +255,12 @@ and this section is built on its proposal.
      one session. The worker captures no command, so it presents no
      evidence with a part, and a request holds no direct command
      (AGENT-50). A part whose label names another person or an outside
-     source is quoted material, and every other part is context. The schema
+     source is quoted material, and every other part is context. The labels
+     that a request states for its parts count only in the server's own
+     request pattern, where the connector wrote them (EFFECT-62). In a queue
+     of another pattern, every part of such a request, its schema and the
+     names of its inputs are quoted material with the label that the engine
+     gives the field. The schema
      of the result is the pattern's text. It is a part of the prompt with
      the request's response label, and none of its words are in a message
      with the instructions' authority (AGENT-15).
@@ -360,7 +369,8 @@ and this section is built on its proposal.
   - **AUD-8.** The conversation's label never falls, and an assumed label
     stays marked.
   - **AUD-9.** The raw record behind each message, prompt part and outcome
-    is present.
+    is present. A terminal report lists the resources and the sources of the
+    run's outcomes, and no others.
   - **AUD-13.** An unvouched provider is disclosed and absent under
     `enforce-strict`. Under an enforcing mode, an unvouched provider and
     one labeled by origin each have a default label.
@@ -417,7 +427,9 @@ and this section is built on its proposal.
   export can show the comparison, needs a ruling.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
-  configuration says so. Removing one is an event of the store.
+  configuration says so. Removing one is an event of the store. The skills
+  the session acquired go with it, except content that another session also
+  acquired.
 
 ### The harness's home and its keys
 
@@ -433,10 +445,13 @@ and this section is built on its proposal.
   shown. A credential shorter than 16 bytes is a placeholder and is not looked
   for in a response. `config init` writes the first configuration and the first
   profile of a home that has neither. The gateway's address and the model's name
-  are its arguments (AGENT-6). The profile's ceiling is public, its limits are
+  are its arguments (AGENT-6). The profile's ceiling and the gateway's
+  label name the person of the Fabric entry, or are public without one. The
+  profile's limits are
   stated, and it has no mount, no network and no provider other than a Fabric
   entry the caller names. The command writes no secret, changes no file that
-  exists, and prints the commands that lead to a first run.
+  exists, and prints the commands that lead to a first run. `config person`
+  names that person in both labels of files that exist.
 
 ### The console
 
@@ -510,9 +525,9 @@ Each test runs through
   nothing of its content, and the bytes it receives are the same in two
   worlds that differ only in that content. No message of the control
   protocol other than the response to `export` holds an address, how a
-  resource is found, the operator's detail of a failure, a label a
-  decision compared other than the session's
-  ceiling, or an entry of the handle table.
+  resource is found, what a run read, the operator's detail of a failure, a
+  label a decision compared other than the session's ceiling, or an entry of the
+  handle table.
 - **T-RUN-7. The caller's record.** An object of the caller's is in the
   snapshot and the export, byte for byte. One over 16 KiB refuses the
   session. A field of it that has the name of a protocol field has no

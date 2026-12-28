@@ -3,6 +3,20 @@
 use super::{Result, Store};
 use crate::events::{EventTarget, PrincipalId};
 
+impl super::Writer<'_> {
+    /// Stores the limits of an internal scan in the transaction that queues it.
+    /// The completion trigger removes them with the pending event.
+    pub fn keep_scan(&self, ingress: u64, scan: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
+                rusqlite::params![ingress, scan],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
     /// its source before that update, then bind the retries to the outbox request

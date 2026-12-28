@@ -43,10 +43,10 @@ export type Change =
     readonly parent: MountParent;
   }
   | {
-    readonly kind: "SlotError";
-    readonly instance: InstanceRef;
-    readonly slot: number;
-    readonly reason: "error";
+    /** Says why the list has no items, or that it has items again. */
+    readonly kind: "ListReason";
+    readonly list: ListRef;
+    readonly reason: "loading" | "failed" | undefined;
   }
   | {
     readonly kind: "Minimum";

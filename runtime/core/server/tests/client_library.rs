@@ -833,7 +833,7 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
 #[tokio::test]
 async fn a_branch_refuses_a_delegates_write_to_a_field_that_declares_authorship() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::recording(dir.path(), None, 99, true).await;
+    let server = Server::start(dir.path(), None, 99).await;
     let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
     let source = r#"
 import { Default, PerSpace, handler, pattern, PatternState, type AuthoredForCurrentUser,
@@ -877,7 +877,7 @@ export const List = pattern((s:PatternState<State>)=>({
             )
             .await
             .unwrap();
-        assert_eq!(reply["class"], "policy", "{reply}");
+        assert_eq!(reply["class"], "unsupported", "{reply}");
     }
     drop((writer, owner));
     server.stop().await;
@@ -928,8 +928,7 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     drop((writer, owner));
     server.stop().await;
 
-    // The merge runs under a deployment that now records who wrote for whom.
-    let server = Server::recording(dir.path(), Some(addr), 99, true).await;
+    let server = Server::start(dir.path(), Some(addr), 99).await;
     let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
     let merge = owner
         .call(
