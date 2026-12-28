@@ -2677,7 +2677,13 @@ impl<'a> Lower<'a, '_> {
             return;
         };
         let stored = inputs.iter().any(|input| match input {
-            ViewInput::Relation { relation } => !of_tab(relation),
+            ViewInput::Relation { relation }
+            | ViewInput::ThroughField {
+                target: relation, ..
+            }
+            | ViewInput::BindingRelation { relation, .. } => !of_tab(relation),
+            // An engine can bind a stored field in the browser. A server
+            // that computes the list without that binding finds no tab rows.
             ViewInput::Binding { input } => {
                 (self.state.values()).any(|slot| slot.input == *input && !of_tab(&slot.relation))
             }

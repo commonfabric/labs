@@ -151,13 +151,16 @@ async fn a_page_does_not_say_that_a_value_of_the_server_is_unavailable() {
 #[tokio::test]
 async fn an_expression_over_the_tab_and_the_space_shows_the_values_of_the_space_only() {
     let view = "<p>{s.topics.length + s.guests.length}</p><p>{s.guests.length}</p>
-      <p>{s.count + s.guests.length}</p>";
+      <p>{s.count + s.guests.length}</p>
+      {s.guests.map((guest) => <i>{guest.name} {s.count}</i>)}";
     // Only the engine delivers the stored field `count` to the browser.
-    for (mut app, sum) in pages(view).await.into_iter().zip(["6", "5"]) {
+    let expected = [("6", vec!["Ana 5"]), ("5", vec![])];
+    for (mut app, (sum, names)) in pages(view).await.into_iter().zip(expected) {
         app.fire(0, click("Add Ana")).await;
         app.fire(0, click("File")).await;
         app.fire(0, click("Raise")).await;
         assert_eq!(texts(app.view(0), "p"), ["1", "1", sum]);
+        assert_eq!(texts(app.view(0), "i"), names);
         app.shutdown().await;
     }
 }

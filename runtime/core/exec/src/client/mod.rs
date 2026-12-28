@@ -2586,7 +2586,28 @@ impl BrowserCore {
                 &mut delivered,
                 &mut self.labels,
             )?;
-            tab_lists::show(&own, &policy, &mut delivered, &mut self.labels);
+            // A presence write can add or remove a list item. The ordinary
+            // prediction mask can update only scalar holes. Paint these
+            // session edits separately so other stored predictions remain masked.
+            let mut preview = presence::preview(
+                &world,
+                &verified,
+                &request,
+                &self.pending,
+                &self.session_local,
+                session.partition(),
+            );
+            let visible = Evaluator {
+                world: preview.as_ref().unwrap_or(&world),
+                ..own
+            };
+            tab_lists::show(
+                &visible,
+                &policy,
+                &sub.parameters,
+                &mut delivered,
+                &mut self.labels,
+            );
             let mut sub = sub;
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
@@ -2617,17 +2638,6 @@ impl BrowserCore {
                 )
                 .ok()
             };
-            // A presence write can add or remove a list item. The ordinary
-            // prediction mask can update only scalar holes. Paint these
-            // session edits separately so other stored predictions remain masked.
-            let mut preview = presence::preview(
-                &world,
-                &verified,
-                &request,
-                &self.pending,
-                &self.session_local,
-                session.partition(),
-            );
             let start = self.counters.fuel_used;
             self.counters.limit = None;
             let mut scene = compose(

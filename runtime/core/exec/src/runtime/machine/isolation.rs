@@ -116,6 +116,8 @@ impl Machine<'_, '_, '_> {
 
     /// Reports whether a function asks if this parameter is available
     /// (VIEW-81). It then runs without the value, and fails where it needs it.
+    /// In a partial view the browser cannot tell whether an omitted input is
+    /// available, so even a guard leaves the server's result in place.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn guards(&mut self, function: FunctionId, parameter: usize) -> Step<bool> {
         if self.environment.partial {

@@ -55,6 +55,7 @@ pub(super) fn reads_list(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &
 pub(super) fn show(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
+    parameters: &[Datum],
     outputs: &mut views::Delivered,
     labels: &mut LabelDictionary,
 ) {
@@ -83,6 +84,11 @@ pub(super) fn show(
                 world
             })
         });
+        let arguments = if query.takes_arguments() {
+            parameters
+        } else {
+            &[]
+        };
         let run = |world, labels: &mut LabelDictionary| {
             Evaluator {
                 partial: true,
@@ -96,7 +102,7 @@ pub(super) fn show(
                 )
             }
             .as_view()
-            .query(*id, &[], labels, BUDGET, &mut Default::default())
+            .query(*id, arguments, labels, BUDGET, &mut Default::default())
             .ok()
             .filter(|output| output.rows.len() == 1)
         };

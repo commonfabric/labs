@@ -532,7 +532,8 @@ impl Read<'_, '_> {
             self.charge(1)?;
             let lacking = self.evaluator.partial
                 && matches!(&parameter.source, ParameterSource::Input { input }
-                    if !self.evaluator.world.inputs.contains_key(input));
+                    if !self.evaluator.world.inputs.contains_key(input)
+                    && !self.evaluator.world.query_parameters.contains_key(&(id, parameter.id)));
             let value = if lacking {
                 let reason = Value::Reason(UnavailableReason::Error);
                 Datum::new(reason, self.labels.public())
@@ -2056,6 +2057,11 @@ impl Read<'_, '_> {
     fn lacks(&self, node: &QueryNode, lacking: &std::collections::BTreeSet<usize>) -> bool {
         match &node.operator {
             Operator::Scan { relation } => !self.evaluator.world.existence.contains_key(relation),
+            Operator::Present { field } => !self
+                .evaluator
+                .world
+                .field_labels
+                .contains_key(&(field.relation, field.field)),
             Operator::Apply { .. } | Operator::ApplyWithArguments { .. } => false,
             operator => {
                 let mut lacks = false;
