@@ -482,6 +482,7 @@ async fn a_history_fork_after_the_last_unsubscribe_keeps_the_directory_session()
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }),
     ] {
         browser
@@ -540,6 +541,7 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
                     dependencies: vec![],
                     after_burst_id: None,
                     sealed_burst: None,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],
@@ -2567,6 +2569,7 @@ async fn an_event_is_never_earlier_than_the_last_commit() {
         evidence: None,
         admitted_at_ms: ahead * 1000,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, BatchLimits::default())
         .unwrap()
@@ -3071,6 +3074,8 @@ fn labeled_shelves() -> String {
         (
             "const tellFirst =",
             r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  // It can read the instance, and does so only after many presses.
+  if (s.marks.length > 99 && s.open !== undefined) s.marks.push({ mark: s.open.label });
   s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
 });
 const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
@@ -3131,6 +3136,51 @@ async fn a_button_reads_the_instance_that_its_page_holds() {
     assert_eq!(marks, [text.clone(), text]);
 }
 
+/// A tab can also keep a verb that it was given.
+#[tokio::test]
+async fn a_button_acts_beside_a_verb_that_its_page_keeps() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let mut source = labeled_shelves();
+    for (from, to) in [
+        (
+            "  presses: PerSession<Default<number, 0>>;",
+            "  act?: PerSession<Verb<{ by: number }>>;\n  presses: PerSession<Default<number, 0>>;",
+        ),
+        (
+            "const forget =",
+            r#"const acts = handler<void, Pick<Board, "act" | "marks">>((_, s) => {
+  s.marks.push({ mark: s.act === undefined ? "None" : "Act" });
+});
+const forget ="#,
+        ),
+        (
+            "<button onClick={look(s)}>Look</button>",
+            "<button onClick={look(s)}>Look</button><button onClick={acts(s)}>Act</button>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#acts", 1);
+    // The server accepts only an identifier that it sent to the page.
+    let act = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut press, 1, "act", act);
+    let outcome = settle(&mut page, &press).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+    assert_eq!(
+        marks,
+        [commonfabric_core_store::schema::Value::text(&"Act".into())]
+    );
+}
+
 /// Only a read of the instance is refused, with the same answer whether the
 /// person may not read the instance, it was removed, or it never existed.
 #[tokio::test]
@@ -3145,8 +3195,25 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
     };
     use commonfabric_core_store::labels::LabelStore;
 
+    let source = labeled_shelves()
+        .replace("type PerUser,", "type PerUser, type Confidential, type CurrentPrincipal,")
+        .replace("type Board = {", r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Board = {
+  secret: PerUser<Confidential<Default<string, "">, Own>>;"#)
+        .replace("const forget =", r#"const read = handler<void, Pick<Board, "open" | "secret">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) s.secret = shelf.label;
+});
+const remember = handler<void, Pick<Board, "open" | "shelves">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) s.shelves.push({ name: "Again", kept: shelf });
+});
+const forget ="#)
+        .replace("<button onClick={look(s)}>", r#"<button onClick={read(s)}>Read</button>
+      <button onClick={remember(s)}>Remember</button>
+      <button onClick={look(s)}>"#);
     for removed in [false, true] {
-        let shelves = Shelves::new(&labeled_shelves()).await;
+        let shelves = Shelves::new(&source).await;
         let mut store = Store::open(installed::path(shelves.dir.path(), 7)).unwrap();
         let reserved = space_instance(&store).unwrap();
         if !removed {
@@ -3168,8 +3235,8 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
         let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
         // The page can only name an instance that the server showed to it.
         let mut page = shelves.page(addr, 2).await;
+        let mut owner = shelves.page(addr, 1).await;
         if removed {
-            let mut owner = shelves.page(addr, 1).await;
             let forget = shelves.press(&owner, "entry#forget", 80);
             settle(&mut owner, &forget).await;
             let shelf = call::Value::Bytes(shelves.shelf.to_vec());
@@ -3185,6 +3252,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             });
             owner
                 .send(Message::Binary(remove.encode().unwrap().into()))
@@ -3196,11 +3264,31 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 if matches!(frame.outcomes[0].kind, Outcome::Committed { .. })),
                 "{reply:?}"
             );
+        } else {
+            // The owner can read the title into a private field. Even without
+            // reading the title, the reference cannot go into a public list.
+            let read =
+                press_with_open(&shelves, &mut owner, ("entry#read", 82), 1, shelves.shelf).await;
+            assert!(matches!(read, Outcome::Committed { .. }), "{read:?}");
+            let public = press_with_open(
+                &shelves,
+                &mut owner,
+                ("entry#remember", 83),
+                1,
+                shelves.shelf,
+            )
+            .await;
+            assert!(
+                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+                "{public:?}"
+            );
         }
+        drop(owner);
         let looked =
             press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
         let closed =
             press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        // The page never had this identifier.
         let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
         drop(page);
         stop.send(()).unwrap();
@@ -3212,6 +3300,15 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
             "{closed:?}"
         );
         assert_eq!(closed, unknown);
+        if !removed {
+            let private = stored(shelves.dir.path(), &shelves.lock, "secret");
+            assert_eq!(
+                private,
+                [commonfabric_core_store::schema::Value::text(
+                    &"Empty".into()
+                )]
+            );
+        }
         let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
         let text = commonfabric_core_store::schema::Value::text(&"Open".into());
         assert_eq!(marks, [text]);

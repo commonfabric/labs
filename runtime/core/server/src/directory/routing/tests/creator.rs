@@ -155,6 +155,7 @@ impl Shelves {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         let shared = &self.directory.shared;
         shared.dispatch(

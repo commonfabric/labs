@@ -11,11 +11,12 @@ use crate::{
     http::web_view,
     protocol::Choice,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected::{self, Owner},
-    eval::OutputRow,
+    eval::{OutputRow, left_out},
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::instances::ExternalInstance;
@@ -203,8 +204,12 @@ impl Places {
 /// what their part looks up.
 #[derive(Default)]
 pub(crate) struct SharedParts {
+    /// A referenced program supplies the lock for all its nested parts.
+    program: Option<Arc<Program>>,
     parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
     policies: BTreeMap<PlanHash, PartPolicies>,
+    /// The session fields of each sub-pattern in the page's bundle.
+    session: BTreeMap<PlanHash, BTreeMap<InputId, FieldUse>>,
     /// How many contexts the page keeps, including those of the parts of its
     /// parts.
     contexts: Rc<Cell<usize>>,
@@ -244,6 +249,10 @@ pub(crate) trait Source {
     fn choice(&self, subscription: u32) -> Choice;
     /// Whether the server draws the sub-patterns of the page.
     fn draws_applications(&self) -> bool;
+    /// The lock naming the fields of the sub-patterns of this instance.
+    fn session_lock(&mut self, _id: [u8; 32]) -> Option<PlanLock> {
+        None
+    }
     /// The address of an instance, wherever it is stored.
     fn part(&mut self, id: Id) -> Option<String>;
     /// Those who can see that a person opened `id`. `None` means nobody.
@@ -535,8 +544,8 @@ fn mount(
             let mut captures = site.bindings.clone();
             captures.extend(bindings.clone());
             let mut configured = BTreeMap::new();
-            let hash = match site.target {
-                SubPlanTarget::Plan { hash } => hash,
+            let (hash, program) = match site.target {
+                SubPlanTarget::Plan { hash } => (hash, parts.program.clone()),
                 SubPlanTarget::Reference { interface } => {
                     let commonfabric_core_ir::plan::Binding::Column { field } =
                         host.interface.ref_sites[sub_plan]
@@ -581,7 +590,7 @@ fn mount(
                             configured.insert(input, value.clone());
                         }
                     }
-                    pattern.plan.hash()
+                    (pattern.plan.hash(), Some(program))
                 }
             };
             let assets = source.assets(if matches!(site.target, SubPlanTarget::Plan { .. }) {
@@ -590,7 +599,8 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let (values, relations) = captured(eval, &child, row, &captures, configured, labels)?;
+            let (mut values, relations) =
+                captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
             // A value below what the child requires is one (LABEL-92).
             let own = match parts.policies.entry(hash) {
@@ -600,6 +610,46 @@ fn mount(
                     entry.insert(PartPolicies::new(&child, eval.session, space, labels))
                 }
             };
+            // The browser owns the session field. Draw its declared initial
+            // value when the parent supplies none (CLIENT-41).
+            for (&id, input) in &child.inputs {
+                if input.scope != Some(Scope::PerSession)
+                    || input.wish.is_some()
+                    || captures.contains_key(&id)
+                    || values.contains_key(&id)
+                    || child.interface.member_inputs.contains_key(&id)
+                {
+                    continue;
+                }
+                let Some(default) = input.default else {
+                    continue;
+                };
+                let Constant::Value { value, .. } = &child.constants[default.0 as usize] else {
+                    continue;
+                };
+                let fields = match parts.session.entry(hash) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let bundle;
+                        let lock = match &program {
+                            Some(program) => program.declaration().lock,
+                            None => {
+                                bundle = source
+                                    .session_lock(request.instance.as_slice().try_into().ok()?)?;
+                                &bundle
+                            }
+                        };
+                        let mut fields = BTreeMap::new();
+                        cursor::session_inputs(&child, lock, &mut fields).ok()?;
+                        entry.insert(fields)
+                    }
+                };
+                let label = own.field_label(&child, fields.get(&id)?, labels)?;
+                values.insert(
+                    id,
+                    commonfabric_core_exec::eval::constant_datum(value, &label),
+                );
+            }
             if values.values().any(|value| value.reason().is_some())
                 || !meets_requirements(&child, own.floors(), &values, labels)
             {
@@ -647,6 +697,7 @@ fn mount(
                     let contexts = parts.contexts.clone();
                     let part = SharedPart {
                         parts: SharedParts {
+                            program,
                             contexts: contexts.clone(),
                             ..Default::default()
                         },
@@ -665,7 +716,9 @@ fn mount(
             };
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, (&part.found, own), &child, row.id, captured, labels)?;
+            let passed = |id: &InputId| captures.contains_key(id);
+            let found = (&part.found, &*own);
+            let world = application(eval, found, &child, row.id, captured, passed, labels)?;
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
                 return Some(());
@@ -980,6 +1033,8 @@ fn application(
     child: &VerifiedPlan,
     row: Id,
     (mut values, mut relations): Captured,
+    // Whether the page passes an input, also as a list that has no value here.
+    passed: impl Fn(&InputId) -> bool,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -1018,6 +1073,9 @@ fn application(
         }
         values.entry(id).or_insert(value);
     }
+    let left_out = left_out(child, |id| passed(id) || values.contains_key(id))
+        .map(|id| (id, row))
+        .collect();
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         let mut pending = vec![&value];
@@ -1055,8 +1113,10 @@ fn application(
             world
         }
     };
+    own.label_own_lists(child, &relations, &mut world, labels);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
+    world.left_out = left_out;
     for (input, source) in withheld {
         world.withheld.input(input, source);
         for (&q, query) in &child.queries {
@@ -1103,6 +1163,7 @@ pub(crate) fn captured_world(
         text: parent.text.clone(),
         wishes: parent.wishes.clone(),
         inputs: Default::default(),
+        left_out: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
         policies: Default::default(),
@@ -1203,6 +1264,12 @@ impl Source for Windows<'_, '_> {
         self.demand.project_children
     }
 
+    fn session_lock(&mut self, id: [u8; 32]) -> Option<PlanLock> {
+        let install = self.read.host.installations.get(&id)?;
+        let bytes = install.selection.directory.as_ref()?.lock.as_deref()?;
+        PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+    }
+
     fn choice(&self, subscription: u32) -> Choice {
         let session = self.read.host.roots.sessions.get(&self.read.actor.id);
         session.map_or(Choice::Private, |s| s.choice(subscription))
@@ -1236,8 +1303,13 @@ impl Source for Windows<'_, '_> {
             Ok(Some(instance)) => instance,
             Err(_) => return unknown,
         };
-        if !read.roots.sees(read.actor, read.store, read.labels, id) {
-            return None;
+        match read
+            .roots
+            .visibility(read.actor, read.store, read.labels, id)
+        {
+            Some(true) => {}
+            Some(false) => return None,
+            None => return unknown,
         }
         // A handler can have made the instance from a pattern that its own
         // pattern links. Such a plan is not installed as a root.
@@ -1446,7 +1518,6 @@ impl Source for Windows<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_exec::{Refusal, Row, RowKey, cfc::Session, wish::Root};
     use commonfabric_core_kernel::{MemoPosition, make_principal};
     use commonfabric_core_store::schema::Value as Stored;
@@ -1591,6 +1662,38 @@ mod tests {
         let mut texts: Vec<_> = texts.collect();
         texts.sort();
         texts
+    }
+
+    #[test]
+    fn a_session_default_keeps_the_declared_label_of_its_part() {
+        let code = r#"
+import {pattern, UI, type PatternState, type Default, type Confidential, type CurrentPrincipal, type PerSession} from "@commonfabric/pattern-language";
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Draft = PerSession<Confidential<Default<string,"Draft">, Own>>;
+const Form = pattern((s:PatternState<{draft:Draft}>)=>({[UI]:<p>{s.draft}</p>}));
+export const Page = pattern((_:PatternState<{}>)=>({[UI]:<main><Form/></main>}));
+"#;
+        let (assets, lock) = compiled(code);
+        let mut labels = LabelDictionary::new();
+        let facts = [Atom::User("viewer".into())];
+        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let session =
+            Session::authenticated("viewer".into(), labels.public(), display, vec![], vec![], 0);
+        let mut checked = false;
+        for asset in assets.entries.values() {
+            let part = asset.installed.verified();
+            let mut fields = BTreeMap::new();
+            cursor::session_inputs(&part, &lock, &mut fields).unwrap();
+            let own = PartPolicies::new(&part, &session, Some([2; 32]), &mut labels);
+            for (id, field) in fields {
+                if part.inputs[&id].default.is_some() {
+                    let label = own.field_label(&part, &field, &mut labels).unwrap();
+                    assert!(!labels.is_public(&label));
+                    checked = true;
+                }
+            }
+        }
+        assert!(checked);
     }
 
     /// Composes a page that shows a list of `rows` rows. Its space has a root

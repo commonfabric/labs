@@ -128,6 +128,7 @@ impl AdmittedEvent {
             evidence,
             admitted_at_ms,
             random_seed,
+            provenance: None,
         }
     }
 }

@@ -167,6 +167,7 @@ pub(super) struct Worker {
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    checked_sources: RefCell<Option<compose::Comparison>>,
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
@@ -719,6 +720,7 @@ impl Worker {
             catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
+            checked_sources: Default::default(),
             failed_reads: Default::default(),
             busy_sources: Default::default(),
             unmet: Default::default(),
@@ -919,21 +921,61 @@ struct Execution<'a> {
     generation: u64,
 }
 
+/// Reads role inputs in the same snapshot for a live event and a branch replay.
+fn stored_roles(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    plans: &SpacePlans,
+    installed: &InstancePlan,
+    id: Id,
+    labels: &mut LabelStore,
+    mut depends: impl FnMut([u8; 32]),
+) -> commonfabric_core_store::binding::Result<inputs::Roles> {
+    use commonfabric_core_exec::space_instance::following::{executable_bytes, plan_lock_in};
+
+    let plan = &installed.plan;
+    let bindings = snapshot.bindings(id)?;
+    let lenders = inputs::lenders(plan, &bindings);
+    for lender in &lenders {
+        depends(*lender.as_bytes());
+    }
+    let lock = inputs::role_lock(plan, installed.lock.as_deref());
+    let lock = lock.as_ref();
+    let present = inputs::Present::stored(snapshot, plan, lock, id, &bindings, &lenders)?;
+    let policies: Vec<_> = plan.policies.values().collect();
+    let declared = |hash| {
+        let bytes = executable_bytes(snapshot, hash)?;
+        Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+    };
+    let mut roles = inputs::policy_roles(
+        snapshot, labels, &policies, &bindings, &present, declared, depends,
+    )?;
+    if !roles.is_empty()
+        && let Some(owner) = snapshot.instance(id)?
+        && owner.plan != installed.hash
+    {
+        let lock = plan_lock_in(snapshot, owner.plan)?;
+        let lock = inputs::stored_lock(lock.as_deref());
+        if let Some(current) = declared(owner.plan)? {
+            inputs::keep_visible_roles(&current, lock.as_ref(), &bindings, &mut roles);
+        } else {
+            roles.values_mut().for_each(|people| *people = None);
+        }
+    }
+    Ok(roles)
+}
+
 /// The audiences that the policies of a plan name for this person and that the store
 /// has no class for. Every projection for the person looks for all of them.
 fn unregistered_audiences(
     plan: &ExecutablePlan,
-    bindings: &BTreeMap<InputId, Binding>,
+    roles: &BTreeMap<InputId, Vec<String>>,
     actor: commonfabric_core_store::events::PrincipalId,
     labels: &LabelStore,
 ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
     let mut missing = Vec::new();
-    let Some(roles) = inputs::roles(plan, bindings, Some(labels)) else {
-        return Ok(missing);
-    };
     let name = did(&actor.0);
     for def in plan.policies.values() {
-        let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
+        let Ok(label) = crate::exec_core::audience(def, &name, roles) else {
             continue;
         };
         if labels.find_class(&label.clone().try_into()?).is_none() {
@@ -988,8 +1030,29 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// Registers the audiences that a projection for `actor` needs. Nobody may have
-    /// opened a page of the instance yet.
+    /// The labels of the plan's policies for `actor` that the space does not have
+    /// yet.
+    fn missing_audiences(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        labels: &mut LabelStore,
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+        let plan: &ExecutablePlan = &installed.plan;
+        if plan.policies.is_empty() {
+            return Ok(vec![]);
+        }
+        let id = Id::from_bytes(instance);
+        let roles = self
+            .reader
+            .borrow_mut()
+            .read(|s| stored_roles(s, &self.application.plans, installed, id, labels, |_| {}))?;
+        let roles = inputs::people(roles);
+        unregistered_audiences(plan, &roles, actor, labels)
+    }
+
+    /// Adds the labels of an instance's policies for `actor` to the space.
     fn prepare_actor(
         mut self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -1004,7 +1067,7 @@ impl Live {
             return Ok(self);
         }
         let mut labels = LabelStore::open(self.core.store())?;
-        let mut missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        let mut missing = self.missing_audiences(actor, instance, plan, &mut labels)?;
         if from_page {
             let supplied = event::authored(actor);
             if labels.find_class(&supplied.clone().try_into()?).is_none() {
@@ -1031,27 +1094,52 @@ impl Live {
         Ok(self)
     }
 
-    /// The [`unregistered_audiences`] of an instance, with the bindings that `plan` reads.
-    fn missing_audiences(
-        &self,
-        actor: commonfabric_core_store::events::PrincipalId,
-        instance: [u8; 32],
-        plan: &InstancePlan,
-        labels: &LabelStore,
-    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
-        if plan.plan.policies.is_empty() {
-            return Ok(vec![]);
+    /// Adds the labels that the policies of an instance have for the readers of the
+    /// open subscriptions on `branch`. The people of a role can have changed in one
+    /// of `instances`, or in any if there are none.
+    pub(in crate::directory) fn prepare_subscribers(
+        &mut self,
+        instances: Option<&[[u8; 32]]>,
+        branch: Option<u64>,
+    ) -> HostResult<()> {
+        let mut readers = BTreeMap::new();
+        for subscriber in self.subscribers.values() {
+            let Some(peer) = subscriber.peer.upgrade() else {
+                continue;
+            };
+            for demand in subscriber.demands.values() {
+                let Some(read) = &demand.application else {
+                    continue;
+                };
+                let affected =
+                    |id: &[u8; 32]| read.instance() == *id || read.dependencies.contains(id);
+                let key = (peer.session.principal, read.instance(), demand.branch);
+                if (branch.is_none() || demand.branch == branch)
+                    && instances.is_none_or(|changed| changed.iter().any(affected))
+                    && inputs::uses_roles(&read.window.plan)
+                    && let std::collections::btree_map::Entry::Vacant(entry) = readers.entry(key)
+                    && let Some(plan) = read.current(self, &peer, demand.branch)
+                {
+                    entry.insert(plan);
+                }
+            }
         }
-        let id = Id::from_bytes(instance);
-        let bindings = match &plan.branch {
-            // The projection reports that these bindings cannot be read.
-            Some((view, _)) => match self.core.bindings_at(actor, id, view.base_batch) {
-                Ok(bindings) => bindings,
-                Err(_) => return Ok(vec![]),
-            },
-            None => self.reader.borrow_mut().read(|s| s.bindings(id))?,
-        };
-        unregistered_audiences(&plan.plan, &bindings, actor, labels)
+        if readers.is_empty() {
+            return Ok(());
+        }
+        let mut labels = LabelStore::open(self.core.store())?;
+        let mut missing = vec![];
+        for ((actor, instance, _), plan) in readers {
+            missing.extend(self.missing_audiences(actor, instance, &plan, &mut labels)?);
+        }
+        if !missing.is_empty() {
+            self.core.reserve_classes(&missing)?;
+            if let Some(engine) = &mut self.engine {
+                let labels = LabelStore::open(self.core.store())?;
+                engine.paused().replace_labels(labels);
+            }
+        }
+        Ok(())
     }
 
     /// Reserves application ingress under the exclusive space turn when the
@@ -1451,15 +1539,19 @@ impl Execution<'_> {
         // projection evaluates does not.
         let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
                              owner: &commonfabric_core_store::instances::Instance,
-                             relation| {
+                             relation,
+                             labels: &mut LabelStore,
+                             dependencies: &mut Dependencies<'_>| {
             let readers = owner_readers::OwnerReaders::resolve(
                 (snapshot, self.core),
                 &self.application.plans,
-                owner,
-                relation,
+                (owner, relation),
                 (installed.hash, plan),
                 &did(&actor.0),
-                &store,
+                labels,
+                |provider| {
+                    dependencies.insert(provider);
+                },
             )?;
             commonfabric_core_store::binding::Result::Ok(
                 Some(readers).filter(|readers| !readers.is_empty()),
@@ -1499,6 +1591,7 @@ impl Execution<'_> {
         let mut pending_search = None;
         let mut loaded = None;
 
+        let mut lenders = Default::default();
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
             // A branch keeps the version that it was made with. Its rows are
             // also under the labels of the version that the instance runs now
@@ -1509,7 +1602,13 @@ impl Execution<'_> {
                     if let Some(owner) = snapshot.instance(Id::from_bytes(instance))? {
                         for (&relation, def) in &plan.relations {
                             if def.scope != Scope::PerSession
-                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                                && let Some(readers) = owner_readers(
+                                    snapshot,
+                                    &owner,
+                                    relation,
+                                    &mut store,
+                                    &mut dependencies,
+                                )?
                             {
                                 restricted.insert(relation, readers);
                             }
@@ -1667,6 +1766,7 @@ impl Execution<'_> {
                     } else {
                         snapshot.bindings(id)?
                     };
+                    lenders = inputs::lenders(plan, &bindings);
                     let relations = snapshot.relations();
                     for (&relation, def) in &plan.relations {
                         if def.scope == Scope::PerSession {
@@ -1690,7 +1790,7 @@ impl Execution<'_> {
                         }
                         let collection = inputs::collection_owner(
                             snapshot,
-                            plan,
+                            (id, installed.hash, plan, &lenders),
                             relation,
                             &mut bindings,
                             Some(&store),
@@ -1710,7 +1810,13 @@ impl Execution<'_> {
                         });
                         if let Some(id) = collection
                             && let Some(owner) = snapshot.instance(Id::from_bytes(id))?
-                            && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                            && let Some(readers) = owner_readers(
+                                snapshot,
+                                &owner,
+                                relation,
+                                &mut store,
+                                &mut dependencies,
+                            )?
                         {
                             restricted.insert(relation, readers);
                         }
@@ -1960,6 +2066,7 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
+                dependencies.extend(reference.role_lenders.iter().map(|id| *id.as_bytes()));
                 // The same question as for a row. Only a wish that reads this field
                 // goes without it.
                 if root_read {
@@ -1972,7 +2079,6 @@ impl Execution<'_> {
                     if !admitted {
                         reference.withhold()?;
                     }
-                    dependencies.insert(edge.instance);
                     references.insert(input, reference);
                     continue;
                 }
@@ -1985,8 +2091,33 @@ impl Execution<'_> {
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
-        let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
+        let roles = if uses_roles && installed.branch.is_some() {
+            // A branch keeps its rows at the base. Access to those rows follows
+            // the live role, including a removal since the branch was made.
+            let id = Id::from_bytes(instance);
+            let roles = reader
+                .read(|s| {
+                    stored_roles(
+                        s,
+                        &self.application.plans,
+                        installed,
+                        id,
+                        &mut store,
+                        |provider| {
+                            dependencies.insert(provider);
+                        },
+                    )
+                })
+                .ok()?;
+            inputs::people(roles)
+        } else if uses_roles {
+            let lock = inputs::role_lock(plan, installed.lock.as_deref());
+            let lock = lock.as_ref();
+            let id = Id::from_bytes(instance);
+            let present = reader
+                .read(|s| inputs::Present::stored(s, plan, lock, id, &bindings, &lenders))
+                .ok()?;
+            inputs::roles_with_references(plan, &bindings, &present, &references, Some(&store))
         } else {
             BTreeMap::new()
         };
@@ -2619,7 +2750,7 @@ impl Execution<'_> {
                 actor,
                 peer.map(|p| &p.verified),
                 plan,
-                &installed.plan.parts.lookups,
+                &installed.plan.parts.every(),
                 &mut world,
             );
             // A bound input does not read its wish.
@@ -3208,6 +3339,7 @@ fn a_kept_position_is_used_until_somebody_else_writes() {
         let mut page = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
         if writes {
             let event = QueuedEvent {
+                provenance: None,
                 ingress,
                 principal: owner,
                 target: vec![],

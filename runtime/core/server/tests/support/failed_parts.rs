@@ -11,14 +11,14 @@ use commonfabric_core_protocol::argument::Argument;
 
 const UNAVAILABLE: &str = "This item is not available.";
 
-/// A page with parts that store data. `Stored` has a field of its own, and
-/// `Writer` has a button that writes a field of the page.
+/// The page leaves out a field of `Stored` that has no default. The button of
+/// `Writer` writes a field of the page.
 const PAGE: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSpace,type PerUser} from "@commonfabric/pattern-language";
 type Count = {count:SCOPE<Default<number,0>>};
 const press = handler<{},Count>((_,s)=>{s.count+=1;});
 const Named = pattern((s:PatternState<{name:string}>)=>({[UI]:<i>{s.name}</i>}));
-const Stored = pattern((s:PatternState<Count>)=>({[UI]:<p>count {s.count}</p>}));
+const Stored = pattern((s:PatternState<{count?:SCOPE<number>}>)=>({[UI]:<p>count {s.count}</p>}));
 const Writer = pattern((s:PatternState<Count>)=>({[UI]:<button onClick={press(s)}>count {s.count}</button>}));
 const Around = pattern((_:PatternState<{}>)=>({[UI]:<section><b>around</b><Stored/></section>}));
 type State = Count & {title:Default<string,"first title">; rows:Default<{text:string}[],[{text:"one"},{text:"two"}]>;SHOWN};

@@ -89,6 +89,58 @@ fn private_text_requires_both_the_viewers_partition_and_display_clearance() {
     }
 }
 
+/// A control that may not show the field gets the same empty text whatever the
+/// field holds, with the label of an empty text that nobody wrote.
+#[test]
+fn a_control_that_may_not_show_its_field_gets_the_same_empty_text() {
+    use commonfabric_core_exec::client::views;
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "owner", 1);
+    let (plan, relation, input) = text_control(Scope::PerUser, "cf-input", false);
+    let verified = verify_plan(&plan).unwrap();
+    let mut packed = |text: &str, writable: bool| {
+        let mut data = world(&labels);
+        let value = Value::Text(text.into());
+        let key = insert_ordered(&mut data, relation, &identity, &labels, 1, [(KEY, value)]);
+        data.partitions.insert(key.clone(), vec![1]);
+        data.field_labels.insert((relation, KEY), private.clone());
+        data.inputs.insert(input, (key, KEY));
+        let ceiling = if writable {
+            private.clone()
+        } else {
+            labels.public()
+        };
+        let policy = WritePolicy {
+            ceiling,
+            integrity: None,
+        };
+        data.destinations
+            .insert(Destination::Field(relation, KEY), policy);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut counters = Default::default();
+        let query = plan.views[&VIEW].query;
+        let output = eval.query(query, &[], &mut labels, 65536, &mut counters);
+        let clearance = viewer.clearance();
+        let window = views::pack_window(&eval, clearance, VIEW, &output.unwrap(), &mut labels);
+        window.unwrap().rows[0].fields[&KEY.0].clone()
+    };
+    let shown = packed("first", true);
+    assert_ne!(shown.labels, [Label::default()]);
+    let empty = packed("", false);
+    assert_eq!(empty.labels, shown.labels);
+    for text in ["first", "another text"] {
+        assert_eq!(packed(text, false), empty);
+    }
+}
+
 fn display_plan(tag: &str, name: &str, sink: SinkClass) -> (ExecutablePlan, RelationId) {
     let (mut plan, relation, _) = text_control(Scope::PerSpace, "cf-input", false);
     let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
@@ -317,6 +369,15 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "content",
             SinkClass::ComponentProperty {
                 property: "content".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-select",
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
             },
             SinkKind::Property,
             "private",
@@ -874,4 +935,66 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
             "{tag} {name}"
         );
     }
+}
+
+// DATA-82. The server sends carets only for the fields that this function names.
+#[test]
+fn the_fields_of_editors_in_parts_of_a_page_are_followed() {
+    let (mut plan, relation, input) = text_control(Scope::PerSpace, "cf-textarea", false);
+    let state = plan.relations.get_mut(&relation).unwrap();
+    let text = state.fields[&KEY].clone();
+    let columns = [KEY, FieldId(20), FieldId(21), FieldId(22)];
+    for column in columns {
+        let mut field = text.clone();
+        field.storage = StorageClass::CollaborativeText;
+        state.fields.insert(column, field);
+    }
+    let followed = |plan: &ExecutablePlan| -> Vec<FieldId> {
+        let inputs = (columns.into_iter().enumerate())
+            .map(|(i, field)| (InputId(input.0 + i as u32), FieldUse { relation, field }))
+            .collect();
+        let policy = BrowserPolicy {
+            inputs,
+            ..Default::default()
+        };
+        let fields = presence::fields(plan, &policy, VIEW);
+        fields.into_iter().map(|field| field.field).collect()
+    };
+    assert_eq!(followed(&plan), []);
+
+    // The view has one editor. A list item and both arms of a condition have
+    // one each. The list shows its own view again.
+    let edits = |i| PlanMap::from([(HoleId(0), InputId(input.0 + i))]);
+    plan.interface.text_editors.insert(VIEW, edits(0));
+    let [root, item, arm, other] = [0, 1, 2, 3].map(TemplateId);
+    let part = TemplateDef {
+        root: TemplateNode::Fragment { children: vec![] },
+        ..plan.templates[&root].clone()
+    };
+    for (i, template) in [(1, item), (2, arm), (3, other)] {
+        plan.templates.insert(template, part.clone());
+        plan.interface.region_editors.insert(template, edits(i));
+    }
+    plan.templates.get_mut(&root).unwrap().root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::List {
+                view: VIEW,
+                item,
+                key: ElementIdentity::Input { from: NodeId(0) },
+                window: Window {
+                    order: vec![],
+                    anchor: WindowAnchor::Start,
+                    direction: Direction::Ascending,
+                    offset: None,
+                    count: QueryArgument::Constant { id: ConstantId(0) },
+                },
+            },
+            TemplateNode::Region {
+                selector: HoleId(0),
+                arms: [(1, arm)].into(),
+                default: Some(other),
+            },
+        ],
+    };
+    assert_eq!(followed(&plan), columns);
 }
