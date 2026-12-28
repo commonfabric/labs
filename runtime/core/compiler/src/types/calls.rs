@@ -1045,7 +1045,11 @@ impl<'a> Checker<'a, '_> {
                 if n == "myRole" {
                     role
                 } else {
-                    let mut row = T::record([("role", role), ("subject", T::Principal.optional())]);
+                    let mut row = T::record([
+                        ("role", role),
+                        ("subject", T::Principal.optional()),
+                        ("group", T::String.optional()),
+                    ]);
                     if let T::Record(fields) = &mut row {
                         for field in Rc::make_mut(fields).values_mut() {
                             field.readonly = true;
