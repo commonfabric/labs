@@ -1038,7 +1038,7 @@ and allows the build to proceed.
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
 | Handler of a part that cannot run | A page draws a sub-pattern with a handler that uses a field which the sub-pattern would store or which the page passes (DATA-36). A `PerSession` field that the page does not pass is excepted. | Notice, until a page can draw such a sub-pattern |
-| Sub-patterns that no host can draw together | One sub-pattern of a page, at any depth, has a `PerSession` field that is not passed to it, which only the browser has. That sub-pattern or another one gets a list or a verb, reads the members of the space, or has a link, a title or an image, for which the server draws the sub-patterns (CLIENT-41, DATA-36). | Notice, until the server has the field |
+| Sub-patterns that no host can draw together | One sub-pattern of a page, at any depth, has a `PerSession` field that is not passed to it, which only the browser has. That sub-pattern or another one gets a list or a verb, reads the members of the space or the viewer's role, or has a link, a title or an image, for which the server draws the sub-patterns (CLIENT-41, DATA-36). | Notice, until the server has the field |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |

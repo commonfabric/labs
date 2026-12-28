@@ -3,7 +3,7 @@
 use super::*;
 
 const PAGE: &str = r#"
-import { type Default, generateText, handler, members, pattern, type PatternState, type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+import { type Default, generateText, handler, members, myRole, pattern, type PatternState, type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
 interface Line { text: string }
 interface State { lines: Default<Line[], []>; count: Default<number, 0>; tab: PerSession<Default<number, 0>>; show: Default<boolean, false>; to: string }
 const more = handler<void, State>((_, s) => { s.count += 1; });
@@ -18,6 +18,8 @@ const Words = pattern((k: PatternState<{ words: string[] }>) => ({ [UI]: <b>{k.w
 const Count = pattern((k: PatternState<{ count: number }>) => ({ [UI]: <b>{k.count}</b> }));
 const Link = pattern((k: PatternState<{ to: string }>) => ({ [UI]: <a href={k.to}>to</a> }));
 const People = pattern((_: PatternState<{}>) => ({ [UI]: <b>{members().length}</b> }));
+const Role = pattern((_: PatternState<{}>) => ({ [UI]: <b>{myRole() === "owner" ? "mine" : ""}</b> }));
+const May = pattern((k: PatternState<{ go?: Verb<void> }>) => ({ [UI]: <b>{k.go === undefined ? "none" : "go"}</b> }));
 const Outer = pattern((_: PatternState<{}>) => ({ [UI]: <p><Toggle /></p> }));
 const Deep = pattern((k: PatternState<{ lines: Line[] }>) => ({ [UI]: <p><Lines lines={k.lines} /></p> }));
 const Whole = pattern((k: PatternState<{ lines: Line[] }>) => ({ [UI]: <p><Toggle /><Lines lines={k.lines} /></p> }));
@@ -108,6 +110,12 @@ fn a_page_that_cannot_draw_all_of_its_patterns_has_a_notice() {
             "`People` reads who is in the space",
             "<Toggle",
         ),
+        (
+            "<Toggle /><Role />",
+            toggle,
+            "`Role` reads who is in the space",
+            "<Toggle",
+        ),
         ("<Outer /><Lines lines={s.lines} />", toggle, list, "<Outer"),
         (
             "<Toggle /><Deep lines={s.lines} />",
@@ -152,6 +160,8 @@ fn a_page_that_cannot_draw_all_of_its_patterns_has_a_notice() {
 fn a_page_whose_patterns_have_one_host_has_no_notice() {
     for elements in [
         "<Toggle /><Shown />",
+        // A page cannot pass a handler to an input that can be left out.
+        "<Toggle /><May />",
         "<Lines lines={s.lines} /><Go go={more(s)} />",
         "<Shown open={s.tab} /><Lines lines={s.lines} />",
         "<Both open={s.tab} lines={s.lines} />",

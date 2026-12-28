@@ -1632,10 +1632,11 @@ browser draws the parts. Where the server draws them, for example because the
 page also shows the result of `generateText`, a part with such a field is
 missing. Where the browser draws them, at least one part is missing if one part
 of the page has such a field, and that part or another one gets a list or a
-`Verb`, calls `members()`, or shows a link, a title or an image. The compiler
-gives a notice (`DATA-36`) for that. To make it work everywhere, keep the field
-in the page, so that no part has a `PerSession` field of its own. Pass the part
-the value, and pass a handler of the page as a `Verb` for its control.
+`Verb`, calls `members()` or `myRole()`, or shows a link, a title or an image.
+The compiler gives a notice (`DATA-36`) for that. To make it work everywhere,
+keep the field in the page, so that no part has a `PerSession` field of its own.
+Pass the part the value, and pass a handler of the page as a `Verb` for its
+control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
 the part shows "This item is not available." and the rest of the page works.
