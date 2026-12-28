@@ -62,7 +62,11 @@ struct Page {
 impl Page {
     /// Opens the page of a person who has typed "Milk".
     fn open() -> Self {
-        let (first, compiled) = draft(TOPICS, |_| {});
+        Self::with_source(TOPICS)
+    }
+
+    fn with_source(source: &str) -> Self {
+        let (first, compiled) = draft(source, |_| {});
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let sequence = first.sequence;
         let mut core = BrowserCore::default();
@@ -181,6 +185,35 @@ fn a_press_whose_argument_changed_sends_nothing() {
 }
 
 #[test]
+fn a_waiting_press_cannot_reach_another_button_in_the_same_region() {
+    let page = TOPICS.replace(
+        "</div>",
+        r#"{s.title === "Milk" ? <button onClick={use(s)}>Use</button> : <button onClick={pick(s)}>Pick</button>}</div>"#,
+    );
+    let mut page = Page::with_source(&page);
+    page.core.tick(page.now).unwrap();
+    let region = InstanceRef::Region(Box::new(InstanceRef::Explicit(page.instance)), 0);
+    let first = page.press(PICK, 0).event.unwrap();
+    page.now += 1.;
+    let press = page
+        .core
+        .submit(click_on(region.clone()), page.now)
+        .unwrap();
+    let wait = press.wait.unwrap();
+    page.answer(first, "first");
+    let retry = GestureMode::Commit {
+        behind: 0,
+        waited: wait.number,
+    };
+    let again = page
+        .core
+        .gesture_with(click_on(region), page.now + 1., retry, Ok)
+        .unwrap();
+    assert!(again.event.is_none() && again.wait.is_none());
+    assert_eq!(again.render.changes, [Change::Outdated]);
+}
+
+#[test]
 fn a_press_sends_the_value_that_the_earlier_one_left() {
     for typed_since in [false, true] {
         let mut page = Page::open();
@@ -195,6 +228,21 @@ fn a_press_sends_the_value_that_the_earlier_one_left() {
         assert_eq!(event.id, wait.id);
         assert_eq!(stated(&event), [Value::Text("next".into())]);
     }
+}
+
+#[test]
+fn a_text_typed_after_a_press_cannot_be_the_source_of_its_argument() {
+    let page = TOPICS.replace(
+        "s.topics.push({ title });",
+        "s.topics.push({ title: s.title + title });",
+    );
+    let mut page = Page::with_source(&page);
+    let first = page.press(PICK, 0).event.unwrap();
+    let wait = page.press(FIXED, 0).wait.unwrap();
+    page.types("fixed");
+    page.answer(first, "first");
+    let event = page.press(FIXED, wait.number).event.unwrap();
+    assert!(!event.provenance.arguments[0].1.typed);
 }
 
 #[test]

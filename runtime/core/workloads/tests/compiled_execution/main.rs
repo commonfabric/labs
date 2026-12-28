@@ -1053,6 +1053,15 @@ impl Survey {
         &mut self,
         tree: &mut render::Composition,
     ) -> Result<Vec<render::Command>, Refusal> {
+        self.paint_with_budget(tree, &mut EvalCounters::default(), 1_000_000)
+    }
+
+    fn paint_with_budget(
+        &mut self,
+        tree: &mut render::Composition,
+        counters: &mut EvalCounters,
+        fuel: u64,
+    ) -> Result<Vec<render::Command>, Refusal> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let plan = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
@@ -1084,15 +1093,8 @@ impl Survey {
             world: &self.world,
         };
         eval.query_bindings = Some(&snapshot);
-        tree.refresh(
-            &eval,
-            &request,
-            &snapshot,
-            &mut self.labels,
-            &mut EvalCounters::default(),
-            1_000_000,
-        )
-        .map(|batch| batch.commands)
+        tree.refresh(&eval, &request, &snapshot, &mut self.labels, counters, fuel)
+            .map(|batch| batch.commands)
     }
 }
 
@@ -1178,14 +1180,13 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
             _ => None,
         })
         .unwrap();
-    let gesture = commonfabric_core_exec::client::Gesture {
-        instance: render::InstanceRef::Explicit(instance),
-        binding: 0,
-        event_type: "cf-input".into(),
-        handles: Default::default(),
-        payload: Default::default(),
-    };
-    let (_, binding, _, _) = tree.event(&editor, &gesture).unwrap();
+    let (_, mounted, template, _) = tree
+        .mounted(&render::InstanceRef::Explicit(instance))
+        .unwrap();
+    assert_eq!(mounted, hash);
+    let template = &editor.executable().templates[&template];
+    let (name, binding) = render::event_binding(&template.root, &mut 0).unwrap();
+    assert_eq!(*name, "cf-input".into());
     let EventBindingTarget::Handler { handler } = binding.target else {
         panic!()
     };
@@ -1317,10 +1318,18 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
             ("seen", app.value(Value::Bool(false))),
         ],
     );
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    // The row of a note without that proof is not drawn. The other one is.
+    let only_task = |app: &mut Survey| {
+        let page = app.paint(&mut Default::default());
+        assert_eq!(owners(&page), [task.id]);
+        rendered(&page, number(7.));
+        let failed = page.iter().filter(|c| {
+            matches!(c, render::Command::Minimum { text: Some(shown), .. }
+                if *shown.value == text("This item is not available."))
+        });
+        assert_eq!(failed.count(), 1);
+    };
+    only_task(&mut app);
     let title = app.field(note.relation, "title");
     let unrelated = app
         .labels
@@ -1338,10 +1347,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         .unwrap()
         .fields
         .insert(title, Datum::new(text("Memo"), unrelated));
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    only_task(&mut app);
     app.world
         .rows
         .get_mut(&note)
@@ -3457,6 +3463,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         })
         .collect();
     let report = seq
@@ -4442,6 +4449,66 @@ fn t_xspace_15_per_reference_guards_strict_count_and_storing_a_link() {
 }
 
 #[test]
+fn scalar_parts_share_the_fuel_of_the_page() {
+    let mut host = Survey::source(
+        r#"import {pattern,UI,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+        type Input={editor:PatternRef<{},{title:string}>};
+        export const Composer=pattern((s:PatternState<Input>)=>{
+            const current=s.editor({});
+            return {[UI]:<div>{current.title}{current.title}</div>};
+        });"#,
+    );
+    let child = Survey::source(
+        r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        export const Editor=pattern((_:PatternState<{}>)=>({title:"Editor",[UI]:<p>edit</p>}));"#,
+    );
+    let hash = executable_hash(&child.plan).unwrap();
+    let installed =
+        InstalledPlan::install_with_imports(&encode_executable(&child.plan).unwrap(), hash, &[])
+            .unwrap();
+    let view = ViewId(child.lock.views.active[&format!("{}.[UI]", child.root)]);
+    host.library.push((installed, view));
+    let use_id = SubPlanUseId(100);
+    host.plan.sub_plans.insert(
+        use_id,
+        SubPlanUse {
+            mode: SubPlanMode::Once,
+            site: SiteId([1; 32]),
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    host.set_input(
+        "editor",
+        Value::Reference(commonfabric_core_exec::Reference::Pattern {
+            use_id,
+            bindings: Default::default(),
+        }),
+    );
+    let mut counters = EvalCounters::default();
+    let commands = host
+        .paint_with_budget(&mut Default::default(), &mut counters, 65536)
+        .unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command,
+                render::Command::Minimum { text: Some(shown), .. } if *shown.value == text("Editor")
+            ))
+            .count(),
+        2
+    );
+    assert!(matches!(
+        host.paint_with_budget(
+            &mut Default::default(),
+            &mut Default::default(),
+            counters.fuel_used - 1
+        ),
+        Err(Refusal::Limit)
+    ));
+}
+
+#[test]
 fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() {
     use commonfabric_core_exec::{
         Reference,
@@ -4583,14 +4650,19 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             .collect::<Vec<_>>();
         if n == 3 {
             assert!(mounts.is_empty());
-            assert_eq!(
-                batch
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c, Command::SlotError { .. }))
-                    .count(),
-                3
-            );
+            // Both views show the text. The title is a value, and one that is
+            // not available shows nothing.
+            let failed = text("This item is not available.");
+            let texts = batch.children.iter().filter_map(|c| match c {
+                Command::Minimum { text, .. } => text.as_ref(),
+                _ => None,
+            });
+            assert_eq!(texts.filter(|text| *text.value == failed).count(), 2);
+            let titles = batch.children.iter().filter(|c| {
+                matches!(c, Command::Minimum { text: Some(title), .. }
+                    if (1..5).any(|n| *title.value == text(&format!("Editor{n}"))))
+            });
+            assert_eq!(titles.count(), 0);
             continue;
         }
         assert_eq!(mounts.len(), 2);

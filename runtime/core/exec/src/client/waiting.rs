@@ -7,8 +7,16 @@
 use super::*;
 use crate::RowKey;
 
-/// Where a person pressed: the mounted instance, and the event in its template.
-pub(super) type Control = (InstanceRef, u32);
+/// A region can keep its place while a different template supplies the button.
+/// A forwarded verb can also lead to a different handler at the same place.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Control {
+    pub instance: InstanceRef,
+    pub binding: u32,
+    pub plan: PlanHash,
+    pub template: TemplateId,
+    pub handler: Option<HandlerId>,
+}
 
 /// A press that is no event yet. The host makes the same gesture again when
 /// the presses before it have their answers.
@@ -20,9 +28,10 @@ pub(super) struct Waiting {
     pub plan: PlanHash,
     pub number: u32,
     pub control: Control,
+    pub provenance: Provenance,
 
     /// The view of the control, and what the page computes from it.
-    pub view: ViewId,
+    pub view: Option<ViewId>,
     pub sent: Vec<(u32, Sent)>,
 
     /// The argument that the page showed.
@@ -78,6 +87,40 @@ impl Waiting {
                 rewrite_reference(value, old, new);
             }
         }
+    }
+
+    /// A saved press can name a row that only the prediction made. Apply
+    /// the same rule as for the tab, including to values since edited.
+    pub fn forget(
+        &mut self,
+        event: &Pending,
+        plan: &ExecutablePlan,
+        lost: &PlanSet<Id>,
+        public: &TimedLabel,
+    ) {
+        if lost.is_empty()
+            || event.ordinal >= u64::from(self.number)
+            || (&event.space, &event.instance, event.plan)
+                != (&self.space, &self.instance, self.plan)
+        {
+            return;
+        }
+        self.over |= matching::names(&self.argument, lost)
+            || self
+                .shown
+                .iter()
+                .any(|(_, value)| matching::names(value, lost));
+        self.values.retain_mut(|kept| {
+            if !matching::names(&kept.value, lost) {
+                return true;
+            }
+            let field = &plan.relations[&kept.row.relation].fields[&kept.field];
+            let Some(value) = matching::without_rows(plan, field, &kept.value, lost, public) else {
+                return false;
+            };
+            kept.value = value;
+            true
+        });
     }
 
     /// Follows what an answer did to the values that the press uses.
@@ -423,7 +466,7 @@ pub(super) fn queried(
 fn changing(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
-    view: ViewId,
+    view: Option<ViewId>,
     sent: &[(u32, Sent)],
     open: &[FieldUse],
 ) -> Vec<u32> {
@@ -431,6 +474,11 @@ fn changing(
     if open.is_empty() || sent.is_empty() {
         return found;
     }
+    // A part can forward a press to its page. Only the part has the
+    // view that computed the arguments. Check each of them on the retry.
+    let Some(view) = view else {
+        return sent.iter().map(|(number, _)| *number).collect();
+    };
     let follow = Follow { plan, policy, open };
     let rows = follow.view(view);
     let any = views::session_fields(plan, policy, std::iter::once(view))
