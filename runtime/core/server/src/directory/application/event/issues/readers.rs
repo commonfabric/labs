@@ -29,6 +29,22 @@ pub(super) struct Scan {
     pub(super) batch: u64,
 }
 
+impl Scan {
+    fn queued(&self, follow: restore::Follow) -> DeferredScan {
+        DeferredScan {
+            depth: follow.depth.saturating_sub(1),
+            follow: Some(follow),
+            writer: self.writer.clone(),
+            deadline: 0,
+            targets: Default::default(),
+            failed: Default::default(),
+            again: false,
+            homes: Default::default(),
+            due: None,
+        }
+    }
+}
+
 /// What the events of an evaluation changed.
 #[derive(Default)]
 pub(super) struct Fired {
@@ -220,9 +236,12 @@ impl Live {
             let (row, bindings) = reader.read(|s| Ok((s.instance(id)?, s.bindings(id)?)))?;
             // A collection of another instance is bound when the space installs
             // the reader. The type of the input does not say whose rows it has.
-            let bound = bindings
-                .values()
-                .any(|b| matches!(b.source, Source::Instance(_) | Source::Reference(_)));
+            let bound = bindings.values().any(|b| {
+                matches!(
+                    b.source,
+                    Source::Instance(_) | Source::Reference(_) | Source::Query { .. }
+                )
+            });
             let Some(plan) = row.map(|row| row.plan) else {
                 slot.insert(None);
                 continue;
@@ -313,11 +332,25 @@ impl Live {
         for entry in pending.iter() {
             let target = entry.event.target();
             let ingress = entry.event.ingress();
-            if entry.causing_batch == Some(scan.batch)
-                && target.handler == scan.handler
-                && found.contains_key(&target.instance)
-                && let Some(mut queued) = self.deferred_scan(ingress)?
-                && queued.writer == scan.writer
+            if entry.causing_batch != Some(scan.batch)
+                || target.handler != scan.handler
+                || entry.event.principal() != scan.writer.actor
+                || !found.contains_key(&target.instance)
+            {
+                continue;
+            }
+            let mut queued = match self.deferred_scan(ingress)? {
+                Some(queued) => queued,
+                // A handler already queued its own scan in the same
+                // batch. Keep its first hop for independent calls.
+                None if scan.personal => scan.queued(restore::Follow {
+                    changed: true,
+                    depth: 1,
+                    ..start()
+                }),
+                None => continue,
+            };
+            if queued.writer == scan.writer
                 && let Some(follow) = &mut queued.follow
                 && follow.immediate
                 && follow.personal == scan.personal
@@ -359,17 +392,7 @@ impl Live {
             let event = event.reserve_internal(scan.writer.actor, target);
             let event = event.ok_or("Missing event number")?;
             let batch = Some(scan.batch);
-            let queued = DeferredScan {
-                depth: follow.depth.saturating_sub(1),
-                follow: Some(follow),
-                writer: scan.writer.clone(),
-                deadline: 0,
-                targets: Default::default(),
-                failed: Default::default(),
-                again: false,
-                homes: Default::default(),
-                due: None,
-            };
+            let queued = scan.queued(follow);
             let bytes = rmp_serde::to_vec_named(&queued)?;
             let (mut store, resume) = self.core.pause_rows()?;
             store.write(|w| {

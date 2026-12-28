@@ -442,15 +442,19 @@ impl Live {
                             && p.verified.live(now()).is_ok()
                     }))
                 && self.core.role(actor).is_some_and(Role::can_write);
-            if immediate
-                && !pending.is_empty()
-                && self.unknown_reads(target.instance)
+            // A handler can change itself and another instance in the
+            // same batch. Order their first scans as well as later ones.
+            if pending.iter().any(|other| {
+                other.causing_batch == Some(batch)
+                    && other.event.target().handler == target.handler
+                    && other.event.principal() == actor
+            }) && self.unknown_reads(target.instance)
                 && inspected.insert(ingress)
                 && let Some(installed) = &installed
             {
                 let person = admitted.then_some((actor, peer));
                 self = self.discover_reads(person, target.instance, installed, settings)?;
-                pending.push_back(commonfabric_core_store::events::PendingInternal {
+                pending.push_front(commonfabric_core_store::events::PendingInternal {
                     event,
                     causing_batch: Some(batch),
                 });

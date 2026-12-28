@@ -244,6 +244,54 @@ fn after_a_restart_a_reader_waits_for_both_inputs_before_using_its_key() {
     });
 }
 
+/// The forwarded event changes the middle instance's tick. Its call
+/// sets the count that the sender must store under that tick.
+#[test]
+fn the_first_scans_after_a_restart_wait_for_a_forwarded_event() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, peer, _out) = connect(&host);
+        let code = r#"
+import {pattern,handler,once,type InstanceRef,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+type Shown=InstanceRef<{count:number;tick:number;next:Verb<void>}>;
+interface State {from:Default<{relay:Shown}[],[]>; count:Default<number,0>; tick:Default<number,0>}
+const link=handler<{relay:Shown},State>(({relay},s)=>{s.from.push({relay});});
+const next=handler<void,State>((_,s)=>{s.tick+=1;});
+const push=handler<void,State>((_,s)=>{for(const row of s.from) row.relay.next();});
+const keep=handler<{count:number},State>(({count},s)=>{s.count=count;});
+export const Relay=pattern((s:PatternState<State>)=>{
+ const send=keep(s);
+ return {link:link(s),next:next(s),push:push(s),send,count:s.count,tick:s.tick,
+ sent:s.from.map(row=>({pending:once(send,{count:row.relay.count+1+s.tick},s.tick+row.relay.tick).pending}))};
+});"#;
+        let relays = Relays::new(&peer, code, 3, None).await?;
+        relays.link(1, 0).await?;
+        relays.link(2, 1).await?;
+        assert_eq!(relays.counts().await?, [0, 1, 2]);
+        relays.directory.park_idle(std::time::Duration::ZERO)?;
+        relays.send(2, "push", None).await?;
+        assert_eq!(relays.counts().await?, [0, 2, 3]);
+
+        let last = &relays.instances[2];
+        let turn = relays.turn(last).await?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let markers = last.key(last.plan.rules.keys().next().unwrap().0);
+        let rows = store.read(|s| s.scan_relation(markers))?;
+        let mut depths = Vec::new();
+        for row in rows {
+            if row.fields[&0] == Value::Bytes(last.instance.to_vec()) {
+                let Value::Int(depth) = row.fields[&4] else {
+                    panic!("Missing depth");
+                };
+                depths.push(depth);
+            }
+        }
+        depths.sort_unstable();
+        assert_eq!(depths, [1, 2]);
+        Ok(())
+    });
+}
+
 #[test]
 fn a_call_that_changes_the_instance_it_reads_stops_at_the_hop_limit() {
     on_worker_stack(|| async {

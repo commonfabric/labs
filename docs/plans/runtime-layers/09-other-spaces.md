@@ -171,7 +171,6 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
-| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
 1. `places` (`support/places.rs`) runs a test in four places. This change adds
    the fifth, two nodes of one deployment, and the list of the rows of the first
@@ -269,11 +268,6 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
-12. Today a rule that reads another instance of its space does not run when that
-    instance changes. It runs at the next event in its own instance. With this
-    change, a commit runs the rules of every instance in the space that read
-    what it changed, as labs#11112 does for an instance of another space. The
-    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 
