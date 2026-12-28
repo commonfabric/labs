@@ -134,7 +134,22 @@ pub(super) fn retired_endpoint(
         .pop())
 }
 
+fn tracks_instances(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE name='instances'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 impl Snapshot<'_> {
+    /// A worker that only keeps source can run without the composition tables.
+    pub fn tracks_instances(&self) -> Result<bool> {
+        tracks_instances(self.db())
+    }
+
     /// Resolves the endpoint and pin from the lifetime containing the fork.
     pub fn retired_endpoint(&self, id: Id, base: u64) -> Result<Option<(Instance, bool)>> {
         retired_endpoint(self.db(), id, base)
@@ -387,14 +402,7 @@ impl Writer<'_> {
         // Writes under this executable can skip the postings of another.
         self.reset_text(plan.header.lineage, |site| Ok(!site.starts_with(&hash.0)))?;
         self.write_op(|db| {
-            if db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE name='instances'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
+            if !tracks_instances(db)? {
                 return Ok(());
             }
             let lineage = plan.header.lineage;

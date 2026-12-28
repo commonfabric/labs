@@ -592,10 +592,10 @@ that space's queue.
   ([CALL-8](20-invocation-and-outcomes.md)). It runs under the new plan if the
   handler is still exported or bound and its argument contract still accepts
   the event. Otherwise the refusal tells the client to load the new plan.
-- **LIFE-15.** All instances of a pattern in a space run one version of its
-  plan. An upgrade is one event and moves them together. No instance names
-  a plan of its own, and none is upgraded or held back alone, so a space
-  holds one layout of the pattern's relations and one set of its handlers.
+- **LIFE-15.** All instances of the installed pattern in a space run one
+  version of its plan. An upgrade is one event and moves them together. The
+  space holds one layout of the installed pattern's relations and one set
+  of its handlers.
   A bundle also holds the plan of each pattern whose instances the installed
   one creates (LIFE-54). A save moves those instances in the same event,
   each to the new plan of its own pattern, and changes the tables they use.
@@ -606,7 +606,7 @@ that space's queue.
   only. None is built that reaches a created pattern, so a save that needs one
   there is refused too. A pattern without an instance is not judged. An
   index is never a reason to refuse a save.
-  One exception applies to an instance whose pattern the running plan no
+  An exception applies to an instance whose pattern the running plan no
   longer names. The lock says which pattern continues which: one that still
   has an identifier of the other's inputs, views, verbs or tables, and among
   several the one with the same name. An instance of a pattern that nothing

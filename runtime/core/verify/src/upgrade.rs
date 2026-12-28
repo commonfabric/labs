@@ -552,7 +552,7 @@ fn compare_plans(
         && let Some(&id) = new
             .inputs
             .keys()
-            .find(|id| needs_input(new, id) && !old.inputs.contains_key(id))
+            .find(|id| needs_input(new, id) && !needs_input(old, id))
     {
         return Err(MissingInput(id));
     }
@@ -599,8 +599,10 @@ fn compare_plans(
 }
 
 /// Whether an instance runs only with a value that its creation supplied.
-fn needs_input(plan: &VerifiedPlan<'_>, id: &InputId) -> bool {
-    let def = &plan.inputs[id];
+fn needs_input(plan: &PlanSchema<'_>, id: &InputId) -> bool {
+    let Some(def) = plan.inputs.get(id) else {
+        return false;
+    };
     if def.default.is_some() || def.wish.is_some() {
         return false;
     }

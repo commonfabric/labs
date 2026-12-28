@@ -319,6 +319,70 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
 }
 
 #[test]
+fn a_group_read_can_end_between_index_lookups() -> binding::Result<()> {
+    use binding::groups::{Groups, Range};
+    use rusqlite::ErrorCode::OperationInterrupted;
+
+    let mut plan = plan();
+    let indexes = &mut plan.relations.get_mut(&RELATION.relation).unwrap().indexes;
+    let ascending = |column| OrderKey {
+        column,
+        direction: Direction::Ascending,
+    };
+    let mut keys = vec![
+        ascending(OrderColumn::Field { field: FieldId(2) }),
+        ascending(OrderColumn::InputOrder),
+        ascending(OrderColumn::RowIdentity),
+    ];
+    indexes.insert(SearchIndexId(17), IndexDef::Ordered { keys: keys.clone() });
+    keys.insert(0, ascending(OrderColumn::Field { field: FieldId(25) }));
+    indexes.insert(SearchIndexId(18), IndexDef::Ordered { keys });
+    let mut store = Store::open_in_memory()?;
+    store.install_plan(&plan)?;
+    let mut item = row(1, GRANTED);
+    let groups = Groups {
+        relation: RELATION,
+        grouped: Index::Declared(18),
+        ordered: ORDERED,
+        owner: &item.owner,
+        time: 0,
+    };
+    item.visibility.insert(groups.grouped, GRANTED);
+    store.write(|write| write.upsert(RELATION, &item))?;
+    let mut reader = store.reader()?;
+    reader.read(|snapshot| {
+        // Leave after finding the classes and before probing their ranks.
+        let left = Arc::new(AtomicBool::new(false));
+        let answer = left.clone();
+        let ranks = binding::read_unless(
+            move || answer.load(Ordering::Relaxed),
+            || {
+                groups.ordered_ranks(snapshot, |_| {
+                    left.store(true, Ordering::Relaxed);
+                    true
+                })
+            },
+        );
+        assert!(matches!(ranks, Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(OperationInterrupted)));
+        let entries = binding::read_unless(
+            || true,
+            || groups.entries(snapshot, GRANTED, Range::Row(&item.id), |_| panic!("delivered after departure")),
+        );
+        assert!(matches!(entries, Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(OperationInterrupted)));
+
+        // The same snapshot can still answer a different read.
+        assert!(groups.ordered_ranks(snapshot, |_| true)?);
+        let mut found = Vec::new();
+        groups.entries(snapshot, GRANTED, Range::Order, |entry| {
+            found.push(entry.position.2);
+            Ok(true)
+        })?;
+        assert_eq!(found, [item.id]);
+        Ok(())
+    })
+}
+
+#[test]
 fn t_store_9_window_stays_proportional_to_50_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut plan = plan();
@@ -1714,7 +1778,21 @@ fn a_new_plan_can_number_the_contracts_of_stored_references_differently() {
         interface: InterfaceId(id),
     };
     store.install_plan(&kinds(pattern(1), instance(2))).unwrap();
+    let mut original = row(1, GRANTED);
+    for (field, target) in [(61, 5), (62, 6)] {
+        original.fields.insert(field, Value::Ref(id(target)));
+        original.visibility.insert(Index::Inverse(field), GRANTED);
+    }
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
     store.install_plan(&kinds(pattern(4), instance(3))).unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
     assert!(matches!(
         store.install_plan(&kinds(instance(4), instance(3))),
         Err(Error::Format(

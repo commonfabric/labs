@@ -54,7 +54,7 @@ use commonfabric_core_store::space::AdminChange;
 
 mod created;
 use created::Created;
-pub use created::{CreatedRefusal, CreatedSources, HeldBack};
+pub use created::{CreatedPlans, CreatedRefusal, CreatedSources, HeldBack};
 
 type Hash = [u8; 32];
 const SAVE_HANDLER: u32 = 0;
@@ -1341,6 +1341,25 @@ impl SpaceInstance {
             .collect()
     }
 
+    /// Reads a stored plan for a request that needs its declarations.
+    fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
+        self.plan(hash).map_err(undecodable)
+    }
+
+    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+        self.created_plans().plan(hash)
+    }
+
+    fn referenced_imports(
+        &self,
+        root: &ExecutablePlan,
+        candidates: &[SourcePlan<'_>],
+    ) -> binding::Result<Vec<(PlanHash, ExecutablePlan)>> {
+        self.created_plans().referenced_imports(root, candidates)
+    }
+}
+
+impl CreatedPlans<'_> {
     // A root-only rehearsal can reuse some dependencies from the candidate
     // and others from retained storage. Resolve each by its own identity.
     fn referenced_imports(
@@ -1379,13 +1398,11 @@ impl SpaceInstance {
         Ok(ordered)
     }
 
-    /// Reads a stored plan for a request that needs its declarations.
-    fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
-        self.plan(hash).map_err(undecodable)
-    }
-
-    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
-        let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
+    fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+        let bytes = self
+            .store
+            .read(|s| super::following::executable_bytes(s, hash))?
+            .ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
             return Err(INVALID);
         }
@@ -1785,7 +1802,20 @@ impl SpaceInstance {
                 old: verified,
                 new: &candidate,
             };
-            created = self.created_upgrades(&compiled, previous, prior, versions, labels)?;
+            let candidates = imports
+                .iter()
+                .map(|item| verify_plan(item.plan).map_err(|_| INVALID))
+                .collect::<binding::Result<Vec<_>>>()?;
+            created = self.created_plans().created_upgrades(
+                &compiled,
+                || {
+                    let imports = self.schema_imports(previous, prior)?;
+                    Ok(imports.into_iter().map(|(hash, _)| hash).collect())
+                },
+                versions,
+                labels,
+                &candidates,
+            )?;
         }
         let comparison = broken.map_or(comparison, Err);
         let (mut comparison, mut refusal) = match comparison {

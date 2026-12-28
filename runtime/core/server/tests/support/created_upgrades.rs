@@ -478,11 +478,18 @@ impl Board {
     /// Calls a verb that creates an instance, which the space refuses.
     async fn cannot_create(&mut self, of: Space, verb: &str, nonce: u8) {
         let press = unit_event(&mut self.owner, of, verb, nonce).await;
-        let reply = invoke(&mut self.owner, press).await;
+        let reply = invoke(&mut self.owner, press.clone()).await;
+        let class = ReasonClass::Unsupported(Unsupported::Tables);
         assert!(
             matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
+                if reason.class() == class),
             "{reply:?}"
+        );
+        let repeated = invoke(&mut self.owner, press).await;
+        assert!(
+            matches!(&repeated.outcomes[0].kind, Outcome::Refused { reason }
+                if reason.class() == class.recorded()),
+            "{repeated:?}"
         );
     }
 
@@ -1755,9 +1762,33 @@ async fn a_save_is_refused_when_created_instances_lack_a_new_input() {
     let defaulted = r#"type NoteInput = {maker:Default<string,"nobody">; "#;
     check_refusal(
         NEW_INPUT,
-        "`maker` is new and has no default",
+        "`maker` is now required and has no default",
         "Give it a default",
         &[(*input, defaulted), *given],
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_save_keeps_a_default_that_an_existing_instance_needs() {
+    let mut board = Board::new(SIGNS).await;
+    let sign = board.make(60).await;
+    let source = SIGNS
+        .replace(r#"Default<string,"first title">"#, "string")
+        .replace("Sign({})", r#"Sign({title:"new"})"#);
+    let result = board.save(&source).await;
+    let SaveResult::Rejected { diagnostics } = &result else {
+        panic!("{result:?}");
+    };
+    let told = &diagnostics[0].message;
+    for part in [
+        "`Sign`",
+        "`title` is now required and has no default",
+        "Give it a default",
+    ] {
+        assert!(told.contains(part), "{told}");
+    }
+    let text = board.view("Sign.text");
+    Board::holds(board.shown(1, sign, text).await, "first title");
+    board.server.stop().await;
 }

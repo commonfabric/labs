@@ -2454,6 +2454,114 @@ async fn bootstrap_advertises_the_entry_view_above_a_smaller_list_item() {
 }
 
 #[tokio::test]
+async fn a_worker_moves_a_created_card_with_its_page_and_explains_a_missing_input() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::instances::Instance;
+
+    let page = r#"
+import {handler,pattern,type Default,type InstanceRef,type JSX,type PatternState,UI} from "@commonfabric/pattern-language";
+interface Bare {}
+type Input = {title:Default<string,"first">};
+export const Card = pattern<Input,{text:string; [UI]:JSX.Element}>((s:PatternState<Input>)=>({
+    text:s.title, [UI]: <p>{s.title}</p>
+}));
+type Board = {cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const make = handler<void,Board>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({});
+    s.cards.push({piece});
+});
+export const Page = pattern((s:PatternState<Board>)=>({
+    make:make(s), [UI]: <main>{s.cards.length}</main>
+}));
+"#;
+    let frame = |text: &str, lock: Option<PlanLock>| {
+        CompileRequest {
+            entry: "page.tsx".into(),
+            modules: [("page.tsx".into(), text.into())].into(),
+            lock_mode: if lock.is_some() {
+                LockMode::Update
+            } else {
+                LockMode::Init
+            },
+            lock,
+            edits: Default::default(),
+            limits: Default::default(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let first = service.save(owner, &frame(page, None)).await.unwrap();
+    space.shutdown().await.unwrap();
+    let [card] = first.sub_plan_hashes.as_slice() else {
+        panic!("Expected the card")
+    };
+    let id = Id::from_bytes([9; 32]);
+    let mut store = Store::open(&path).unwrap();
+    let plan = store
+        .retained_plans()
+        .unwrap()
+        .into_iter()
+        .find(|p| executable_hash(p).unwrap() == *card)
+        .unwrap();
+    store
+        .write(|w| {
+            w.install_child(&plan)?;
+            w.create_linked(
+                Instance {
+                    id,
+                    plan: *card,
+                    lineage: first.source.lineage,
+                    owner: None,
+                },
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    store.park().unwrap();
+
+    let space = start(dir.path());
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let changed = page.replace("<p>", "<p>Title ");
+    let second = service
+        .save(owner, &frame(&changed, Some(first.lock)))
+        .await
+        .unwrap();
+    let [next] = second.sub_plan_hashes.as_slice() else {
+        panic!("Expected the new card")
+    };
+    assert_ne!(card, next);
+    let required = changed
+        .replace(r#"Default<string,"first">"#, "string")
+        .replace("Card({})", r#"Card({title:"new"})"#);
+    let refused = service
+        .save(owner, &frame(&required, Some(second.lock)))
+        .await;
+    let Err(SaveError::Diagnostics(items)) = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(
+        items.iter().any(|item| item.message.contains("`Card`")
+            && item
+                .message
+                .contains("`title` is now required and has no default")),
+        "{items:?}"
+    );
+    space.shutdown().await.unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.read(|s| s.instance(id)).unwrap().unwrap().plan, *next);
+    assert_eq!(
+        store.active_plan(first.source.lineage).unwrap(),
+        Some(second.source.plan_hash)
+    );
+}
+
+#[tokio::test]
 async fn five_linked_plans_serve_from_a_saved_space_and_a_fresh_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

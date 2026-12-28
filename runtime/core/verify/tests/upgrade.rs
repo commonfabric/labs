@@ -259,8 +259,8 @@ fn a_lock_that_contradicts_itself_is_refused() {
 fn created_instances_need_every_new_input_and_keep_the_lists_they_got() {
     let old = plan();
     let base = lock(&[]);
-    let check = |new: &ExecutablePlan, created: bool| {
-        let current = verify_plan(&old).unwrap();
+    let check = |old: &ExecutablePlan, new: &ExecutablePlan, created: bool| {
+        let current = verify_plan(old).unwrap();
         let candidate = verify_plan(new).unwrap();
         let locks = LockUpgradeInput {
             current: &base,
@@ -295,18 +295,20 @@ fn created_instances_need_every_new_input_and_keep_the_lists_they_got() {
         new
     };
     let needed = with(TypeDef::Int, false);
-    assert_eq!(check(&needed, true), Err(MissingInput(id)));
-    assert_eq!(check(&needed, false), Ok(vec![]));
+    assert_eq!(check(&old, &needed, true), Err(MissingInput(id)));
+    assert_eq!(check(&old, &needed, false), Ok(vec![]));
     let optional = TypeDef::Optional { value: INT };
     for new in [with(TypeDef::Int, true), with(optional, false)] {
-        assert_eq!(check(&new, true), Ok(vec![]));
+        assert_eq!(check(&old, &new, true), Ok(vec![]));
+        assert_eq!(check(&new, &needed, true), Err(MissingInput(id)));
+        assert_eq!(check(&needed, &new, true), Ok(vec![]));
     }
 
     // The source still declares the list, for the pattern that creates them.
     let mut new = old.clone();
     new.relations.clear();
-    assert_eq!(check(&new, true), Ok(vec![]));
-    assert_eq!(check(&new, false), Err(InvalidLock));
+    assert_eq!(check(&old, &new, true), Ok(vec![]));
+    assert_eq!(check(&old, &new, false), Err(InvalidLock));
 }
 
 /// The path of a pattern begins the names of its tables, views and exports.

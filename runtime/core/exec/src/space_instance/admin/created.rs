@@ -160,7 +160,77 @@ fn replaced_lists<'a>(
     })
 }
 
+/// Compares created instances under the writer of a space. The standalone
+/// worker owns the store directly.
+pub struct CreatedPlans<'a> {
+    pub store: &'a Store,
+}
+
 impl SpaceInstance {
+    pub(super) fn created_plans(&self) -> CreatedPlans<'_> {
+        CreatedPlans { store: &self.store }
+    }
+
+    pub fn created_locks(&self, lineage: LineageId) -> binding::Result<BTreeMap<Hash, Vec<u8>>> {
+        self.created_plans().created_locks(lineage)
+    }
+
+    pub fn created_held_back(&self, compiled: &CompiledSave<'_>) -> binding::Result<Vec<HeldBack>> {
+        let (_, imports) = compiled.plans.split_last().ok_or(INVALID)?;
+        self.created_plans().created_held_back(compiled, |next| {
+            verify_plan(imports[next].plan).map_err(|_| INVALID)
+        })
+    }
+}
+
+impl CreatedPlans<'_> {
+    /// A standalone worker keeps the imports of its installed version in the
+    /// subplan declarations. It has already verified the offered plans.
+    pub fn worker_upgrades(
+        &self,
+        compiled: &CompiledSave<'_>,
+        previous: PlanHash,
+        plans: &[VerifiedPlan<'_>],
+        changes: &mut WriterChanges,
+    ) -> binding::Result<std::result::Result<Vec<CreatedUpgrade>, SaveRefusal>> {
+        let (root, imports) = plans.split_last().ok_or(INVALID)?;
+        if plans.len() != compiled.plans.len()
+            || plans
+                .iter()
+                .zip(compiled.plans)
+                .any(|(verified, item)| !std::ptr::eq(verified.executable(), item.plan))
+        {
+            return Err(INVALID);
+        }
+        let prior = self.plan(previous)?;
+        let linked = self.referenced_imports(&prior, &[])?;
+        let old = PlanSchema::stored_bundle(&prior, previous, &linked).map_err(|_| INVALID)?;
+        let versions = Versions {
+            old: &old,
+            new: root,
+        };
+        let current = || Ok(linked.iter().map(|(hash, _)| *hash).collect());
+        let created = match self.created_upgrades(
+            compiled,
+            current,
+            versions,
+            LabelBasis::Installed,
+            imports,
+        )? {
+            Ok(created) => created,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let WriterChanges::V1(all) = changes;
+        let WriterChanges::V1(more) = crate::upgrade::record_writer_changes(&created.changes);
+        // A list shared by the entry and a created pattern has one writer change.
+        for change in more {
+            if !all.contains(&change) {
+                all.push(change);
+            }
+        }
+        Ok(Ok(created.upgrades))
+    }
+
     /// The locks of the sources whose created instances the space runs, by the
     /// hash of their bundle. A save compares each instance under its own lock.
     pub fn created_locks(&self, lineage: LineageId) -> binding::Result<BTreeMap<Hash, Vec<u8>>> {
@@ -181,10 +251,10 @@ impl SpaceInstance {
     pub(super) fn created_upgrades(
         &self,
         compiled: &CompiledSave<'_>,
-        previous: Saved,
-        prior: &ExecutablePlan,
+        current: impl FnOnce() -> binding::Result<BTreeSet<PlanHash>>,
         installed: Versions<'_>,
         labels: LabelBasis<'_>,
+        candidates: &[VerifiedPlan<'_>],
     ) -> binding::Result<std::result::Result<Created, SaveRefusal>> {
         let (root, imports) = compiled.plans.split_last().ok_or(INVALID)?;
         let hashes = import_hashes(imports)?;
@@ -195,14 +265,9 @@ impl SpaceInstance {
         let current = if stored.is_empty() {
             BTreeSet::new()
         } else {
-            let imports = self.schema_imports(previous, prior)?;
-            imports.into_iter().map(|(hash, _)| hash).collect()
+            current()?
         };
         let schemas: Vec<_> = stored.iter().map(Stored::schema).collect();
-        let candidates = imports
-            .iter()
-            .map(|item| verify_plan(item.plan).map_err(|_| INVALID))
-            .collect::<binding::Result<Vec<_>>>()?;
         let named = stored
             .iter()
             .zip(&schemas)
@@ -257,7 +322,7 @@ impl SpaceInstance {
                 installed,
                 created: created.collect(),
             };
-            let Some(broken) = broken_binding(&self.store, &moves)? else {
+            let Some(broken) = broken_binding(self.store, &moves)? else {
                 break;
             };
             let missed = steps
@@ -345,7 +410,7 @@ impl SpaceInstance {
             },
             created: created.collect(),
         };
-        if broken_binding(&self.store, &moves)?.is_some() {
+        if broken_binding(self.store, &moves)?.is_some() {
             plans.clear();
         }
         Ok(plans)
@@ -353,7 +418,11 @@ impl SpaceInstance {
 
     /// The created patterns whose instances an accepted save left on an earlier
     /// version. A pattern that the source no longer has is not among them.
-    pub fn created_held_back(&self, compiled: &CompiledSave<'_>) -> binding::Result<Vec<HeldBack>> {
+    pub fn created_held_back<'a>(
+        &self,
+        compiled: &CompiledSave<'_>,
+        mut candidate: impl FnMut(usize) -> binding::Result<VerifiedPlan<'a>>,
+    ) -> binding::Result<Vec<HeldBack>> {
         let (root, imports) = compiled.plans.split_last().ok_or(INVALID)?;
         let hashes = import_hashes(imports)?;
         let running = self
@@ -365,7 +434,7 @@ impl SpaceInstance {
                 continue;
             };
             let plan = imports[next].plan;
-            let new = verify_plan(plan).map_err(|_| INVALID)?;
+            let new = candidate(next)?;
             let reason = match old.schema() {
                 None => CreatedRefusal::Upgrade(UpgradeRejection::InvalidLock),
                 Some(old) => {
