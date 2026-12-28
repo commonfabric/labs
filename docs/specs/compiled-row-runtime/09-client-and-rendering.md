@@ -988,14 +988,28 @@ server's durable store (DATA-24).
   read anything that the space stores. Nothing is returned in these cases:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
-  - An outcome policy or the label of the instance can hide the outcome
-    (CALL-16).
+  - The label of the instance can hide the outcome (CALL-16).
   - One of the values is a pattern reference or names a row of a session-scope
     list, whose rows the client's run creates.
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The event is on a branch.
   - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run.
+
+  A value of the client's own run can name a row that this run created. It
+  becomes the server's row if two conditions hold. Every run of the event on
+  the client created the same rows with the same content, and the server's run
+  created rows at the same sites and ordinals and at no others. Otherwise a
+  site and an ordinal can stand for another row than the one the person saw,
+  and the client forgets each value that names a row of the event. An entry of
+  a list goes, an optional field becomes absent, and a field with a default
+  gets the default. Any other field keeps the value from before the event. The
+  other session-scope writes of the event stay. A later event that names such
+  a row is not run on the client, and the server decides about it (CLIENT-46).
+  The client does not compare the content with the server's, since it seldom
+  holds the rows. The server's row at that place can therefore have another
+  content, if the handler read a stored row that the client lacks or drew a
+  random number.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1439,9 +1453,10 @@ collaboration were compared against the real-time targets:
   a restore as well.
 - **CLIENT-70.** The deployment decides whether a verified template
   binding needs independent endorsement. With `require_plan_endorsement`
-  set, it requires an explicit binding or endorsement of the plan by hash
-  (or a recompilation under LABEL-126, or a valid succession chain under
-  LABEL-97). Empty lists admit none. With the flag off (the temporary
+  set, it requires an explicit binding or endorsement of the plan by hash.
+  The runtime does not yet extend endorsements to recompilations of the
+  same bundle as LABEL-126 specifies. Empty lists admit none. With the
+  flag off (the temporary
   default), the plan may declare its own reviewed bindings. This exception
   applies only to the verified template and grants no trust in the plan
   for other purposes. An explicitly configured binding constrains the
