@@ -84,7 +84,11 @@ import { previewExport } from "../src/row/pattern-history.ts";
 import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { openWithNotice } from "../src/row/busy.ts";
-import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
+import {
+  deviceLogin,
+  openEnrolledConnection,
+  promptRoot,
+} from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
@@ -3029,6 +3033,44 @@ describe("Row shell browser", () => {
       }
     });
   }
+
+  it("cancels a request for the person's key when the page is drawn again", async () => {
+    class DialogControl extends Control {
+      prepend() {}
+      focus() {}
+    }
+    const body = new DialogControl();
+    let changed = () => {};
+    const restore = installGlobals({
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          changed = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      document: { body, createElement: () => new DialogControl() },
+    });
+    try {
+      let answered = false;
+      const answer = expect(promptRoot()).rejects
+        .toThrow("Authorization canceled").finally(() => answered = true);
+      const [dialog] = body.children;
+      expect(dialog.open).toBe(true);
+      // Another change of the page leaves the request as it is.
+      body.append(new DialogControl());
+      changed();
+      await new Promise((resolve) => setTimeout(resolve));
+      expect([dialog.open, answered]).toEqual([true, false]);
+
+      body.replaceChildren();
+      changed();
+      await answer;
+      expect(dialog.open).toBe(false);
+    } finally {
+      restore();
+    }
+  });
 
   it("overwrites the key of a link that arrives in a frame", () => {
     const seed = new Uint8Array(32).fill(3);
