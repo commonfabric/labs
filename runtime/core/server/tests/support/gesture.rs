@@ -97,9 +97,7 @@ pub struct Element {
 
 /// Whether the bytes of a message contain a text.
 pub fn carries(message: &ServerMessage, text: &str) -> bool {
-    let bytes = message.encode().unwrap();
-    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    bytes.windows(text.len()).any(|part| part == text)
+    holds(&message.encode().unwrap(), text)
 }
 
 /// A snapshot in DOM order, including any refusal in this render batch.
@@ -243,8 +241,16 @@ pub struct Viewer {
     held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
-    /// The messages of the server, one after the other.
+    /// What the server sent since the page opened.
     received: Vec<u8>,
+    /// What the core told the renderer since `commands_hold` last asked.
+    commands: Vec<u8>,
+}
+
+/// Whether `bytes` contain `text` in the encoding of rows and commands.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(text.len()).any(|part| part == text)
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -283,12 +289,14 @@ impl Viewer {
             held: vec![],
             delivered: 0,
             received: vec![],
+            commands: vec![],
         };
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
+        self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
         let bytes = self.renderer.read();
         if bytes.is_empty() {
@@ -1060,11 +1068,16 @@ impl Harness {
         page.await.1
     }
 
-    /// Returns whether any message to a viewer had `text`.
+    /// Whether the server sent `text` to an open page.
+    #[allow(dead_code)]
     pub fn received(&self, index: usize, text: &str) -> bool {
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let received = &self.viewers[index].received;
-        received.windows(text.len()).any(|part| part == text)
+        holds(&self.viewers[index].received, text)
+    }
+
+    /// Whether the core told the renderer `text` since the last call.
+    #[allow(dead_code)]
+    pub fn commands_hold(&mut self, index: usize, text: &str) -> bool {
+        holds(&std::mem::take(&mut self.viewers[index].commands), text)
     }
 
     /// Opens the page in a session of `signer` that reads for the first person,

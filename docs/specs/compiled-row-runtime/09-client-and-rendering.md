@@ -63,25 +63,26 @@ dedicated worker.
   positions they are current at; its pending events; the state of each
   mounted view; the session-scope partitions; and the plans it has
   installed, by hash. A mounted view keeps all of this when its connection
-  ends, and continues with it on the next session (CONN-15), so a draft in
-  a session-scope field survives a lost connection for as long as the page
+  ends, and continues with it on the next session (CONN-15), so a draft in a
+  session-scope field survives a lost connection for as long as the page
   stays open. The server evaluates some of the views that read such a field,
-  and a new session starts without its value. The `subscribe` that continues a
-  view therefore carries the values that the tab gave to the session-scope
+  and a new session starts without its value. The `subscribe` that continues
+  a view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
-  evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. It
-  keeps, but does not send, values that are too large for the message, and a
-  value that an event may have replaced, if the event has no outcome yet or
-  ended without the client knowing which value it left. If it leaves out a
-  value, or sends one, the `subscribe` names no positions, because changes
-  alone would not correct a view that shows it. The server
-  drops all values of the message if it does not name the plan, or if
-  one of them is not a value that an edit in that plan could have sent. The
-  fields of an embedded pattern are not carried. A view of a branch does not
-  continue, because its branch ends with the connection. A client that keeps
-  a replica holds the confirmed rows, the plans, the pending events, and the
-  session-scope partitions in it as well, across sessions ([Client replica](30-client-replica.md)).
+  evaluated with them. They carry no labels, so the client leaves out a
+  value whose field does not protect it at least as strictly as its label,
+  or that refers to a row, and forgets it. It keeps, but does not send,
+  values that are too large for the message, and a value that an event may
+  have replaced, if the event has no outcome yet or ended without the client
+  knowing which value it left. If it leaves out a value, or sends one, the
+  `subscribe` names no positions, because changes alone would not correct a
+  view that shows it. The server drops all values of the message if it does
+  not name the plan, or if one of them is not a value that an edit in that
+  plan could have sent. The fields of an embedded pattern are not carried. A
+  view of a branch does not continue, because its branch ends with the
+  connection. A client that keeps a replica holds the confirmed rows, the
+  plans, the pending events, and the session-scope partitions in it as well,
+  across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as
@@ -630,12 +631,22 @@ instance of the sub-pattern's template per item.
   `[UI.web]` when present. Its private adapter supplies the row declared
   by the member contract and mounts the presentation with its own fields.
   The adapter is not a public `[UI]` export.
-  An instance that the server cannot draw for this viewer affects only its own
-  place. The rest of the page is drawn, and the place shows a short text. The
-  text is the same whether the instance is missing, refused or failed, and the
-  surrounding pattern cannot read it. The server also draws no instance inside
-  itself, at any depth, and no chain of instances and sub-patterns past the
-  limit of XSPACE-59. The place where such a chain ends shows the same text.
+  An instance or a sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
+  viewer affects only its own place. The rest of the page is drawn, and the
+  place shows a short text. The text is the same whether an instance is missing,
+  refused or failed, and the surrounding pattern cannot read it. A page cannot
+  draw a sub-pattern with a stored field of its own yet (DATA-36). A browser that
+  draws the parts itself also cannot draw one with a handler that writes a stored
+  field that the page passes to it (LANG-59). An output of a sub-pattern that
+  the page reads as a value shows nothing where the sub-pattern cannot be drawn
+  (LANG-92). In the browser all parts share the page's budget, so reaching a
+  limit there refuses the page. The server gives each part a limit of its own,
+  and a part that reaches it loses only its place. The server's log names the
+  plan and view that contain a sub-pattern it could not draw. A stored reference to a
+  pattern that its space no longer has shows nothing (DATA-78). The server also
+  draws no instance inside itself, at any depth, and no chain of instances and
+  sub-patterns past the limit of XSPACE-59. The place where such a chain
+  ends shows the same text.
   In a session with the feature `parts` (CONN-5), the server draws none of
   these instances. In the place of each reference it sends the canonical
   address of the instance, with its server, its space and the instance, and a
@@ -1219,13 +1230,23 @@ the server and in the browser.
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
   only to a session that may read it.
-  - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
-    if it is a `PerUser` or `PerSession` text field, and their one edit handler
-    writes the text to that same field and does nothing else. Otherwise they
-    stay blank. The compiler refuses such a control if its `value` is a private
-    field of the pattern's state, with or without a literal for an empty one,
-    and none of its conditional handlers meets this rule. It accepts a value
-    that it cannot trace to one field.
+  - `cf-input` and `cf-textarea` show a `value` that not everyone may read
+    only if it is a `PerUser` or `PerSession` text field, and their one edit
+    handler writes the text to that same field and does nothing else.
+    Otherwise they stay blank, and so does such a control while its field
+    holds no text. A literal for an absent text is not shown. The rest of the
+    page stays. The empty value that the server sends for a control with an
+    edit handler keeps the label of the text, so that a session with a limit
+    on its reads gets the same answer with and without a stored text. If a
+    condition chooses the handler, the rule holds for each handler by itself:
+    the control shows the text while its handler is one that edits the field.
+    When two arms edit different fields, the server checks the field of
+    the selected arm before sending the column, even if both fields have
+    the same readers.
+    The compiler refuses such a control if its `value` is a private field of
+    the pattern's state, with or without a literal for an empty one, and none
+    of its conditional handlers meets this rule. It accepts a value that it
+    cannot trace to one field.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.
@@ -2124,7 +2145,7 @@ presence.
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
-| One instance in a list is removed or refused, and the whole page that draws the list stops arriving | CLIENT-41 | T-CLIENT-40 | |
+| One instance in a list is removed or refused, or one sub-pattern of a page cannot run, and the whole page stops arriving | CLIENT-41 | T-CLIENT-40, T-CLIENT-42 | |
 | A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
@@ -2628,6 +2649,13 @@ run in a native application in place of a browser.
   value that the viewer may not read is refused in a drawing as it is in a
   style. A region or a list in a drawing that holds an HTML element, a text or a
   child pattern is refused, and so is a shape outside a drawing.
+- **T-CLIENT-42. A part that cannot run.** A page has a sub-pattern with a
+  stored field of its own, one whose button writes a stored field of the page,
+  and one that contains such a sub-pattern, beside sub-patterns that work. One of
+  them stands in each row of a list. The page arrives, and only the places of
+  these sub-patterns show the text of CLIENT-41. The page follows a change of its
+  own state. The same holds if the page can show instances, where the server
+  draws the parts, except that the sub-pattern with the button is drawn there.
 
 ## Interfaces to other modules
 
