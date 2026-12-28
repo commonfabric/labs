@@ -154,6 +154,14 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.windows.draws_parts
     }
 
+    fn session_lock(&mut self, id: [u8; 32]) -> Option<commonfabric_core_compiler::PlanLock> {
+        let installed = self
+            .live
+            .instance_plan(self.peer, id, self.windows.branch)?;
+        let bytes = installed.lock.as_deref()?;
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+    }
+
     fn choice(&self, subscription: u32) -> Choice {
         self.peer.verified.choice(subscription)
     }

@@ -287,6 +287,74 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A handler can make instances of a pattern that keeps fields. The page shows
+/// them through references, and they are no parts of it. So they do not decide
+/// whether the server composes the page, and it still follows what they look up.
+#[test]
+fn a_pattern_that_only_a_handler_makes_is_no_part_of_the_page() {
+    const PAGE: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+interface Marks {marks:Default<number,0>;WISH}
+const Form = pattern((s:PatternState<{text:PerSession<Default<string,"">>}>)=>({[UI]:<i>{s.text}</i>}));
+export const Extra = pattern((s:PatternState<{more:Default<number,0>}>)=>({title:"Extra",[UI]:<p>{s.more}</p>}));
+const copy = handler<void,{marks:number}>(()=>{const extra:InstanceRef<Shown>=Extra({});});
+export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",COPY[UI]:<p>{s.marks}INNER</p>}));
+interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<Shown>}[],[]>}
+const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
+const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
+const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
+const Page = pattern((s:PatternState<State>)=>({MAKE[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+export default Page;
+"#;
+    let composed = |parts: &[(&str, &str)]| {
+        let mut source = PAGE.to_owned();
+        for name in ["OUTER", "INNER", "WISH", "MAKE", "COPY"] {
+            let part = parts.iter().find(|(n, _)| *n == name);
+            source = source.replace(name, part.map_or("", |(_, code)| code));
+        }
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        for link in &compiled.links {
+            write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
+        }
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let hash = write(dir.path(), &page);
+        let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        let subscription = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: hash,
+            view: ViewId(compiled.updated_lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let policy = BrowserPolicy::default();
+        let demand = Demand::new(&assets, &page, subscription, &policy, false, false).unwrap();
+        let asset = &assets.entries[&hash];
+        assert!(asset.parts.lookups.is_empty());
+        (demand.project_children, asset.wishes().count())
+    };
+    // The handler that makes them is in the page, in a part of the page, or in
+    // an instance that the page shows.
+    let page = ("MAKE", "make:make(s),");
+    let part = ("OUTER", "<Maker title={s.title}/>");
+    let shown = ("COPY", "copy:copy(s),");
+    for parts in [&[page][..], &[part], &[shown], &[page, part, shown]] {
+        assert_eq!(composed(parts), (true, 0), "{parts:?}");
+    }
+    // What they show can have a part with a field, and they can have a wish.
+    let form = ("INNER", "<Form/>");
+    let wish = ("WISH", r#"name?:Wish<string,"space","name">"#);
+    for made_in in [page, part] {
+        assert_eq!(composed(&[made_in, form]), (true, 0), "{made_in:?}");
+        assert_eq!(composed(&[made_in, wish]), (true, 1), "{made_in:?}");
+    }
+    // Only the browser has what a part of the page keeps.
+    assert_eq!(composed(&[page, ("OUTER", "<Form/>")]), (false, 0));
+}
+
 pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
@@ -2558,4 +2626,23 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
     // The required ones keep the name of the row, and no read finds it.
     let absent = "2 - [1] [some(1),-] {2,-} case(2) case(-)";
     assert_eq!(read(&gone, Some(false)), (absent.into(), 1));
+
+    // A plan of another compiler can have a second list with the same row type. A
+    // stored field cannot name a row of a list that a tab keeps.
+    let second = RelationId(10);
+    let answers = [Some(true), Some(false), None];
+    for scope in [Scope::PerSpace, Scope::PerUser, Scope::PerSession] {
+        let def = RelationDef {
+            scope,
+            ..plan.relations[&REL].clone()
+        };
+        plan.relations.insert(second, def);
+        for (first, other) in answers.map(|a| answers.map(|b| (a, b))).concat() {
+            let absent = first == Some(false) && (scope == Scope::PerSession || other == first);
+            let found = |relation| if relation == second { other } else { first };
+            assert_eq!(world::gone(&plan, ROW, found), absent, "{scope:?}");
+        }
+    }
+    plan.relations.remove(&REL);
+    assert!(!world::gone(&plan, ROW, |_| unreachable!()));
 }
