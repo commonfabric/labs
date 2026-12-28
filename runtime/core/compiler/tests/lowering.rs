@@ -13896,6 +13896,9 @@ mod arrays;
 #[path = "lowering/required_authors.rs"]
 mod required_authors;
 
+#[path = "lowering/parameters.rs"]
+mod parameters;
+
 #[path = "lowering/matches.rs"]
 mod matches;
 
