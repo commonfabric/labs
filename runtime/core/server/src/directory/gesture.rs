@@ -539,7 +539,11 @@ fn confirmation(
         return None;
     }
     let proof = SignedGesture {
-        payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        payload: std::str::from_utf8(crate::lifecycle::interaction::gesture_payload(
+            message, &review,
+        )?)
+        .ok()?
+        .to_owned(),
         key: peer.verified.public_key.as_deref()?.to_vec(),
         signature: peer.verified.reviewed_signature(message)?,
     };

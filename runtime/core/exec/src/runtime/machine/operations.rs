@@ -939,7 +939,11 @@ impl Machine<'_, '_, '_> {
                 // A row can lack the field, and a view then goes on without it.
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
-                        Ok(_) => None,
+                        // A delivered row holds the reason in place of the value.
+                        Ok(value) => match *value.value {
+                            Value::Reason(reason) => Some(reason),
+                            _ => None,
+                        },
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
                     },

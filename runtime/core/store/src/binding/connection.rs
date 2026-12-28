@@ -74,6 +74,9 @@ impl std::ops::AddAssign for Work {
     }
 }
 
+/// How long a statement waits for a lock of another connection.
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) struct Database {
     reader_version: Cell<Option<(i64, u64)>>,
     pub(crate) instance: Cell<Option<crate::instances::Instance>>,
@@ -87,6 +90,8 @@ pub(crate) struct Database {
     // File-backed images can outlive the scan connection that installed them.
     pub(crate) blob_work: Arc<std::sync::Mutex<Work>>,
     authorizing_read: Arc<AtomicBool>,
+    /// Whether the statements belong to reads that can end early.
+    can_end: Cell<bool>,
 }
 
 /// Query access to the store connection, with writes denied by SQLite.
@@ -156,7 +161,7 @@ impl Database {
         // A bulk transition alternates row, history, blob and FTS statements.
         // Keep their prepared forms together for the next row.
         db.set_prepared_statement_cache_capacity(64);
-        db.busy_timeout(Duration::from_secs(30))?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         let pages_read = probe::take_page_reads(&db)?;
         let bytes_read = probe::io_counts()[0].wrapping_sub(before);
         let authorizing_read = Arc::new(AtomicBool::new(false));
@@ -181,6 +186,7 @@ impl Database {
             labels: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
+            can_end: Cell::new(false),
             blob_work: Default::default(),
             work: Cell::new(Work {
                 pages_read,
@@ -228,6 +234,13 @@ impl Database {
             }
             Ok(())
         })
+    }
+
+    /// Makes the statements ask whether the read of their thread has to end,
+    /// before they start and while they run.
+    pub(super) fn let_reads_end(&self) {
+        self.can_end.set(true);
+        super::unwanted::watch(&self.db);
     }
 
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
@@ -374,6 +387,9 @@ impl Database {
         params: impl Params,
         mut visit: impl FnMut(&Row<'_>) -> Result<bool>,
     ) -> Result<()> {
+        if self.can_end.get() {
+            super::unwanted::check()?;
+        }
         statement.reset_status(StatementStatus::VmStep);
         statement.reset_status(StatementStatus::Sort);
         let result = (|| {

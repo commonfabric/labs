@@ -332,6 +332,10 @@ impl Live {
         peer: Option<&Peer>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
+        #[cfg(test)]
+        if self.application.leaves_rules {
+            return Ok((self, false));
+        }
         let pending = self.reader.borrow_mut().read(pending_internal)?;
         let scans: Vec<_> = pending
             .iter()
