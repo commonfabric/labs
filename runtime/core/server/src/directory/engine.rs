@@ -1232,8 +1232,8 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests, calls the instances that stored references name and
-    // evaluates `once` and `agent` calls.
+    // stages requests, calls the instances that stored references name, writes to the
+    // lists that other instances own and evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
@@ -1265,7 +1265,8 @@ pub(super) fn invocation(
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(installed.hash, &installed.plan, handler)
         || installed.plan.interface.opened_handlers.contains(&handler)
-        || live.calls_elsewhere(peer, event, instance, &installed))
+        || live.calls_elsewhere(peer, event, instance, &installed)
+        || live.writes_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
 }
 
@@ -1508,7 +1509,7 @@ impl Live {
             Some(engine) if engine.head_reader().load().is_none() => engine,
             previous => {
                 self.application.space.replace(previous);
-                super::application::Worker::engine(&directory.policy)?
+                super::application::Worker::engine(&directory.policy)
             }
         };
         engine.open_directory(self.core.store(), id)?;
@@ -1788,7 +1789,7 @@ impl Live {
                 None,
                 super::routing::Publication::Application(
                     target.ok_or("Missing event instance")?,
-                    None,
+                    vec![],
                     origin,
                     None,
                 ),
@@ -2190,12 +2191,6 @@ impl Engine {
         #[cfg(test)]
         {
             core.before_invoke = policy.before_invoke.clone();
-        }
-        for (target, ceiling) in &policy.outcome_policies {
-            core.set_outcome_policy(
-                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
-                *ceiling,
-            );
         }
         core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.

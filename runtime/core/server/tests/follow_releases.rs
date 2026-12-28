@@ -1516,6 +1516,7 @@ fn merge_release(delegated: bool) {
 fn writer_changes_follow_the_installers_auto_or_review_decision() {
     use commonfabric_core_exec::space_instance::{SpaceInstance, following::release_links};
     use commonfabric_core_server::directory::Directory;
+    use commonfabric_core_store::space::writer_audit::{WriterChanges, WriterGrant};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -1592,7 +1593,11 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     // Neither following space is resident when A publishes the successor.
     let s = Server::start(root, &cli);
     let source = s.address(source);
-    fs::write(file, code.replace("Append", "Post")).unwrap();
+    fs::write(
+        file,
+        code.replace("Append", "Post").replace("append", "post"),
+    )
+    .unwrap();
     let next = s.call(
         1,
         &[
@@ -1602,6 +1607,10 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
             "--lock",
             "lock",
             "--update-lock",
+            "--retire",
+            "handlers:entry#append",
+            "--retire",
+            "derivedSites:entry#append/row-create:items",
             "--revision",
             "1",
         ],
@@ -1635,6 +1644,27 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         let approval = core.save_approval(author, saved).unwrap().unwrap();
         assert_eq!(approval.revision, 2);
         assert_eq!(hex::encode(approval.prior.unwrap()), first["plan_hash"]);
+        let WriterChanges::V1(edits) = &approval.changes;
+        let [edit] = edits.as_slice() else {
+            panic!("{edits:?}")
+        };
+        let [
+            WriterGrant::Paired {
+                handler: old,
+                action,
+                ..
+            },
+        ] = edit.before.as_slice()
+        else {
+            panic!("{edit:?}")
+        };
+        assert_eq!(action, "Append");
+        assert!(
+            matches!(edit.after.as_slice(),
+                [WriterGrant::Paired {handler, action, ..}] if handler != old && action == "Post"
+            ),
+            "{edit:?}"
+        );
         approval.changes
     };
     for ((space, _), manual) in [(&auto, false), (&review, true)] {

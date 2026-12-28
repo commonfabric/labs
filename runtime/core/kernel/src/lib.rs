@@ -28,7 +28,6 @@ mod provenance;
 pub use provenance::Stated;
 pub mod ref_writes;
 use ref_writes::Writer;
-pub mod succession;
 pub mod text;
 pub mod trusted;
 

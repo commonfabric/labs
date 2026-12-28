@@ -559,7 +559,6 @@ impl Prepared<'_> {
         let core = dest.core()?;
         let key = &dir.following.runtime().key;
         let cutover = api::Cutover {
-            evidence: proof.evidence(),
             previous: before.as_ref(),
             migration,
             number,
