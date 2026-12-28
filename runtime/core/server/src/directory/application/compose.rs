@@ -4998,10 +4998,12 @@ async fn private_generation_uses_the_request_class() -> HostResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn private_generation_requires_both_sink_and_installer_clearance() -> HostResult<()> {
-    private_generation("PerSpace", 1, false).await?;
-    private_generation("PerUser", 2, true).await
+#[test]
+fn private_generation_requires_both_sink_and_installer_clearance() {
+    crate::directory::on_directory_stack(async || {
+        private_generation("PerSpace", 1, false).await?;
+        private_generation("PerUser", 2, true).await
+    });
 }
 
 #[tokio::test]
@@ -5338,15 +5340,15 @@ async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<(
 }
 
 /// CLIENT-25. The browser asks for such a page again. A refusal would be final.
-#[tokio::test]
-async fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() -> HostResult<()> {
+#[test]
+fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() {
     let marked = r#"
 import {pattern, handler, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Before">;mine:PerUser<Default<string,"nothing">>};
 const mark=handler<{text:string},State>(({text},s)=>{s.mine=text;});
 export const Note=pattern((s:PatternState<State>)=>({mark:mark(s),title:s.name+" "+s.mine}));
 "#;
-    foreign_windows(marked, Check::Queued).await
+    crate::directory::on_directory_stack(|| foreign_windows(marked, Check::Queued));
 }
 
 #[tokio::test]
