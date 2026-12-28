@@ -97,6 +97,42 @@ async fn check_counter(source: &str, public: bool) {
     assert_eq!(reloaded, "1");
 }
 
+/// The page can show a static child before and after it obtains a list.
+/// The child's button needs no output row to supply its arguments.
+#[tokio::test]
+async fn an_applied_handler_on_a_static_button_needs_no_output_row() {
+    let source = r#"
+import {handler, pattern, UI, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+const press = handler<void, {}>(() => { return "pressed"; });
+const Card = pattern((s: PatternState<{}>) => ({
+  [UI]: <button onClick={press(s)}>Static</button>
+}));
+interface State { labels?: PerSpace<string[]> }
+const fill = handler<void, State>((_, s) => { s.labels = ["Fig"]; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={fill(s)}>Fill</button>
+    <Card />
+    {s.labels ? <ul>{s.labels.map(label => <li>{label}</li>)}</ul> : <p>none</p>}
+  </main>
+}));"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    let mut app = Harness::start(dir, compiled, &[1]).await;
+    assert_eq!(texts(app.view(0), "p"), ["none"]);
+    for button in ["Static", "Fill", "Static"] {
+        let reply = app.fire(0, click(button)).await;
+        assert!(
+            matches!(reply.outcome, Some(Outcome::Committed { .. })),
+            "{button}: {:?}",
+            reply.outcome
+        );
+    }
+    assert_eq!(texts(app.view(0), "li"), ["Fig"]);
+    app.shutdown().await;
+}
+
 /// The handler belongs to the card. Its plan differs from the one installed
 /// for the page even when the page has not changed.
 #[tokio::test]

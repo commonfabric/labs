@@ -270,32 +270,42 @@ function readEdits(
 const rowBindingBytes = 4 + 32 + 32 + 4 + 1;
 const mixedFrame = 0xffff_ffff;
 
+/** Mixed frames put row bindings before browser policies and row deltas last. */
+function mixedIdentifiers(message: FirstMessage | FrameMessage, rows: boolean) {
+  if (message.kind !== "frame" || !message.identifiers.length) return;
+  const { identifiers, deltas } = message;
+  // A flat row frame can use the marker as its first subscription ID.
+  if (
+    rows && deltas[0]?.subId === mixedFrame &&
+    identifiers.length === deltas.length * rowBindingBytes
+  ) return;
+  const r = new FrameReader(identifiers, "payload");
+  if (r.u32() !== mixedFrame) return;
+  const count = r.u32();
+  // The browser driver passes every binding but only the deltas of its
+  // own subscription. Only the row client sees the complete delta list.
+  if (count === 0 || (rows && count > deltas.length)) {
+    throw new TypeError("Invalid row binding count");
+  }
+  return {
+    count,
+    bindings: r.bytes(count * rowBindingBytes),
+    policies: r.rest(),
+  };
+}
+
 /** Refuses a stale description before reading any values. */
 export function decodeRows(
   message: FirstMessage | FrameMessage,
   subId: number,
   description: Described,
 ): RowDelivery {
-  let bindings = message.identifiers;
+  const mixed = mixedIdentifiers(message, true);
+  const bindings = mixed?.bindings ?? message.identifiers;
   const subs = message.kind === "first"
     ? [message.subId]
     : message.deltas.map((d) => d.subId);
-  let start = 0;
-  // Flat frames can use the marker as a subscription ID. In mixed frames
-  // the counted bindings precede browser policies, but row deltas come last.
-  const flatWithMarker = subs[0] === mixedFrame &&
-    bindings.length === subs.length * rowBindingBytes;
-  if (message.kind === "frame" && !flatWithMarker && bindings.length) {
-    const prefix = new FrameReader(bindings, "payload");
-    if (prefix.u32() === mixedFrame) {
-      const count = prefix.u32();
-      if (count === 0 || count > subs.length) {
-        throw new TypeError("Invalid row binding count");
-      }
-      bindings = prefix.bytes(count * rowBindingBytes);
-      start = subs.length - count;
-    }
-  }
+  const start = mixed ? subs.length - mixed.count : 0;
   const metadata = new FrameReader(bindings, "payload");
   let selected: Omit<RowDelivery, "edits"> | undefined;
   for (let i = start; i < subs.length; i++) {
@@ -497,11 +507,13 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
 }
 
 /** Returns the mounts replaced by this delivery, by subscription. */
-export function reviewMounts(bytes: Bytes, first?: number) {
+export function reviewMounts(message: FirstMessage | FrameMessage) {
+  const bytes = mixedIdentifiers(message, false)?.policies ??
+    message.identifiers;
   const result = new Map<number, DeliveredMount[]>();
   if (!bytes.length) return result;
   const r = new FrameReader(bytes, "payload");
-  if (first !== undefined) {
+  if (message.kind === "first") {
     r.identifier();
     r.text();
     r.identifier();
@@ -510,7 +522,7 @@ export function reviewMounts(bytes: Bytes, first?: number) {
     r.list(() => parameter(r));
     if (r.bool()) r.bytes(32);
     if (r.bool()) r.u32();
-    result.set(first, mountedWindows(r));
+    result.set(message.subId, mountedWindows(r));
   } else {
     r.list(() => result.set(r.u32(), mountedWindows(r)));
   }

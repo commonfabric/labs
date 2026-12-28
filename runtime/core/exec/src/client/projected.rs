@@ -224,10 +224,10 @@ pub fn owners(
     scene_owners(eval.plan(), scene)
 }
 
-/// An ordinary button can be in a leaf with no slots or reviewed writers.
-/// Check its template in the same scene that selects the application sites.
+/// Selects one visible control in the same scene as the application sites.
+/// A static control without an output row can take constants and payloads.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn shows_control(
+pub fn control_row(
     eval: &Evaluator,
     request: &BrowserSubscription,
     display: Clearance,
@@ -235,19 +235,28 @@ pub fn shows_control(
     labels: &mut LabelDictionary,
     template: TemplateId,
     row: Option<[u8; 32]>,
-) -> Result<bool, Refusal> {
-    let mut shown = false;
-    owner_scene(eval, request, display, image, labels)?.visit_owners(
+) -> Result<Option<crate::eval::OutputRow>, Refusal> {
+    let mut selected = Err(Refusal::Missing);
+    let mut found = false;
+    owner_scene(eval, request, display, image, labels)?.visit_templates(
         eval.plan(),
         |id, owner, _| {
             // The application step identifies the root. Its local
             // singleton row can have a browser-generated identifier.
-            shown |= id == template
+            if id == template
                 && (eval.plan().templates[&id].view == request.view
-                    || row == Some(*owner.id.as_bytes()));
+                    || row == owner.as_ref().map(|row| *row.id.as_bytes()))
+            {
+                selected = if found {
+                    Err(Refusal::Missing)
+                } else {
+                    Ok(owner)
+                };
+                found = true;
+            }
         },
     );
-    Ok(shown)
+    selected
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -286,7 +295,8 @@ pub(super) fn scene_owners(
     scene: render::Scene,
 ) -> Result<Vec<Owner>, Refusal> {
     let mut result = vec![];
-    scene.visit_owners(plan, |template, row, selected_by| {
+    scene.visit_templates(plan, |template, row, selected_by| {
+        let Some(row) = row else { return };
         if !plan.interface.reviewed_writers.is_empty()
             || !sites(&plan.templates[&template].root).is_empty()
         {

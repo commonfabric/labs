@@ -107,6 +107,7 @@ const host = new RowClientHost({
   entryCounter: { count() {} },
   onError: console.error,
   onOutcome: (outcome) => {
+    delete root.dataset.reason;
     root.dataset.outcome = outcome.kind;
     if (outcome.kind === "rejected") root.dataset.reason = outcome.reason.class;
   },

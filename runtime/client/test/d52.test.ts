@@ -1532,6 +1532,34 @@ describe("D52 session-bound interactions", () => {
     ).toBe(false);
   });
 
+  it("uses the current parent of a retained window after an insertion", () => {
+    const labels = new ReviewLabels();
+    const mount = (slot: number, parent = 0) => ({
+      step: { template: 1, row: bytes(32, slot).toHex(), slot },
+      parent,
+      plan: bytes().toHex(),
+      windows: [],
+    });
+    const card = mount(1);
+    const child = mount(2, 1);
+    labels.mount([card, child]);
+    const other = mount(3);
+    // The card moves, so the child names its new parent in a fresh entry.
+    labels.mount([other, 0, { ...child, parent: 2 }]);
+    labels.mount([0, 1, 2]);
+    const target = {
+      view: 1,
+      template: 0,
+      columns: new Map(),
+      disclosed: {},
+      planHash: child.plan,
+      path: [card.step, child.step],
+    };
+    expect(labels.bindings(target)).toEqual([]);
+    expect(labels.bindings({ ...target, path: [other.step, child.step] }))
+      .toBeUndefined();
+  });
+
   function confirmedProjection() {
     const labels = new ReviewLabels();
     const row = bytes(32, 6);

@@ -1072,6 +1072,8 @@ export class ReviewLabels {
     for (const mount of mounts) {
       const entry = typeof mount === "number" ? this.#mounts[mount] : mount;
       check(!!entry);
+      // The server compares the entire window, including its parent number.
+      // A change in that number requires a fresh entry even for the same row.
       const parent = entry.parent === 0 ? "" : next[entry.parent - 1]?.key;
       check(parent !== undefined);
       const key = parent + stepKey(entry.step);

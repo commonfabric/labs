@@ -843,7 +843,7 @@ impl Live {
                         )?)
                     }
                     EventBindingTarget::Handler { handler: writer } if writer == handler => {
-                        if !projected::shows_control(
+                        projected::control_row(
                             &eval,
                             &part.request,
                             display,
@@ -852,10 +852,7 @@ impl Live {
                             TemplateId(at.template),
                             at.row,
                         )
-                        .ok()?
-                        {
-                            return None;
-                        }
+                        .ok()?;
                         None
                     }
                     _ => return None,
@@ -933,24 +930,31 @@ fn action_for(
     if *writer != handler {
         return None;
     }
-    let owners = projected::owners(eval, request, display, image, labels).ok()?;
-    let mut selected = owners.iter().filter(|owner| {
-        owner.template == id
-            && (if template.view == request.view {
-                &root
-            } else {
-                owner.row.id.as_bytes()
-            }) == &action.owning_row
-    });
-    let row = &selected.next()?.row;
-    if selected.next().is_some() {
+    if template.view == request.view && root != action.owning_row {
         return None;
     }
-    let output = image.get(&review_slot(plan, request.view, id)?)?;
-    let delivered = output.rows.iter().find(|r| r.id == row.id)?;
+    let row = projected::control_row(
+        eval,
+        request,
+        display,
+        image,
+        labels,
+        id,
+        Some(action.owning_row),
+    )
+    .ok()?;
     let mut disclosed = BTreeMap::new();
     let mut bindings = BTreeMap::new();
+    let disclosure = if discloses.is_empty() {
+        None
+    } else {
+        let row = row.as_ref()?;
+        let output = image.get(&review_slot(plan, request.view, id)?)?;
+        let delivered = output.rows.iter().find(|r| r.id == row.id)?;
+        Some((row, output, delivered))
+    };
     for hole in discloses {
+        let (row, output, delivered) = disclosure?;
         let column = template.holes[hole].field;
         let value = row.field(column).ok()?;
         // The browser receives canonical, viewer-specific labels. Bind the
@@ -1000,7 +1004,7 @@ fn action_for(
                 inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
             }
             EventArgument::Column { field: column } => {
-                captures.insert(field.0, row.field(*column).ok()?.clone());
+                captures.insert(field.0, row.as_ref()?.field(*column).ok()?.clone());
             }
             EventArgument::Constant { value } => {
                 captures.insert(field.0, eval.constant(*value, labels).ok()?);

@@ -338,6 +338,8 @@ interface BoundEditor {
 
 /** The first screen that the page drew from the server's changes. */
 interface ServerDrawing {
+  readonly subId: number;
+
   /** Whether the core rendered another screen, which has replaced this one. */
   replaced: boolean;
 
@@ -708,7 +710,7 @@ export class RowClientHost {
   #awaitsCore(sub: Subscription | undefined) {
     return this.#drawing !== undefined && this.#connected &&
       !this.#restoringConnection && !this.#recoveringSubs.size &&
-      !!sub && sub.view.subId === this.#page;
+      !!sub && sub.view.subId === this.#drawing.subId;
   }
 
   /**
@@ -718,7 +720,9 @@ export class RowClientHost {
    */
   #disclosure(sub: Subscription, target: ReviewTarget) {
     const digests = new Map<string, string>();
-    const drawing = sub.view.subId === this.#page ? this.#drawing : undefined;
+    const drawing = sub.view.subId === this.#drawing?.subId
+      ? this.#drawing
+      : undefined;
     const compare = () => {
       if (!sub.render) return "unconfirmed";
       const bindings: Binding[] = [];
@@ -1371,6 +1375,12 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(subId);
     if (!sub) return;
     this.#subscriptions.delete(subId);
+    if (this.#page === subId) {
+      // A branch change opens a new page on this host. Existing parts
+      // keep their own subscriptions and cannot take over the document.
+      this.#page = undefined;
+      this.#options.renderer?.onTitleChange?.(undefined);
+    }
     this.#presence?.remove(subId);
     this.#cancelRequest(sub);
     for (const [id, a] of this.#activations) {
@@ -2274,14 +2284,15 @@ export class RowClientHost {
       }
     }
     const fragment = codec.encodeDelivery(passed, ordinal, mode);
-    if (drawn) {
+    if (drawn && delivery.kind === "first") {
       // A press can precede the worker's reply for the page already on screen.
-      if (delivery.kind === "first" && epoch === this.#recoveryEpoch) {
+      if (epoch === this.#recoveryEpoch) {
         const seq = this.#renderSequences.get(delivery.rows) ?? delivery.seq;
         this.#shown = new Map(this.#shown).set(delivery.subId, seq);
       }
       this.#apply(drawn);
       this.#drawing = {
+        subId: delivery.subId,
         replaced: false,
         checks: [],
       };
@@ -2474,10 +2485,7 @@ export class RowClientHost {
       const labels = previous ?? new ReviewLabels();
       try {
         labels.apply(projection, message.kind === "frame");
-        mounts ??= reviewMounts(
-          message.identifiers,
-          message.kind === "first" ? message.subId : undefined,
-        );
+        mounts ??= reviewMounts(message);
         const parts = mounts.get(subId);
         if (parts) labels.mount(parts);
       } catch (error) {
