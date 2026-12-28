@@ -211,6 +211,37 @@ impl Fixture {
             &mut self.labels,
         )
     }
+
+    /// Asks for some fields of the last row by name.
+    fn named(
+        &mut self,
+        viewer: &str,
+        display: &str,
+        field: FieldId,
+    ) -> Result<views::Row, Refusal> {
+        let verified = verify_plan_with_imports(&self.parent, &[&self.child]).unwrap();
+        views::pack_reference(
+            &Evaluator::new(
+                &verified,
+                &self.world,
+                &session(&self.labels, viewer, 0),
+                &SpaceIdentity::new(&[6; 32]),
+                &Default::default(),
+                &Default::default(),
+            ),
+            session(&self.labels, display, 0).clearance(),
+            &key(3),
+            &mut self.labels,
+            &[item(field)].into(),
+        )
+    }
+}
+
+fn item(field: FieldId) -> FieldUse {
+    FieldUse {
+        relation: ITEMS,
+        field,
+    }
 }
 
 #[test]
@@ -287,38 +318,135 @@ fn a_cycle_and_repeated_roots_deliver_each_target_once() {
     assert_eq!(f.pack("reader", "reader").unwrap(), packed);
 }
 
+/// The label of the row itself decides whether it is there.
 #[test]
 fn either_clearance_can_withhold_a_row_and_its_descendants_like_an_absent_target() {
-    for membership in [false, true] {
-        let mut f = Fixture::new();
-        let private = Label {
-            confidentiality: vec![vec![Atom::User("reader".into())]],
-            integrity: vec![],
-        };
-        let label = f.labels.intern(private.clone()).unwrap();
-        let mut target = f.world.rows.remove(&key(3)).unwrap();
-        let absent = f.pack("reader", "reader").unwrap();
-        assert_eq!(absent.support.len(), 1);
-        target.fields.insert(
-            COUNT,
-            Datum::new(Value::Reference(Reference::Row(key(1))), f.labels.public()),
-        );
-        if membership {
-            target.existence = label;
-        } else {
-            target.fields.get_mut(&KEY).unwrap().label = label;
-        }
-        f.world.rows.insert(key(3), target);
-        assert_eq!(f.pack("reader", "other").unwrap(), absent);
-        assert_eq!(f.pack("other", "reader").unwrap(), absent);
+    let mut f = Fixture::new();
+    let private = private();
+    let label = f.labels.intern(private.clone()).unwrap();
+    let mut target = f.world.rows.remove(&key(3)).unwrap();
+    let absent = f.pack("reader", "reader").unwrap();
+    assert_eq!(absent.support.len(), 1);
+    target.fields.insert(COUNT, link(1, f.labels.public()));
+    target.existence = label;
+    f.world.rows.insert(key(3), target);
+    assert_eq!(f.pack("reader", "other").unwrap(), absent);
+    assert_eq!(f.pack("other", "reader").unwrap(), absent);
+    let allowed = f.pack("reader", "reader").unwrap();
+    assert!(allowed.support.contains_key(&key(1)));
+    assert_eq!(allowed.support[&key(3)].label, private);
+}
+
+fn private() -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        integrity: vec![],
+    }
+}
+
+fn link(id: u8, label: commonfabric_core_kernel::TimedLabel) -> Datum {
+    Datum::new(Value::Reference(Reference::Row(key(id))), label)
+}
+
+/// The rest of the row arrives, and what it links to. In the place of the field is
+/// the same as for a value that the row lacks, whatever the value is.
+#[test]
+fn either_clearance_can_withhold_a_field_alone() {
+    let mut f = Fixture::new();
+    let label = f.labels.intern(private()).unwrap();
+    let public = f.labels.public();
+    let target = f.world.rows.get_mut(&key(3)).unwrap();
+    target.fields.insert(COUNT, link(1, public));
+    let mut packed = vec![];
+    for value in [93, 94] {
+        let value = Datum::new(Value::Int(value), label.clone());
+        let target = f.world.rows.get_mut(&key(3)).unwrap();
+        target.fields.insert(KEY, value);
         let allowed = f.pack("reader", "reader").unwrap();
-        assert!(allowed.support.contains_key(&key(1)));
-        let row = &allowed.support[&key(3)];
-        if membership {
-            assert_eq!(row.label, private);
-        } else {
-            assert_eq!(row.fields[&KEY.0].labels, [private]);
+        assert_eq!(allowed.support[&key(3)].fields[&KEY.0].reason, None);
+        assert_eq!(allowed.support[&key(3)].fields[&KEY.0].labels, [private()]);
+        for (viewer, display) in [("reader", "other"), ("other", "reader")] {
+            packed.push(f.pack(viewer, display).unwrap());
         }
+    }
+    let target = f.world.rows.get_mut(&key(3)).unwrap();
+    target.fields.remove(&KEY).unwrap();
+    let lacking = f.pack("reader", "reader").unwrap();
+    assert!(lacking.support.contains_key(&key(1)));
+    let field = &lacking.support[&key(3)].fields[&KEY.0];
+    assert_eq!(field.reason, Some(UnavailableReason::Error));
+    assert_eq!(field.value, None);
+    for packed in packed {
+        assert_eq!(packed, lacking);
+    }
+}
+
+/// Who asks for a field by name gets it or a refusal.
+#[test]
+fn a_field_asked_for_by_name_is_refused_to_who_may_not_read_it() {
+    let mut f = Fixture::new();
+    let label = f.labels.intern(private()).unwrap();
+    let target = f.world.rows.get_mut(&key(3)).unwrap();
+    target.fields.get_mut(&KEY).unwrap().label = label;
+    for (viewer, display) in [("reader", "other"), ("other", "reader")] {
+        assert_eq!(f.named(viewer, display, KEY), Err(Refusal::Refused));
+        let row = f.named(viewer, display, COUNT).unwrap();
+        assert_eq!(row.fields.keys().copied().collect::<Vec<_>>(), [COUNT.0]);
+    }
+    let row = f.named("reader", "reader", KEY).unwrap();
+    assert_eq!(row.fields[&KEY.0].value, Some(Stored::Int(93)));
+}
+
+/// A field that each person has for themselves is loaded by itself. Until then
+/// nobody knows whether it has a value.
+#[test]
+fn a_field_of_a_person_that_is_not_loaded_is_not_absent() {
+    let mut f = Fixture::new();
+    let field = item(LINKS);
+    f.parent
+        .interface
+        .field_scopes
+        .insert(field.clone(), Scope::PerUser);
+    for (loaded, reason) in [(false, Some(UnavailableReason::Error)), (true, None)] {
+        if loaded {
+            f.world.scoped_fields.insert(field.clone());
+        }
+        let packed = f.pack("reader", "reader").unwrap();
+        let fields = &packed.support[&key(3)].fields;
+        assert_eq!(fields[&LINKS.0].reason, reason);
+        assert_eq!(fields[&KEY.0].reason, None);
+        assert_eq!(f.named("reader", "reader", LINKS).is_ok(), loaded);
+    }
+}
+
+/// A withheld link says nothing of its target. An optional value that is
+/// withheld does not read as one that is absent.
+#[test]
+fn a_withheld_field_names_no_row_and_is_not_absent() {
+    let mut f = Fixture::new();
+    let label = f.labels.intern(private()).unwrap();
+    let list = |f: &Fixture, id| Value::Array(vec![link(id, f.labels.public())]);
+    let absent = f.pack("other", "other").unwrap();
+    assert_eq!(absent.support[&key(3)].fields[&LINKS.0].reason, None);
+    let mut packed = vec![];
+    for id in [1, 4] {
+        let fields = [
+            (COUNT, link(id, label.clone())),
+            (LINKS, Datum::new(list(&f, id), label.clone())),
+        ];
+        let target = f.world.rows.get_mut(&key(3)).unwrap();
+        target.fields.extend(fields);
+        packed.push(f.pack("other", "other").unwrap());
+        let allowed = f.pack("reader", "reader").unwrap();
+        assert_eq!(allowed.support.contains_key(&key(1)), id == 1);
+    }
+    assert_eq!(packed[0], packed[1]);
+    assert!(!packed[0].support.contains_key(&key(1)));
+    for field in [COUNT, LINKS] {
+        let field = &packed[0].support[&key(3)].fields[&field.0];
+        assert_eq!(field.reason, Some(UnavailableReason::Error));
+        assert_eq!(field.value, None);
+        assert!(field.references.is_empty());
     }
 }
 
@@ -465,31 +593,31 @@ fn nested_links_share_one_budget_including_distinct_missing_targets() {
     assert_eq!(f.pack("reader", "reader"), Err(Refusal::Limit));
 }
 
+/// A field is withheld as a whole for the label of one of its parts.
 #[test]
-fn a_nested_label_withholds_the_entire_target_and_traversal_stops_there() {
+fn a_nested_label_withholds_the_field_and_traversal_stops_there() {
     let mut f = Fixture::new();
-    let mut target = f.world.rows.remove(&key(3)).unwrap();
-    let absent = f.pack("reader", "other").unwrap();
-    let private = Label {
-        confidentiality: vec![vec![Atom::User("reader".into())]],
-        integrity: vec![],
-    };
-    let child = Datum::new(
-        Value::Reference(Reference::Row(key(1))),
-        f.labels.intern(private.clone()).unwrap(),
-    );
-    target.fields.insert(
-        LINKS,
-        Datum::new(Value::Array(vec![child]), f.labels.public()),
-    );
-    f.world.rows.insert(key(3), target);
-    assert_eq!(f.pack("reader", "other").unwrap(), absent);
-    let allowed = f.pack("reader", "reader").unwrap();
-    assert_eq!(
-        allowed.support[&key(3)].fields[&LINKS.0].labels,
-        [Label::default(), private]
-    );
-    assert!(allowed.support.contains_key(&key(1)));
+    let label = f.labels.intern(private()).unwrap();
+    let mut packed = vec![];
+    for id in [1, 4] {
+        let list = Value::Array(vec![link(id, label.clone())]);
+        let list = Datum::new(list, f.labels.public());
+        let target = f.world.rows.get_mut(&key(3)).unwrap();
+        target.fields.insert(LINKS, list);
+        packed.push(f.pack("reader", "other").unwrap());
+        let allowed = f.pack("reader", "reader").unwrap();
+        assert_eq!(
+            allowed.support[&key(3)].fields[&LINKS.0].labels,
+            [Label::default(), private()]
+        );
+        assert_eq!(allowed.support.contains_key(&key(1)), id == 1);
+    }
+    assert_eq!(packed[0], packed[1]);
+    assert!(!packed[0].support.contains_key(&key(1)));
+    let fields = &packed[0].support[&key(3)].fields;
+    assert_eq!(fields[&LINKS.0].reason, Some(UnavailableReason::Error));
+    assert!(fields[&LINKS.0].references.is_empty());
+    assert_eq!(fields[&KEY.0].reason, None);
 }
 
 #[test]
