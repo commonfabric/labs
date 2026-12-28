@@ -38,6 +38,9 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
+    /// The labels of the policies in the last projection. They change with the
+    /// people of a role, and that changes no position.
+    pub policies: PlanTable<PolicyId, u32>,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
     pub links: links::LinkWindow,
@@ -117,7 +120,7 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
 /// `window::mounts_instances` asks a wider question: whether the page can mount
 /// any instance. It also counts these items and a pattern that a value chooses,
 /// whose plans the browser does get.
-fn shows_members(plan: &ExecutablePlan) -> bool {
+pub(crate) fn shows_members(plan: &ExecutablePlan) -> bool {
     let installed = |view| {
         let inputs = dependencies(plan, [ViewInput::View { view }]);
         inputs.iter().any(|input| {
@@ -423,6 +426,7 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        let made = lookups::made(plan);
         // The patterns that a value in a row chooses.
         let mut chosen = BTreeSet::new();
         let mut captures = BTreeSet::new();
@@ -443,15 +447,11 @@ impl Demand {
                 ) {
                     display_views.insert(template.view);
                 }
-                if let Some(input) = plan
-                    .interface
-                    .text_editors
-                    .get(&template.view)
-                    .and_then(|map| map.get(&hole_id))
-                    && let Some(field) = policy.inputs.get(input)
+                if let Some(input) = plan.shared_editor(id, hole_id)
+                    && let Some(field) = policy.inputs.get(&input)
                 {
                     projected_editors
-                        .entry(*input)
+                        .entry(input)
                         .or_insert_with(|| ProjectedEditor {
                             field: field.clone(),
                             copies: Default::default(),
@@ -520,9 +520,11 @@ impl Demand {
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
                         if plan.interface.ref_sites.contains_key(sub_plan) {
-                            children_plans.extend(plan.sub_plans.values().filter_map(|s| {
-                                match s.target {
-                                    SubPlanTarget::Plan { hash } => Some(hash),
+                            children_plans.extend(plan.sub_plans.iter().filter_map(|(id, sub)| {
+                                match sub.target {
+                                    SubPlanTarget::Plan { hash } if !made.contains(id) => {
+                                        Some(hash)
+                                    }
                                     _ => None,
                                 }
                             }));
@@ -566,30 +568,44 @@ impl Demand {
             }
         }
         // A child has its own view and template IDs. Resolve its imports
-        // without adding its slots to the parent's view namespace.
-        let mut pending = children_plans.iter().copied().collect::<Vec<_>>();
-        while let Some(hash) = pending.pop() {
-            let child = assets
-                .entries
-                .get(&hash)
-                .ok_or("Missing child plan")?
-                .installed
-                .verified()
-                .executable();
-            for sub in child.sub_plans.values() {
-                let dependency = match sub.target {
-                    SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { interface } => {
-                        let provider = assets.provider(interface);
-                        chosen.extend(provider);
-                        provider
+        // without adding its slots to the parent's view namespace. The patterns
+        // of which only a handler makes instances come last, because the page
+        // does not compose them.
+        let mut drawn = BTreeSet::new();
+        for with_made in [false, true] {
+            let mut pending = children_plans.iter().copied().collect::<Vec<_>>();
+            while let Some(hash) = pending.pop() {
+                let child = assets
+                    .entries
+                    .get(&hash)
+                    .ok_or("Missing child plan")?
+                    .installed
+                    .verified()
+                    .executable();
+                let made = lookups::made(child);
+                for (id, sub) in &child.sub_plans {
+                    if !with_made && made.contains(id) {
+                        continue;
                     }
-                };
-                if let Some(dependency) = dependency
-                    && children_plans.insert(dependency)
-                {
-                    pending.push(dependency);
+                    let dependency = match sub.target {
+                        SubPlanTarget::Plan { hash } => Some(hash),
+                        SubPlanTarget::Reference { interface } => {
+                            let provider = assets.provider(interface);
+                            if !with_made {
+                                chosen.extend(provider);
+                            }
+                            provider
+                        }
+                    };
+                    if let Some(dependency) = dependency
+                        && children_plans.insert(dependency)
+                    {
+                        pending.push(dependency);
+                    }
                 }
+            }
+            if !with_made {
+                drawn = children_plans.clone();
             }
         }
         // The evaluator owns collection windows. A handler's effect set
@@ -635,7 +651,7 @@ impl Demand {
         let providers = if member_interfaces.is_empty() {
             BTreeSet::new()
         } else {
-            assets.delivery_hashes(assets.installed_plans().filter_map(|(&hash, asset)| {
+            assets.part_hashes(assets.installed_plans().filter_map(|(&hash, asset)| {
                 let plan = asset.installed.verified();
                 member_interfaces
                     .iter()
@@ -646,7 +662,7 @@ impl Demand {
         // Only the server can resolve a wish that the page leaves to a part, or
         // has the plan of an instance that a reference names. Only the browser
         // has the fields that a part keeps.
-        let parts = || children_plans.iter().chain(&providers);
+        let parts = || drawn.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
             asset.parts.keep_field
@@ -684,7 +700,7 @@ impl Demand {
             || passes_collection(
                 assets,
                 std::iter::once(plan).chain(
-                    children_plans
+                    drawn
                         .iter()
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
@@ -703,9 +719,9 @@ impl Demand {
         }
         let join_responses = mounted.iter().any(|&id| window::needs_responses(plan, id));
         if join_responses
-            || mounted
-                .iter()
-                .any(|v| plan.interface.text_editors.contains_key(v))
+            || plan
+                .shared_editors()
+                .any(|(template, ..)| mounted.contains(&plan.templates[&template].view))
         {
             // The server joins responses for the viewer and delivers editor
             // columns as version steps. Every mounted reader uses that image.
@@ -774,6 +790,7 @@ impl Demand {
             controls: Default::default(),
             waiting: Default::default(),
             position: policy.position,
+            policies: policy.bindings.clone(),
             viewer_role: policy.viewer_role,
             role_revision: 0,
             links: Default::default(),

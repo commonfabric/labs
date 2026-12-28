@@ -645,7 +645,7 @@ pub(crate) fn build(
                     .clone();
                 let mut record = Field::new(Ty::Void);
                 record.attributes.push(attr);
-                let policy = l.write_conditions(&name, &record, None)?;
+                let policy = l.write_conditions(&name, &record, None, false)?;
                 l.plan.interface.trusted_actions.insert(
                     handler,
                     policy
@@ -659,6 +659,7 @@ pub(crate) fn build(
         l.plan.interface.reviewed_writers.extend(named);
         l.link_issues()?;
         l.declare_window_indexes();
+        l.plan.interface.never_relax = l.graph.facts.never_relax.contains(&origin);
         if l.graph.facts.listing_permissions.contains(&origin) {
             for (&view, out) in &l.plan.interface.outputs {
                 if !out.fields.is_empty() {
