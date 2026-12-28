@@ -188,10 +188,11 @@ impl Effect {
         loop {
             match self.d.next_frame(self.id, connector, NOW).unwrap() {
                 Progress::Pending => tokio::task::yield_now().await,
-                Progress::Chunk(bytes) => {
+                Progress::Chunk(bytes, stamp) => {
+                    assert_eq!(stamp, label());
                     assert!(self.d.outbox().response(self.id).unwrap().is_none());
                     assert!(self.d.outbox().egress(self.id, 1).unwrap().is_none());
-                    return Progress::Chunk(bytes);
+                    return Progress::Chunk(bytes, stamp);
                 }
                 Progress::End => return Progress::End,
             }
@@ -412,7 +413,7 @@ async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
         chunk(&mut socket, bytes).await;
         assert_eq!(
             effect.next(&connector).await,
-            Progress::Chunk(bytes.to_vec())
+            Progress::Chunk(bytes.to_vec(), label())
         );
     }
     chunk(&mut socket, b"").await;
@@ -498,14 +499,14 @@ async fn model_streams_labeled_deltas_before_the_next_event_and_settles_once() {
     chunk(&mut socket, right).await;
     assert_eq!(
         effect.next(&connector).await,
-        Progress::Chunk("Hé".as_bytes().to_vec())
+        Progress::Chunk("Hé".as_bytes().to_vec(), label())
     );
     let usage = r#"data: {"choices":[],"usage":{"total_tokens":2}}"#;
     let second = format!("{}{usage}\n\ndata: [DONE]\n\n", part("llo"));
     chunk(&mut socket, second.as_bytes()).await;
     assert_eq!(
         effect.next(&connector).await,
-        Progress::Chunk(b"llo".to_vec())
+        Progress::Chunk(b"llo".to_vec(), label())
     );
     chunk(&mut socket, b"").await;
     let bytes = effect.finish(&connector).await;
@@ -781,7 +782,7 @@ async fn cancellation_closes_an_in_flight_model_stream_and_records_no_partial_re
     socket.write_all(response.as_bytes()).await.unwrap();
     assert_eq!(
         effect.next(&connector).await,
-        Progress::Chunk(b"abc".to_vec())
+        Progress::Chunk(b"abc".to_vec(), label())
     );
     assert!(effect.d.cancel(effect.id).unwrap());
     assert_eq!(effect.next(&connector).await, Progress::End);
@@ -1006,7 +1007,7 @@ async fn a_model_stream_above_the_wire_budget_discards_the_preview() {
     chunk(&mut socket, part("a").as_bytes()).await;
     assert_eq!(
         effect.next(&connector).await,
-        Progress::Chunk(b"a".to_vec())
+        Progress::Chunk(b"a".to_vec(), label())
     );
     chunk(&mut socket, part("b").as_bytes()).await;
     assert_eq!(effect.next(&connector).await, Progress::End);

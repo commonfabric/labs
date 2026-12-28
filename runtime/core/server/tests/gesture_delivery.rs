@@ -17,12 +17,18 @@ mod socket;
 mod asking;
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/collection_reads.rs"]
+mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/own_rows.rs"]
+mod own_rows;
+#[path = "gesture_delivery/private_conditions.rs"]
+mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -94,6 +100,50 @@ async fn check_counter(source: &str, public: bool) {
 #[tokio::test]
 async fn exported_click_commits_broadcasts_and_survives_reload() {
     check_counter(COUNTER, true).await;
+}
+
+/// CORE-111. After the first write, eight more cost 990,400 units.
+/// Losing either credit would put this press over the fuel limit.
+#[tokio::test]
+async fn a_press_that_sends_the_same_text_twice_predicts_and_commits_both_copies() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { kept: Default<string[], []> };
+const save = handler<{ texts: string[]; writes: number }, State>(({ texts, writes }, s) => {
+  for (let i = 0; i < writes; i++) s.kept = texts;
+});
+export default pattern((s: PatternState<State>) => {
+  const keep = save(s);
+  const part = "TEXT";
+  return { [UI]: <div>
+    <button onClick={() => keep({ texts: [part, part], writes: 10 })}>Too many</button>
+    <button onClick={() => keep({ texts: [part, part], writes: 9 })}>Save</button>
+    <span>{s.kept.length}</span>
+  </div> };
+});
+"#
+    .replace("TEXT", &"x".repeat(61_900));
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    let stopped = app.fire(0, click("Too many")).await;
+    assert!(stopped.submission.predicted.refused);
+    assert!(stopped.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "0");
+    let result = app.fire(0, click("Save")).await;
+    assert_eq!(result.submission.predicted.one("span").text, "2");
+    assert!(
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "2");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_readable_text_property_allows_the_count_to_change_before_the_reply() {
+    let source = COUNTER.replace("<span>", r#"<input value={`Count ${s.count}`} /><span>"#);
+    check_counter(&source, true).await;
 }
 
 #[tokio::test]
@@ -456,6 +506,48 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     for viewer in 0..2 {
         assert_eq!(texts(app.view(viewer), "p"), ["Ada", "nobody"]);
     }
+    app.shutdown().await;
+}
+
+/// A nested part calls verbs with no arguments, a text or the input event.
+#[tokio::test]
+async fn a_button_in_a_part_calls_a_verb_without_a_record() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI, type Verb } from "@commonfabric/pattern-language";
+type State = { pages: Default<number, 0>; name: Default<string, "nobody"> };
+type Verbs = { page: Verb<void>; call: Verb<string>; typed: Verb<{detail:{value:string}}> };
+const typed = handler<{detail:{value:string}}, State>(({detail}, s) => { s.name = detail.value; });
+const page = handler<void, State>((_, s) => { s.pages = s.pages + 1; });
+const call = handler<string, State>((name, s) => { s.name = name; });
+const Inner = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <cf-input oncf-input={s.typed}/>
+  <button onClick={() => s.page()}>Inner page</button>
+  <button onClick={() => s.call("Bea")}>Bea</button>
+</div> }));
+const Outer = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <button onClick={s.page}>Page</button>
+  <button onClick={() => s.call("Ada")}>Ada</button>
+  <Inner page={s.page} call={s.call} typed={s.typed} />
+</div> }));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Outer page={page(s)} call={call(s)} typed={typed(s)} /><p>{s.pages}</p><p>{s.name}</p></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for (button, shown) in [
+        ("Page", ["1", "nobody"]),
+        ("Inner page", ["2", "nobody"]),
+        ("Ada", ["2", "Ada"]),
+        ("Bea", ["2", "Bea"]),
+    ] {
+        let outcome = app.fire(0, click(button)).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{button}: {outcome:?}"
+        );
+        assert_eq!(texts(app.view(0), "p"), shown, "{button}");
+    }
+    app.fire(0, edit("Mia")).await;
+    assert_eq!(texts(app.view(0), "p"), ["2", "Mia"]);
     app.shutdown().await;
 }
 
@@ -3527,25 +3619,6 @@ export default pattern((s: PatternState<State>) => {{ {body} }});
     )
 }
 
-/// How long a page can go without an update while it waits for answers. Many
-/// tests run at the same time, so this is much longer than an update takes.
-const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Counts the requests by their state, and the answers that no commit has taken
-/// yet. The server can have the store open.
-fn stored_requests(root: &std::path::Path) -> Vec<(String, i64)> {
-    use rusqlite::{Connection, OpenFlags};
-
-    let store = installed::path(root, 7);
-    let store = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let count = "SELECT 'requests in state ' || state, count(*) FROM outbox GROUP BY state
-        UNION ALL SELECT 'waiting answers', count(*) FROM outbox_responses
-            JOIN events USING (ingress) WHERE outcome IS NULL";
-    let mut query = store.prepare(count).unwrap();
-    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
-    rows.unwrap().collect::<Result<_, _>>().unwrap()
-}
-
 /// Returns the size of each commit that sent requests, in commit order.
 fn request_commits(
     root: &std::path::Path,
@@ -3739,17 +3812,7 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
                 .unwrap();
             let mut shown = BTreeSet::new();
             while shown.len() < if click == 1 { count } else { 1 } {
-                let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
-                let Ok(update) = update.await else {
-                    panic!(
-                        "No update for {LONGEST_WAIT:?} after click {click}. The page shows {} \
-                         answers, the service got {} prompts, and the store has {:?}",
-                        shown.len(),
-                        prompts.lock().unwrap().len(),
-                        stored_requests(dir.path())
-                    )
-                };
-                let ServerMessage::Frame(frame) = update else {
+                let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
                     panic!("Expected an update")
                 };
                 let prompts = prompts.lock().unwrap();
@@ -3795,7 +3858,7 @@ export default pattern((s: PatternState<State>) => ({
     <button onClick={fill(s)}>Fill</button>
     <button onClick={shorten(s)}>Shorten</button>
     {s.asks.map(ask => {
-      const answer = generateText({ prompt: ask.text });
+      const answer = generateText({ prompt: ask.text, maxRequests: 2 });
       return <p>{answer.pending ? "waiting" : answer.error ?? answer.result}</p>;
     })}
   </div>,
@@ -3805,14 +3868,22 @@ export default pattern((s: PatternState<State>) => ({
 /// text changes. The other rows get their answers.
 #[tokio::test]
 async fn a_request_that_its_rule_cannot_store_reads_as_an_error() {
-    exercise_long_request(LONG_REQUEST).await;
+    exercise_long_request(LONG_REQUEST, &compile(LONG_REQUEST)).await;
 }
 
-/// The queue sends the updates of a page with an editor.
+/// A small request can cost the rule too much to compute. The page with an
+/// editor gets the error through the queue when the rule reports the failure.
 #[tokio::test]
 async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
+    use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+
     let mut source = LONG_REQUEST.to_owned();
     for (from, to) in [
+        (r#""\u0001".repeat(170000)"#, r#""very long text""#),
+        (
+            "prompt: ask.text, maxRequests: 2",
+            "prompt: ask.text.length > 10 ? ask.text.repeat(2000).slice(0, 1) : ask.text, maxRequests: 3",
+        ),
         ("import { ", "import { type Text, "),
         (
             "type State = { ",
@@ -3823,24 +3894,34 @@ async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
         assert_eq!(source.matches(from).count(), 1, "{from}");
         source = source.replace(from, to);
     }
-    exercise_long_request(&source).await;
+    // Repeating the text costs 28,000 units, but the prompt has one byte.
+    let mut compiled = compile(&source);
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let rule = plan
+        .rules
+        .values_mut()
+        .find(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
+        .unwrap();
+    rule.budget.fuel = 10_000;
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    exercise_long_request(&source, &compiled).await;
 }
 
-async fn exercise_long_request(source: &str) {
+async fn exercise_long_request(source: &str, compiled: &CompiledPlan) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
-    let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     let DemandServer {
         ready,
         task,
         service,
         ..
-    } = serve_demand(dir.path(), source, &compiled, "model").await;
+    } = serve_demand(dir.path(), source, compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3862,12 +3943,13 @@ async fn exercise_long_request(source: &str) {
         let event = Message::Binary(Core::encode_event(&event).unwrap().into());
         browser.send(event).await.unwrap();
         while !texts.is_empty() {
-            let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
-            let update = update.await;
-            let update = update.unwrap_or_else(|_| panic!("The page never shows {texts:?}"));
-            let ServerMessage::Frame(frame) = update else {
-                panic!("Expected an update")
+            let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                panic!("Expected an update with {texts:?}")
             };
+            // The long request must leave room for both short ones.
+            if click == 1 {
+                assert!(!frame.deltas.iter().any(|d| has_text(&d.delta, "Budget")));
+            }
             texts.retain(|text| !frame.deltas.iter().any(|d| has_text(&d.delta, text)));
         }
     }
@@ -5115,26 +5197,20 @@ async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
     app.shutdown().await;
 }
 
-// An instance whose text nobody may read cannot be created. The event is
-// refused, and the space stays open.
+// A letter whose text nobody may read yet can be written. The page lists it.
 #[tokio::test]
-async fn a_creation_that_names_no_reader_is_refused() {
+async fn a_new_instance_can_have_a_role_without_people() {
     let source = LETTERS.replace("readers: [person]", "readers: []");
     assert_ne!(source, LETTERS);
     let mut app = letters(&source).await;
-    for _ in 0..2 {
-        let written = app.fire(1, click("Write")).await;
-        assert!(
-            matches!(&written.outcome, Some(Outcome::Refused { reason })
-                if reason.class() == ReasonClass::Invalid),
-            "{:?}",
-            written.outcome
-        );
-    }
-    let joined = app.fire(1, click("Join")).await;
-    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
     app.reload(1).await;
-    assert_eq!(app.view(1).one("i").text, "0");
+    assert_eq!(app.view(1).one("i").text, "1");
     app.shutdown().await;
 }
 

@@ -912,7 +912,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     action,
-                    &mut |_, _, _, _, _| Ok(None),
+                    &mut |_, _, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?
                 .filter(|r| r.accepted == 1)
@@ -932,7 +932,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     dialog::Command::Generate(&model, prompt),
-                    &mut |_, _, _, _, _| Ok(None),
+                    &mut |_, _, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?;
             }
@@ -991,7 +991,7 @@ impl Runner<'_> {
                     &check,
                     queued,
                     dialog::Command::Action(dialog::Action::Dispatch(m.id)),
-                    &mut |store, event, tool, input, label| {
+                    &mut |store, event, tool, input, label, _approval| {
                         let bindings = Default::default();
                         let authority = Default::default();
                         let eval = Evaluator::new(
@@ -1216,7 +1216,7 @@ impl Runner<'_> {
                 },
                 queued,
                 dialog::Command::Generate(&model, prompt),
-                &mut |_, _, _, _, _| Ok(None),
+                &mut |_, _, _, _, _, _| Ok(None),
             )
             .map_err(debug)?;
         }

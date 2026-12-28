@@ -653,6 +653,14 @@ fn a_shared_request_goes_on_for_the_next_reader() {
     f.ask(3, 0, b"x", 0);
     let first = f.fire(0).outbox[0].idempotency_key;
     f.reserve(first, 1);
+    let reader = Subject::Principal(PrincipalId([3; 32]));
+    f.outbox.store_mut().set_member(reader, None).unwrap();
+    let request = f.outbox.request(first).unwrap().unwrap();
+    let check = OutboxCheck { sinks: &f.sinks };
+    assert!(matches!(
+        check.verify(f.outbox.store(), &request, 2),
+        Err(Failure::Canceled)
+    ));
     f.settle(first, OutboxResponse::Error(Failure::Canceled), 2);
     assert!(f.rows().is_empty());
     f.ask(1, 0, b"x", 1000);

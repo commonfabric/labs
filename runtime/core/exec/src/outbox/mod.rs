@@ -28,14 +28,14 @@ use commonfabric_core_store::{
 
 use crate::{
     cfc::reader_fact,
-    roles::{Role, SpaceRoles, role},
+    roles::{Role, SpaceMembers, SpaceRoles, role},
 };
 
 pub use commonfabric_core_store::outbox::{
     Failure, OutboxResponse, RequestId, ResponseEvent, SinkId, State,
 };
 
-/// An installed destination. A different endpoint needs a different ID.
+/// An installed service. Its name, kind and response headers determine its ID.
 #[derive(Clone, Debug)]
 pub struct SinkSpec {
     pub sink_id: SinkId,
@@ -145,12 +145,10 @@ pub struct OutboxRequest {
     pub response_target: EventTarget,
 }
 
-impl OutboxRequest {
-    /// Whether a page or a rule reads the answer from the row that asks. Exactly
-    /// those who may read the request read it, and nothing else is written.
-    fn of_page(&self, repeatable: bool) -> bool {
-        repeatable && self.response_target.owning_row.is_some()
-    }
+/// A page or a rule reads the answer from the row that asks. Exactly those
+/// who may read the request read the answer, and nothing else is written.
+pub fn page_request(repeatable: bool, owning_row: Option<&[u8; 32]>) -> bool {
+    repeatable && owning_row.is_some()
 }
 
 /// Uses the same DATA-17 cause as the allocation at this effect site.
@@ -243,7 +241,8 @@ impl OutboxCheck<'_> {
                     invalid.set(true);
                     break;
                 };
-                let of_page = request.of_page(sink.repeatable);
+                let of_page =
+                    page_request(sink.repeatable, request.response_target.owning_row.as_ref());
                 if !senders.admits(request.person, of_page)
                     || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
                 {
@@ -351,7 +350,7 @@ impl OutboxCheck<'_> {
             return Err(Failure::Digest);
         }
         let mut senders = Senders::new(self.sinks, store).map_err(|_| Failure::Denied)?;
-        let of_page = request.repeatable && request.binding.owning_row.is_some();
+        let of_page = page_request(request.repeatable, request.binding.owning_row.as_ref());
         let admitted = senders.admits(request.principal, of_page);
         if !of_page && !admitted {
             return Err(Failure::Canceled);

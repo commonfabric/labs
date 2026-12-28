@@ -190,8 +190,7 @@ pub struct Evaluator<'a> {
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
-    /// The principal behind an `EventOrigin::Delegate`
-    /// event, where the deployment records it as an `AuthoredFor` claim.
+    /// The authenticated delegate named in an `AuthoredFor` claim.
     pub delegate: Option<&'a str>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
@@ -209,6 +208,8 @@ pub struct Evaluator<'a> {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
     pub seek: Option<&'a crate::runtime::Seek<'a>>,
+    /// Supplies the edits of a shared text that the host left out of the world.
+    pub text_edits: Option<&'a crate::runtime::collaborative::ReadEdits<'a>>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
@@ -289,6 +290,7 @@ impl<'a> Evaluator<'a> {
             derivations: None,
             audit: None,
             seek: None,
+            text_edits: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
@@ -693,8 +695,8 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Runs a handler for a caller that acts on some failures. A run that lacks
-    /// support, or that ended with a `throw` or a refused library call, is
-    /// returned without its writes, if the session may know why it ended.
+    /// support, reached a limit, or ended with a `throw` or a refused library
+    /// call returns without its writes if the session may know why it ended.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -711,7 +713,7 @@ impl<'a> Evaluator<'a> {
                         && !run.observations.allocations.contains_key(&key.id)
                 }),
                 RunFault::FailedAssertion(_) => true,
-                _ => false,
+                _ => run.bound.is_some(),
             }
             && [&fault.label, &run.fuel_label]
                 .iter()
@@ -902,7 +904,10 @@ impl<'a> Evaluator<'a> {
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|error| {
+                    self.waits_for(error);
+                    Refusal::Refused
+                });
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };

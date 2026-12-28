@@ -392,10 +392,28 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
             integrity: vec![],
         })
         .unwrap();
-    assert!(matches!(
-        refresh(&mut composition, &data, &library, &mut labels),
-        Err(Refusal::Refused)
-    ));
+    // The member that the reader may not see leaves its own place (CLIENT-41).
+    let refused = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    let [
+        Command::Minimum {
+            parent: cleared,
+            text: None,
+        },
+        Command::Minimum {
+            parent,
+            text: Some(text),
+        },
+    ] = refused.commands.as_slice()
+    else {
+        panic!("{:?}", refused.commands)
+    };
+    assert_eq!(cleared, parent);
+    assert_eq!(
+        *text.value,
+        Value::Text("This item is not available.".into())
+    );
+    let again = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    assert_eq!(again.commands, []);
 }
 
 #[test]
@@ -510,6 +528,41 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(mounted, owners);
+
+    // The viewer may not read what the parts show. A part that fails uses up
+    // the budget of the page as one that is drawn does.
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("another".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    for (_, provider) in library.entries.values_mut() {
+        provider.0.existence = secret.clone();
+    }
+    let mut draw = |fuel| {
+        let mut counters = EvalCounters::default();
+        let batch = Composition::default().refresh(
+            &Evaluator::new(
+                &verified,
+                &data,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&verified, viewer.clone()),
+            &library,
+            &mut labels,
+            &mut counters,
+            fuel,
+        );
+        (batch, counters.fuel_used)
+    };
+    let (batch, used) = draw(65536);
+    let failed = |command: &&Command| matches!(command, Command::Minimum { text: Some(_), .. });
+    assert_eq!(batch.unwrap().commands.iter().filter(failed).count(), 3);
+    assert!(matches!(draw(used - 1).0, Err(Refusal::Limit)));
 }
 
 #[test]
@@ -1353,7 +1406,7 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
             instance: Id::from_bytes([4; 32]),
             plan,
             view: VIEW,
-            changes: views::diff(&Default::default(), &image),
+            changes: views::diff(&Default::default(), &image).into(),
         }
     };
     let expires = Label {
@@ -1459,11 +1512,50 @@ fn a_member_without_a_window_shows_a_text_until_it_has_one() {
     assert_eq!(parent, slot);
 }
 
+/// The text in the slot of a reference goes with the reference, also where the
+/// reference is one to a pattern.
+#[test]
+fn a_reference_that_expires_takes_the_text_of_its_slot_along() {
+    for selection in [Selection::Member, Selection::Dynamic] {
+        let mut first = nested_delivery(selection);
+        let window = first.policy.mounts.as_mut().unwrap().remove(1);
+        first.policy.undrawn.push(views::Undrawn {
+            parent: window.parent,
+            template: window.template,
+            row: window.row,
+            slot: window.slot,
+        });
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let shown = core.tick_composed(2000.).unwrap().children;
+        let text = Value::Text("This item is not available.".into());
+        let slot = shown.iter().find_map(|command| match command {
+            Command::Minimum {
+                parent,
+                text: Some(shown),
+            } if *shown.value == text => Some(parent),
+            _ => None,
+        });
+        let slot = slot.expect("the text of the slot");
+        let after = core.tick_composed(3000.).unwrap().children;
+        assert!(
+            after.iter().any(|command| matches!(
+                command,
+                Command::Minimum { parent, text: None } if parent == slot
+            )),
+            "{after:?}"
+        );
+    }
+}
+
 #[test]
 fn removing_a_provider_also_disposes_its_scalar_slots() {
     let mut first = nested_delivery(Selection::Dynamic);
     let host = &mut first.policy.mounts.as_mut().unwrap()[0];
-    for edit in host.changes.values_mut().flatten() {
+    for edit in std::sync::Arc::make_mut(&mut host.changes)
+        .values_mut()
+        .flatten()
+    {
         if let views::Edit::Update { label, .. } = edit {
             *label = Some(Label {
                 confidentiality: vec![vec![Atom::Expires(1)]],
@@ -1500,7 +1592,7 @@ fn expired_list_owner_still_requires_the_application_plan() {
 #[test]
 fn expired_list_owner_must_be_inside_the_list_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // The second subscription row falls outside the one-item list.
     let extra = changes.remove(&(VIEW, 1)).unwrap();
     let rows = changes.get_mut(&(VIEW, 0)).unwrap();
@@ -1608,7 +1700,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
 #[test]
 fn expired_list_owner_is_refused_in_an_oversized_explicit_window() {
     let mut first = nested_delivery(Selection::RegionList);
-    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    let changes = std::sync::Arc::make_mut(&mut first.policy.mounts.as_mut().unwrap()[0].changes);
     // Placing row 3 first pushes the nested owner, row 5, past the limit.
     let subscription = changes[&(VIEW, 0)].clone();
     changes.get_mut(&(VIEW, 1)).unwrap().extend(subscription);
@@ -1664,7 +1756,7 @@ fn nested_expiry(selection: Selection) {
 fn nested_expiry_uses_the_subscription_when_the_list_window_is_absent() {
     let mut first = nested_delivery(Selection::RegionList);
     let mounts = first.policy.mounts.as_mut().unwrap();
-    mounts[0].changes.remove(&(VIEW, 1));
+    std::sync::Arc::make_mut(&mut mounts[0].changes).remove(&(VIEW, 1));
     mounts[1].row = Id::from_bytes([3; 32]);
     check_nested_expiry(Selection::RegionList, first);
 }

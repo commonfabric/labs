@@ -110,6 +110,13 @@ struct Lower<'a, 'b> {
     public_properties: Vec<flow::PublicProperty>,
     /// Reads that belong to some of the parts of a record or list, but not to all.
     partial_reads: Set<flow::ReadPlace>,
+    /// The inputs that a pattern around this one binds.
+    bound: Set<InputId>,
+    /// Reads that are dynamic only because some paths do not make them.
+    path_reads: Set<flow::ReadPlace>,
+    /// Reads of a row's field that can lead to another row. The label of that
+    /// row is known only at run time.
+    reference_reads: Set<flow::ReadPlace>,
     /// The value of each child input, without the conditions around the child.
     passed: Map<InputId, Trace>,
     /// The list item that is being lowered.
@@ -130,9 +137,8 @@ struct Lower<'a, 'b> {
     /// The function of each `return` lowered before the end of a pure function.
     /// Its value depends on what the earlier passes of a loop around it read.
     early_returns: Vec<FunctionId>,
-
-    /// Where a function without a declared result ends early.
-    stops: Vec<(FunctionId, Span)>,
+    /// The type of the first `open` that `Lower::opened_type` found.
+    opened: Option<TypeId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -512,6 +518,9 @@ pub(crate) fn build(
             guest_writes: vec![],
             public_properties: vec![],
             partial_reads: Set::new(),
+            bound: inputs.keys().copied().collect(),
+            path_reads: Set::new(),
+            reference_reads: Set::new(),
             passed: Map::new(),
             item: None,
             private_texts: vec![],
@@ -522,7 +531,7 @@ pub(crate) fn build(
             ordering: None,
             loop_assignments: None,
             early_returns: vec![],
-            stops: vec![],
+            opened: None,
             copies: Set::new(),
             sites,
             regions,
@@ -575,7 +584,7 @@ pub(crate) fn build(
             let start = l.sinks.len();
             let declared = Span::new(key.1, key.1);
             let branch = l
-                .handler(&key.0, id, callback, &ts)
+                .handler(&key, id, callback, &ts)
                 .map_err(|error| l.locate(&key.0, declared, error))?;
             let handler = reports
                 .get(&origin)
@@ -636,7 +645,7 @@ pub(crate) fn build(
                     .clone();
                 let mut record = Field::new(Ty::Void);
                 record.attributes.push(attr);
-                let policy = l.write_conditions(&name, &record, None)?;
+                let policy = l.write_conditions(&name, &record, None, false)?;
                 l.plan.interface.trusted_actions.insert(
                     handler,
                     policy
