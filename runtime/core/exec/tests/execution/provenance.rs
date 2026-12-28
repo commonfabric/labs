@@ -637,5 +637,23 @@ export const ListView = pattern((s: PatternState<State>) => ({
         };
         assert_eq!(*cell.value, Value::Reference(row(1)));
         assert_eq!(cell.label, dragged.label);
+
+        // The server finds the same row in either form of the argument.
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let ty = plan.handlers[&event.handler].argument_row_type;
+        let args = Datum::new(
+            Value::Record(event.arguments.clone()),
+            argument.label.clone(),
+        );
+        assert_eq!(
+            event_relations(&plan, ty, &args),
+            Some([RelationId(relation)].into())
+        );
+        let mut rows = Vec::new();
+        visit_event_rows(&plan, ty, &args, |key| {
+            rows.push(Reference::Row(key.clone()))
+        })
+        .unwrap();
+        assert_eq!(rows, [row(1)]);
     }
 }

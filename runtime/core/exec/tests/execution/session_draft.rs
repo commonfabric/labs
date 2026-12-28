@@ -943,6 +943,14 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             .unwrap();
             core.tick(8.).unwrap();
         }
+        // Reopening this view and reconnecting the whole tab must both
+        // keep the later edit, even if the earlier press has just settled.
+        assert!(core.resume_view(2).is_none());
+        let (id, fields) = core.resume_view(1).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields.values().next().unwrap().value, text("Eggs").value);
+        assert_eq!(core.resume_session(), [(id, fields)]);
         let next = press(&mut core, instance, 9.);
         assert_eq!(sent(next), text("Eggs").value);
     }
