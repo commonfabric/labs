@@ -599,14 +599,26 @@ export class RowSession {
     return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
   }
 
-  /** Loads the page again for an end that asks for an update of the page. */
-  end(message: EndSession) {
+  /**
+   * Loads the page again for an end that asks for an update of the page. After
+   * an end for a message that the server could not read, the actions that can
+   * be the cause are kept out of storage.
+   */
+  async end(message: EndSession) {
+    if (message.kind === "closing" && message.reason === "protocol") {
+      try {
+        await this.#store.withhold();
+      } catch (error) {
+        this.#report(error);
+      }
+      return false;
+    }
     if (
       message.kind === "closing"
         ? message.reason !== "features"
         : message.reason !== "update-required"
-    ) return Promise.resolve(false);
-    return this.reload();
+    ) return false;
+    return await this.reload();
   }
 
   /**

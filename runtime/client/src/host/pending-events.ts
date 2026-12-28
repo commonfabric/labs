@@ -98,6 +98,9 @@ interface Pending {
 
   /** Retry state for a mounted view. */
   transmission?: Transmission;
+
+  /** Whether snapshots leave the event out. */
+  withheld?: boolean;
 }
 
 /** Encoded event and retry state. */
@@ -302,11 +305,37 @@ export class PendingEvents {
     return false;
   }
 
+  /**
+   * Leaves out of later snapshots each event that the server may have failed to
+   * read on this connection, and each one that depends on it.
+   */
+  withhold(): void {
+    const unread = new Set(this.#unread.map(({ id }) => id));
+    for (const [id, pending] of this.#events) {
+      if (
+        unread.has(id) || pending.transmission?.querying ||
+        pending.dependencies.some((dependency) => unread.has(dependency))
+      ) {
+        unread.add(id);
+        pending.withheld = true;
+      }
+    }
+  }
+
+  /** The actions that snapshots leave out, in order. */
+  get withheld(): UnconfirmedAction[] {
+    const actions = [];
+    for (const { action, transmission, withheld } of this.#events.values()) {
+      if (action && transmission && withheld) actions.push({ ...action });
+    }
+    return actions;
+  }
+
   /** Projects only unsettled wire images and their action labels. */
   snapshot() {
     const records = [];
-    for (const { action, transmission } of this.#events.values()) {
-      if (action && transmission) {
+    for (const { action, transmission, withheld } of this.#events.values()) {
+      if (action && transmission && !withheld) {
         records.push({
           ...action,
           bytes: transmission.bytes.slice(),
@@ -796,12 +825,26 @@ export class PendingEventsStore {
     this.#loaded = true;
   }
 
+  /**
+   * Keeps the actions that the server may have failed to read out of storage,
+   * and removes those that an earlier page stored.
+   */
+  async withhold() {
+    this.#queue.withhold();
+    if (this.#restored.size || this.#saved) await this.#saveQueue();
+  }
+
   /** Writes an ordered snapshot or returns every action requiring a decision. */
   async persist() {
     try {
       await this.load();
       this.#saved = true;
       await this.#saveQueue();
+      const actions = this.#queue.withheld;
+      if (actions.length) {
+        const error = new Error("The server could not read an action");
+        return { saved: false, actions, error } as const;
+      }
       return { saved: true } as const;
     } catch (error) {
       return { saved: false, actions: this.actions, error } as const;

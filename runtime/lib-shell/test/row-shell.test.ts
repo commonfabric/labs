@@ -1803,6 +1803,106 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toHaveLength(1);
   });
 
+  describe("after an end for a message that the server could not read", () => {
+    const unread = { kind: "closing", reason: "protocol" } as const;
+    const committed = (clientEventId: string): EventOutcome => ({
+      kind: "committed",
+      clientEventId,
+      generation: 1n,
+      positions: { space: 1n },
+      result: { kind: "withheld" },
+      minted: [],
+    });
+    const ids = (actions: readonly { clientEventId: string }[]) =>
+      actions.map((action) => action.clientEventId);
+
+    it("names the actions that the server may not have read, and stores the others", async () => {
+      const test = run(disk());
+      await test.original.boot();
+      const [e1, e2, e3] = test.events;
+      test.original.submit(e1, "First");
+      test.original.submit(e2, "Second");
+      await test.original.settle(committed("e1"));
+      await test.original.settle({
+        kind: "busy",
+        clientEventId: "e2",
+        retryAfterMs: 60_000,
+      });
+      test.original.submit({ ...e3, space: "cc" }, "Third");
+      expect(await test.original.end(unread)).toBe(false);
+      // The page still holds both, so the browser asks before it goes.
+      expect(ids(test.original.pending)).toEqual(["e2", "e3"]);
+      expect(test.original.leaving).toBe(false);
+
+      expect(await test.original.reload()).toBe(true);
+      expect(test.prompts.map(({ actions }) => ids(actions))).toEqual([["e3"]]);
+      expect(test.original.leaving).toBe(false);
+      test.prompts[0].proceed();
+      expect(test.original.leaving).toBe(true);
+      expect(test.snapshots.map(([queue]) => ids(queue))).toEqual([["e2"]]);
+    });
+
+    it("removes them from what an earlier page has stored", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      expect([...storage.queues.values()].map(ids)).toEqual([
+        ["e1", "e2", "e3"],
+      ]);
+
+      const next = test.open();
+      await next.boot();
+      expect(ids(test.sent.map(decodeClientMessage) as EventMessage[]))
+        .toEqual(["e1", "e2", "e3", "e1", "e2", "e3"]);
+      await next.settle(committed("e1"));
+      expect(await next.end(unread)).toBe(false);
+      expect(storage.queues.size).toBe(0);
+
+      // A page that is loaded in any other way has nothing to send.
+      const sent = test.sent.length;
+      const last = test.open();
+      await last.boot();
+      expect(last.pending).toEqual([]);
+      expect(test.sent).toHaveLength(sent);
+    });
+
+    it("gives up the action that the page was asking about", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const asked = Promise.withResolvers<void>();
+      test.peer.queryOutcome = () => {
+        asked.resolve();
+        return new Promise(() => {});
+      };
+      const next = test.open();
+      next.boot();
+      await asked.promise;
+      await next.end(unread);
+      // The second one depends on the first.
+      expect([...storage.queues.values()].map(ids)).toEqual([["e3"]]);
+    });
+
+    it("ends the session also when it cannot change the storage", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const reported: unknown[] = [];
+      test.peer.report = (error) => reported.push(error);
+      const full = new Error("Full");
+      storage.write = () => {
+        throw full;
+      };
+      expect(await next.end(unread)).toBe(false);
+      expect(reported).toEqual([full]);
+    });
+  });
+
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
     const test = run(disk(), true);
     test.submit();
