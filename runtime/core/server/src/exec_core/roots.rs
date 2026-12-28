@@ -1306,9 +1306,20 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        store
-            .read_accounted(|snapshot| Ok(self.sees_in(actor, snapshot, labels, instance)))
+        self.visibility(actor, store, labels, instance)
             .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
     }
 
     /// Checks the same instance visibility against the snapshot of a writer turn.
@@ -1319,15 +1330,25 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = snapshot.instance_label(instance) else {
-            return false;
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
+            return Some(true);
         };
-        class.is_none_or(|class| {
-            labels
-                .label(class)
-                .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
-        })
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
+        Some(admits(label))
     }
 
     /// The person whom a policy names as the current one: the actor, or the person

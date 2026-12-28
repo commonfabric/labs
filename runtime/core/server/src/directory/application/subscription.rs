@@ -606,22 +606,31 @@ impl Subscription {
         let time = fanout
             .as_ref()
             .map_or_else(|| crate::lifecycle::now() / 1000, |f| f.time);
-        let fan_out = fanout.is_some();
         let evaluate = || {
-            let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
             let compare = || {
-                self.window.evaluate(plan, names, compute, |asked| {
-                    // A tab can close during a refresh. A later read of an
-                    // instance then lacks the session of the first read.
-                    live.application.comparable(asked) && peer.registered()
-                })
+                // A tab can close during a refresh. A later read of an
+                // instance then lacks the session of the first read.
+                let comparable =
+                    |asked: &BTreeSet<_>| live.application.comparable(asked) && peer.registered();
+                if !check_loads() || names.is_none() {
+                    return self.window.evaluate(plan, names, compute, comparable);
+                }
+                let sources = super::compose::CheckedSources::new(&live.application);
+                self.window.evaluate(
+                    plan,
+                    names,
+                    |named| {
+                        let result = compute(named.clone());
+                        if named.is_some() && sources.republished() {
+                            return compute(named);
+                        }
+                        result
+                    },
+                    comparable,
+                )
             };
-            if pin {
-                commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
-                    .ok()
-            } else {
-                Some(compare())
-            }
+            commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
+                .ok()
         };
         let (rendered, failure, dependencies) = if let Some(cache) = fanout
             && !check_loads()
