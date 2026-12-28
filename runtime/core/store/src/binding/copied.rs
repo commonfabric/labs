@@ -353,8 +353,9 @@ mod tests {
     fn a_connection_goes_back_to_its_copy() -> Result<()> {
         let (_dir, store) = opened()?;
         let (copy, copied) = store.reading_copy(0, 1)?;
-        drop(copy.reader()?);
-        let reader = copy.reader()?;
+        assert_eq!(copy.reader()?.read(value)?, [1]);
+        let mut reader = copy.reader()?;
+        assert_eq!(reader.read(value)?, [1]);
         assert_eq!(copied.refused(), None);
         assert!(copy.reader().is_err());
         assert_eq!(copied.refused(), Some(Refused::Missing("a connection")));

@@ -146,10 +146,10 @@ pub(super) struct Live {
     pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    /// In a box, because each step of an evaluation moves this value.
+    // The large parts are in boxes, because each step of an evaluation moves this
+    // value.
     pub application: Box<super::application::Worker>,
-
-    pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
+    pub reader: Box<std::cell::RefCell<commonfabric_core_store::binding::Reader>>,
     pub instance: SpaceId,
     pub generation: u64,
     pub journal_gap_gen: u64,
@@ -214,7 +214,7 @@ impl Live {
             core,
             application: Box::new(application),
 
-            reader: std::cell::RefCell::new(reader),
+            reader: Box::new(std::cell::RefCell::new(reader)),
             instance,
             generation,
             journal_gap_gen: 0,
@@ -238,7 +238,9 @@ impl Live {
     ) -> HostResult<(Self, commonfabric_core_store::binding::Copied)> {
         let (store, copied) = self.core.store().reading_copy(time, readers)?;
         let mut engine = super::application::Worker::engine(policy);
-        self.with_space_engine(|current| engine.open_copy(current, &store, self.core.space_id()))?;
+        // Load relations from the pinned snapshot into the copy's own arena.
+        // Sharing the live root would charge a rebound reference to the writer.
+        engine.open_directory(&store, self.core.space_id())?;
         let application = self.application.reading_copy(engine, &store, &copied)?;
         let reader = store.reader()?;
         let core = self.core.reading_copy(store);
@@ -3692,4 +3694,12 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
         assert!(!data.exists());
     }
     Ok(())
+}
+
+/// The functions that evaluate take a space and return it, and call each other.
+/// Each call keeps room on the stack for several copies.
+#[test]
+fn a_space_that_each_step_moves_is_small() {
+    let size = size_of::<Live>();
+    assert!(size <= 2560, "{size}");
 }
