@@ -223,12 +223,6 @@ pub(super) fn finished(
     reasons.into_iter().filter(applies)
 }
 
-/// Whether a part reads values of an instance that its page passes to it. The
-/// browser gets a reference to the instance and none of its values.
-fn reads_instances(child: &ExecutablePlan) -> bool {
-    !child.interface.member_inputs.is_empty()
-}
-
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
@@ -697,10 +691,10 @@ impl Demand {
         };
         let shows_members =
             shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
-        let reads_instances =
-            parts().any(|hash| reads_instances(&assets.entries[hash].installed.verified()));
+        let optional_lists = parts()
+            .any(|hash| composition::lists_absent(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || (looks_up_in_parts || shows_members || reads_instances) && !keeps_field
+            || (looks_up_in_parts || shows_members || optional_lists) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()

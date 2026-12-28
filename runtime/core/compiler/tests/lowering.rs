@@ -14394,6 +14394,36 @@ export default pattern((s: PatternState<State>) => {{ const near = s.mine; const
 }
 
 #[test]
+fn optional_instance_ref_lists_follow_only_constant_aliases() {
+    let source = |bindings: &str, list: &str| {
+        request(&format!(
+            r#"import {{ type InstanceRef, pattern, type PatternState, UI }} from '@commonfabric/pattern-language';
+type Board = InstanceRef<{{ items: {{ title: string }}[] }}>;
+type State = {{ mine?: Board; other?: Board }};
+export default pattern((s: PatternState<State>) => {{
+  {bindings}
+  return {{ [UI]: <div><>
+    {{(s.mine?.items ?? []).map(x => <p>{{x.title}}</p>)}}
+    {{({list} ?? []).map(x => <p>{{x.title}}</p>)}}
+  </></div> }};
+}});"#
+        ))
+    };
+    accepted(&source("const { mine: board } = s;", "board?.items"));
+    refused(
+        &source("let { mine } = s; mine = s.other;", "mine?.items"),
+        "Type error",
+    );
+    refused(&source("", r#"s.mine?.["items"]"#), "PLAN-61");
+    // A chain beyond the resolver's depth bound cannot stand for a field.
+    let mut bindings = String::from("const a0 = s.mine;");
+    for i in 1..=66 {
+        bindings.push_str(&format!("const a{i} = a{};", i - 1));
+    }
+    refused(&source(&bindings, "a66?.items"), "PLAN-61");
+}
+
+#[test]
 fn the_message_about_a_list_of_the_state_names_what_compiles() {
     let source = |helper: &str, body: &str| {
         request(&format!(

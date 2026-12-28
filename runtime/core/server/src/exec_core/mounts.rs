@@ -1078,6 +1078,9 @@ fn application(
             continue;
         };
         value.label = labels.observe(&value.label, &instance.label).ok()?;
+        if matches!(*instance.value, Value::Some(_)) {
+            value.label = labels.observe(&value.label, &named.label).ok()?;
+        }
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }

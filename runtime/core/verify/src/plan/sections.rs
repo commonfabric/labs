@@ -678,7 +678,17 @@ impl Schema<'_> {
                 .ok_or(InvalidBinding)?
                 .ty;
             let input = self.input(id)?;
-            let declared = matches!(self.ty(export.ty)?, TypeDef::Optional { .. });
+            let (present, declared) = match self.ty(export.ty)? {
+                TypeDef::Optional { value } => (*value, true),
+                _ => (export.ty, false),
+            };
+            // An absent instance supplies only list inputs to the view.
+            if absent {
+                require(
+                    matches!(self.ty(present)?, TypeDef::Array { .. }),
+                    InvalidBinding,
+                )?;
+            }
             let optional = export.optional || absent && !declared;
             let ty = match self.ty(input.ty)? {
                 TypeDef::Optional { value } if optional => *value,

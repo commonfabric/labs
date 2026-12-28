@@ -995,7 +995,7 @@ impl BrowserBindings {
     }
 
     /// Supplies the lists that `parent` reads from instances that can be absent.
-    /// [`Self::compose_inputs`] replaces those of an instance that it projects.
+    /// A field with a handle gets its arguments in [`Self::compose_inputs`].
     fn optional_lists(
         &self,
         parent: &mut world::Projection,
@@ -1013,9 +1013,10 @@ impl BrowserBindings {
         }
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
         let (labels, world) = (&mut parent.dictionary, &mut parent.world);
-        let mut lists = composition::absent_lists(&plan, caller.clearance(), labels, world)?;
-        let named = composition::named_lists(&plan, caller.clearance(), labels, world)?;
-        lists.extend(named);
+        let lists = composition::absent_lists(&plan, caller.clearance(), labels, world)?;
+        // A nested query needs a reason even for an instance with no edge.
+        // Only a successful projection below may supply its list arguments.
+        composition::named_lists(&plan, caller.clearance(), labels, world)?;
         Ok(lists)
     }
 
