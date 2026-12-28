@@ -131,11 +131,11 @@ export default pattern((s: PatternState<State>) => {
 
 - The parameter has the fields that a handler bound directly to this event can
   read, and needs no type. An `input`, a `textarea` and a `select` send
-  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
-  text components send `e.value` when their text changes or is submitted.
-  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
-  `e.files` with `oncf-files`. The compiler lists the fields if you name another
-  one.
+  `e.value` with `onInput` and `onChange`, and a checkbox and a radio button send
+  `e.checked`. The text components send `e.value` when their text changes or is
+  submitted. `cf-message-input` sends `e.message` with `oncf-send`, and
+  `cf-file` sends `e.files` with `oncf-files`. The compiler lists the fields if
+  you name another one.
 - `cf-message-input` empties its field when it sends. If the message is refused,
   the field gets the text back. If the person has typed something else by then,
   the unsent text appears below the field with buttons that add or discard it.
@@ -152,8 +152,52 @@ export default pattern((s: PatternState<State>) => {
   pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
   without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
   `detail` with all four fields.
-- An event that sends nothing, such as a click, takes an arrow without a
-  parameter.
+- An event that sends nothing, such as the submission of a form, takes an arrow
+  without a parameter.
+
+**Learn where the person pressed.** `onClick`, `onPointerDown`, `onPointerUp`
+and `onPointerMove` on a native element send `e.fractionX` and `e.fractionY`:
+the place inside the element that has the handler, from 0 at the left and top
+edges to 1 at the right and bottom ones. They are right too when the person
+presses a child of the element, and when the element is turned or scaled.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  pins: Default<{ x: number; y: number }[], []>;
+}
+
+const add = handler<{ x?: number; y?: number }, State>((e, s) => {
+  s.pins.push({ x: e.x ?? 0.5, y: e.y ?? 0.5 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <button
+        aria-label="Map. Press where the pin belongs."
+        onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+      />
+    ),
+  };
+});
+```
+
+- A press with the keyboard or by a screen reader has no place, and sends
+  neither field. Take them in optional fields of the handler.
+- Offer a second way to choose the place, such as two number fields or arrow
+  buttons, to people who do not use a pointer.
+- In a test, `ada.presses(button("Map"), { at: [0.25, 0.8] })` presses at a
+  place. Without `at`, the press has none.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -584,18 +628,24 @@ shows "This list is not available." Use `isUnavailable` to show something else
 in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
-Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish also matches whole
-records. Keep the order and the tags of a union's members when you change it: a
-reader tells the members apart by their order. No check finds a new tag, or a
-swap of members whose fields have the same types. When a field of an exported
-record cannot be computed, a reader on the same server still gets the other
-fields. A reader on another server gets no part of the record.
+Tuples and the members of a tagged union are matched whole, so adding a field to
+one member stops its readers in the same way. A wish for a single record also
+matches it whole, and a wish for a list matches its records by name. The records
+of a wished list cannot have a field that requires integrity. Keep the order and
+the tags of a union's members when you change it: a reader tells the members
+apart by their order. No check finds a new tag, or a swap of members whose
+fields have the same types. When a field of an exported record cannot be
+computed, a reader on the same server still gets the other fields. A reader on
+another server gets no part of the record.
 
-To publish records from a stored collection, select their
-fields, for example with `state.items.map(item => ({ title: item.title }))`.
-A raw stored row reference and a record containing its title have different
-types. Recompile the provider to publish names and keyed result shapes.
+To publish records from a stored collection, select their fields, for example
+with `items: state.items.map(item => ({ title: item.title }))`. Do not publish
+the collection itself with `items: state.items`: its rows are references and no
+records, so neither a wish nor an `InstanceRef` for `{ title: string }[]`
+matches it. The reader then shows nothing in its place, or what it gives for
+`isUnavailable`. For an `InstanceRef`, `cf test` reports this as `Unfit`. A wish
+has no provider in `cf test`, so a test cannot find this. Recompile the provider
+to publish names and keyed result shapes.
 
 A list, an argument or a result of a query in such an interface has one record
 type. For notes with a text or an image, declare
@@ -2675,13 +2725,10 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
-destination to the zone's `oncf-drop` handler. The handler receives the source
-row in `detail.sourceCell`. Check permission to move that row to the destination
-inside the handler, even when the source is disabled in the view.
-
-The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
-uses `board-card` for both `type` and `accept`.
+with `type`. A `cf-drop-zone` accepts that kind with `accept` and calls its
+`oncf-drop` handler. The event does not say which row was dropped, so the
+compiler refuses a handler that asks for it. Until it does, move a row with a
+button in that row, which passes the row to its handler.
 
 ## Describe a view to a screen reader
 
