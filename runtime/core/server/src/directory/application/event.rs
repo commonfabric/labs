@@ -91,17 +91,19 @@ pub(super) enum Input<'a> {
 
 type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
-/// The stored index lacks writes from this batch. A lookup needs the full
-/// list if an earlier edit changed a row of that list.
+/// A stored index lacks writes from this batch. An edit can also change
+/// which rows a filter selects by changing one of its inputs.
 fn edited_index(
-    mut edits: impl Iterator<Item = RelationId>,
+    mut edits: impl Iterator<Item = RelationId> + Clone,
     seeks: &BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
+    mut filters: impl Iterator<Item = RelationId>,
 ) -> bool {
-    edits.any(|relation| seeks.keys().any(|&(r, _)| r == relation))
+    filters.any(|input| edits.clone().any(|relation| relation == input))
+        || edits.any(|relation| seeks.keys().any(|&(r, _)| r == relation))
 }
 
 #[test]
-fn only_an_edit_of_a_looked_up_list_needs_a_full_read() {
+fn an_edit_of_a_looked_up_list_or_a_window_input_needs_a_full_read() {
     let state = RelationId(1);
     let notes = RelationId(2);
     let people = RelationId(3);
@@ -109,9 +111,26 @@ fn only_an_edit_of_a_looked_up_list_needs_a_full_read() {
         ((notes, SearchIndexId(1)), vec![0]),
         ((people, SearchIndexId(1)), vec![1]),
     ]);
-    assert!(!edited_index([state].into_iter(), &seeks));
-    assert!(edited_index([state, people].into_iter(), &seeks));
-    assert!(!edited_index([notes].into_iter(), &BTreeMap::new()));
+    assert!(!edited_index(
+        [state].into_iter(),
+        &seeks,
+        [notes].into_iter()
+    ));
+    assert!(edited_index(
+        [state].into_iter(),
+        &seeks,
+        [state].into_iter()
+    ));
+    assert!(edited_index(
+        [state, people].into_iter(),
+        &seeks,
+        std::iter::empty()
+    ));
+    assert!(!edited_index(
+        [notes].into_iter(),
+        &BTreeMap::new(),
+        std::iter::empty()
+    ));
 }
 
 pub(in crate::directory) struct Setter {
@@ -2749,14 +2768,24 @@ impl Execution<'_> {
                 // need the stored rows that refer to those instances.
                 let unresolved = !matches!(input, Input::Verb(..))
                     && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
-                // The edit can change the filter of the window that supplies
-                // a button. Review the button with the edited value and all
-                // the rows it can select.
-                super::cursor::handler(plan, handler, rows, unresolved).filter(|named| {
-                    !share || prefix.is_none() || named.window_relations().next().is_none()
-                })
+                super::cursor::handler(plan, handler, rows, unresolved)
             })
         };
+        // A review shares the handler's projection. A stored window can miss
+        // an edited row or use an old filter from a different relation.
+        let mut review_inputs = Vec::new();
+        let named = named.filter(|named| {
+            if share && let Some(edits) = prefix {
+                if named
+                    .window_relations()
+                    .any(|relation| edits.keys().any(|(key, _)| key.relation == relation))
+                {
+                    return false;
+                }
+                review_inputs.extend(named.window_inputs());
+            }
+            true
+        });
         let mut projection = match direct {
             Some((live, peer)) => {
                 let windows = named
@@ -2774,8 +2803,16 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
+            // Only the projection knows which stored fields supply the inputs.
             let edited = rows.keys().map(|(key, _)| key.relation);
-            if !full && edited_index(edited, &projection.seeks) {
+            let filters = review_inputs.iter().filter_map(|input| {
+                projection
+                    .policy
+                    .inputs
+                    .get(input)
+                    .map(|field| field.relation)
+            });
+            if !full && edited_index(edited, &projection.seeks, filters) {
                 return self.prepare(
                     input, installed, instance, handler, event, registry, true, prefix,
                 );

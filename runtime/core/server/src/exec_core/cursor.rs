@@ -84,6 +84,16 @@ impl Named {
         self.windows.keys().copied()
     }
 
+    /// The inputs whose values choose the rows in a window.
+    pub(crate) fn window_inputs(&self) -> impl Iterator<Item = InputId> + '_ {
+        self.windows.values().flat_map(|window| {
+            window.tests.iter().filter_map(|(_, bound)| match bound {
+                Bound::Input(input) => Some(*input),
+                _ => None,
+            })
+        })
+    }
+
     /// Each collection needs its own bounded order or a complete equality
     /// range. A second use removes its window in `view`. The reader binds
     /// scalars before resolving the viewer's equality keys.
