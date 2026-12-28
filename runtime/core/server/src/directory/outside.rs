@@ -257,6 +257,11 @@ pub(crate) struct Outside {
 pub(crate) struct Handoff(Arc<Mutex<Option<Next>>>);
 
 impl Handoff {
+    /// Only a request that still has authority can leave work for another turn.
+    pub(super) fn send(self, next: Next) {
+        *self.0.lock().expect("next step") = Some(next);
+    }
+
     pub(crate) fn take(&self) -> Option<Next> {
         self.0.lock().expect("next step").take()
     }
@@ -285,7 +290,7 @@ pub(super) enum Step {
     /// A view evaluated on a copy and checked against this turn.
     Copied(Box<Found>),
     /// The request goes on outside the turn.
-    Outside,
+    Outside(Handoff, Box<Next>),
     /// Nobody waits for the answer any more.
     Left,
     /// A right changed each time that the view was evaluated.
@@ -323,7 +328,7 @@ impl Outside {
         match std::mem::take(&mut self.stage) {
             Stage::Begin => {
                 let share = Share::new(policy.view_share());
-                let found = Left::during(left, || share.during(evaluate));
+                let found = share.during(|| Left::during(left, evaluate));
                 if left.is_some_and(Left::is_set) {
                     return Step::Left;
                 }
@@ -366,15 +371,17 @@ impl Outside {
                 return Self::to_the_end(left, evaluate);
             }
         };
-        *self.next.0.lock().expect("next step") = Some(Next {
-            space,
-            message: m.clone(),
-            options: options.clone(),
-            restarts: self.restarts,
-            left: left.cloned(),
-            work,
-        });
-        Step::Outside
+        Step::Outside(
+            self.next,
+            Box::new(Next {
+                space,
+                message: m.clone(),
+                options: options.clone(),
+                restarts: self.restarts,
+                left: left.cloned(),
+                work,
+            }),
+        )
     }
 
     /// Evaluates the view in the turn, however long that takes.

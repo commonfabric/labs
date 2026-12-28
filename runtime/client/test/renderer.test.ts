@@ -99,15 +99,15 @@ describe("Renderer", () => {
     });
 
     it("reviews each row in its core-assigned window and the root in slot zero", () => {
-      const reviews: [string | undefined, number][] = [];
+      const reviews: [number, string | undefined, number][] = [];
       const { root, renderer } = fixture({
-        onReview({ owningRow, windowId, action, pattern, integrity }) {
+        onReview({ subId, owningRow, windowId, action, pattern, integrity }) {
           expect({ action, pattern, integrity }).toEqual({
             action: "PlaceOrder",
             pattern: "Orders",
             integrity: ["Orders", "Displayed"],
           });
-          reviews.push([owningRow, windowId]);
+          reviews.push([subId, owningRow, windowId]);
           return undefined;
         },
       });
@@ -143,12 +143,21 @@ describe("Renderer", () => {
         ...insert(list, 2, "a"),
         ...insert({ instance: 1, list: 1 }, 3, "b"),
         ...insert({ instance: 1, list: 2 }, 4, "c"),
+        mount(5, 1, { kind: "root", subId: 2 }),
+        ...insert({ instance: 5, list: 0 }, 6, "c"),
       ])).toEqual([]);
       for (const element of root.elements("button")) {
         element.setAttribute("data-ui-action", "CancelOrder");
         element.dispatch(new Event("focusin"));
       }
-      expect(reviews).toEqual([[undefined, 0], ["a", 7], ["b", 2], ["c", 7]]);
+      expect(reviews).toEqual([
+        [1, undefined, 0],
+        [1, "a", 7],
+        [1, "b", 2],
+        [1, "c", 7],
+        [2, undefined, 0],
+        [2, "c", 7],
+      ]);
     });
 
     it("allows @ in a query or fragment and rejects userinfo and backslashes", () => {
@@ -224,6 +233,7 @@ describe("Renderer", () => {
     it("retains the children when a destination is withheld and resets an empty title", () => {
       const titles: (string | undefined)[] = [];
       const { root, renderer } = fixture({
+        isPage: (id) => id === 1,
         onTitleChange: (title) => titles.push(title),
       });
       renderer.registerTemplate(
@@ -244,6 +254,9 @@ describe("Renderer", () => {
           setHole(1, 0, undefined),
           setHole(1, 1, "Private"),
           setHole(1, 2, "<Home>"),
+          mount(2, 1, { kind: "root", subId: 2 }),
+          setHole(2, 2, "Card"),
+          { kind: "Unmount", instance: 2 },
         ]),
       ).toEqual([]);
       expect(root.descendants("a")).toHaveLength(0);
@@ -338,7 +351,7 @@ describe("Renderer", () => {
           kind: "Mount",
           instance: 2,
           templateKey: key(1, "other"),
-          parent: { kind: "root" },
+          parent: { kind: "root", subId: 1 },
         },
       ])).toEqual([]);
       expect(root.elements().map((node) => node.localName)).toEqual([

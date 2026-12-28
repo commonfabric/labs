@@ -48,6 +48,7 @@ function page(entries: [string, string][] = []) {
   const events: RenderEvent[] = [];
   const options: RendererOptions = {
     components: componentBindings,
+    isPage: (id) => id === 1,
     onEvent: (event) => events.push(event),
     urlParameters: {
       read: (name) => query.get(name),
@@ -89,6 +90,18 @@ describe("url-parameter", () => {
   });
 
   describe("cf-url-param", () => {
+    it("keeps a second subscription from reading or writing the page URL", async () => {
+      const { query, events, renderer } = page([["topic", "42"]]);
+      expect(renderer.apply([
+        mount(2, 1, { kind: "root", subId: 2 }),
+        setHole(2, 0, "part"),
+        setHole(2, 0, "changed"),
+      ])).toEqual([]);
+      await Promise.resolve();
+      expect(events).toEqual([]);
+      expect(query.get("topic")).toBe("42");
+    });
+
     it("writes each value the pattern displays and removes an empty one", () => {
       const { query, events, renderer } = page();
       expect(renderer.apply([mount(1, 1), setHole(1, 0, "")])).toEqual([]);
@@ -107,6 +120,7 @@ describe("url-parameter", () => {
       await Promise.resolve();
       expect(events).toEqual([{
         instance: 1,
+        subId: 1,
         bindingIndex: 0,
         eventType: "cf-change",
         handles: {},

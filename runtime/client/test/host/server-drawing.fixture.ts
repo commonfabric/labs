@@ -31,7 +31,7 @@ function screen(mounted: number, text: string): Change[] {
       kind: "Mount",
       instance: mounted,
       templateKey: editorKey,
-      parent: { kind: "root" },
+      parent: { kind: "root", subId: 1 },
     },
     setHole(mounted, 0, text),
   ];
