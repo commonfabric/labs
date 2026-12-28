@@ -3482,6 +3482,7 @@ impl Bindings for BrowserBindings {
                 if error.is::<Failure>()
                     && let Some(root) = &self.root
                 {
+                    // The run can have changed the rows that it read.
                     worlds.invalidate_instance(request.target.instance);
                     let generation = root.positions().generation;
                     let refused = refused(ReasonClass::Policy);

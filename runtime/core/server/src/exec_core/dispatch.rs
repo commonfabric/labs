@@ -277,7 +277,7 @@ impl Edits {
             let stored = |row: &commonfabric_core_exec::RowKey| {
                 overlay.get(key(plan, row.relation), row.id.as_bytes())
             };
-            if plan.relations[&row.relation].scope != Scope::PerSession && stored(row)?.is_none() {
+            if stored(row)?.is_none() {
                 self.edited.insert(row.clone());
             }
         }
