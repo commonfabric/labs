@@ -112,9 +112,11 @@ type ProjectionEdit =
     fields: Map<number, ProjectedColumn | undefined>;
   };
 
-// Browser deliveries can include storage rows for prediction. Only the
-// checked windows supply the labels and provenance of a reviewed control.
-function skipPredictionRow(r: FrameReader) {
+/**
+ * Consumes one storage row supplied for prediction. Only checked windows
+ * supply the labels and provenance of a reviewed control.
+ */
+export function skipPredictionRow(r: FrameReader) {
   r.u32(); // relation
   r.bytes(32);
   r.u64(); // version

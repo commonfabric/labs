@@ -1616,6 +1616,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         evidence: None,
         admitted_at_ms: now,
         random_seed: [0; 32],
+        provenance: None,
     };
     Sequencer::open(&mut store, Default::default())
         .unwrap()

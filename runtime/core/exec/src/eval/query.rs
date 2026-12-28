@@ -580,9 +580,17 @@ impl Read<'_, '_> {
         let mut params = Vec::new();
         for parameter in &query.parameters {
             self.charge(1)?;
-            let value = self
-                .evaluator
-                .query_parameter(id, parameter, &mut caller, self.labels)?;
+            let lacking = self.evaluator.partial
+                && matches!(&parameter.source, ParameterSource::Input { input }
+                    if !self.evaluator.world.inputs.contains_key(input)
+                    && !self.evaluator.world.query_parameters.contains_key(&(id, parameter.id)));
+            let value = if lacking {
+                let reason = Value::Reason(UnavailableReason::Error);
+                Datum::new(reason, self.labels.public())
+            } else {
+                self.evaluator
+                    .query_parameter(id, parameter, &mut caller, self.labels)?
+            };
             // Each expression that uses a failed value fails by itself, and so
             // does one that uses a wish whose offer is unavailable or cannot be
             // read now. Another value that is refused or not there yet stops
@@ -1262,6 +1270,7 @@ impl Read<'_, '_> {
         }
         let mut filtered: Option<Rows> = None;
         self.nodes = vec![[self.observation.clone(), self.shared.clone()]; results.len()];
+        let mut lacking = std::collections::BTreeSet::new();
         for (i, node) in query
             .nodes
             .iter()
@@ -1271,6 +1280,14 @@ impl Read<'_, '_> {
         {
             self.enter(node, i, &before)?;
             let usage = &demand[i];
+            if self.evaluator.partial && usage.uses != 0 && self.lacks(node, &lacking) {
+                if i == end {
+                    return Err(Refusal::Refused);
+                }
+                lacking.insert(i);
+                results.push(vec![self.missing_rows()]);
+                continue;
+            }
             // The first match depends on every row before it, also on those that
             // an earlier step rejected.
             let by_row = matches!(
@@ -2202,6 +2219,36 @@ impl Read<'_, '_> {
         Ok(rows)
     }
 
+    /// Whether `node` needs rows that a partial world does not have. A function
+    /// over whole arrays runs all the same, because it can use the others.
+    fn lacks(&self, node: &QueryNode, lacking: &std::collections::BTreeSet<usize>) -> bool {
+        match &node.operator {
+            Operator::Scan { relation } => !self.evaluator.world.existence.contains_key(relation),
+            Operator::Present { field } => !self
+                .evaluator
+                .world
+                .field_labels
+                .contains_key(&(field.relation, field.field)),
+            Operator::Apply { .. } | Operator::ApplyWithArguments { .. } => false,
+            operator => {
+                let mut lacks = false;
+                operator.visit_inputs(|edge| lacks |= lacking.contains(&(edge.node.0 as usize)));
+                lacks
+            }
+        }
+    }
+
+    /// Stands for the rows of a relation that a partial world does not have.
+    fn missing_rows(&self) -> OutputRow {
+        let reason = Value::Reason(UnavailableReason::Error);
+        OutputRow {
+            existence: None,
+            id: Id::from_bytes([0; 32]),
+            record: Datum::new(reason, self.labels.public()),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        }
+    }
+
     /// Passes large relation inputs as ordered keys. The parameter's array
     /// shape and each reference are checked before entering the machine.
     fn query_arrays(
@@ -2217,6 +2264,14 @@ impl Read<'_, '_> {
         for source in sources {
             let rows = &graph[source.node.0 as usize];
             self.charge(rows.len())?;
+            // Each expression that uses the missing array fails by itself.
+            if self.evaluator.partial
+                && let [row] = &rows[..]
+                && row.record.failed()
+            {
+                args.push(row.record.clone());
+                continue;
+            }
             bytes = bytes.saturating_add(rows.len().saturating_mul(128));
             if bytes > MAX_VALUE_BYTES {
                 return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
