@@ -238,6 +238,10 @@ pub struct Evaluator<'a> {
     pub(crate) unread_as_pending: bool,
     /// Set once an expression of the query needed such a result.
     pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
+    /// Set where the world lacks relations that the plan reads. An expression
+    /// that needs one of them fails by itself, and none can ask whether it is
+    /// there.
+    pub(crate) partial: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -314,6 +318,7 @@ impl<'a> Evaluator<'a> {
             isolated: false,
             unread_as_pending: false,
             needed_unread: None,
+            partial: false,
         }
     }
 

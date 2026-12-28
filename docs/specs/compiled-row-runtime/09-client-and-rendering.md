@@ -1084,6 +1084,18 @@ server's durable store (DATA-24).
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
   browser against that sink class before the host receives it.
+- **CLIENT-142.** The server computes a view without the rows of a session-scope
+  list, because it does not hold them. The client computes a query itself if
+  all its inputs are session-scope relations, bound fields, the viewer or the
+  time. If a query reads such a list and other rows as well, the client
+  evaluates it without the relations that it does not hold. An expression that
+  needs one of these relations fails by itself, also if it asks whether the
+  value is available. The client replaces the server's value of each expression
+  that succeeds this way and that fails without the lists, and the new value
+  also takes the labels of what decided that the query has a result. Every other
+  expression keeps the server's value. This does not reach rows that the server
+  computed for another list, nor a list that an embedded pattern gets as an
+  input, so an expression there finds the session-scope list empty.
 - **CLIENT-56.** A rule cannot read session-scope rows, and a plan in which
   one does is rejected.
 

@@ -1996,6 +1996,21 @@ pub(super) fn guarded_editor(
 /// A bound singleton is available for local reads. A delivered window
 /// does not establish that the browser holds an entire stored relation.
 fn local_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    // A delivered query can also read a call whose state only the server
+    // knows. The query does not list that relation among its inputs.
+    if !plan.rules.is_empty()
+        && plan
+            .reachable(query.dependencies(plan).functions)
+            .is_none_or(|functions| {
+                functions.iter().any(|id| {
+                    plan.functions[id.0 as usize]
+                        .body
+                        .contains_op(|op| matches!(op, Operation::Issue { .. }))
+                })
+            })
+    {
+        return false;
+    }
     query.inputs.iter().all(|input| match input {
         ViewInput::Relation { relation } => plan.relations[relation].scope == Scope::PerSession,
         ViewInput::Binding { input } => policy.inputs.contains_key(input),
@@ -2020,8 +2035,9 @@ pub(super) fn needs_empty_room(
     })
 }
 
-/// Keep the checked projection only where a local query lacks inputs.
-/// Its room observations must still match at the time of painting.
+/// Keep the checked projection of a query that reads a room or a list of the
+/// tab only where a local query lacks inputs. Its room observations must still
+/// match at the time of painting.
 pub(super) fn projected_rooms(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
@@ -2031,13 +2047,15 @@ pub(super) fn projected_rooms(
     outputs.retain(|(id, _), _| {
         let query = &plan.queries[id];
         let fields = query.presence_fields(plan);
-        if fields.is_empty() {
+        if fields.is_empty() && !tab_lists::reads_list(plan, policy, query) {
             return true;
         }
         if local_inputs(plan, policy, query) {
             return false;
         }
-        guarded.insert(*id, fields);
+        if !fields.is_empty() {
+            guarded.insert(*id, fields);
+        }
         true
     });
     guarded
