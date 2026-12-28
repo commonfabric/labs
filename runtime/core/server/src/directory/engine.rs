@@ -828,6 +828,15 @@ impl Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn make_room_elsewhere(&self, sub: u32) -> bool {
+        let Some(directory) = self.directory.upgrade() else {
+            return false;
+        };
+        self.peer
+            .upgrade()
+            .is_some_and(|peer| directory.make_room_elsewhere(&peer, self.space, sub))
+    }
+
     fn session_id(&self) -> SpaceId {
         self.session
     }
@@ -849,6 +858,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         directory
             .returns(space)
             .then(|| directory.fenced_for_ms(space).unwrap_or(soon))
+    }
+    fn opens_in_ms(&self) -> Option<u32> {
+        let busy = self.reads.lock().unwrap().busy.clone();
+        busy.into_iter()
+            .filter_map(|space| self.returns_in_ms(space))
+            .min()
     }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
@@ -1039,7 +1054,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, audience);
+            let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
                     Some(Ok(())) => Ok((target, current)),
@@ -1654,7 +1669,7 @@ impl Live {
                     match subs.get(&m.sub_id) {
                         None => {
                             subs.len() < peer.limits.max_subscriptions_per_session
-                                && !peer.refused_elsewhere(id, m.sub_id)
+                                && !peer.reserved_for_retry(id, m.sub_id, once)
                         }
                         // Only the owning queue may replace a resumed baseline.
                         Some(space) => {
@@ -1772,12 +1787,20 @@ impl Live {
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
+            let opened = engine.paused().is_subscribed(session, sub);
             let core = engine.core.get_mut();
             let refused = crate::queue::SpaceCore::refused_views(core, session);
+            if (opened || refused.contains(&sub))
+                && let Some((old, space)) = peer.gives_way(sub)
+                && space == id
+            {
+                crate::queue::SpaceCore::forget_refused(core, session, old);
+                peer.forget_refused(id, old);
+            }
             let mut subs = peer.subs.lock().unwrap();
             if !refused.contains(&sub) {
                 peer.forget_refused(id, sub);
-                if engine.paused().is_subscribed(session, sub) {
+                if opened {
                     subs.insert(sub, id.to_vec());
                 }
             } else {

@@ -271,8 +271,8 @@ struct Export {
   It sends no empty window, which would say that the view ends there. The
   reader asks again with an earlier row of those it has read, or for the
   first window, and leaves out the rows that it has already. So a row must
-  keep its place in its view, as in the `members` view, which is in the
-  order of the members' identities, with `everyone` last. A row that is
+  keep its place in its view. The `members` view lists groups by their
+  identifiers, then principals by identity, then `everyone`. A row that is
   added before the place that a reader has reached is not in the pages that
   follow. The rows of `members()` keep the same order (LANG-129).
 

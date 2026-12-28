@@ -168,6 +168,12 @@ pub trait SpaceCore {
         Ok(())
     }
 
+    /// Makes room for a new view if another space holds the last place
+    /// for a retry. Returns false when that space is busy.
+    fn make_room_elsewhere(&self, _id: SessionId, _sub: u32) -> bool {
+        true
+    }
+
     /// The subscriptions of a session that were refused at a limit and that a
     /// commit can bring back.
     fn refused_views(&self, _id: SessionId) -> Vec<u32> {
@@ -840,7 +846,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     .entry(acting.id)
                     .or_insert_with(|| (acting, HashSet::new()));
                 if message.space != queue.id
-                    || mode == super::ViewMode::Once && active.contains(&sub_id)
+                    || mode == super::ViewMode::Once
+                        && (active.contains(&sub_id)
+                            || self.core.refused_views(acting.id).contains(&sub_id))
                 {
                     refusal(sub_id, request_id, Refusal::Refused)
                 } else if !active.contains(&sub_id)
@@ -855,23 +863,47 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                         },
                     )
                 } else {
-                    // Refused pages take the places that open views leave. The
-                    // one with the lowest number gives way to a new view.
-                    let mut refused = self.core.refused_views(acting.id);
-                    refused.retain(|&sub| sub != sub_id);
-                    let places = queue.limits.max_subscriptions_per_session;
-                    let adds = mode != super::ViewMode::Once && !active.contains(&sub_id);
-                    let spare = places.saturating_sub(active.len() + usize::from(adds));
-                    let extra = refused.len().saturating_sub(spare);
-                    for sub in refused.into_iter().take(extra) {
-                        let read = CoreRead {
-                            worlds: &mut *read.worlds,
-                            sequencer: read.sequencer,
-                            labels: &mut *read.labels,
-                        };
-                        self.core.unsubscribe(read, acting, sub);
-                    }
                     let reply = self.core.subscribe(read, acting, message.clone())?;
+                    // A failed request needs no place unless the core keeps
+                    // the refused page to tell it when to try again.
+                    if mode != super::ViewMode::Once && !active.contains(&sub_id) {
+                        let mut refused = self.core.refused_views(acting.id);
+                        if matches!(reply, ViewReply::Delivery(_)) || refused.contains(&sub_id) {
+                            if mode == super::ViewMode::Live
+                                && !self.core.make_room_elsewhere(acting.id, sub_id)
+                            {
+                                if matches!(reply, ViewReply::Refusal(Refusal::Limit { .. })) {
+                                    let now = Instant::now();
+                                    let took = now.duration_since(self.started);
+                                    self.core.begin_wait(acting.id, &message, now, took);
+                                }
+                                self.core.unsubscribe(
+                                    CoreRead {
+                                        worlds: self.worlds,
+                                        sequencer: self.sequencer,
+                                        labels: self.labels,
+                                    },
+                                    acting,
+                                    sub_id,
+                                );
+                                session.send(refusal(
+                                    sub_id,
+                                    request_id,
+                                    Refusal::Busy {
+                                        retry_after_ms: queue.limits.retry_after_ms,
+                                    },
+                                ));
+                                return Ok(());
+                            }
+                            refused.retain(|&sub| sub != sub_id);
+                            let places = queue.limits.max_subscriptions_per_session;
+                            let spare = places.saturating_sub(active.len() + 1);
+                            let extra = refused.len().saturating_sub(spare);
+                            for sub in refused.into_iter().take(extra) {
+                                self.core.forget_refused(acting.id, sub);
+                            }
+                        }
+                    }
                     match reply {
                         ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
                             self.core.unsubscribe(

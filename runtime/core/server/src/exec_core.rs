@@ -45,6 +45,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// The public identifier of the connection that owns these subscriptions.
     fn session_id(&self) -> [u8; 32];
 
+    /// Clears a place in another space only when this one will keep the view.
+    fn make_room_elsewhere(&self, sub: u32) -> bool;
+
     /// Whether an external read has lost the recipient of this session.
     fn departed(&self) -> bool;
 
@@ -53,6 +56,11 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// After how many milliseconds an event that needs `space` can be sent
     /// again, or `None` if this host cannot serve the space.
     fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
+    /// After how many milliseconds to open a view again that shows nothing now,
+    /// because another space that it reads is in use. `None` if no such space
+    /// can be read here later. The view may not need all of these spaces, so
+    /// the first that returns counts.
+    fn opens_in_ms(&self) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
     /// The address of an instance that the page shows, wherever it is stored.
@@ -267,7 +275,7 @@ pub struct BrowserBindings {
     opening_actor: Option<PrincipalId>,
     directory_instances: Option<BTreeSet<Id>>,
     removed_instances: BTreeSet<Id>,
-    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
+    programs: provider::Programs,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     /// The field of each instance that says who has a role, here or in an instance
     /// that takes it from there.
@@ -1197,7 +1205,6 @@ impl BrowserBindings {
                 &fields,
                 &request.message.session_values,
                 labels.dictionary(),
-                false,
             );
             let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
                 return decline(ReasonClass::Invalid);
@@ -1268,6 +1275,7 @@ impl BrowserBindings {
             &|id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
+            None,
             None,
             &trail,
         )?;
@@ -1843,9 +1851,7 @@ impl BrowserBindings {
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
-            hash,
             &policy,
-            &request.held_plan_hashes,
             &request.session_values,
             read.labels.dictionary(),
         );
@@ -3008,6 +3014,7 @@ impl Bindings for BrowserBindings {
             self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
         )?;
         self.promote_instances(image, store, policy.instance)?;
+        self.promote_neighbors(image, store, &demand)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty()
@@ -3294,6 +3301,12 @@ impl Bindings for BrowserBindings {
         Ok(None)
     }
 
+    fn make_room_elsewhere(&self, id: SessionId, sub: u32) -> bool {
+        self.directory_links
+            .get(&id)
+            .is_none_or(|links| links.make_room_elsewhere(sub))
+    }
+
     fn refused_views(&self, id: SessionId) -> Vec<u32> {
         self.refused_views(id)
     }
@@ -3524,10 +3537,16 @@ impl Bindings for BrowserBindings {
                 {
                     self.peers.remove(&actor.id);
                 }
-                let wish = error.downcast_ref::<roots::WishRefused>();
                 // The client asks again for a page that shows nothing before a
-                // space has opened again.
-                if let Some(retry_after_ms) = wish.and_then(|wish| wish.waits) {
+                // space has opened again, or while one is in use (CLIENT-25). A
+                // wish does not read through the links.
+                let waits = match error.downcast_ref::<roots::WishRefused>() {
+                    Some(wish) => wish.waits,
+                    None => {
+                        (self.directory_links.get(&actor.id)).and_then(|links| links.opens_in_ms())
+                    }
+                };
+                if let Some(retry_after_ms) = waits {
                     return Ok(ViewReply::Refusal(Refusal::Busy { retry_after_ms }));
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
@@ -3907,6 +3926,10 @@ impl BrowserBindings {
 pub trait Bindings {
     /// Rebuilds the active viewer set after the worker discards its cache.
     fn restore_subscriptions(&self, _worlds: &mut Worlds) {}
+
+    fn make_room_elsewhere(&self, _id: SessionId, _sub: u32) -> bool {
+        true
+    }
 
     fn refused_views(&self, _id: SessionId) -> Vec<u32> {
         vec![]
@@ -4617,6 +4640,10 @@ impl<B: Bindings> ExecSpaceCore<B> {
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn make_room_elsewhere(&self, id: SessionId, sub: u32) -> bool {
+        self.bindings.make_room_elsewhere(id, sub)
+    }
+
     fn refused_views(&self, id: SessionId) -> Vec<u32> {
         self.bindings.refused_views(id)
     }

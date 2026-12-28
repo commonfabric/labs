@@ -151,8 +151,8 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
         ("s.text = String(day);", "invalid scalar conversion"),
         ("s.n = at + 1;", "invalid operands"),
         ("s.n = at;", "Instant is not assignable to Number"),
-        ("s.next = days;", "Number is not assignable to Optional"),
-        ("s.next = day;", "PlainDate is not assignable to Optional"),
+        ("s.next = days;", "Number is not assignable to Instant"),
+        ("s.next = day;", "PlainDate is not assignable to Instant"),
         ("s.n = new Map<Temporal.Instant, number>().size;", "key"),
         (
             "s.n = zoned.instant;",

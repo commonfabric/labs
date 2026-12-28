@@ -224,9 +224,16 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         if fragment == 0x47 {
+            // A number names one view, whose session goes on.
+            let ended = read.remaining().is_empty();
+            let resumed = if ended {
+                self.browser.resume_session()
+            } else {
+                Vec::from_iter(self.browser.resume_view(read.u32()?))
+            };
             read.finish()?;
             let mut edits = Vec::new();
-            for (sub, values) in self.browser.resume_session() {
+            for (sub, values) in resumed {
                 let values = resumed_values(values)?;
                 let fields = self.browser.stated_fields(&values);
                 let provenance = statement::Provenance {
@@ -236,7 +243,9 @@ impl Core {
                 let values = session_values(&values, &Default::default())?;
                 edits.push((sub, values, provenance.encode()?));
             }
-            self.browser.reconnect();
+            if ended {
+                self.browser.reconnect();
+            }
             let mut output = Writer::success();
             if !edits.is_empty() {
                 count(&mut output, edits.len())?;
@@ -710,6 +719,7 @@ fn read_policy(
     } else {
         None
     };
+    use commonfabric_core_exec::runtime::MemberSubject;
     let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
         read.u32()?;
         list(read, |r| {
@@ -717,8 +727,9 @@ fn read_policy(
                 id: id_from_bytes(&r.fixed()?),
                 role: read_role(r)?,
                 subject: match r.byte()? {
-                    0 => None,
-                    1 => Some(r.fixed()?),
+                    0 => MemberSubject::Everyone,
+                    1 => MemberSubject::Principal(r.fixed()?),
+                    2 => MemberSubject::Group(read_text(r)?),
                     _ => return Err(Error::Encoding),
                 },
             })
@@ -1114,7 +1125,7 @@ fn stated(page: &Provenance) -> Result<Vec<u8>> {
     .encode()
 }
 
-/// Selects the values that a new session gets. One that the message cannot hold
+/// Selects the values that a subscription gets. One that the message cannot hold
 /// stays in this tab alone.
 fn resumed_values(values: SessionFields) -> Result<SessionFields> {
     let encode = |values: &SessionFields| session_values(values, &Default::default());

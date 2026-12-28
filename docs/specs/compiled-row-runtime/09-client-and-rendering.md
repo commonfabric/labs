@@ -66,21 +66,25 @@ dedicated worker.
   ends, and continues with it on the next session (CONN-15), so a draft in a
   session-scope field survives a lost connection for as long as the page
   stays open. The server evaluates some of the views that read such a field,
-  and a new session starts without its value. The `subscribe` that continues
-  a view therefore carries the values that the tab gave to the session-scope
-  fields that the view reads, encoded as in an `event`, and the `first` is
-  evaluated with them. They carry no labels, so the client leaves out a
-  value whose field does not protect it at least as strictly as its label,
-  or that refers to a row, and forgets it. It keeps, but does not send,
+  and a new session starts without its value. So does a view of a new version
+  of the pattern (CLIENT-26). The `subscribe` that continues a view carries
+  the values that the tab gave to its session-scope fields, encoded as in an
+  `event`. The server evaluates the `first` with them. These values carry no
+  labels. For a field that the server reads, the client leaves out a value
+  that refers to a row or whose field does not protect it at least as strictly
+  as its label. When the session ends, the client forgets such a value. For
+  a field that only the browser reads, the tab keeps the draft and sends
+  typed text only if both the field and the value are public. This lets a
+  new version move the view to the server. The tab keeps, but does not send,
   values that are too large for the message, and a value that an event may
   have replaced, if the event has no outcome yet or ended without the client
   knowing which value it left. If it leaves out a value, or sends one, the
   `subscribe` names no positions, because changes alone would not correct a
-  view that shows it. The server drops all values of the message if it does
-  not name the plan, or if one of them is not a value that an edit in that
-  plan could have sent. The fields of an embedded pattern are not carried. A
-  view of a branch does not continue, because its branch ends with the
-  connection. A client that keeps a replica holds the confirmed rows, the
+  view that shows it. The server checks each value against the plan of the
+  `first`. It drops a value that an edit in that plan could not have sent
+  and keeps the other valid values. The fields of an embedded pattern are
+  not carried. A view of a branch ends when its connection ends. A client
+  that keeps a replica holds the confirmed rows, the
   plans, the pending events, and the session-scope partitions in it as well,
   across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
@@ -465,9 +469,11 @@ states what a committed outcome and a refusal carry:
   way. The other views of the session stay open. A page whose own space the
   server cannot open asks again until it opens, and says so after ten seconds.
 
-  A `subscribe` that is refused with a bound is not lost. The client removes
-  what the view showed, says which limit was reached, and keeps the
-  subscription. The server keeps it too, as one of the session's
+  When a mounted view receives a refusal with a bound for its `subscribe`,
+  the client removes what the view showed, says which limit was reached,
+  and keeps the subscription. A retry brings the values of the tab and their
+  provenance from that request until the view opens again. The server also
+  keeps the subscription as one of the session's
   subscriptions, until the session ends, the client sends `unsubscribe`, the
   session has no free subscription for it, or the person may no longer read
   the space. When a commit changes, adds, or removes a row of the view's own
@@ -489,10 +495,32 @@ states what a committed outcome and a refusal carry:
   loaded, because it cannot tell who could read the row.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
+  The client uses the same subscription identifier. The new view replaces
+  the open one.
   Views whose template hash changed are mounted again. The client does not
   send the refused event again, because the action the person took was
   drawn by a plan that no longer applies. It tells the person that the
-  action was not applied.
+  action was not applied. An update of the pattern also ends its open views,
+  and the client subscribes to them again in the same way. A view can end for
+  another reason, such as a lost access. The server then refuses the new
+  subscription, and the client removes the view. The values that the
+  tab gave to its session-scope fields stay with the instance, because a field
+  keeps its number in every version of the pattern
+  ([DATA-6](05-data-model.md)). A field that nobody edited shows the
+  default of the new version. The client shows a value only if the new version
+  still has the field with the session scope and its type takes the value, and
+  the server applies the same rule to the values of the `subscribe`. An event
+  that is unanswered during the update changes these fields as it does
+  without one: if it commits, its writes replace the values that the person
+  gave before it, and if it is refused, the values stay. The elements of the
+  view are made again, so the focus, the place of the caret, and what a person
+  opened or scrolled are lost. If the new version has no place for a text that
+  the person typed into a field of the instance that the view shows, the
+  client says once that a typed text could not be kept.
+
+  When a save moves the instance to another plan, the server can end the
+  open view with `busy` (CLIENT-25) or close the connection with `restart`.
+  The client subscribes again after the stated time or when it reconnects.
 
 ### Templates and holes
 
@@ -544,7 +572,12 @@ A template holds:
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
   handle. One event can carry arguments of both kinds. No closure from the
-  pattern runs on the main thread.
+  pattern runs on the main thread. A press, release or move
+  of a pointer on a native element supplies its place as fractions of that
+  element's box. The host supplies no place for an activation without a
+  pointer, and the argument's optional field is then absent. It does not
+  supply the size of the element, which follows from the values shown there,
+  or the pointer's place in the window, from which the size can be calculated.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
@@ -1451,8 +1484,9 @@ collaboration were compared against the real-time targets:
   activation can succeed. It keeps a text that the server refused. If an event
   committed at positions that the view has not reached, its rows can still
   come, and the field keeps the text at the first refusal, unless the core gave
-  the field an older text before. The message of a refusal stays until something
-  that the person did after it commits. A repeated activation ends without a
+  the field an older text before. The view removes its refusal message when the
+  person dismisses it, when a later action commits or when a new press begins.
+  It removes the message before checking visibility for that same press. A repeated activation ends without a
   message if that answer commits or refuses the first one, and the control is
   then gone or discloses something else. After any other answer it is refused.
   A direct activation gives evidence only of what the person could see, so the

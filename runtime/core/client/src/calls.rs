@@ -476,21 +476,24 @@ fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
             json!({"position":u64::from_le_bytes(position.as_slice().try_into()?)}),
         ));
     }
-    let subject = |s| match s {
-        Subject::Everyone => "everyone".into(),
-        Subject::Principal(p) => MlDsa65Did::from_digest(p.0).to_string(),
+    let subject = |s| -> Result<String> {
+        match s {
+            Subject::Group(_) => Err(usage("Invalid reviewed subject").into()),
+            Subject::Everyone => Ok("everyone".into()),
+            Subject::Principal(p) => Ok(MlDsa65Did::from_digest(p.0).to_string()),
+        }
     };
     let action =
         space_verb(verb as u32, bytes).ok_or_else(|| usage("Invalid reviewed arguments"))?;
     let terms = match action {
         SpaceVerb::Grant(s, role) => {
-            json!({"subject":subject(s),"role":format!("{role:?}").to_lowercase()})
+            json!({"subject":subject(s)?,"role":format!("{role:?}").to_lowercase()})
         }
-        SpaceVerb::Revoke(s) => json!({"subject":subject(s)}),
+        SpaceVerb::Revoke(s) => json!({"subject":subject(s)?}),
         SpaceVerb::Delete(id) => json!({"space":MlDsa65Did::from_digest(id).as_str()}),
         SpaceVerb::Invite(i) => json!({
             "id":hex::encode(i.id),"role":format!("{:?}",i.role).to_lowercase(),
-            "addressee":i.addressee.map(|p|subject(Subject::Principal(p))),
+            "addressee":i.addressee.map(|p| MlDsa65Did::from_digest(p.0).to_string()),
             "max_uses":i.max_uses,"expires_at_ms":i.expires_at_ms,"note":i.note,
             "space_name":i.space_name,"inviter_name":i.inviter_name,
             "secret_digest":i.secret.map(|s|hex::encode(content_hash(s)))
