@@ -4,7 +4,11 @@ import {
   PendingEventsStore,
 } from "../../client/src/host/pending-events.ts";
 import { changedReview, type UnseenReview } from "@commonfabric/client";
-import { holderLocation, refusalMessage } from "../src/row/mount.ts";
+import {
+  filesForView,
+  holderLocation,
+  refusalMessage,
+} from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { spy, stub } from "@std/testing/mock";
@@ -367,6 +371,63 @@ function first(generation: bigint, subId = 1): FirstMessage {
 
 const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
   ({ class: "evidence", unseen, value }) satisfies UnseenReview;
+
+describe("filesForView()", () => {
+  it("reads from each instance with the token of the current connection", async () => {
+    const base = new URL("https://shell.invalid/page");
+    let token = "first";
+    const current = () => token;
+    const page = filesForView(base, current, {
+      space: "page",
+      instance: "one",
+    });
+    const part = filesForView(base, current, {
+      space: "other",
+      instance: "two",
+    });
+    const requests: unknown[] = [];
+    using _fetch = stub(globalThis, "fetch", (url, init) => {
+      const headers = new Headers(init?.headers);
+      requests.push([
+        String(url),
+        headers.get("Authorization"),
+        headers.get("X-CF-Space"),
+        JSON.parse(String(init?.body)),
+      ]);
+      return Promise.resolve(new Response("picture"));
+    });
+    const location = { view: 3, row: "row", column: 4 };
+    const { signal } = new AbortController();
+    await page!.read(location, signal);
+    token = "renewed";
+    await part!.read(location, signal);
+    expect(requests).toEqual([
+      ["https://shell.invalid/api/fetch", "Bearer first", "page", {
+        space: "page",
+        instance: "one",
+        ...location,
+      }],
+      ["https://shell.invalid/api/fetch", "Bearer renewed", "other", {
+        space: "other",
+        instance: "two",
+        ...location,
+      }],
+    ]);
+  });
+
+  it("offers no file session for a branch or a view without an instance", () => {
+    const base = new URL("https://shell.invalid/");
+    const current = () => "token";
+    expect(
+      filesForView(base, current, {
+        space: "page",
+        instance: "one",
+        branch: 0n,
+      }),
+    ).toBeUndefined();
+    expect(filesForView(base, current, { space: "page" })).toBeUndefined();
+  });
+});
 
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
