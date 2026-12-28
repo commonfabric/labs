@@ -45,7 +45,23 @@ static ACTIVE_BYTES: Semaphore = Semaphore::const_new(ACTIVE_BUDGET);
 // they never take room from a reader with an open page. It holds five copies
 // of a board with 29,000 rows, which take 91 MB each.
 const DORMANT_BUDGET: usize = 512 * 1024 * 1024;
+#[cfg(not(test))]
 static DORMANT_BYTES: Semaphore = Semaphore::const_new(DORMANT_BUDGET);
+
+#[cfg(not(test))]
+fn dormant_bytes() -> &'static Semaphore {
+    &DORMANT_BYTES
+}
+
+/// Each test thread has an allowance of its own, so that a test can fill it.
+#[cfg(test)]
+fn dormant_bytes() -> &'static Semaphore {
+    thread_local! {
+        static BYTES: &'static Semaphore =
+            Box::leak(Box::new(Semaphore::const_new(DORMANT_BUDGET)));
+    }
+    BYTES.with(|bytes| *bytes)
+}
 
 type Viewer = (LineageId, [u8; 32], [u8; 32]);
 
@@ -1398,14 +1414,30 @@ impl Worlds {
     }
 
     /// Reserves room for a large projection that no subscription reads. The
-    /// ones of this space that were used least recently make room for it. One
-    /// that belongs to a connection has no later reader.
+    /// ones of this space that were used least recently make room for it, if
+    /// they hold enough. The indexes of filters go before any of them, as they
+    /// cost less to build again. A projection that belongs to a connection has
+    /// no later reader.
     fn reserve_dormant(&mut self, projection: &mut Projection) -> bool {
         if projection.session.is_some() {
             return false;
         }
         while !projection.reserve(true) {
+            let mut others = self.entries.values_mut().filter(|entry| entry.dormant);
+            if projection.forget_filters() > 0 || others.any(|entry| entry.forget_filters() > 0) {
+                continue;
+            }
             let dormant = self.entries.iter().filter(|(_, entry)| entry.dormant);
+            let held = dormant.clone().map(|(_, entry)| entry.reserved());
+            let room = dormant_bytes().available_permits() + held.sum::<usize>();
+            let own = if projection.dormant {
+                projection.reserved()
+            } else {
+                0
+            };
+            if projection.retained_bytes > room + own {
+                return false;
+            }
             let Some((&oldest, _)) = dormant.min_by_key(|(_, entry)| entry.last_use) else {
                 return false;
             };
@@ -2069,6 +2101,10 @@ impl Projection {
         ProviderExpiry::row(self.expiry, time)
     }
 
+    fn reserved(&self) -> usize {
+        self.reservation.as_ref().map_or(0, |r| r.num_permits())
+    }
+
     /// Drops the indexes of filters, which a later read builds again, and gives
     /// back their bytes. Returns how many there were.
     fn forget_filters(&mut self) -> usize {
@@ -2086,14 +2122,15 @@ impl Projection {
     // between the two allowances reserves all bytes in the new one first.
     fn reserve(&mut self, dormant: bool) -> bool {
         let allowance = if dormant {
-            &DORMANT_BYTES
+            dormant_bytes()
         } else {
             &ACTIVE_BYTES
         };
         let bytes = self.retained_bytes;
-        let held = match &self.reservation {
-            Some(permit) if self.dormant == dormant => permit.num_permits(),
-            _ => 0,
+        let held = if self.dormant == dormant {
+            self.reserved()
+        } else {
+            0
         };
         if bytes > held {
             let Ok(extra) = allowance.try_acquire_many((bytes - held) as u32) else {
@@ -4170,6 +4207,41 @@ export const Page=pattern((s:PatternState<State>)=>{
     }
 
     #[test]
+    fn dormant_worlds_give_up_their_filter_indexes_before_one_of_them_goes() -> HostResult<()> {
+        let rows: Vec<_> = (0..1_600)
+            .map(|n| placed(n, &format!("{n}{}", "a".repeat(12 * 1024)), n))
+            .collect();
+        let mut cache = Worlds::default();
+        let leave =
+            |cache: &mut Worlds, n: u8| cache.set_subscription((SessionId(n.into()), 1), None);
+        let sizes = |cache: &Worlds| -> Vec<_> {
+            let entries = cache.entries.values();
+            entries
+                .map(|e| (e.dormant, e.retained_bytes, e.reserved()))
+                .collect()
+        };
+        filtered(&mut cache, 1, &[(&rows, None)])?;
+        leave(&mut cache, 1);
+        let (_, indexed, _) = sizes(&cache)[0];
+        assert_eq!(sizes(&cache), [(true, indexed, indexed)]);
+        // The second world fits once neither has an index.
+        filtered(&mut cache, 2, &[(&rows, None)])?;
+        let mut bare = cache.entries.pop_last().unwrap().1;
+        let index = bare.forget_filters();
+        drop(bare);
+        assert!(index > 0);
+        filtered(&mut cache, 2, &[(&rows, None)])?;
+        let free = dormant_bytes().available_permits();
+        let elsewhere = free - (indexed - 2 * index);
+        let _elsewhere = dormant_bytes().try_acquire_many(elsewhere as u32).unwrap();
+        leave(&mut cache, 2);
+        let bare = (true, indexed - index, indexed - index);
+        assert_eq!(sizes(&cache), [bare, bare]);
+        assert_eq!(dormant_bytes().available_permits(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn two_images_that_fit_without_their_filter_indexes_are_both_kept() -> HostResult<()> {
         const ROWS: u64 = 2_000;
         let rows = |text: usize| -> Vec<_> {
@@ -4248,8 +4320,19 @@ export const Page=pattern((s:PatternState<State>)=>{
         assert!(cache.reserve_dormant(&mut entry));
         assert!(readers(&cache).len() <= 2);
         assert!(readers(&cache).contains(&0));
-        entry.retained_bytes = DORMANT_BUDGET + 1;
+        // None is dropped for a world that does not fit without them either.
+        drop(entry);
+        cache.retain_projection(&plan, viewer(2), large(MAX_CACHED_PROJECTION_ROWS + 1));
+        let kept = readers(&cache);
+        assert!(kept.contains(&2));
+        let elsewhere = dormant_bytes().available_permits();
+        let _elsewhere = dormant_bytes().try_acquire_many(elsewhere as u32).unwrap();
+        let mut entry = large(1);
+        entry.retained_bytes = DORMANT_BUDGET - elsewhere + 1;
         assert!(!cache.reserve_dormant(&mut entry));
+        assert_eq!(readers(&cache), kept);
+        entry.retained_bytes -= 1;
+        assert!(cache.reserve_dormant(&mut entry));
         assert_eq!(readers(&cache), [0]);
     }
 
