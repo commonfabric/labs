@@ -98,9 +98,15 @@ pub enum Told {
     Places,
 }
 
-/// An answer states no lists if their changes take more bytes than this. The
-/// browser then keeps what its own run did. A step counts as 36 bytes, and a
-/// value as the memory that it takes.
+/// How a page receives changes of its lists.
+pub struct ListDelivery {
+    pub told: Told,
+    /// Counts the packed changes and the evidence that stays on the server.
+    pub bytes: fn(&ListChanges) -> Option<usize>,
+}
+
+/// Bound the work of collecting steps and the size of the packed result
+/// separately. The browser keeps what its own run did above either limit.
 const MAX_LIST_BYTES: usize = 262_144;
 
 /// Collects what `run` changed in the tab of its event. `owner` names the
@@ -115,13 +121,14 @@ pub fn tab_changes(
     run: &Run,
     owner: ([u8; 32], u32),
     labels: &mut LabelDictionary,
-    told: Told,
+    delivery: ListDelivery,
 ) -> Option<TabChanges> {
+    let told = delivery.told;
     let def = plan.handlers.get(&handler)?;
     let mut lists = (told != Told::Nothing)
         .then(|| list_changes(plan, def, world, run, labels, told))
         .flatten();
-    let rows: PlanSet<_> = lists
+    let mut rows: PlanSet<_> = lists
         .iter()
         .flatten()
         .filter_map(|(id, list)| list.withheld.is_none().then_some(*id))
@@ -143,6 +150,14 @@ pub fn tab_changes(
                 }
             }
         }
+    }
+    // Measure the values that remain after withholding references. Fields
+    // cannot name rows of a list that the answer leaves out.
+    if let Some(changes) = &lists
+        && (delivery.bytes)(changes).is_none_or(|n| n > MAX_LIST_BYTES)
+    {
+        lists = None;
+        rows.clear();
     }
     let values = session_values(plan, def, world, run, owner, labels, &rows)
         // An older page would take back what its own run did to the other fields.

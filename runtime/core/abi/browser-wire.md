@@ -388,10 +388,12 @@ transport carries unchanged.
   identifier. After the optional lists comes a list of the fields whose values
   the tab keeps, each a u32 relation and a u32 field. Both this list and the
   fields of tag 4 ascend strictly by relation and field. The server sends tag 5
-  only to a session that names `tab-list-changes`. A zero-length blob leaves
-  rows unchanged. To confirm a window change, the correlated delta appends an
-  optional 32-byte cursor and a u32 count after the edit list, including an
-  explicit zero edit count when the rows are unchanged.
+  only to a session that names `tab-list-changes`. A tag 5 blob always begins
+  with the event identifier and plan hash.
+- A zero-length frame delta blob leaves rows unchanged. To confirm a window
+  change, the correlated delta appends an optional 32-byte cursor and a u32
+  count after the edit list, including an explicit zero edit count when the rows
+  are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob

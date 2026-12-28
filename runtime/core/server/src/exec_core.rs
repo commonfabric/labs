@@ -1591,7 +1591,10 @@ impl BrowserBindings {
                 &run,
                 (policy.instance, policy.partition),
                 dictionary,
-                peer.map_or(client::Told::Nothing, |peer| peer.told()),
+                client::ListDelivery {
+                    told: peer.map_or(client::Told::Nothing, |peer| peer.told()),
+                    bytes: commonfabric_core_abi::list_change_bytes,
+                },
             );
             if let Some(changes) = returned {
                 self.session_results.insert(

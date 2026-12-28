@@ -1139,8 +1139,12 @@ server's durable store (DATA-24).
   the ordinals count the rows of both. Only a session that may know what decided
   a change gets such a note, and the note does not state the confidentiality. An
   outcome whose changes exceed a budget of 262,144 bytes states no lists,
-  and the client keeps what its own run did. Each step costs 36 bytes plus
-  the memory allocated for its values.
+  and the client keeps what its own run did. The server applies this limit
+  twice. While collecting the changes it counts 36 bytes per step plus the
+  memory allocated for its values. Before returning them it counts the packed
+  lists, including labels before projection, row references and positions, plus
+  the encoded labels of withheld lists and values. If it cannot pack them, it
+  states no lists.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the

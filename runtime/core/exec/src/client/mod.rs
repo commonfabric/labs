@@ -41,8 +41,8 @@ pub use image::{
     storage_columns, update_rows, valid_input,
 };
 pub use session::{
-    ListChange, ListChanges, ListPlace, ListStep, ListValue, SessionResult, TabChanges, Told,
-    tab_changes,
+    ListChange, ListChanges, ListDelivery, ListPlace, ListStep, ListValue, SessionResult,
+    TabChanges, Told, tab_changes,
 };
 pub use tab_lists::{TabLists, TabValues};
 
