@@ -49,6 +49,7 @@ fn resolve(
     key: PolicyKey,
     definition: &PolicyDef,
     data: Option<&FactoredLabel>,
+    projected: bool,
 ) -> Result<Declaration> {
     let unavailable = || Error::PolicyUnavailable(key);
     if definition.authorship.is_some()
@@ -68,6 +69,18 @@ fn resolve(
     };
     let mut result = Declaration::default();
     for clause in &definition.confidentiality.clauses {
+        // Only the projection can resolve a live role. It evaluates the
+        // entire clause, including any named readers alongside the role.
+        if projected
+            && clause.alternatives.iter().any(|atom| {
+                atom.kind == atom_kind::USER
+                    && atom.guards.is_empty()
+                    && atom.evidence.is_empty()
+                    && matches!(atom.parameters.as_slice(), [AtomParameter::Input { .. }])
+            })
+        {
+            continue;
+        }
         let mut alternatives = Vec::new();
         let mut current = false;
         for a in &clause.alternatives {
@@ -141,8 +154,8 @@ fn carries(clause: &[Atom], alternatives: &[Atom]) -> bool {
 // LABEL-53. A proposed conjunction must entail the live confidentiality
 // clauses and retain or strengthen every integrity requirement.
 fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<()> {
-    let old = resolve(key, current, None)?;
-    let new = resolve(key, proposed, None)?;
+    let old = resolve(key, current, None, false)?;
+    let new = resolve(key, proposed, None, false)?;
     if !can_write(&old.label, &new.label)
         || !labels::retains_floor(&current.integrity, &proposed.integrity)
     {
@@ -154,6 +167,7 @@ fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<
 /// Only a restore replaces the carried evidence. Rehearsed writes come
 /// from the trusted branch executor and still require writer-fit.
 pub(super) enum Action<'a> {
+    Project,
     Inspect,
     Branch(PrincipalId),
     Restore(Input, &'a binding::LaterColumns<'a>),
@@ -235,7 +249,7 @@ impl Policy {
             &mut row.clone(),
             None,
             None,
-            Action::Inspect,
+            Action::Project,
         )?;
         let failures = std::mem::take(&mut self.failures);
         let raised = FactoredLabel::new(std::mem::take(&mut self.raised), vec![])?;
@@ -323,6 +337,7 @@ impl Policy {
         evidence: &[IntegrityAtom],
         data: &FactoredLabel,
         writing: bool,
+        projecting: bool,
     ) -> Result<Label> {
         let relation = location.relation;
         let def = &self.declarations.plan(plan).relations[&relation.relation];
@@ -339,7 +354,7 @@ impl Policy {
             .map(|id| {
                 def.fields
                     .get(&FieldId(id))
-                    .ok_or(Error::WriteDenied(location))
+                    .ok_or(Error::Undeclared(location))
             })
             .transpose()?;
         let floor = field.and_then(|f| f.floor);
@@ -360,7 +375,13 @@ impl Policy {
                 continue;
             }
             let key = (relation.lineage, id);
-            let rule = resolve(key, self.declarations.policy(plan, key)?, Some(data))?;
+            let projected = projecting && !self.declarations.overrides.contains_key(&key);
+            let rule = resolve(
+                key,
+                self.declarations.policy(plan, key)?,
+                Some(data),
+                projected,
+            )?;
             for required in rule.floor {
                 if !integrity_satisfies_floor(
                     evidence,
@@ -414,6 +435,7 @@ impl Policy {
             &[],
             &FactoredLabel::default(),
             false,
+            false,
         )?;
         Ok(self.failures.is_empty() && floor.confidentiality.is_empty())
     }
@@ -436,6 +458,7 @@ impl Policy {
             evidence,
             &self.class(row.labels.existence)?,
             true,
+            false,
         )?;
         Ok(())
     }
@@ -463,7 +486,7 @@ impl Policy {
             field: None,
         };
         let (actor, fresh) = match action {
-            Action::Inspect => (None, None),
+            Action::Inspect | Action::Project => (None, None),
             Action::Branch(actor) => (Some(actor), None),
             Action::Restore(input, _) => (Some(input.actor), Some(author(input))),
         };
@@ -487,6 +510,7 @@ impl Policy {
             evidence,
             &combine(&base, &derived, &[])?,
             actor.is_some(),
+            matches!(action, Action::Project),
         )?;
         let declared = combine(&base, &FactoredLabel::new(rule, vec![])?, &[])?;
         let old = combine(
@@ -551,7 +575,14 @@ impl Policy {
             let declaring = self.declarations.having(store, plan, relation, |def| {
                 def.fields.contains_key(&FieldId(id))
             })?;
-            let rule = self.check(declaring, at, integrity, &data, actor.is_some())?;
+            let rule = self.check(
+                declaring,
+                at,
+                integrity,
+                &data,
+                actor.is_some(),
+                matches!(action, Action::Project),
+            )?;
             // A label without a value stays too. Without it, everybody who may
             // read the row would learn that there is no value.
             if !row.fields.contains_key(&id) && !row.field_labels.contains_key(&id) {
@@ -593,9 +624,13 @@ impl Policy {
             let shape = if let Action::Restore(_, later) = action {
                 row.key_label(later.index_keys(index), resolve)
             } else {
-                let declaring = self.declarations.having(store, plan, relation, |def| {
-                    !matches!(index, Index::Declared(id) if !def.indexes.contains_key(&SearchIndexId(id)))
-                })?;
+                let declaring = match index {
+                    Index::Declared(id) => {
+                        let index = SearchIndexId(id);
+                        self.declarations.ordering(store, plan, relation, index)?
+                    }
+                    _ => plan,
+                };
                 let def = &self.declarations.plan(declaring).relations[&relation.relation];
                 row.index_label(def, index, resolve)
             };

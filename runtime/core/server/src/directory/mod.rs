@@ -318,6 +318,9 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub use application::COMPOSITIONS;
 pub use application::{Child, attach};
 mod calls;
 pub mod catalog;
@@ -365,6 +368,8 @@ pub mod measurement {
         ),
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
+        /// A page computed by the queue for this principal after a change.
+        QueuedProjection([u8; 32]),
         Checkpoint(usize),
         JournalAppend(bool),
         JournalMaintenance(bool),
@@ -384,8 +389,8 @@ pub mod measurement {
 
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
-pub(crate) use create::{Shared, Turn, rewind_files};
-pub(crate) use routing::{DeliveryQueue, Peer};
+pub(crate) use create::{Shared, Turn, retry_ms, rewind_files};
+pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
 mod admin;
 mod branch;
 mod source;

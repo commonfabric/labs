@@ -95,6 +95,11 @@ pub struct Element {
     events: Vec<String>,
 }
 
+/// Whether the bytes of a message contain a text.
+pub fn carries(message: &ServerMessage, text: &str) -> bool {
+    holds(&message.encode().unwrap(), text)
+}
+
 /// A snapshot in DOM order, including any refusal in this render batch.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct View {
@@ -224,6 +229,7 @@ impl Drop for Renderer {
 struct Viewer {
     signer: u8,
     socket: Socket,
+    connected: bool,
     core: Core,
     renderer: Renderer,
     view: View,
@@ -234,6 +240,16 @@ struct Viewer {
     held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
+    /// What the server sent since the page opened.
+    received: Vec<u8>,
+    /// What the core told the renderer since `commands_hold` last asked.
+    commands: Vec<u8>,
+}
+
+/// Whether `bytes` contain `text` in the encoding of rows and commands.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(text.len()).any(|part| part == text)
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -262,6 +278,7 @@ impl Viewer {
         let mut viewer = Self {
             signer,
             socket,
+            connected: true,
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
@@ -270,12 +287,15 @@ impl Viewer {
             positions: first.positions,
             held: vec![],
             delivered: 0,
+            received: vec![],
+            commands: vec![],
         };
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
+        self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
         let bytes = self.renderer.read();
         if bytes.is_empty() {
@@ -292,6 +312,7 @@ impl Viewer {
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
         let mut bytes = message.encode().unwrap();
+        self.received.extend(&bytes);
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
         let reply = self.core.deliver(&bytes);
@@ -388,6 +409,13 @@ impl Harness {
     pub async fn install(plan: CompiledPlan, signers: &[u8]) -> Self {
         let dir = Self::seed(&plan, signers);
         Self::start(dir, plan, signers).await
+    }
+
+    /// Serves a space of `owner` whose page nobody opens yet, for a page that
+    /// can be refused.
+    #[allow(dead_code)]
+    pub async fn unopened(plan: CompiledPlan, owner: u8) -> Self {
+        Self::start(Self::seed(&plan, &[owner]), plan, &[]).await
     }
 
     /// Opens viewers in order with only the owner named in the member list.
@@ -507,6 +535,20 @@ impl Harness {
         note_reader: Option<u8>,
         policy: Option<commonfabric_core_server::directory::CreationPolicy>,
     ) -> Self {
+        let providers = Self::seed_members(dir.path(), &plan, signers, note_reader);
+        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
+        app.providers = providers;
+        app
+    }
+
+    /// Stores what `members` installs, and returns the instance and the page of
+    /// each root in the collection.
+    pub(super) fn seed_members(
+        path: &std::path::Path,
+        plan: &CompiledPlan,
+        signers: &[u8],
+        note_reader: Option<u8>,
+    ) -> BTreeMap<String, ([u8; 32], u32)> {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
             plan::*,
@@ -520,12 +562,11 @@ impl Harness {
             instances::{InterfaceCell, InterfaceRow, Labeled},
             schema::{Value as Stored, key::Kind},
         };
-        let path = dir.path();
         let reader = decode_executable(&plan.plan_bytes).unwrap();
         let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
         let title = contract.outputs.first_key_value().unwrap().0.0;
         let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
-        let mut inputs = stored_inputs(&plan, &reader);
+        let mut inputs = stored_inputs(plan, &reader);
         let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (relation, field));
         installed::create(path, SPACE, &key(signers[0]), &reader);
@@ -639,9 +680,7 @@ impl Harness {
                 .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
                 .unwrap();
         }
-        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
-        app.providers = providers;
-        app
+        providers
     }
 
     /// Saves an edit of the pattern, and opens each page again with its plan.
@@ -794,14 +833,20 @@ impl Harness {
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
             viewer.send(ClientMessage::Event(event.clone())).await;
-            let frame = viewer.frame().await;
+            // Changes of other people can come before the answer.
+            let frame = loop {
+                let frame = viewer.frame().await;
+                if !frame.outcomes.is_empty() {
+                    break frame;
+                }
+            };
             let [receipt] = frame.outcomes.as_slice() else {
                 panic!("Expected one settlement, got {:?}", frame.outcomes)
             };
             assert_eq!(receipt.client_event_id, event.client_event_id);
             outcome = Some(receipt.kind.clone());
             for (index, peer) in self.viewers.iter_mut().enumerate() {
-                if index != submission.actor {
+                if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
                 }
             }
@@ -834,11 +879,13 @@ impl Harness {
         let reply = viewer.core.deliver(b"CRAB\x01\x47\0\0\0\0");
         match success(&reply) {
             [] => None,
-            // A count of one, the subscription's number, and a blob.
+            // A count of one, the subscription's number, the values, and what
+            // the page states about them.
             edits => {
                 assert_eq!(edits[..4], 1u32.to_le_bytes());
                 assert_eq!(edits[4..8], viewer.subscription.to_le_bytes());
-                Some(edits[12..].to_vec())
+                let (length, edits) = edits[8..].split_first_chunk().unwrap();
+                Some(edits[..u32::from_le_bytes(*length) as usize].to_vec())
             }
         }
     }
@@ -877,20 +924,33 @@ impl Harness {
         assert_eq!(changed, 1);
     }
 
-    /// Continues the same page on a new session of its person.
+    /// Closes the connection of a page, which then misses every change until it
+    /// reconnects.
     #[allow(dead_code)]
-    pub async fn reconnect(&mut self, index: usize) {
+    pub async fn disconnect(&mut self, index: usize) {
+        let viewer = &mut self.viewers[index];
+        // The server can have ended the connection already.
+        let _ = viewer.socket.close(None).await;
+        viewer.connected = false;
+    }
+
+    /// Continues the same page on a new session of its person. Returns the
+    /// answer: a frame has only what changed, and a first image the whole page.
+    #[allow(dead_code)]
+    pub async fn reconnect(&mut self, index: usize) -> ServerMessage {
         let held = self.viewers[index].held.clone();
-        self.reconnect_holding(index, held).await;
+        self.reconnect_holding(index, held).await
     }
 
     /// Continues the same page and names the plans that it holds.
     #[allow(dead_code)]
-    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
+    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
         let values = self.resumed_values(index);
+        if self.viewers[index].connected {
+            self.disconnect(index).await;
+        }
         let viewer = &mut self.viewers[index];
-        // The server can have ended the connection already.
-        let _ = viewer.socket.close(None).await;
+        viewer.connected = true;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -928,14 +988,31 @@ impl Harness {
             _ => panic!("Expected a page, got {message:?}"),
         };
         viewer.deliver(&message, mode);
+        message
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
-        let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
-        let bytes = ServerMessage::First(first).encode().unwrap();
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(text.len()).any(|part| part == text)
+        carries(&ServerMessage::First(self.first(signer).await), text)
+    }
+
+    /// The page as the server sends it to a new session of `signer`.
+    #[allow(dead_code)]
+    pub async fn first(&self, signer: u8) -> FirstMessage {
+        let page = connect_view(self.addr, SPACE, self.hash, signer, false, self.root);
+        page.await.1
+    }
+
+    /// Whether the server sent `text` to an open page.
+    #[allow(dead_code)]
+    pub fn received(&self, index: usize, text: &str) -> bool {
+        holds(&self.viewers[index].received, text)
+    }
+
+    /// Whether the core told the renderer `text` since the last call.
+    #[allow(dead_code)]
+    pub fn commands_hold(&mut self, index: usize, text: &str) -> bool {
+        holds(&std::mem::take(&mut self.viewers[index].commands), text)
     }
 
     /// Waits until the server ends a page's connection. Before that, the page
@@ -981,12 +1058,13 @@ impl Harness {
     /// Why the server refuses the page to a new session of this signer, if it does.
     pub async fn refusal(&self, signer: u8) -> Option<Refusal> {
         let mut socket = authenticate(self.addr, SPACE, signer).await;
-        let instance = self.viewers[0].socket.instance.to_vec();
+        let prefix = format!("/spaces/{}", hex(&[SPACE; 32]));
+        let instance = bootstrap(self.addr, &prefix, Some(self.hash)).await;
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 1,
             request_id: 1,
             space: installed::id(SPACE).to_vec(),
-            instance,
+            instance: instance.to_vec(),
             view: self.root,
             parameters: vec![],
             window: ViewWindow {

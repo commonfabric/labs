@@ -1,8 +1,11 @@
 //! Windowed, labeled view outputs kept separately from the handler image.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::{
     Reference, RowKey,
+    availability::{Outcome, Unavailable},
     eval::{OutputRow, QueryOutput},
     runtime::QueryOrder,
 };
@@ -14,19 +17,40 @@ use commonfabric_core_store::schema::Value as Stored;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub existence: Label,
+    /// Why the list could not be computed. It then has no rows, and
+    /// `existence` is the label of the failure.
+    pub reason: Option<UnavailableReason>,
     pub rows: Vec<Row>,
     pub support: crate::runtime::RowTable<Row>,
     pub(super) members: crate::runtime::RowTable<Row>,
 }
+
+impl Output {
+    /// The output of a list whose place shows a reason.
+    pub fn failed(failure: &Unavailable, labels: &LabelDictionary) -> Result<Self, Refusal> {
+        Ok(Self {
+            existence: portable(labels, &failure.label)?,
+            reason: Some((&failure.reason).into()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Whether a list of the image shows a reason. Only a page that understands
+/// `list-reason` can draw one (CONN-5).
+pub fn has_reason(image: &Image) -> bool {
+    image.values().any(|output| output.reason.is_some())
+}
+
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
 pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
-pub type Delivered = PlanTable<(QueryId, u32), QueryOutput>;
+pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
-/// Visits list windows in the plan's slot order, rightmost child first.
-fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+/// Visits regions and lists in slot order, rightmost child first.
+fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
     let mut nodes = vec![root];
     std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
@@ -34,11 +58,18 @@ fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. } => nodes.extend(children),
-                TemplateNode::List { window, .. } => return Some(window),
+                TemplateNode::Region { .. } | TemplateNode::List { .. } => return Some(node),
                 _ => {}
             }
         }
         None
+    })
+}
+
+fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+    regions_and_lists(root).filter_map(|node| match node {
+        TemplateNode::List { window, .. } => Some(window),
+        _ => None,
     })
 }
 
@@ -105,12 +136,15 @@ pub struct Mount {
     pub instance: Id,
     pub plan: PlanHash,
     pub view: ViewId,
-    pub changes: Changes,
+    /// A message that names a part as unchanged keeps this allocation, and a
+    /// paint skips a part that still has it.
+    pub changes: Arc<Changes>,
 }
 
-/// The slot of a member that the server could not draw (CLIENT-41). `parent`
-/// counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
-/// tell an instance that is missing from one that is refused.
+/// The slot of an instance or a sub-pattern that the server could not draw
+/// (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on the
+/// server, so a viewer cannot tell an instance that is missing from one that is
+/// refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
@@ -121,7 +155,8 @@ pub struct Undrawn {
 
 pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
-pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
+/// The label as it is sent, if it has such a form.
+pub fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
     let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
     if !shape.exchange_units().is_empty() {
         return Err(Refusal::Refused);
@@ -191,7 +226,7 @@ impl Field {
         datum: &Datum,
         labels: &LabelDictionary,
     ) -> Result<Self, Refusal> {
-        // The projection carries only a site ID. Bound inputs stay in the
+        // The projection carries only a number. Bound inputs stay in the
         // originating world and never become caller-controlled arguments.
         let inner = match &*datum.value {
             Value::Some(v) => v,
@@ -375,6 +410,24 @@ pub fn pack_window(
     pack_output(evaluator, display, id, output, labels)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Field {
+    /// Replaces a value by what the browser shows for it, under its labels.
+    fn show(&mut self, bytes: Vec<u8>) {
+        let label = self
+            .labels
+            .iter()
+            .cloned()
+            .reduce(|a, b| commonfabric_core_kernel::join_labels(&a, &b))
+            .unwrap_or_default();
+        *self = Self {
+            value: Some(Stored::Opaque(bytes)),
+            labels: vec![label],
+            ..withheld()
+        };
+    }
+}
+
 fn withheld() -> Field {
     Field {
         wrapped: false,
@@ -489,19 +542,74 @@ pub fn release_links(
                     _ => None,
                 };
                 if let Some(value) = value {
-                    let label = field
-                        .labels
-                        .iter()
-                        .cloned()
-                        .reduce(|a, b| commonfabric_core_kernel::join_labels(&a, &b))
-                        .unwrap_or_default();
-                    *field = Field {
-                        value: Some(Stored::Opaque(value.into_bytes())),
-                        labels: vec![label],
-                        ..withheld()
-                    };
+                    field.show(value.into_bytes());
                 } else {
                     *field = withheld();
+                }
+            }
+        }
+    }
+}
+
+/// What a page may do with an instance that it shows (CLIENT-41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Opening {
+    /// It opens after an act of the person.
+    Asks,
+    /// The page opens it. Everybody may know what chose it.
+    Public,
+    /// The page opens it. A private value chose it, so its subscription says so
+    /// (`Choice::Private`).
+    Private,
+}
+
+/// The address of an instance that a page shows, which the page opens with a
+/// subscription of its own (CLIENT-41).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartAddress {
+    pub opening: Opening,
+    pub address: String,
+}
+
+impl PartAddress {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = vec![self.opening as u8];
+        bytes.extend(self.address.as_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (opening, address) = bytes.split_first()?;
+        Some(Self {
+            opening: match opening {
+                0 => Opening::Asks,
+                1 => Opening::Public,
+                2 => Opening::Private,
+                _ => return None,
+            },
+            address: String::from_utf8(address.to_vec()).ok()?,
+        })
+    }
+}
+
+/// The addresses of the parts in one image, by view, row and column.
+#[cfg(not(target_arch = "wasm32"))]
+pub type PartAddresses = PlanMap<(ViewId, Id, FieldId), PartAddress>;
+
+/// Replaces the reference to each part by the address that the page opens. A
+/// part that the page does not show has no address and keeps its reference.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn release_parts(image: &mut Image, parts: &PartAddresses) {
+    if parts.is_empty() {
+        return;
+    }
+    for (&(view, _), output) in image {
+        for row in &mut output.rows {
+            for (&column, field) in &mut row.fields {
+                if let Some(part) = parts.get(&(view, row.id, FieldId(column))) {
+                    field.show(part.encode());
                 }
             }
         }
@@ -531,6 +639,65 @@ pub fn withhold_outside_links(
             }
         }
     }
+}
+
+/// The label of an optional value and of its wrappers.
+fn wrapped_label(datum: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
+    let mut value = datum;
+    let mut label = datum.label.clone();
+    while let Value::Some(child) = &*value.value {
+        label = crate::cfc::join(labels, &label, &child.label)?;
+        value = child;
+    }
+    Ok(label)
+}
+
+/// A list supplies the template of its items on the list node itself.
+fn row_templates(plan: &ExecutablePlan, id: ViewId) -> Vec<TemplateId> {
+    let mut roots: Vec<_> = plan.views[&id].template.into_iter().collect();
+    for template in plan.templates.values() {
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::List { view, item, .. } = node
+                && *view == id
+            {
+                roots.push(*item);
+            }
+        }
+    }
+    roots
+}
+
+/// The arms of a conditional event share a column. Only the selected arm
+/// can say which field the control edits.
+fn selected_templates(
+    plan: &ExecutablePlan,
+    roots: &[TemplateId],
+    row: &OutputRow,
+) -> Result<PlanSet<TemplateId>, Refusal> {
+    let fields = row.fields()?;
+    let mut pending = roots.to_vec();
+    let mut selected = PlanSet::new();
+    while let Some(id) = pending.pop() {
+        if !selected.insert(id) {
+            continue;
+        }
+        let template = &plan.templates[&id];
+        for node in regions_and_lists(&template.root) {
+            if let TemplateNode::Region {
+                selector,
+                arms,
+                default,
+            } = node
+            {
+                let field = template.holes[selector].field;
+                let arm = fields
+                    .get(&field.0)
+                    .map_or(*default, |value| render::selected(value, arms, *default));
+                pending.extend(arm);
+            }
+        }
+    }
+    Ok(selected)
 }
 
 fn pack_output(
@@ -563,9 +730,14 @@ fn pack_output(
     }
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
-    let mut restricted = PlanTable::new();
+    let mut restricted = PlanTable::<_, Vec<_>>::new();
+    let mut edited = PlanSet::new();
+    let mut bindings = PlanTable::new();
+    let mut conditional = PlanSet::new();
     let mut display_only = PlanSet::new();
+    let mut members = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
+        members.extend(projected::member_holes(template).map(|h| template.holes[&h].field));
         let mut targets = None;
         for (key, hole) in &template.holes {
             if matches!(
@@ -579,25 +751,37 @@ fn pack_output(
             if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
-                restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
             }
-            if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
-                && plan.text_editor(template_id, *key).is_none()
-                && !targets
+            if matches!(hole.sink, SinkClass::ComponentProperty { .. })
+                && targets
                     .get_or_insert_with(|| render::hole_targets(&template.root))
                     .get(key)
-                    .is_some_and(|target| target.local)
+                    .copied()
+                    .unwrap_or_default()
+                    .text_control(plan, hole)
             {
-                let mut ty = hole.ty;
-                while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
-                    ty = value;
-                }
-                if plan.types[ty.0 as usize] == TypeDef::String {
-                    restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
+                if let Some(editor) = plan.text_editor(template_id, *key) {
+                    edited.insert(hole.field);
+                    let slot = (editor.input, editor.field);
+                    if bindings
+                        .insert(hole.field, slot)
+                        .is_some_and(|other| other != slot)
+                    {
+                        conditional.insert(hole.field);
+                    }
                 }
             }
         }
     }
+    let roots = (!conditional.is_empty()).then(|| row_templates(plan, id));
     let rows: Vec<Row> = output
         .rows
         .iter()
@@ -610,29 +794,55 @@ fn pack_output(
                     return Err(crate::cfc::Cause::Clearance.refused());
                 }
             }
+            let selected = roots
+                .as_deref()
+                .map(|templates| selected_templates(plan, templates, row))
+                .transpose()?;
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
                 // Withhold only the destination. The
                 // link's children have independent display checks.
-                if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
+                let optional = || {
+                    ty.optional || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                };
+                if (*datum.value == Value::Undefined
+                    && (display_only.contains(&FieldId(id))
+                        || members.contains(&FieldId(id)) && !optional()))
                     || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
                         .map_err(|_| Refusal::Refused)?
                     || !crate::cfc::readable(datum, display, labels)
                         .map_err(|_| Refusal::Refused)?
                 {
-                    if !display_only.contains(&FieldId(id)) {
+                    if !display_only.contains(&FieldId(id)) && !members.contains(&FieldId(id)) {
                         return Err(crate::cfc::Cause::Clearance.refused());
                     }
                     fields.insert(id, withheld());
                     continue;
                 }
                 let blank;
-                let datum = if let Some(&(template, hole)) = restricted.get(&FieldId(id))
-                    && render::Target::default()
+                // The arms of a conditional control share one column. The
+                // renderer checks the value again for the arm that it mounts.
+                let targets = restricted.get(&FieldId(id));
+                let mut shown = targets.is_none();
+                for &(template, hole) in targets.into_iter().flatten() {
+                    if conditional.contains(&FieldId(id))
+                        && selected
+                            .as_ref()
+                            .is_some_and(|active| !active.contains(&template))
+                    {
+                        continue;
+                    }
+                    let target = render::Target::default();
+                    if target
                         .display(template, hole, datum, evaluator, display, labels)?
-                        .is_none()
-                {
+                        .is_some()
+                    {
+                        shown = true;
+                        break;
+                    }
+                }
+                let datum = if !shown {
                     let value = if ty.optional
                         || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     {
@@ -642,7 +852,14 @@ fn pack_output(
                     } else {
                         Value::Text("".into())
                     };
-                    blank = Datum::new(value, labels.public());
+                    // The column of an editor keeps its label. A session that
+                    // may read public data only then gets the same answer with
+                    // and without a stored text.
+                    let mut label = labels.public();
+                    if edited.contains(&FieldId(id)) {
+                        label = wrapped_label(datum, labels)?;
+                    }
+                    blank = Datum::new(value, label);
                     &blank
                 } else {
                     datum
@@ -669,6 +886,7 @@ fn pack_output(
         })
         .collect::<Result<_, Refusal>>()?;
     let packed = Output {
+        reason: None,
         support: Default::default(),
         existence: portable(labels, &existence)?,
         rows,
@@ -754,8 +972,7 @@ pub fn pack_reference(
     support_row(evaluator, display, key, labels, Some(selected))
 }
 
-// Application references can follow only shared rows. Member views and
-// direct exports select columns in the session's own partition.
+// The row belongs to everybody or to this session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -764,9 +981,7 @@ pub(super) fn support_row(
     selected: Option<&PlanKeys<FieldUse>>,
 ) -> Result<Row, Refusal> {
     let plan = evaluator.plan();
-    if !evaluator.in_scope(key)
-        || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
-    {
+    if !evaluator.in_scope(key) {
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];
@@ -807,7 +1022,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let value = crate::cfc::project_field(
+        let mut value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -818,6 +1033,9 @@ pub(super) fn support_row(
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 return Err(Refusal::Refused);
             }
+        }
+        if crate::cfc::lost(plan, address, Some(&value)) {
+            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
@@ -942,7 +1160,7 @@ pub(super) fn restore_delta(
     labels: &mut LabelDictionary,
     previous: Option<(&Image, &Delivered, &Changes)>,
 ) -> Result<Delivered, Refusal> {
-    let mut outputs = PlanTable::new();
+    let mut outputs = Delivered::new();
     let mut sources = PlanTable::new();
     if let Some((before, _, _)) = previous {
         for &(id, window) in before.keys() {
@@ -959,7 +1177,7 @@ pub(super) fn restore_delta(
             if sources.get(&key) != Some(&Some(id)) {
                 return None;
             }
-            let prior = delivered.get(&key)?;
+            let prior = delivered.get(&key)?.as_ref().ok()?;
             let mut changed = Vec::new();
             if let Some(changes) = edits.get(&(id, window)) {
                 for change in changes {
@@ -975,11 +1193,23 @@ pub(super) fn restore_delta(
             Some((prior, crate::table(changed)))
         });
         let mut positions = None;
+        let existence = labels
+            .intern(rows.existence.clone())
+            .map_err(|_| Refusal::Refused)?;
+        if let Some(reason) = rows.reason {
+            let failure = Unavailable {
+                label: existence,
+                reason: reason.into(),
+            };
+            // Rows of another view of this query stay, as they do below.
+            if !matches!(outputs.get(&key), Some(Ok(shown)) if !shown.rows.is_empty()) {
+                outputs.insert(key, Err(failure));
+            }
+            continue;
+        }
         let mut output = QueryOutput {
             rows: Vec::new(),
-            existence: labels
-                .intern(rows.existence.clone())
-                .map_err(|_| Refusal::Refused)?,
+            existence,
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
@@ -998,15 +1228,11 @@ pub(super) fn restore_delta(
             let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
                 let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
-                // Only the server may supply a display encoding. It cannot
-                // replace an event argument or a general reference column.
+                // Only the server may supply a display encoding, and only for a
+                // column that a link, a title or a part shows.
                 if let Some(Stored::Opaque(bytes)) = &field.value
-                    && plan
-                        .templates
-                        .values()
-                        .filter(|t| t.view == id)
-                        .flat_map(|t| t.holes.values())
-                        .any(|h| {
+                    && plan.templates.values().filter(|t| t.view == id).any(|t| {
+                        t.holes.values().any(|h| {
                             h.field.0 == key
                                 && matches!(
                                     h.sink,
@@ -1014,7 +1240,8 @@ pub(super) fn restore_delta(
                                         | SinkClass::OutsideLink
                                         | SinkClass::Title
                                 )
-                        })
+                        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
+                    })
                 {
                     let [label] = field.labels.as_slice() else {
                         return Err(Refusal::InvalidInput);
@@ -1061,7 +1288,7 @@ pub(super) fn restore_delta(
             });
         }
         if !output.rows.is_empty() || !outputs.contains_key(&key) {
-            outputs.insert(key, output);
+            outputs.insert(key, Ok(output));
         }
     }
     Ok(outputs)
@@ -1101,7 +1328,7 @@ pub fn checked_owners(
     display: Clearance,
     image: &Image,
     labels: &mut LabelDictionary,
-) -> Result<Vec<(TemplateId, OutputRow)>, Refusal> {
+) -> Result<Vec<projected::Owner>, Refusal> {
     let plan = evaluator.plan();
     let scene = check_output(
         Evaluator { ..*evaluator },
@@ -1119,11 +1346,10 @@ pub fn checked_owners(
         return Ok(Vec::new());
     }
     if !image.contains_key(&(request.view, 0))
-        || plan.templates.values().any(|t| {
-            projected::sites(&t.root)
-                .iter()
-                .any(|site| matches!(site, TemplateNode::MemberView { .. }))
-        })
+        || plan
+            .templates
+            .values()
+            .any(|t| projected::member_holes(t).next().is_some())
     {
         return projected::owners(evaluator, request, display, image, labels);
     }
@@ -1165,7 +1391,7 @@ fn check_output(
                 }
                 for ((q, _), output) in delivered.iter_mut() {
                     if *q == query {
-                        for row in &mut output.rows {
+                        for row in output.iter_mut().flat_map(|o| &mut o.rows) {
                             if let Value::Record(fields) = Rc::make_mut(&mut row.record.value) {
                                 fields.remove(&field.0);
                             }
@@ -1205,9 +1431,10 @@ fn check_output(
 pub fn walk(
     plan: &ExecutablePlan,
     request: &BrowserSubscription,
-    mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal>,
+    mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal>,
 ) -> Result<(), Refusal> {
-    let root = read(request.view, None)?;
+    // Without its own row a page has no place for a reason.
+    let root = read(request.view, None)?.map_err(|_| Refusal::Refused)?;
     render::scene(
         plan,
         request.plan,
@@ -1264,6 +1491,10 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
             .unwrap_or_default();
         if old.get(&id).is_none_or(|o| o.existence != existence) {
             edits.push(Edit::Existence(existence));
+        }
+        let reason = after_output.and_then(|o| o.reason);
+        if before_output.and_then(|o| o.reason) != reason {
+            edits.push(Edit::Reason(reason));
         }
         let mut order = vec![];
         for r in before {
@@ -1388,6 +1619,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
         for edit in edits {
             match edit {
                 Edit::Existence(label) => output.existence = label.clone(),
+                Edit::Reason(reason) => output.reason = *reason,
                 Edit::Remove(id) => {
                     positions
                         .get(id)
@@ -1788,8 +2020,9 @@ pub(super) fn needs_empty_room(
     })
 }
 
-/// Keep the checked projection only where a local query lacks inputs.
-/// Its room observations must still match at the time of painting.
+/// Keep the checked projection of a query that reads a room or a list of the
+/// tab only where a local query lacks inputs. Its room observations must still
+/// match at the time of painting.
 pub(super) fn projected_rooms(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
@@ -1799,13 +2032,15 @@ pub(super) fn projected_rooms(
     outputs.retain(|(id, _), _| {
         let query = &plan.queries[id];
         let fields = query.presence_fields(plan);
-        if fields.is_empty() {
+        if fields.is_empty() && !tab_lists::reads_list(plan, policy, query) {
             return true;
         }
         if local_inputs(plan, policy, query) {
             return false;
         }
-        guarded.insert(*id, fields);
+        if !fields.is_empty() {
+            guarded.insert(*id, fields);
+        }
         true
     });
     guarded
@@ -1906,7 +2141,7 @@ pub(super) fn overlay(
             }
         }
         if !drafts.copies.is_empty() {
-            for row in &mut output.rows {
+            for row in output.iter_mut().flat_map(|o| &mut o.rows) {
                 replace(&drafts, body, root, &mut row.record, labels)?;
             }
         }
@@ -2271,12 +2506,12 @@ mod tests {
         let next =
             restore_delta(&plan, &staged, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        for (i, row) in next[&query].rows.iter().enumerate() {
-            let expected = &fresh[&query].rows[i];
+        for (i, row) in next[&query].as_ref().unwrap().rows.iter().enumerate() {
+            let expected = &fresh[&query].as_ref().unwrap().rows[i];
             assert_eq!(row.id, expected.id);
             assert_eq!(row.record, expected.record);
             assert!(matches!(*row.order, QueryOrder::Ordinal(n) if n == i as u64));
-            let prior = &old[&query].rows[(i + 49) % 50];
+            let prior = &old[&query].as_ref().unwrap().rows[(i + 49) % 50];
             assert_eq!(
                 Rc::ptr_eq(&row.record.value, &prior.record.value),
                 !matches!(i, 3 | 8)
@@ -2313,8 +2548,14 @@ mod tests {
         let next =
             restore_delta(&plan, &after, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        assert_ne!(next[&query].rows[0].record, old[&query].rows[0].record);
-        assert_eq!(next[&query].rows[0].record, fresh[&query].rows[0].record);
+        assert_ne!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            old[&query].as_ref().unwrap().rows[0].record
+        );
+        assert_eq!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            fresh[&query].as_ref().unwrap().rows[0].record
+        );
     }
 
     #[test]
@@ -2332,6 +2573,39 @@ mod tests {
         apply(&mut image, &edits).unwrap();
         assert_eq!(image, after);
         assert!(diff(&image, &after).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_address_of_a_part_replaces_only_its_reference() {
+        let (view, column) = (ViewId(1), 0);
+        let mut image = window(2);
+        for row in &mut image.get_mut(&(view, 0)).unwrap().rows {
+            let reference = Field {
+                value: Some(Stored::Ref(*row.id.as_bytes())),
+                labels: vec![Label::default()],
+                ..withheld()
+            };
+            row.fields.insert(column, reference);
+        }
+        let before = image.clone();
+        let id = image[&(view, 0)].rows[1].id;
+        for opening in [Opening::Asks, Opening::Public, Opening::Private] {
+            let part = PartAddress {
+                opening,
+                address: "cf://host/did:key:z/cfrow1:00".into(),
+            };
+            let parts = [((view, id, FieldId(column)), part.clone())];
+            release_parts(&mut image, &parts.into_iter().collect());
+            let rows = &image[&(view, 0)].rows;
+            assert_eq!(rows[0], before[&(view, 0)].rows[0]);
+            let Some(Stored::Opaque(bytes)) = &rows[1].fields[&column].value else {
+                panic!("No address")
+            };
+            assert_eq!(PartAddress::decode(bytes), Some(part));
+        }
+        assert_eq!(PartAddress::decode(&[]), None);
+        assert_eq!(PartAddress::decode(b"\x03cf://host"), None);
     }
 
     #[test]

@@ -19,10 +19,10 @@ use harness_records::{
     EventLabels, Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName,
     LoopClass, LoopTool, MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody,
     Owed, PromptEvidence, PromptRole, RESULT_SCHEMA_HEADING, RecordedPart, ReplacementMethod,
-    ResponseId, RunEnded, RunOutcome, RunStatus, SchemaPlace, SessionId, ShownOutcome, ShownView,
-    SnapshotProfile, Stamp, StatusChanged, Subject, TerminalReport, TerminalState, Timestamp,
-    ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage, UsageRecord, UsageTotal,
-    Verdict,
+    ReportedSources, ResponseId, RunEnded, RunOutcome, RunStatus, SchemaPlace, SessionId,
+    ShownOutcome, ShownView, SnapshotProfile, Stamp, StatusChanged, Subject, TerminalReport,
+    TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage,
+    UsageRecord, UsageTotal, Verdict,
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
@@ -43,8 +43,10 @@ use crate::{
     usage,
 };
 
-/// What the model is told at the request after which two remain (AGENT-10).
-const LIMIT_NOTE: &str = "After this request, two model requests remain in this run.";
+/// How the notice begins that the model is sent at the request after which
+/// two remain (AGENT-10).
+const LIMIT_NOTICE: &str = "Host turn budget: two model turns remain after this call, and the run \
+                            fails if they end without your final response. Stop gathering and finish.";
 
 /// How the notice begins that the model is sent after a blank response
 /// (AGENT-17).
@@ -157,6 +159,7 @@ pub(crate) struct RunState {
     pub(crate) usage: Vec<UsageRecord>,
     pub(crate) children: Vec<ChildRecord>,
     pub(crate) resources: Vec<CallResource>,
+    pub(crate) sources: ReportedSources,
     /// The result the model submitted (AGENT-16).
     pub(crate) result: Option<Value>,
     /// How the model ended the turn.
@@ -221,7 +224,7 @@ impl RunState {
                 MessageSource::Loop => {
                     for note in &message.parts {
                         match note.content.as_text() {
-                            Some(LIMIT_NOTE) => self.warned = true,
+                            Some(text) if text.starts_with(LIMIT_NOTICE) => self.warned = true,
                             Some(text) if text.starts_with(BLANK_NOTICE) => {
                                 self.blank_noticed_at = Some(self.step);
                             }
@@ -321,6 +324,7 @@ impl RunState {
                 self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 self.resources.extend(call_resources(outcome));
+                self.sources.add(outcome);
                 if record.outcome.disposition != Disposition::Ok {
                     return Ok(());
                 }
@@ -1106,6 +1110,27 @@ impl Run {
             .then_some(LoopTool::Finish)
     }
 
+    /// What the model is told at the request after which two remain. Only a
+    /// run that is offered `submit_result`, and whose result is still to
+    /// come, is told to call it. Its acceptance ends a run that is not also
+    /// offered `finish` and owes no receipt.
+    fn limit_text(&self) -> String {
+        let offered = &self.live.profile().loop_tools;
+        let submit = if !offered.contains(&LoopTool::SubmitResult) || self.state.result.is_some() {
+            ""
+        } else if offered.contains(&LoopTool::Finish)
+            || (self.owed().iter()).any(|owed| matches!(owed, Owed::Receipt { .. }))
+        {
+            " Call submit_result on the next turn."
+        } else {
+            " Call submit_result on the next turn; an accepted result ends the run."
+        };
+        format!(
+            "{LIMIT_NOTICE}{submit} This notice applies only to this user turn; subsequent user \
+             requests have a fresh budget."
+        )
+    }
+
     /// Goes on after a step whose response held no text and no tool call.
     /// The model is told so once in a run, and a second such response fails
     /// the run, as one does that used the last of its model requests
@@ -1264,7 +1289,7 @@ impl Run {
             return Err(Stop::Fail(failure::limit(LimitName::Cost)));
         }
         if !self.state.warned && limits.model_requests - self.state.step == 3 {
-            self.note(LIMIT_NOTE.into())?;
+            self.note(self.limit_text())?;
         }
         self.fit().await?;
         let (attempt, number, started, response) = self.attempts().await?;
@@ -1772,11 +1797,13 @@ impl Run {
         Box::pin(self.close_started(restored)).await?;
         self.pending.append(&mut self.last_attempt);
         let mut resources = self.state.resources.clone();
+        let mut sources = self.state.sources.clone();
         let mut closed = 0;
         for event in &self.pending {
             if let EventBody::ToolCallOutcome(outcome) = &event.body {
                 closed += 1;
                 resources.extend(call_resources(outcome));
+                sources.add(outcome);
             }
         }
         let mut spent = self.state.usage.clone();
@@ -1851,6 +1878,7 @@ impl Run {
                 usage: usage::run(&spent, children),
                 children: self.state.children.clone(),
                 resources,
+                sources,
             };
             let ended = Box::new(RunEnded {
                 report: report.clone(),

@@ -15,8 +15,9 @@ use harness_records::{
     Digest, Disposition, Ending, EndpointAddress, EnforcementMode, EventBody, EventKind, HeldValue,
     IngestSource, Label, LimitName, LoopClass, LoopTool, MessageSource, NotOffered, NoticeBody,
     Owed, PartContent, Profile, ProfileChoice, ProfileOwed, PromptPart, PromptRole, ProviderSource,
-    ReducedAssurance, RunOutcome, RunStatus, SchemaPlace, SecretDigest, SecretValue, SessionId,
-    ShownView, StatedOrigin, ToolEffect, ToolEndpoint, TrustKind, Usage, Verdict,
+    ReducedAssurance, ReportedSource, ReportedSources, RunOutcome, RunStatus, SchemaPlace,
+    SecretDigest, SecretValue, SessionId, ShownView, Source, SourceRead, StatedOrigin, ToolEffect,
+    ToolEndpoint, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
@@ -1549,8 +1550,34 @@ async fn t_agent_3_a_gateway_that_refuses_a_credential_fails_the_run_at_once() {
     assert_eq!(world.script.seen().len(), 1);
 }
 
+/// What the model is told at the request after which two remain, with what a
+/// run is told of `submit_result`.
+fn limit_notice(submit: &str) -> String {
+    format!(
+        "Host turn budget: two model turns remain after this call, and the run fails if they end \
+         without your final response. Stop gathering and finish.{submit} This notice applies only \
+         to this user turn; subsequent user requests have a fresh budget."
+    )
+}
+
+/// The notices about the limit on requests that each request holds.
+fn limit_notices(world: &World) -> Vec<Vec<String>> {
+    world
+        .script
+        .seen()
+        .iter()
+        .map(|request| {
+            prompts(&request.context)
+                .into_iter()
+                .map(|(_, text)| text)
+                .filter(|text| text.contains("two model"))
+                .collect()
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn t_agent_16_a_run_with_five_requests_is_told_at_the_third_that_two_remain() {
+async fn t_agent_16_a_run_with_five_requests_is_told_at_the_third_that_two_remain_and_to_finish() {
     let mut profile = profile();
     profile.limits.model_requests = 5;
     let world = World::new(profile, vec![look()]);
@@ -1566,17 +1593,69 @@ async fn t_agent_16_a_run_with_five_requests_is_told_at_the_third_that_two_remai
     let failure = failure_of(&report.outcome);
     assert_eq!(failure.class.as_str(), "limit");
     assert_eq!(failure.limit, Some(LimitName::ModelRequests));
-    let seen = world.script.seen();
-    assert_eq!(seen.len(), 5);
-    let told = |index: usize| {
-        prompts(&seen[index].context)
-            .iter()
-            .any(|(_, text)| text == "After this request, two model requests remain in this run.")
-    };
+    let told = vec![limit_notice("")];
     assert_eq!(
-        [told(0), told(1), told(2), told(3), told(4)],
-        [false, false, true, true, true]
+        limit_notices(&world),
+        [vec![], vec![], told.clone(), told.clone(), told]
     );
+}
+
+#[tokio::test]
+async fn t_agent_16_only_a_run_that_is_offered_submit_result_is_told_to_call_it() {
+    // Each run has three requests, so the first is the one after which two
+    // remain.
+    let ends = " Call submit_result on the next turn; an accepted result ends the run.";
+    let goes_on = " Call submit_result on the next turn.";
+    for (tools, receipt, submit) in [
+        (vec![], false, ""),
+        (vec![LoopTool::Finish], false, ""),
+        (vec![LoopTool::SubmitResult], false, ends),
+        (vec![LoopTool::SubmitResult], true, goes_on),
+        (
+            vec![LoopTool::SubmitResult, LoopTool::Finish],
+            false,
+            goes_on,
+        ),
+    ] {
+        let mut profile = profile();
+        profile.limits.model_requests = 3;
+        profile.loop_tools = tools.clone();
+        if receipt {
+            profile.owes = vec![ProfileOwed::Receipt {
+                name: "sent".into(),
+            }];
+        }
+        let world = World::new(profile, receipt_tools());
+        world.script.push((0..3).map(|_| says("done")));
+        let session = world.open("one").await;
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        assert_eq!(
+            limit_notices(&world)[0],
+            [limit_notice(submit)],
+            "a run that is offered {tools:?} and owes a receipt: {receipt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t_agent_16_a_run_with_two_requests_is_told_nothing_of_its_limit() {
+    let mut profile = profile();
+    profile.limits.model_requests = 2;
+    let world = World::new(profile, vec![look()]);
+    world
+        .script
+        .push([calls(&[("look", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(limit_notices(&world), [vec![], Vec::<String>::new()]);
 }
 
 #[tokio::test]
@@ -3147,6 +3226,128 @@ async fn t_agent_19_the_record_keeps_a_prompts_influence_apart_from_its_stated_l
         events[1].labels.as_ref().unwrap().conversation,
         secret("alice")
     );
+}
+
+#[tokio::test]
+async fn tool_6_the_report_lists_what_the_run_showed_its_model() {
+    let page = |before, rows, more| SourceRead {
+        source: Source::Query {
+            address: "cf://bakery.example/orders/openOrders".into(),
+            input: json!({"day":"Friday"}),
+            position: Some(7),
+            user_position: None,
+            before,
+            rows,
+            more,
+        },
+        whole: false,
+    };
+    let hours = SourceRead::page("https://mill.example/hours".into(), Digest::of(b"07:00"));
+    let notes = SourceRead::file("notes.md".into(), b"Twelve loaves of rye for Saturday.");
+    let vault = SourceRead::file("vault.md".into(), b"The code is 1234.");
+    let returned = [
+        ("rye, oat", secret("alice"), page(0, 2, true)),
+        ("spelt", secret("alice"), page(2, 1, false)),
+        // The first call shows a part of this page, and a later one all of it.
+        (
+            "07",
+            Label::default(),
+            SourceRead {
+                whole: false,
+                ..hours.clone()
+            },
+        ),
+        // The model is shown the first 16 bytes.
+        (
+            "Twelve loaves of rye for Saturday.",
+            Label::default(),
+            notes.clone(),
+        ),
+        ("07:00", Label::default(), hours.clone()),
+        // Its label is above the ceiling.
+        ("The code is 1234", secret("bob"), vault),
+    ];
+    let requests: Vec<_> = (0..returned.len())
+        .map(|n| ("read", json!({ "n": n })))
+        .collect();
+    let mut read = descriptor("read", ToolEffect::Read);
+    read.view_bytes = Some(16);
+    let world = World::new(
+        Profile {
+            ceiling: secret("alice"),
+            ..profile()
+        },
+        vec![tool_with(read, move |call| {
+            let (text, label, source) = &returned[call.input["n"].as_u64().unwrap() as usize];
+            let mut out = outcome(text, Some(label.clone()));
+            out.sources = vec![source.clone()];
+            Ok(out)
+        })],
+    );
+    world.script.support.lock().unwrap().service = secret("alice");
+    world.script.push([calls(&requests), says("done")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let ids: Vec<_> = world
+        .outcomes(&session)
+        .into_iter()
+        .map(|outcome| outcome.record.call)
+        .collect();
+    let listed = |read, label, calls: &[usize]| ReportedSource {
+        read,
+        label: Some(label),
+        calls: calls.iter().map(|n| ids[*n].clone()).collect(),
+    };
+    assert_eq!(
+        report.sources,
+        ReportedSources {
+            listed: vec![
+                listed(page(0, 2, true), secret("alice"), &[0]),
+                listed(page(2, 1, false), secret("alice"), &[1]),
+                listed(hours, Label::default(), &[2, 4]),
+                listed(
+                    SourceRead {
+                        whole: false,
+                        ..notes
+                    },
+                    Label::default(),
+                    &[3]
+                ),
+            ],
+            left_out: 0,
+        }
+    );
+}
+
+#[tokio::test]
+async fn tool_6_a_report_lists_at_most_a_thousand_sources() {
+    let world = World::new(
+        profile(),
+        vec![tool_with(descriptor("read", ToolEffect::Read), |_| {
+            let mut out = outcome("read", Some(Label::default()));
+            out.sources = (0..1002)
+                .map(|n| SourceRead::file(format!("{n}.md"), b"rye"))
+                .collect();
+            Ok(out)
+        })],
+    );
+    let read = ("read", json!({}));
+    world
+        .script
+        .push([calls(&[read.clone(), read]), says("done")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(report.sources.listed.len(), 1000);
+    assert!(report.sources.listed.iter().all(|s| s.calls.len() == 2));
+    assert_eq!(report.sources.left_out, 4);
 }
 
 /// The world of T-AGENT-5: a tool that returns `value` under a label above
