@@ -1630,11 +1630,12 @@ A pattern that a page applies as an element, such as
 `<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
 browser draws the parts. Where the server draws them, for example because the
 page also shows the result of `generateText`, a part with such a field is
-missing. Where the browser draws them, a part can be missing if one part of the
-page has such a field and the page passes a list or a `Verb` to that part or to
-another one. To make it work everywhere, keep the field in the page, so that no
-part has a `PerSession` field of its own. Pass the part the value, and pass a
-handler of the page as a `Verb` for its control.
+missing. Where the browser draws them, at least one part is missing if one part
+of the page has such a field, and that part or another one gets a list or a
+`Verb`, calls `members()`, or shows a link, a title or an image. The compiler
+gives a notice (`DATA-36`) for that. To make it work everywhere, keep the field
+in the page, so that no part has a `PerSession` field of its own. Pass the part
+the value, and pass a handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
 the part shows "This item is not available." and the rest of the page works.
@@ -1648,8 +1649,8 @@ drawn, but its control changes nothing, and no message says so. A part can show
 a stored field that the page passes. Keep the field in the page, and put the
 control that writes it there too, or pass a handler of the page to the part as a
 `Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
-handler that uses such a field. It gives none about a `PerSession` field that the
-page does not pass. A page can also show an
+handler that uses such a field. That notice is not about a `PerSession` field that
+the page does not pass. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 

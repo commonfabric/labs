@@ -54,8 +54,17 @@ struct PendingUse {
     bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
     mode: SubPlanMode,
     /// Where the pattern is written as an element of a view.
-    element: Option<(String, Span)>,
+    element: Option<DrawnPart>,
+}
+
+/// A pattern that is written as an element of a view.
+struct DrawnPart {
+    file: String,
+    span: Span,
     stored: Vec<StoredField>,
+    /// The `PerSession` fields that the page does not pass.
+    own: Vec<(String, InputId)>,
+    gets_list: bool,
 }
 
 /// A field of a drawn pattern that a handler of it cannot use yet.
@@ -83,16 +92,62 @@ impl StoredField {
 /// The rule for the storage of a pattern that a page draws.
 const PART_STATE: &str = "DATA-36";
 
+/// What decides whether the browser or the server can draw a pattern with all the
+/// patterns in it.
+#[derive(Default)]
+struct Parts {
+    /// A pattern, and its field that only the browser has.
+    keeps: Option<(String, String)>,
+    /// A pattern, and what it needs that only the server has.
+    served: Option<(String, &'static str)>,
+}
+
+impl Parts {
+    /// Of the pattern `part` itself, where a page draws it.
+    fn of(part: &str, drawn: &DrawnPart, target: &ExecutablePlan) -> Self {
+        let mut own = drawn.own.iter();
+        let kept = own.find(|(_, id)| target.inputs.contains_key(id));
+        let served = if drawn.gets_list {
+            Some("gets a list")
+        } else if target.has_verb_input() {
+            Some("gets a `Verb`")
+        } else if target.reads_membership() {
+            Some("reads who is in the space")
+        } else {
+            (target.checked_destinations()).then_some("shows a link, a title or an image")
+        };
+        Self {
+            keeps: kept.map(|(field, _)| (part.into(), field.clone())),
+            served: served.map(|why| (part.into(), why)),
+        }
+    }
+
+    /// Why a page cannot draw all of its patterns (DATA-36).
+    fn notice(&self) -> Option<String> {
+        let ((part, field), (other, why)) = (self.keeps.as_ref()?, self.served.as_ref()?);
+        let (both, missing) = if part == other {
+            (format!("and {why}"), "it is missing")
+        } else {
+            (
+                format!("and `{other}` {why}"),
+                "at least one of the two is missing",
+            )
+        };
+        Some(format!(
+            "`{part}` keeps the `PerSession` field `{field}`, {both}. A page that draws this cannot have both yet, so {missing}. Keep `{field}` in the page and pass its value to `{part}`. If a control of `{part}` changes it, also pass a handler of the page as a `Verb`.",
+        ))
+    }
+}
+
 /// Says which handlers of a drawn pattern cannot run (DATA-36).
-fn part_notice(child: &PendingUse, target: &ExecutablePlan) -> Option<String> {
-    let names: Vec<_> = (child.stored.iter())
+fn part_notice(part: &str, drawn: &DrawnPart, target: &ExecutablePlan) -> Option<String> {
+    let names: Vec<_> = (drawn.stored.iter())
         .filter(|field| {
             let mut handlers = target.handlers.values();
             handlers.any(|handler| field.used_by(handler, target))
         })
         .map(|field| format!("`{}`", field.name))
         .collect();
-    let part = child.target.rsplit(['#', '/']).next()?;
     let names = (!names.is_empty()).then(|| names.join(", "))?;
     Some(format!(
         "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
@@ -801,31 +856,50 @@ pub(crate) fn build(
 
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
+    let mut parts = Map::<String, Parts>::new();
     let mut primary = None;
     for (root, mut plan, pending, flows, mut diagnostics, controls) in lowered.into_iter().rev() {
         let (private_texts, mut undisclosed) = controls;
         let mut targets = Set::new();
+        let mut drawn = Parts::default();
+        let mut keeper = None;
+        // Whether one of the drawn patterns already has the notice.
+        let mut told = false;
         for (id, child) in pending {
             let target = installed[&child.target].verified();
-            if let Some((file, span)) = &child.element
+            if let Some(element) = &child.element
                 && target
                     .rules
                     .keys()
                     .any(|&rule| target.reply(rule).is_some())
             {
                 return Err(graph.error(
-                    file,
-                    *span,
+                    &element.file,
+                    element.span,
                     "LANG-65",
                     "this pattern makes a request, which is not sent for an element of another pattern's view. Make the request in the outer pattern, inside the map for a list, and pass its answer as an input",
                 ));
             }
-            if let Some((file, span)) = &child.element
-                && let Some(message) = part_notice(&child, target.executable())
-            {
-                let mut notice = graph.error(file, *span, PART_STATE, message);
-                notice.severity = Severity::Notice;
-                diagnostics.push(notice);
+            if let Some(element) = &child.element {
+                let notice = |message| {
+                    let mut notice = graph.error(&element.file, element.span, PART_STATE, message);
+                    notice.severity = Severity::Notice;
+                    notice
+                };
+                let part = child.target.rsplit(['#', '/']).next().unwrap_or_default();
+                diagnostics.extend(part_notice(part, element, target.executable()).map(notice));
+                let plan = target.executable();
+                let inner = &parts[&child.target];
+                told |= inner.notice().is_some();
+                for found in [&Parts::of(part, element, plan), inner] {
+                    if drawn.keeps.is_none() && found.keeps.is_some() {
+                        drawn.keeps.clone_from(&found.keeps);
+                        keeper = Some((element.file.clone(), element.span));
+                    }
+                    if drawn.served.is_none() {
+                        drawn.served.clone_from(&found.served);
+                    }
+                }
             }
             let hash = target.hash();
             targets.insert(child.target);
@@ -839,6 +913,15 @@ pub(crate) fn build(
                 },
             );
         }
+        if !told
+            && let Some((file, span)) = keeper
+            && let Some(message) = drawn.notice()
+        {
+            let mut notice = graph.error(&file, span, PART_STATE, message);
+            notice.severity = Severity::Notice;
+            diagnostics.push(notice);
+        }
+        parts.insert(root.clone(), drawn);
         diagnostics.sort();
         diagnostics.dedup();
         let imports = targets

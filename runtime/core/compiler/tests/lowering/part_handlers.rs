@@ -33,7 +33,7 @@ fn page(case: &str) -> String {
     .replace("USE", element)
 }
 
-/// The messages for a page.
+/// The messages for a page about handlers. `parts_that_miss` tests the other ones.
 fn notices(page: &str) -> Vec<String> {
     let response = compile_in_process(&request(page));
     let CompileResponse::Analyzed { diagnostics, .. } = response else {
@@ -41,7 +41,7 @@ fn notices(page: &str) -> Vec<String> {
     };
     diagnostics
         .into_iter()
-        .filter(|d| d.rule == "DATA-36")
+        .filter(|d| d.rule == "DATA-36" && d.message.contains("cannot run a handler"))
         .inspect(|d| assert_eq!(d.severity, Severity::Notice))
         .map(|d| d.message)
         .collect()

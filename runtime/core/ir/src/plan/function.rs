@@ -771,6 +771,32 @@ impl ExecutablePlan {
         self.reads_viewer_role() || self.reads_space_members()
     }
 
+    /// Whether the kernel checks a title, or where a link or an image leads.
+    pub fn checked_destinations(&self) -> bool {
+        let mut holes = self.templates.values().flat_map(|t| t.holes.values());
+        holes.any(|hole| {
+            matches!(
+                hole.sink,
+                SinkClass::InsideLink
+                    | SinkClass::OutsideLink
+                    | SinkClass::Title
+                    | SinkClass::BlobSource
+            )
+        })
+    }
+
+    /// Whether another pattern can pass a verb to this one.
+    pub fn has_verb_input(&self) -> bool {
+        self.inputs.values().any(|input| {
+            matches!(
+                self.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Verb { .. }
+                }
+            )
+        })
+    }
+
     /// Membership changes can invalidate a view without touching an application row.
     pub fn reads_viewer_role(&self) -> bool {
         self.functions.iter().any(|f| f.body.reads_viewer_role())

@@ -97,21 +97,6 @@ impl ProjectedEditor {
     }
 }
 
-pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
-    plan.templates
-        .values()
-        .flat_map(|t| t.holes.values())
-        .any(|h| {
-            matches!(
-                h.sink,
-                SinkClass::InsideLink
-                    | SinkClass::OutsideLink
-                    | SinkClass::Title
-                    | SinkClass::BlobSource
-            )
-        })
-}
-
 /// Returns whether `plan` shows an instance that a row of its own names. Such an
 /// instance can have any plan, and the browser does not get it. The plans of the
 /// items of a `Members` input are installed with the page, so the browser draws
@@ -209,7 +194,7 @@ pub(super) fn finished(
         Finished::Parts => project_children,
         Finished::NotRoot => directory,
         Finished::Private => columns::private(plan),
-        Finished::Destination => checked_destinations(plan),
+        Finished::Destination => plan.checked_destinations(),
         Finished::TextContract => !plan.interface.text_contracts.is_empty(),
     };
     let reasons = [
@@ -226,16 +211,7 @@ pub(super) fn finished(
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
-        || checked_destinations(child)
-        || child.inputs.values().any(|input| {
-            matches!(
-                child.types[input.ty.0 as usize],
-                TypeDef::Reference {
-                    kind: RefKind::Verb { .. }
-                }
-            )
-        })
+    child.reads_membership() || child.checked_destinations() || child.has_verb_input()
 }
 
 impl Demand {
@@ -691,7 +667,7 @@ impl Demand {
         };
         let shows_members =
             shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
-        let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
+        let project_children = !member_interfaces.is_empty() && plan.checked_destinations()
             || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
