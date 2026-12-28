@@ -395,12 +395,13 @@ describe("router-usage", () => {
       it("follows what the router last said", () => {
         for (const result of ["refused", "unreadable", "unwatched"]) {
           expect(found(said(A, result, 0))).toEqual(fault(result));
-          expect(found(said(A, result, 60))).toEqual(fault(result));
+          expect(found(said(A, result, 48))).toEqual(fault(result));
+          expect(found(said(A, result, 48.1))).toEqual([]);
           expect(found(hourly("applied", 1, 61), hourly(result, 0, 61)))
             .toEqual(fault(result));
-          expect(found(said(A, result, 60), said(A, "applied", 1)))
+          expect(found(said(A, result, 40), said(A, "applied", 1)))
             .toEqual([]);
-          expect(found(said(A, "applied", 60), said(A, result, 50)))
+          expect(found(said(A, "applied", 60), said(A, result, 40)))
             .toEqual(fault(result));
         }
         expect(found(hourly(null, 0, 61))).toEqual([]);

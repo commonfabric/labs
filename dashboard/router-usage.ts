@@ -31,6 +31,13 @@ const HOUR_MS = 3_600_000;
  */
 const COUNTS_MS = 2 * HOUR_MS;
 
+/**
+ * How long a router's word on its settings file counts. It ends a day before
+ * the lines are too old to be read, because older lines say when a router
+ * started.
+ */
+const SETTINGS_COUNT_MS = (ROUTER_USAGE_HOURS - 24) * HOUR_MS;
+
 /** The least that a router counts of an hour it ran in from start to end. */
 export const WHOLE_HOUR_SECS = 3599;
 
@@ -263,7 +270,8 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
         { hours: new Map(), ceilingsPassed: [] };
       if (event.event === "memory-router-client-settings") {
         const result = textIn(event, "verdict");
-        // The first line of a router that starts says one of these.
+        // The first line of a router that starts says one of these. So may the
+        // first line in days of a router that is idle.
         if (
           !routers.has(host) && (result === "applied" || result === "missing")
         ) {
@@ -530,8 +538,8 @@ function findingsIn(report: RouterHour): Pick<Finding, "kind" | "what">[] {
 
 /**
  * What is wrong with the settings file of `router`, or undefined. What the
- * router last said counts until it says something else. A file may arrive
- * within an hour after a start.
+ * router last said counts until it says something else, or for two days. A file
+ * may be missing for an hour, as it is after a start.
  *
  * A router that is gone says nothing else. So after two hours its word counts
  * no longer if the last thing it wrote is the report of a router that stops, or
@@ -544,6 +552,7 @@ function settingsFault(
 ): string | undefined {
   if (settings === undefined || settings.result === "applied") return undefined;
   const { result, since, written } = settings;
+  if (now - written > SETTINGS_COUNT_MS) return undefined;
   if (result === "missing" && now - since < HOUR_MS) return undefined;
   const last = hours.at(-1);
   const stopped = last && cutShort(last) && written <= last.written;
