@@ -194,8 +194,7 @@ pub struct Evaluator<'a> {
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
-    /// The principal behind an `EventOrigin::Delegate`
-    /// event, where the deployment records it as an `AuthoredFor` claim.
+    /// The authenticated delegate named in an `AuthoredFor` claim.
     pub delegate: Option<&'a str>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
@@ -239,6 +238,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// Set where the world lacks relations that the plan reads. An expression
+    /// that needs one of them fails by itself, and none can ask whether it is
+    /// there.
+    pub(crate) partial: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -313,6 +316,7 @@ impl<'a> Evaluator<'a> {
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            partial: false,
         }
     }
 

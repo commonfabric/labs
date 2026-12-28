@@ -547,8 +547,22 @@ pub struct ToolResult {
     pub label: Label,
 }
 
-pub type StageTool<'a> =
-    dyn FnMut(&mut Store, &QueuedEvent, &Tool<'_>, &str, &Label) -> Result<Option<ToolResult>> + 'a;
+/// Evidence of the verified press on one pending tool call.
+pub struct Approval {
+    pub call: Id,
+    pub proof: LabelClassId,
+}
+
+/// Stages an export with the argument's label and any approval of this call.
+pub type StageTool<'a> = dyn FnMut(
+        &mut Store,
+        &QueuedEvent,
+        &Tool<'_>,
+        &str,
+        &Label,
+        Option<Approval>,
+    ) -> Result<Option<ToolResult>>
+    + 'a;
 
 /// A compiled binding supplies the model selection and clear verb separately
 /// from the standard dialog actions.
@@ -586,7 +600,7 @@ impl Dialog<'_> {
             check,
             event,
             Command::Action(action),
-            &mut |_, _, _, _, _| Ok(None),
+            &mut |_, _, _, _, _, _| Ok(None),
         )
     }
 
@@ -997,7 +1011,7 @@ impl Turn<'_, '_> {
                 .extend(self.label(previous.label)?.confidentiality);
         }
         let user = (d.subject)(&d.principal.0);
-        if approve {
+        let approval = if approve {
             if !d.facts.contains(&Atom::User(user.clone())) {
                 return Err(invalid());
             }
@@ -1010,11 +1024,15 @@ impl Turn<'_, '_> {
             {
                 return Err(invalid());
             }
-            value.integrity = person.integrity;
             value.confidentiality.extend(person.confidentiality);
+            Some(Approval {
+                call: row.id,
+                proof,
+            })
         } else {
             self.event.retry_key = Some(call.retry_key().to_vec());
-        }
+            None
+        };
         value.confidentiality.sort();
         value.confidentiality.dedup();
         let class = self.intern(value.clone())?;
@@ -1036,6 +1054,7 @@ impl Turn<'_, '_> {
                     tool,
                     &row.text,
                     &value,
+                    approval,
                 )? {
                     Some(output)
                         if (view.is_none() || output.writes.is_empty())

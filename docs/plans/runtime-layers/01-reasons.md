@@ -50,7 +50,7 @@ decision.
 | --- | --- | --- |
 | A readable row with one private field | `pack_output` in `exec/src/client/views.rs` | The page. Only links and titles are withheld alone, by `withheld()` |
 | A strict list with a row whose existence is private, or a lookup or total over it | `Read::scan`, `observe` and `query` in `exec/src/eval/query.rs` | The list, then the page, because `views::walk` and `Builder::visit` pass the error on with `?` |
-| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. The same holds for a sub-pattern past the limit of XSPACE-59. A lookup or input that only a part declares: that part. Every other failure of a sub-pattern: the page around it |
+| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. A lookup or input that only a part declares: that part stays empty. Every other failure of a sub-pattern: only its place, with the same text. A limit that the parts reach together in the browser: the page |
 | A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | The page, or its rows. The answer is `NotFound`; `runtime/client/src/driver/engine.ts` ignores the code and says "Pattern subscription refused" |
 | An event | `Evaluator::invoke` in `exec/src/runtime/invocation.rs` | The event, also when the unreadable input is never used. Plan 5 changes that |
 
@@ -58,8 +58,8 @@ In `skip` mode the page leaves the row out, also if the person knows of it and
 only one field is private. Parts of the solution exist. A field of a view can
 hold a reason in place of a value, on the wire as well (`Field::reason`,
 VIEW-79). `isolate` in `exec/src/runtime/machine/isolation.rs` ends one
-expression and keeps the others, but only for `Error` (`Datum::failed`). Such a
-place shows nothing (LANG-92).
+expression and keeps the others for `Error` and `Syncing` (`Datum::gap`).
+Such a place shows nothing (LANG-92).
 
 `isRefused` works for a wish, a role and a value of another instance, and not
 for a stored field. VIEW-83 gives the answer the label of the value it asks
@@ -174,10 +174,11 @@ receipt gets nothing). +300 −80. Depends on 3.
 `exec/src/runtime/machine/state.rs`), a value that the person may not read
 becomes `cfc::withheld`, before its label is observed, and whether it is
 present, absent or failed. So does a value in `pack_output` that the display may
-not show, and a refused member in `members.rs` and `remote.rs`. `Datum::failed`
-includes `Refused`, so `isolate` ends one expression. The row's own label still
-decides about the row, and a `skip` scan then keeps it. A filter that needs the
-field withholds the row (VIEW-82). In a text position `Builder::node` keeps
+not show, and a refused member in `members.rs` and `remote.rs`. Extend
+`Datum::gap` to include `Refused` so `isolate` ends one expression. The row's
+own label still decides about the row, and a `skip` scan then keeps it.
+A filter that needs the field withholds the row (VIEW-82). In a text position
+`Builder::node` keeps
 `Refused` and the renderer draws "Not shown to you"; attributes and component
 properties stay at their default. With `isRefused` a pattern draws its own text.
 *Removed:* `withheld()` for links and titles in `pack_output`, and
@@ -197,7 +198,7 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
   stores that differ only in a hidden value that chose between a public and a
   private price send equal bytes.
 
-The exception for 1.5 in `server/tests/places.rs` goes.
+The two exceptions for 1.5 in `server/tests/places.rs` go.
 
 *A person notices:* the shopping list opens. +450 −150. Depends on nothing.
 
@@ -207,11 +208,10 @@ The exception for 1.5 in `server/tests/places.rs` goes.
 `mounts.rs` and `projection.rs` in `server/src/exec_core/`,
 `exec/src/client/member.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
-with no label, count or cause. For a program that reads an exported list, one
-that failed or is still loading also leaves only a gap. Today that ends its
-view. An embedded instance already loses only its place, and its fixed text
-goes. *Removed:* the option `onUnavailable` in
-`runtime/client/src/render/renderer.ts`, which no host sets, and
+with no label, count or cause. When a program reads an exported list that
+failed or is still loading, the list leaves a gap in its view. An embedded
+instance already loses only its place, as a sub-pattern does, and its fixed
+text goes. *Removed:*
 `UnavailableProjection` where the cause is a label. *Tests:*
 `exec/tests/execution/row_events.rs`, `runtime/client/test/renderer.test.ts` and
 `server/tests/support/instance_bindings.rs`: a second list stays; adding and

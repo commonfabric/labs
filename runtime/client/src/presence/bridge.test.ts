@@ -182,6 +182,25 @@ describe("PresenceBridge", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("leaves the carets of a page with two texts to the text transport", () => {
+    const { bridge, carets } = setup();
+    const caret = { ...room, channel: "caret" } as const;
+    const present = { kind: "present", room: caret, subId: 1 } as const;
+    bridge.update([present, { ...present, room: { ...caret, field: 8 } }]);
+    bridge.receive(
+      encodePresence({
+        kind: "presence",
+        room: caret,
+        status: "delta",
+        changed: [],
+        removed: [],
+      }),
+    );
+    const address = { kind: "editor", subId: 1, view: 2, hole: 3 } as const;
+    expect(bridge.editor({ ...address, action: "join" })).toBe(false);
+    expect(carets).toEqual([]);
+  });
+
   it("shows current peers when a read-only editor joins without publishing", () => {
     const { bridge, carets, frames } = setup();
     const caret = { ...room, channel: "caret" } as const;
