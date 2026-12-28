@@ -616,6 +616,38 @@ describe("protocol", () => {
 });
 
 describe("CLIENT-7", () => {
+  it("requires the exact page export after the opening choice", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      page: "private" as const,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+    };
+    const bytes = encodeMessage(message);
+    expect(decodeClientMessage(bytes)).toEqual(message);
+    // Keep the field length valid and prepend a UTF-8 byte order mark.
+    const marked = Uint8Array.of(
+      ...bytes.slice(0, -4),
+      0xef,
+      0xbb,
+      0xbf,
+      ...bytes.slice(-4),
+    );
+    const lengths = new DataView(marked.buffer);
+    lengths.setUint32(6, marked.length - 10, true);
+    lengths.setUint32(bytes.length - 9, 8, true);
+    expect(() => decodeClientMessage(marked)).toThrow(
+      "Invalid page subscription",
+    );
+  });
+
   it("subscribes with the values of the tab", () => {
     const message = {
       kind: "subscribe" as const,

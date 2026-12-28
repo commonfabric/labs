@@ -622,7 +622,7 @@ export class RowClientHost {
       throw new Error("Subscription number already used");
     }
     this.#usedSubIds.add(view.subId);
-    this.#page ??= view.subId;
+    if (view.page === undefined) this.#page ??= view.subId;
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
       window: copyWindow(view.window),
@@ -2134,18 +2134,24 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
-        // A part's refusal ends its view here. Passing it to the core as
-        // well would report an unaddressed refusal to the whole page.
-        if (
-          response?.kind === "refusal" && response.reason === "refused" &&
-          this.#parts.refused(
-            response.subId,
-            response.code,
-            response.code === "budget"
-              ? viewRefusalMessage(response.bound)
-              : undefined,
-          )
-        ) return;
+        // The core would report an unaddressed refusal to the whole page.
+        if (response?.kind === "refusal" && response.reason === "refused") {
+          const sub = this.#subscriptions.get(response.subId);
+          if (sub?.view.page !== undefined) {
+            if (sub.request?.kind === "window") {
+              this.#refusal(response);
+            } else {
+              this.#parts.refused(
+                response.subId,
+                response.code,
+                response.code === "budget"
+                  ? viewRefusalMessage(response.bound)
+                  : undefined,
+              );
+            }
+            return;
+          }
+        }
         if (
           live && (!this.#subscriptions.has(message.subId) ||
             this.#recoveringSubs.has(message.subId))
@@ -2902,11 +2908,21 @@ export class RowClientHost {
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
-      this.#options.onSubscriptionRefused?.(
-        message.subId,
-        request.kind,
-        message.code === "budget" ? message.bound : undefined,
-      );
+      const bound = message.code === "budget" ? message.bound : undefined;
+      if (
+        request.kind !== "window" || !this.#parts.windowNotice(
+          message.subId,
+          bound
+            ? viewRefusalMessage(bound)
+            : "Could not show the requested rows.",
+        )
+      ) {
+        this.#options.onSubscriptionRefused?.(
+          message.subId,
+          request.kind,
+          bound,
+        );
+      }
       if (request.kind === "window" && request.window !== sub.window) {
         this.#syncWindow(sub);
       }
@@ -2946,6 +2962,7 @@ export class RowClientHost {
   }
 
   #completeRequest(sub: Subscription): void {
+    this.#parts.windowNotice(sub.view.subId);
     sub.confirmedWindow = sub.request?.window;
     if (sub.request?.kind === "subscribe") sub.opened = sub.request.requestId;
     this.#cancelRequest(sub);

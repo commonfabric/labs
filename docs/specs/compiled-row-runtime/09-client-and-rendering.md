@@ -580,6 +580,7 @@ enum Change {
     Rekey { list: ListRef, from: Key, to: Key },
     ListReason { list: ListRef, reason: Option<UnavailableReason> },
     Refused { event: ClientEventId, reason: Reason },
+    ViewRefused { subscription: u32 },
 }
 ```
 
@@ -588,7 +589,9 @@ enum Change {
   so focus, selection, scroll position, and text being composed stay with the
   item. `ListReason` says why a list has no rows (VIEW-79), and without a
   reason that it can be computed again. The host shows a text for a failed
-  list and nothing for one that is pending or syncing.
+  list and nothing for one that is pending or syncing. `ViewRefused` (browser
+  tag 15) withholds one subscription's drawing. Its place shows the refusal
+  until the server gives it a fresh drawing.
 
 ### Lists and windows
 

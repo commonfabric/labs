@@ -61,7 +61,7 @@
     "reason": "Drawing the page reads each card and draws its view.",
     "growth": {
       "projections": 2.0,
-      "rows_read": 3.99,
+      "rows_read": 4.0,
       "syncs": 0.0,
       "transactions": 0.0,
       "writer_rows_read": 1.0
@@ -120,7 +120,7 @@
     "reason": "Drawing the page reads each card and draws its view.",
     "growth": {
       "projections": 2.0,
-      "rows_read": 3.99,
+      "rows_read": 4.0,
       "syncs": 0.0,
       "transactions": 0.0,
       "writer_rows_read": 1.0

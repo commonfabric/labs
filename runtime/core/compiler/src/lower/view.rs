@@ -888,7 +888,10 @@ impl<'a> Lower<'a, '_> {
             }
         }
         for (&id, hole) in &p.holes {
-            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
+            // Only the server can release a member's address and opening choice.
+            if members.contains(&id)
+                || matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title)
+            {
                 continue;
             }
             let (_, value) = &p.values[hole.field.0 as usize];

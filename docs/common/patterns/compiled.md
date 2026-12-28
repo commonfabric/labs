@@ -717,7 +717,9 @@ a card further down. The next Tab goes into it. An open card stays open
 until the page removes it. To keep the drawing within its section, give the
 section the style `contain: paint`.
 
-If a person cannot open a card or it was removed, its place says so. Opening
+If opening a card needs the person's permission or the session has reached
+its subscription limit, its place shows an "Open" link. If the server refuses
+the card or it was removed, its place says so. Opening
 a card on another server is not supported yet. The rest of the page works
 and the board cannot tell what happened. A card with no view shows a link.
 Two boards that show each other end with a link back to the first board.

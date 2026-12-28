@@ -20,6 +20,7 @@ interface Place {
   subscription?: number;
   cancel?: () => void;
   title?: string;
+  notice?: HTMLElement;
 }
 
 interface Session {
@@ -154,6 +155,22 @@ export class Parts {
     const element = this.destination(id);
     if (!element) return false;
     element.textContent = "This item is not available.";
+    return true;
+  }
+
+  /** A refused window leaves the confirmed rows and their focus in place. */
+  windowNotice(id: number, text?: string) {
+    const place = this.#opened.get(id);
+    if (!place) return false;
+    place.notice?.remove();
+    place.notice = undefined;
+    if (text) {
+      const notice = document.createElement("p");
+      notice.setAttribute("role", "status");
+      notice.textContent = text;
+      place.element.append(notice);
+      place.notice = notice;
+    }
     return true;
   }
 

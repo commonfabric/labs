@@ -254,12 +254,12 @@ Counted from the code. V parts are near the screen.
 
 | | 1 part | 20 parts |
 | --- | --- | --- |
-| Today, way 3 | 1 subscription. A change evaluates the page and the part | A change in any part evaluates 21 views |
-| Afterwards, opening | 2 subscriptions | 1 + V, at most 21 |
-| Afterwards, a change in a part | 1 view, and the page's if it reads an export of the part | the same |
+| Inline delivery without `parts` | 1 subscription. A change evaluates the page and the part | A change in any part evaluates 21 views |
+| Opening with `parts` | 2 subscriptions | 1 + V, at most 21 |
+| Changing a part with `parts` | 1 view, and the page's if it reads an export of the part | the same |
 | Round trips until the part is there | 2, today 1 | 2, today 1. Opening other spaces runs in parallel |
 
-Today's costs, measured once each by another session at a6f2a32092, in a debug
+Costs of inline delivery, measured once each by another session at a6f2a32092, in a debug
 build on a busy computer, with all parts in one space. Only the first part
 changes. "Root" is the page at the root of the space.
 

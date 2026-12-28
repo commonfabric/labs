@@ -480,7 +480,9 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       if (message.kind === "subscribe" && tag === 11) {
         if (
           page || message.view !== 0 || value[0] > 1 ||
-          new TextDecoder().decode(value.subarray(1)) !== "[UI]"
+          value.length !== 5 ||
+          value[1] !== 0x5b || value[2] !== 0x55 || value[3] !== 0x49 ||
+          value[4] !== 0x5d
         ) {
           throw new TypeError("Invalid page subscription");
         }

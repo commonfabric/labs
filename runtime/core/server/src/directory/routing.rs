@@ -4796,8 +4796,10 @@ impl Shared {
         let publication = branch.is_none()
             && peer.verified.covers(&id)
             && match &request {
-                Request::View(ClientMessage::Subscribe(m), _) => {
-                    m.instance == live.instance && m.view == 16
+                // View 16 is the releases list of the space itself. A page
+                // names an application instance, never that administrative view.
+                Request::View(ClientMessage::Subscribe(m), options) => {
+                    options.page.is_none() && m.instance == live.instance && m.view == 16
                 }
                 Request::Resolve(_, Some(a)) => {
                     a.entity() == Some(&commonfabric_core_address::Entity::SpaceInstance)

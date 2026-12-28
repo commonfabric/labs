@@ -398,6 +398,24 @@ describe("EngineSession", () => {
     }
   });
 
+  it("leaves the proposal panel's subscription with the directory", async () => {
+    const { home, engine } = directoryPair(true);
+    const response = {
+      kind: "first" as const,
+      seq: 1n,
+      requestId: 1,
+      subId: 0x7fff_fff0,
+      positions: { space: 1n, generation: 1n },
+      rows: empty,
+      supportRows: empty,
+      plans: empty,
+      identifiers: empty,
+      labels: empty,
+    };
+    expect(engine!.receive(response, encodeMessage(response))).toBe(response);
+    await home.close();
+  });
+
   it("shares the space for 256 subscriptions across mounted pages", async () => {
     const { home, engine } = directoryPair(true);
     const a = engine!.mount();

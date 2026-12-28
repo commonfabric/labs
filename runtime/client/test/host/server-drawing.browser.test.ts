@@ -51,6 +51,23 @@ describe("the server's drawing", { ignore: unitOnly }, () => {
       await page.locator("cf-part", { hasText: "33554432 bytes" }).waitFor();
       expect((await page.evaluate(state)).reports).toEqual([]);
     }));
+  it("keeps the part when the server refuses a window change", () =>
+    drawing(async (page) => {
+      await page.goto("https://shop.example/part");
+      await page.waitForFunction(() =>
+        Reflect.get(globalThis, "fixture")?.waits()
+      );
+      await page.evaluate(() =>
+        Reflect.get(globalThis, "fixture").changeWindow()
+      );
+      await page.locator("cf-part").getByRole("status").waitFor();
+      const result = await page.evaluate(state);
+      expect(result.reports).toEqual([]);
+      expect(result.texts[0]?.[0]).toBe("Current");
+      expect(
+        await page.evaluate(() => Reflect.get(globalThis, "fixture").retired),
+      ).toEqual([]);
+    }));
   it("retires an open part when the worker replaces its page", () =>
     drawing(async (page) => {
       await page.goto("https://shop.example/part");

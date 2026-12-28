@@ -24,11 +24,12 @@ import type { Delivery } from "./connection.ts";
 // worker acknowledges it, the journal owns the delay until the next send.
 type Attempt = "sent" | "retry" | EventOutcome;
 
-// Directory panels use low fixed subscriptions and allocate one-shot reads
-// down from u32::MAX. Mounted views never recycle a number on this lease.
+// Directory panels use low fixed subscriptions and numbers near i32::MAX.
+// One-shot reads count down from u32::MAX. Mounts and parts have disjoint
+// ranges in between and never recycle a number on this lease.
 const firstMount = 0x10000;
 const lastMount = 0x3fff_ffff;
-const lastPart = 0x7fff_ffff;
+const lastPart = 0x5fff_ffff;
 
 /** Preserve the journal result if the worker cannot consume the rejection. */
 function rejection(

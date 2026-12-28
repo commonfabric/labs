@@ -150,6 +150,17 @@ const transport: RowTransport = {
     const message = decodeClientMessage(bytes);
     if (message.kind === "editor") requests.push(message.action);
     if (message.kind === "unsubscribe") retired.push(message.subId);
+    if (message.kind === "window") {
+      queueMicrotask(() =>
+        listener.receive(encodeMessage({
+          kind: "refusal",
+          subId: message.subId,
+          requestId: message.requestId,
+          seq: 3n,
+          reason: "refused",
+        }))
+      );
+    }
     if (message.kind === "subscribe") {
       if (message.page) part = message.subId;
       const first: FirstMessage = {
@@ -216,6 +227,7 @@ const host = new RowClientHost({
       return () => clearTimeout(timer);
     },
   },
+  onSubscriptionRefused: () => reports.push("page refusal"),
   onError: (error) => reports.push(String(error)),
   onRenderIssues: (issues) => reports.push(issues),
   onUnsavedText: (notice) => reports.push(notice.textContent),
@@ -253,6 +265,21 @@ export function render(text?: string) {
     staged = { templates, changes };
   }
   paint!();
+}
+
+/** Draws the part and asks for a different window of it. */
+export function changeWindow() {
+  staged = {
+    templates,
+    changes: [{
+      kind: "Mount",
+      instance: 2,
+      templateKey: editorKey,
+      parent: { kind: "root", subId: part! },
+    }, setHole(2, 0, "Current")],
+  };
+  paint!();
+  host.window(part!, { cursor: empty, count: 5 });
 }
 
 /** Whether the page waits for the core's first frame. */

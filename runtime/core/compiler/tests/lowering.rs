@@ -10114,6 +10114,40 @@ fn projection_keeps_a_conditional_delete_with_an_unused_result() {
 }
 
 #[test]
+fn a_prediction_cannot_replace_a_member_address() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+    type Profile = InstanceRef<{name:string}>;
+    type State = {profile:Profile; other:Profile};
+    const change = handler<void,State>((_,s)=>{s.profile=s.other;});
+    export default pattern((s:PatternState<State>)=>({
+        [UI]:<div onClick={change(s)}>{s.profile}</div>
+    }));"#;
+    let (_, mut plan) = accepted(&request(source));
+    let template = plan
+        .templates
+        .values_mut()
+        .find(|t| !t.root.sites().is_empty())
+        .unwrap();
+    let TemplateNode::Element {
+        events, children, ..
+    } = &mut template.root
+    else {
+        panic!()
+    };
+    let TemplateNode::MemberView { member, .. } = &children[0] else {
+        panic!()
+    };
+    let event = events.values_mut().next().unwrap();
+    event.prediction = Prediction::Predict {
+        holes: [*member].into(),
+    };
+    assert!(matches!(
+        verify_plan(&plan),
+        Err(PlanRejection::InvalidTemplate)
+    ));
+}
+
+#[test]
 fn a_conditional_event_shares_the_address_of_its_child() {
     let source = r#"import {pattern,handler,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
     type State = {rows:{profile:InstanceRef<{name:string}>}[]; enabled:boolean};

@@ -1581,11 +1581,6 @@ impl BrowserCore {
             return publish(outdated());
         };
         let (id, plan) = (place.subscription, place.plan);
-        // A new baseline and the removal of another view can have released
-        // the plan that drew an earlier control.
-        let Some(installed) = self.plans.get(&plan) else {
-            return publish(outdated());
-        };
         let (receiver, path) = self.receiver(&place);
         let receiver = receiver.to_vec();
         let applied_owner = path.last().and_then(|step| {
@@ -1594,7 +1589,7 @@ impl BrowserCore {
                 slots::Owner::Child(context) => context.view,
                 slots::Owner::Page => return None,
             };
-            let view = installed.verified().templates[&place.template].view;
+            let view = self.plans[&plan].verified().templates[&place.template].view;
             if view == root {
                 Some(*step.row.as_bytes())
             } else {
@@ -2464,7 +2459,15 @@ impl BrowserCore {
         });
         self.subscriptions.unsubscribe(id, &mut self.staged);
         let mut pending = Vec::new();
-        for snapshot in self.snapshots.values() {
+        // A gesture in flight can still name either of the last two paints,
+        // even after a replacement baseline installed a different plan.
+        pending.extend(self.trees.painted_plans());
+        for (&sub, earlier) in &self.earlier {
+            pending.extend(earlier.mounts.root(sub).map(|root| root.plan));
+            pending.extend(earlier.trees.painted_plans());
+        }
+        for (&sub, snapshot) in &self.snapshots {
+            pending.extend(self.subscriptions.root(sub).map(|root| root.plan));
             let policy = &snapshot.policy;
             pending.push(snapshot.request.plan);
             pending.extend(policy.targets.keys().copied());
@@ -3787,6 +3790,49 @@ mod tests {
         core.unsubscribe(1);
         assert_eq!(core.held_plan_hashes(None).count(), 1);
         core.unsubscribe(2);
+        assert_eq!(core.held_plan_hashes(None).count(), 0);
+    }
+
+    #[test]
+    fn removing_a_part_keeps_the_plan_of_a_gesture_in_flight() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let first = fixture::fixture();
+        core.first(fixture::baseline(&first)).unwrap();
+        let mut next = fixture::baseline(&first);
+        next.sequence = 2;
+        next.subscription.id = 2;
+        next.plans.clear();
+        core.first(next).unwrap();
+        core.tick(10_000.).unwrap();
+        // A new baseline of the same view keeps its previous drawing for
+        // gestures that the person made before that baseline was painted.
+        core.first(First {
+            sequence: 3,
+            request_id: 3,
+            ..fixture::baseline(&first)
+        })
+        .unwrap();
+        core.tick(10_000.).unwrap();
+        assert!(core.earlier[&1].mounts.root(1).is_some());
+        let mut second = first.clone();
+        second
+            .interface
+            .verbs
+            .get_mut(&VerbId(0))
+            .unwrap()
+            .name
+            .current = "put".into();
+        core.first(First {
+            sequence: 4,
+            request_id: 4,
+            ..fixture::baseline(&second)
+        })
+        .unwrap();
+        // The new plan is installed, but the browser has not painted it yet.
+        core.unsubscribe(2);
+        assert_eq!(core.held_plan_hashes(None).count(), 2);
+        core.unsubscribe(1);
         assert_eq!(core.held_plan_hashes(None).count(), 0);
     }
 

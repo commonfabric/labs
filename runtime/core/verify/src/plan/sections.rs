@@ -481,6 +481,7 @@ impl Schema<'_> {
                     }
                     if let Prediction::Predict { holes } = &event.prediction {
                         for id in holes {
+                            require(!members.contains(&(template_id, *id)), InvalidTemplate)?;
                             require(
                                 template
                                     .holes

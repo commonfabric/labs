@@ -157,7 +157,7 @@ export type RefusalMessage =
   & (
     | {
       readonly reason: "refused";
-      /** An unavailable instance exists, and the server cannot run its plan. */
+      /** Distinguishes a missing instance, a plan that cannot run, an unsupported request and a page without a view. */
       readonly code?: "not-found" | "unavailable" | "not-supported" | "no-view";
     }
     | {

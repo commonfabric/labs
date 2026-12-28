@@ -548,12 +548,13 @@ function fixture(
     },
   });
 
-  function open(subId = 1, space = "space"): void {
+  function open(subId = 1, space = "space", part = false): void {
     host.subscribe({
       subId,
+      ...(part ? { page: "public" as const } : {}),
       space: options?.confirmReview ? oldHash : id(space),
       instance: options?.confirmReview ? newHash : id("instance"),
-      view: 1,
+      view: part ? 0 : 1,
       window: { cursor: empty, count: 50 },
       parameters: empty,
       includeChanges: false,
@@ -685,8 +686,9 @@ describe("host", () => {
     f.scheduler.paint();
     f.open(2);
     f.host.unmount(1);
-    f.open(3);
-    for (const subId of [2, 3]) {
+    f.open(3, "space", true);
+    f.open(4);
+    for (const subId of [2, 3, 4]) {
       f.stage([
         {
           kind: "Mount",
@@ -694,7 +696,7 @@ describe("host", () => {
           templateKey: key(1, oldHash),
           parent: { kind: "root", subId },
         },
-        setHole(subId, 1, subId === 2 ? "Part" : "Branch"),
+        setHole(subId, 1, subId === 4 ? "Branch" : "Part"),
       ]);
       f.transport.receive(
         first(f.transport.subscriptions()[subId - 1]!, BigInt(subId)),
