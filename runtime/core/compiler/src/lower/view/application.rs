@@ -318,6 +318,7 @@ impl<'a> Lower<'a, '_> {
                 },
                 bindings,
                 element: None,
+                stored: vec![],
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -569,7 +570,7 @@ impl<'a> Lower<'a, '_> {
             .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
         let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
-        self.notice_part_handlers(&f.file, span, child, &app, &args);
+        let stored = self.stored_fields(f, &app, &args);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -788,43 +789,60 @@ impl<'a> Lower<'a, '_> {
                 bindings: defaults,
                 mode,
                 element: Some((f.file.clone(), span)),
+                stored,
             },
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
     }
 
-    /// Says which handlers of a drawn pattern cannot run yet (DATA-36). A handler
-    /// runs if its state has only `PerSession` fields that the page does not pass.
-    /// One that no control uses can also keep the pattern from being drawn. There
-    /// is no notice about an instance in the state, which stores its own fields.
-    fn notice_part_handlers(
-        &mut self,
-        file: &str,
-        span: Span,
-        child: &str,
+    /// The fields of a drawn pattern that its handlers cannot use yet (DATA-36):
+    /// all but a `PerSession` field that the page does not pass. An instance
+    /// stores its own fields.
+    fn stored_fields(
+        &self,
+        f: &Frame,
         app: &Application,
         args: &[(String, ArgumentValue<'a>)],
-    ) {
-        let runs = |name: &String| {
-            app.inputs.get(name).is_none_or(|field| {
-                matches!(field.ty.present(), Ty::Instance(_))
-                    || (schema::scope(field) == Ok(Scope::PerSession)
-                        && args.iter().all(|(passed, _)| passed != name))
-            })
-        };
-        let names: Vec<_> = (app.handler_fields.iter())
-            .filter(|name| !runs(name))
-            .map(|name| format!("`{name}`"))
-            .collect();
-        if names.is_empty() {
-            return;
+    ) -> Vec<StoredField> {
+        let exports = &self.lock.exports.active;
+        let mut found = vec![];
+        for name in &app.handler_fields {
+            let Some(field) = app.inputs.get(name) else {
+                continue;
+            };
+            let passed = args.iter().find(|(arg, _)| arg == name);
+            if matches!(field.ty.present(), Ty::Instance(_))
+                || passed.is_none() && schema::scope(field) == Ok(Scope::PerSession)
+            {
+                continue;
+            }
+            // A handler uses a list through its relation, and another field
+            // through an input.
+            let relation = match passed {
+                Some((_, ArgumentValue::Expression(e))) => match self.binding(f, e) {
+                    Some(Binding::Field(source)) if self.state[&source].field.is_none() => {
+                        Some(self.state[&source].relation)
+                    }
+                    _ => None,
+                },
+                Some(_) => None,
+                None => {
+                    let own = format!("{}.{name}", app.target);
+                    let id = self.lock.relations.active.get(&own);
+                    id.map(|&id| RelationId(id))
+                }
+            };
+            let inputs = ["input", "state"].map(|kind| format!("{kind}:{}.{name}", app.target));
+            found.push(StoredField {
+                name: name.clone(),
+                inputs: (inputs.iter())
+                    .filter_map(|key| exports.get(key).map(|&id| InputId(id)))
+                    .collect(),
+                relation,
+            });
         }
-        let names = names.join(", ");
-        let message = format!(
-            "A page that draws `{child}` cannot run a handler that has {names} in its state yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{child}`. Keep the field and its control in the page, or pass a handler of the page to `{child}` as a `Verb` and give that to the control.",
-        );
-        self.notice(file, span, PART_STATE, &message);
+        found
     }
 
     /// Whether the expression always gives a list that the view makes. A stored

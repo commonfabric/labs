@@ -1627,11 +1627,16 @@ other pages show the instance.
 
 **Limitation for stored fields in a part.**
 A pattern that a page applies as an element, such as
-`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own. It cannot
-store other data yet. If the page omits a `PerUser` or shared field, the part
+`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own where the
+browser draws the parts. Where the server draws them, for example because the
+page also shows the result of `generateText`, such a part is missing. It is also
+missing if the page passes it a list or a `Verb`. To make it work everywhere,
+keep the field in the page. Pass the part the value, and pass a handler of the
+page as a `Verb` for its control.
+A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
 the part shows "This item is not available." and the rest of the page works.
-The same applies when a handler of the part writes a field that the page
+The same applies when a handler of the part reads or writes a field that the page
 passed, as in `<Rating stars={state.stars} />`. A part that fails for another
 reason shows the same text.
 One case still refuses the whole page: where the browser draws the parts, they
@@ -1641,7 +1646,8 @@ drawn, but its control changes nothing, and no message says so. A part can show
 a stored field that the page passes. Keep the field in the page, and put the
 control that writes it there too, or pass a handler of the page to the part as a
 `Verb`. The compiler gives a notice (`DATA-36`) where a page draws a part with a
-handler that cannot run for one of these reasons. A page can also show an
+handler that uses such a field. It gives none about a `PerSession` field of the
+part. A page can also show an
 [instance](#show-another-instances-view) of the pattern, which stores its own
 fields.
 

@@ -19,11 +19,18 @@ const Part = pattern((k: PatternState<Own>) => ({
 }));
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>USE</main> }));"#;
 
-/// A page that uses a part with `state`, whose handler `does` something.
-fn page([state, does, using]: [&str; 3]) -> String {
-    PAGE.replace("STATE", state)
-        .replace("DOES", does)
-        .replace("USE", using)
+/// A page that draws a part. The case gives the part's state, what the handler
+/// does, and the element.
+fn page(case: &str) -> String {
+    let [state, does, element] = *case.split(" | ").collect::<Vec<_>>() else {
+        panic!("{case}")
+    };
+    PAGE.replace(
+        "STATE",
+        &format!("t: PerSession<Default<number, 0>>; {state}"),
+    )
+    .replace("DOES", does)
+    .replace("USE", element)
 }
 
 /// The messages for a page.
@@ -40,54 +47,41 @@ fn notices(page: &str) -> Vec<String> {
         .collect()
 }
 
-/// The handler would need a stored field, which a drawn pattern does not have yet.
+/// The handler uses a stored field, which a drawn pattern does not have yet.
 #[test]
 fn a_part_whose_handler_cannot_run_has_a_notice() {
-    const TAB: &str = "t: PerSession<Default<number, 0>>; n: number";
-    const VERB: &str = "t: PerSession<Default<number, 0>>; n: Verb<void>";
-    for (part, named) in [
-        (["n: Default<number, 0>", "k.n += 1;", "<Part />"], "`n`"),
-        (
-            ["n: PerUser<Default<number, 0>>", "k.n += 1;", "<Part />"],
-            "`n`",
-        ),
-        (["n: number", "k.n += 1;", "<Part n={s.total} />"], "`n`"),
-        (
-            ["n: PerSession<number>", "k.n += 1;", "<Part n={s.tab} />"],
-            "`n`",
-        ),
-        (
-            [
-                "n: Line[]",
-                r#"k.n.push({ text: "a" });"#,
-                "<Part n={s.lines} />",
-            ],
-            "`n`",
-        ),
-        ([TAB, "k.t = k.n;", "<Part n={s.total} />"], "`n`"),
-        ([VERB, "k.t = 1;", "<Part n={up(s)} />"], "`n`"),
-        (
-            [
-                "a: Default<number, 0>; b: number",
-                "k.a = k.b;",
-                "<Part b={s.total} />",
-            ],
-            "`a`, `b`",
-        ),
+    for case in [
+        "n: Default<number, 0> | k.n += 1; | <Part />",
+        "n: Default<number, 0> | k.t = k.n; | <Part />",
+        "n: PerUser<Default<number, 0>> | k.n += 1; | <Part />",
+        "n: number | k.n += 1; | <Part n={s.total} />",
+        "n: number | k.t = k.n; | <Part n={s.total} />",
+        "n: PerSession<number> | k.n += 1; | <Part n={s.tab} />",
+        "n: Verb<void> | k.n(); | <Part n={up(s)} />",
+        "n: Line[] | k.t = k.n.length; | <Part n={s.lines} />",
+        r#"n: Line[] | k.n.push({ text: "a" }); | <Part n={s.lines} />"#,
+        r#"n: Line[] | for (const l of k.n) l.text = "a"; | <Part n={s.lines} />"#,
+        "n: Default<Line[], []> | k.t = k.n.length; | <Part />",
+        r#"n: Default<Line[], []> | k.n.push({ text: "a" }); | <Part />"#,
+        "n: PerUser<Default<Line[], []>> | k.t = k.n.length; | <Part />",
     ] {
-        let found = notices(&page(part));
+        let found = notices(&page(case));
         let [message] = &found[..] else {
-            panic!("{part:?}: {found:?}")
+            panic!("{case}: {found:?}")
         };
-        let named = format!("a handler that has {named} in its state");
-        assert!(message.contains(&named), "{part:?}: {message}");
+        assert!(
+            message.contains("a handler that uses `n` yet"),
+            "{case}: {message}"
+        );
     }
+    let both = "a: Default<number, 0>; b: number | k.a = k.b; | <Part b={s.total} />";
+    assert!(notices(&page(both))[0].contains("that uses `a`, `b` yet"));
 }
 
 /// A server that draws the parts of a page leaves out the whole pattern here.
 #[test]
 fn a_handler_that_no_control_uses_has_a_notice() {
-    let page = page(["n: number", "k.n += 1;", "<Part n={s.total} />"]);
+    let page = page("n: number | k.n += 1; | <Part n={s.total} />");
     let unused = page.replace(
         "<button onClick={press(k)}>Press</button></p>",
         "{k.n}</p>, press: press(k)",
@@ -96,31 +90,24 @@ fn a_handler_that_no_control_uses_has_a_notice() {
     assert_eq!(notices(&unused).len(), 1);
 }
 
-/// The first handler runs. The others are not drawn, or call another instance.
+/// The handler runs, does not use the field that it declares, or calls another
+/// instance. A pattern that the page does not draw has no notice either.
 #[test]
 fn other_handlers_have_no_notice() {
-    for part in [
-        ["n: PerSession<Default<number, 0>>", "k.n += 1;", "<Part />"],
-        [
-            "n: PerSession<Default<number, 0>>",
-            "k.n += 1;",
-            "{s.total}",
-        ],
-        ["n: Default<number, 0>", "k.n += 1;", "{s.total}"],
-        [
-            "n: InstanceRef<{ add: Verb<void> }>",
-            "k.n.add();",
-            "<Part n={s.other} />",
-        ],
+    for case in [
+        "n: PerSession<Default<number, 0>> | k.n += 1; | <Part />",
+        "n: Default<number, 0> | k.n += 1; | {s.total}",
+        "n: Default<number, 0> | k.t = 1; | <Part />",
+        "n: number | k.t = 1; | <Part n={s.total} />",
+        "n: Default<Line[], []> | k.t = 1; | <Part />",
+        "n: Line[] | k.t = 1; | <Part n={s.lines} />",
+        "n: Verb<void> | k.t = 1; | <Part n={up(s)} />",
+        "n: InstanceRef<{ add: Verb<void> }> | k.n.add(); | <Part n={s.other} />",
     ] {
-        assert_eq!(notices(&page(part)), [""; 0], "{part:?}");
+        assert_eq!(notices(&page(case)), [""; 0], "{case}");
     }
     // The page passes its own handler, and the part gives that to its control.
-    let page = page([
-        "n: number; go: Verb<void>",
-        "",
-        "<Part n={s.total} go={up(s)} />",
-    ]);
+    let page = page("n: number; go: Verb<void> |  | <Part n={s.total} go={up(s)} />");
     let own = page
         .replace("handler<void, Own>((_, k) =>", "handler<void, {}>(() =>")
         .replace("press(k)", "k.go");
