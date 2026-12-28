@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::refused,
-    instance_bindings::{database, instance, open_view, pattern, upgrade},
+    instance_bindings::{database, instance, pattern, upgrade},
     part_lookups::{Tab, call, outcome, times},
     *,
 };

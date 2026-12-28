@@ -930,10 +930,10 @@ impl Live {
             let labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
-                .chain(
-                    self.application
-                        .delegate_labels(actor, peer.provenance().as_ref()),
-                )
+                .chain(super::Worker::delegate_labels(
+                    actor,
+                    peer.provenance().as_ref(),
+                ))
             {
                 if labels.find_class(&label.clone().try_into()?).is_none() {
                     certificates.push(label);
@@ -3374,7 +3374,7 @@ impl Execution<'_> {
         };
         // A branch stores no field that declares authorship (LABEL-112).
         let delegate = delegate
-            .filter(|_| self.application.record_delegate_authors && installed.branch.is_none())
+            .filter(|_| installed.branch.is_none())
             .map(|id| did(&id.0));
         evaluator.delegate = delegate.as_deref();
         if recompute || !seeks.is_empty() {
@@ -6224,15 +6224,12 @@ fn undisclosed(decision: &EventOutcome) -> bool {
 }
 
 impl super::Worker {
-    /// The label classes for what a delegate writes for `actor`. Empty where
-    /// the event has no delegate or the deployment records no claim for one.
+    /// The label classes for what a delegate writes for `actor`.
     fn delegate_labels(
-        &self,
         actor: PrincipalId,
         provenance: Option<&commonfabric_core_store::space::Provenance>,
     ) -> Vec<commonfabric_core_kernel::Label> {
         provenance
-            .filter(|_| self.record_delegate_authors)
             .map(|p| crate::exec_core::delegate_labels(actor, p.delegate).to_vec())
             .unwrap_or_default()
     }
@@ -6272,7 +6269,7 @@ impl super::Worker {
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
-        let claims = self.delegate_labels(actor, event.provenance.as_ref());
+        let claims = Self::delegate_labels(actor, event.provenance.as_ref());
         if !claims.is_empty() {
             LabelStore::open(store)
                 .and_then(|mut labels| labels.intern_labels(store, &claims))
