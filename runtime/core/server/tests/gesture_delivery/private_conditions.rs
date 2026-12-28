@@ -867,14 +867,25 @@ async fn a_row_that_an_index_finds_does_not_show_what_the_filter_said_about_anot
                     ),
                 );
             let plan = with_buttons_replaced(compile_modules(modules));
-            let mut app = Harness::install(plan, &[1]).await;
-            let result = app.fire(0, click("Add")).await;
-            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
-            let view = app.view(0);
-            let rows = if done && test.contains("||") { 2 } else { 1 };
-            assert_eq!(view.all("p").count(), rows, "{body}");
-            let there = handed(view) + view.all("cf-map").count();
-            assert_eq!(there, 1 + own, "{done} {body}");
+            // Only the first person may read the private field.
+            let viewers: &[u8] = if test.contains("done") { &[1] } else { &[1, 2] };
+            let mut app = Harness::install(plan, viewers).await;
+            for (button, wrote) in [("Add", false), ("Write", true)] {
+                let result = app.fire(0, click(button)).await;
+                assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+                for person in 0..viewers.len() {
+                    let view = app.view(person);
+                    // The filter reads the note of the person who has the page.
+                    let rows = match test {
+                        _ if wrote && person == 0 && test.contains("s.note") => 0,
+                        _ if done && test.contains("||") => 2,
+                        _ => 1,
+                    };
+                    assert_eq!(view.all("p").count(), rows, "{person} {button} {body}");
+                    let there = handed(view) + view.all("cf-map").count();
+                    assert_eq!(there, 1 + own, "{person} {button} {done} {body}");
+                }
+            }
             app.shutdown().await;
         }
     }
