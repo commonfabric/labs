@@ -1,14 +1,14 @@
 # Decisions for Berni
 
 Branch: `codex/runtime-features-plan`
-Last updated: 2026-12-26 03:45 (UTC-5)
+Last updated: 2026-12-27 21:22 (UTC-5)
 
 This file tracks open trade-offs, design questions, and PRs that need Berni's call before merging or closing. Pure wins without big trade-offs are merged directly once verified, self-reviewed, green in CI, and cleared through the required complete run.
 
-## Operational status (2026-12-26 03:45 UTC-5)
+## Operational status (2026-12-27 21:22 UTC-5)
 
-- **`#11475` (`3da5b2b063`) is live** on `toolshed` (`54042479fa`, deployed 2026-12-26T08:27:18Z).
-- **`#11382` (`daa781e951`) is also live** on `toolshed` (`54042479fa`), so the December 26 compiler plan-form PRs are unblocked.
+- **67 PRs landed on `main` (`4aaa21766a`).**
+- **Standing pre-launch compatibility policy (Berni, 2026-12-27 21:20):** Backwards compatibility is **not** required pre-launch, **except for the `topics` pattern** — and even for `topics`, an explicit migration is fine if necessary.
 - **Updated guidance from Berni (2026-12-25, 21:39–21:40):**
   - Security issues and branches may be pushed publicly (not launched yet); keys, credentials, tokens, and personal data stay private.
   - Up to 5 concurrent Codex workers running `gpt-6.3-astra` with `model_reasoning_effort=xhigh`.
@@ -17,16 +17,16 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 ---
 
-## 1. PRs ready/tested but waiting on Berni's trade-off decision
+## 1. PRs ready/tested or recently decided
 
 | PR | Issue / Trade-off | Recommendation / Options |
 |---|---|---|
-| ~~**#11483** (Q20)~~ | **Decided (Yes, 2026-12-26 05:15) & Merged as `7189613415`** — SIDE-551 closed. | Done |
-| **#11291** | Green with `main` merged in. Removes `x` and `y` (window coordinates) from `onPointerMove` purely for privacy, because a pattern could infer roughly how long a private name on a button is. | Decide whether removing `x`/`y` from `onPointerMove` is worth the functionality loss. |
-| **#10952** | `main` merged in; looks good in Chrome. One test (`row-assets.test.ts` ~L3110) fails because the refusal banner can lie over a value that the next press confirms, blocking presses until "Dismiss". | Choose: **(1)** tell the person to dismiss first, **(2)** hide the message when a press begins and count it, or **(3)** reserve layout space (shifts the page). |
-| **#11362** | Agreed in review. A row that a page passes to a card on another server and gets back is no longer treated as the page's own row; gain is safety only. *(We will verify whether this works on `main` today — if not, nothing is lost and we can merge after a complete run.)* | Decide if main currently allows this pattern; otherwise merge as pure safety win. |
-| **#11383** | Wished lists of records — green and comments answered. Causes patterns with a wished list of records (e.g. FabriChat's manager) to get a new plan that does not match their stored lock: installed pages keep working and automatic followers update, but until the owner runs `--update-lock`, older-save branches cannot merge, the shell cannot create a room from an unpublished pattern, and `#11237` could not replace the plan. | Choose: **(a)** merge `#11383` and update locks, or **(b)** first teach the compiler to accept the stored lock of such plans (scope unknown). |
-| **#11140** | Currently in complete run `51921168008` (managed by its own session). Two questions: **(1)** slow updates (up to 2.3 s at 16,384 reads, though `#11348` follows directly to fix exponential recomposition), and **(2)** every press on a root showing another instance's value (or having a slot for one) now waits for the server. | Answer both before merge (see `1140-review.md`). |
+| ~~**#11483** (Q1)~~ | **Decided (Yes, 2026-12-26) & Merged as `7189613415`** — SIDE-551 closed. | Done |
+| ~~**#11291** (Q2)~~ | **Decided (Option A, 2026-12-27)** — Merge as written (remove `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY`); unblocks `#11300`. | Queued for sync & merge |
+| ~~**#10952** (Q3)~~ | **Decided (Option 2, 2026-12-27)** — Auto-dismiss refusal banner when a new press begins and count the press. | Queued for fix & merge |
+| ~~**#11383** (Q4)~~ | **Decided (Option A, 2026-12-27)** — Merge now; no old-lock backwards compatibility required pre-launch (except `topics`, where migration is fine). | Queued for sync & merge |
+| **#11362** (Q6) | Agreed in review. A row that a page passes to a card on another server and gets back is no longer treated as the page's own row; gain is safety only. Under Dec 27 no-back-compat policy (`topics` unaffected), recommend merge. | **Option A (Recommended):** merge as pure safety win |
+| **#11140** (Q5) | `#11348` (`1dc1d7c208`, compose-once) is ALREADY merged on `main`, resolving worst-case recomposition! Only remaining question: one narrow unused UI corner case (tab-only toggle on a root showing/slotting another instance) waits for the server (no repo pattern hits it). | **Option A (Recommended):** accept & merge `#11140` |
 
 ---
 
@@ -36,7 +36,7 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 |---|---|---|---|
 | 4 | Merge `specs#169` (a direct command can stay with a stored text)? | Yes | `#11150` lands with a `SPEC-PENDING` marker until then |
 | 6 | What does "me or the team" mean in a list's readers? ("me" alone is decided: the current user) | — | Second release of group labels |
-| 16 | `#11373`: private plan text stays in browser storage; a false server learns hashes of kept plans; an older build leaves plans longer. Acceptable? | Read `#11373` browser part first | `#11373` |
+| 16 | `#11373`: private plan text stays in browser storage; a false server learns hashes of kept plans. *(Older-build cache retention note retired under Dec 27 no-back-compat policy.)* Acceptable? | Read `#11373` browser part first | `#11373` |
 | 18 | Daily limits of 5,000 paid requests/space for people and 1,000 for chains nobody started — right? | — | `#11513` |
 | 21 (`#11539`) | Deleting a row with a `TrustedActionWrite` field: require the declared press (assumed in `13.2`), or treat deletion as an ordinary write? | Require press (`13.2` assumed) | Plan 13 (`13.2`) |
 | 22 (`#11539`) | `runtime/agent-browsing/` custom label/consent rules (2026-12-21): keep until `8.7` and `8.8` land (assumed), or drop with `8.7`? | Keep until `8.7`+`8.8` (assumed) | Plan 8 (`8.7`, `8.8`) |
@@ -47,17 +47,14 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 ## 3. Open questions from `plan-upgrades.md` §3
 
-*(Questions 1, 2, 12, 16, and 17 were already answered on December 25.)*
+*(Questions 1, 2, 12, 16, and 17 were answered on Dec 25. Under Berni's Dec 27 pre-launch no-back-compat policy — keeping only `topics`, where migration is fine — Q3–Q7 and Q9 are deferred until launch.)*
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
-| 3 | Unused spaces start converting to a new format one day after the server learns of it? | Yes | Background conversion |
-| 4 | Only whoever runs the server sees how many are left, for now? | Yes | Background conversion |
-| 5 | Build the conversion only when we first want to drop an old format? | Yes | Background conversion |
-| 6 | Servers try an update on hidden data during the rollout, before switching over? | Yes | Blind runs |
-| 7 | Watershed's report goes to the labs maintainers, as a file on the server that only they can read? | Yes | Blind runs |
+| ~~3–5~~ | ~~Background conversion of unused spaces / old formats~~ | **Deferred until launch** (Dec 27 policy) | Post-launch format retirement |
+| ~~6–7~~ | ~~Blind dry-runs on hidden user data during rollout~~ | **Deferred until launch** (Dec 27 policy) | Post-launch rollout safety |
 | 8 | Add one line about the plan comparison in the list of CI checks in `AGENTS.md`? | Yes | That line only |
-| 9 | Write a short design for Watershed going back by itself? | Yes | That design |
+| ~~9~~ | ~~Write a short design for Watershed auto-rollback~~ | **Deferred until launch** (Dec 27 policy) | Post-launch rollback |
 | 10 | A field or embedded pattern removed and brought back unchanged gets its old values back within about a day, unless someone new could see them; otherwise it starts empty and the save says so? | Yes | Last step of deleted fields |
 | 11 | Give `claude/child-session-state-66b773` (repair for session values in embedded patterns, findings 8 and 10) its PR once tested and reviewed? | Yes | That PR |
 | 13 | Drop proposal 1C and close `specs#168` once `specs#173` is merged? | Yes | `specs#168`, `specs#173` |

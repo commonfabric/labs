@@ -19,23 +19,25 @@
 
 Items below involve real trade-offs, spec gaps, or policy calls. Pure wins are merged automatically once self-reviewed, green in CI, and verified through the required complete run. Expand any item for options, user impact, pattern code snippets, and why the spec does not already decide it.
 
+> **Standing pre-launch compatibility policy (Dec 27, Berni):** We do **not** need backwards compatibility for older formats, lockfiles, or spaces pre-launch, **except for the `topics` pattern** — and even for `topics`, an explicit migration is fine if necessary.
+
 ### Quick Index
 
 | ID | Topic / PR | Status | Recommendation | Unblocks |
 |---|---|---|---|---|
 | ~~**Q1**~~ | ~~`#11483` — Nullable-column lookup with private key~~ | **Decided (Yes) & Merged (`7189613415`)** | — | SIDE-551 closed |
-| **Q2** | `#11291` — Drop `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY` | Green on `main` | Decide privacy vs ergonomics | `#11291`, `#11300` |
-| **Q3** | `#10952` — Refusal banner blocking subsequent confirmed presses | Fails 1 browser test | **Option 2** (auto-dismiss on new press) | `#10952` |
-| **Q4** | `#11383` — Wished list of records breaks stored lockfiles until `--update-lock` | Green, comments answered | Decide merge-now vs lock-compat | `#11383`, wished-list fixes |
-| **Q5** | `#11140` — Root showing linked instance: slow updates + non-local presses | Passed complete run (`#11348` already merged!) | Answer both questions | `#11140` |
-| **Q6** | `#11362` — Row passed to another server and returned is no longer own row | Reviewed, 1 conflict | Check if `main` even allows it; if not, merge | `#11362` |
-| **Q7** | `#11373` — Browser-cached plan text & server hash probing | Green, 11 threads | Read browser part, then decide | `#11373` (71% smaller reloads) |
+| ~~**Q2**~~ | ~~`#11291` — Drop `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY`~~ | **Decided (Option A — Dec 27)** · Queued for sync & merge | — | `#11291`, `#11300` |
+| ~~**Q3**~~ | ~~`#10952` — Refusal banner auto-dismisses on new press~~ | **Decided (Option 2 — Dec 27)** · Queued for fix & merge | — | `#10952` |
+| ~~**Q4**~~ | ~~`#11383` — Wished list of records plan shape (no old-lock compat needed)~~ | **Decided (Option A — Dec 27)** · Queued for sync & merge | — | `#11383`, wished-list fixes |
+| **Q5** | `#11140` — Root showing linked instance (`#11348` already merged! Only 1 unused UI corner case waits for server) | Ready to sync & complete-run | **Option A** (merge `#11140`) | `#11140` |
+| **Q6** | `#11362` — Row passed to another server and returned is no longer own row | Reviewed, 1 conflict | **Option A** (no back-compat needed; Topics unaffected) | `#11362` |
+| **Q7** | `#11373` — Browser-cached plan text & server hash probing *(old-build cache note retired under Dec 27 policy)* | Green, 11 threads | Read browser part, decide on device storage & hash probing | `#11373` (71% smaller reloads) |
 | **Q8** | `#11513` — Daily paid-request limits (5,000 human / 1,000 unattended per space) | Draft, CI red | Confirm numbers | `#11513` |
 | **Q9** | `specs#169` — Direct command stays with stored text | Specs PR ready | **Merge `specs#169`** | Drops `SPEC-PENDING` on `#11150` |
 | **Q10** | Group readers: what does `"me or the team"` mean in a list's readers? | Design open | Define semantics | Group labels v2 |
 | **Q11** | `specs#173` / `#168` — Agent untrusted text in declared-reader field + drop 1C | Specs PR open | **Yes to both** | `specs#173`, close `specs#168` |
 | **Q12** | `#11164` — Hide space position from clients (slower reconnects on slow links) | Conflicts, needs tests | **Yes** once slow-line check passes | `#11164` (closes 2 timing/count leaks) |
-| **Q13** | Upgrade policy batch (Q3–Q11, Q15 in `plan-upgrades.md`) | All recommended Yes | Bulk Yes / tweak | Background conversion, blind runs, deleted fields |
+| **Q13** | Upgrade policy batch (`plan-upgrades.md` — **simplified by Dec 27 policy**: back-compat/format-conversion Q3–Q7, Q9 deferred until launch; remaining calls: Q8, Q10, Q11, Q15) | Remaining 4 all recommended Yes | **Defer Q3–Q7/Q9; Yes to Q8/Q10/Q11/Q15** | Deleted-field recovery, child session state, connected-pattern break warnings |
 | **Q14** | Showcase open items (Chrome confirmer, mute control, items 2 & 3) | 3 small items | **Yes** to recommendations | Showcase items 2, 3, 15, 29+ |
 | **Q15** | 63 older open PRs (`< #10898`) | 11 keep / 52 propose close | Approve batch close of 52 | Clean PR queue (full table in `DECISIONS.md`) |
 | **Q16** | `#11539` — Deleting a row with a `TrustedActionWrite` field | Open in plan 13 README | Plan assumes press required (`13.2`) | Plan 13 (`13.2`) |
@@ -72,7 +74,9 @@ const look = handler<{ key: { name: string } }, State>(({ key }, s) => {
 </details>
 
 <details>
-<summary><strong>Q2 — #11291: Remove window coordinates (<code>x</code>, <code>y</code>) from <code>onPointerMove</code> and expose only <code>fractionX</code>/<code>fractionY</code></strong></summary>
+<summary><strong>Q2 (DECIDED — Option A, Dec 27) — #11291: Remove window coordinates (<code>x</code>, <code>y</code>) from <code>onPointerMove</code> and expose only <code>fractionX</code>/<code>fractionY</code></strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved as suggested (**Option A** — merge `#11291` as written, removing `x`/`y` and keeping `fractionX`/`fractionY`; unblocks `#11300`). Queued for sync and complete run.
 
 **Pattern snippet:**
 ```tsx
@@ -96,7 +100,9 @@ const look = handler<{ key: { name: string } }, State>(({ key }, s) => {
 </details>
 
 <details>
-<summary><strong>Q3 — #10952: Refusal banner fixed at top of window overlaps controls on subsequent presses</strong></summary>
+<summary><strong>Q3 (DECIDED — Option 2, Dec 27) — #10952: Refusal banner fixed at top of window overlaps controls on subsequent presses</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved as suggested (**Option 2** — automatically clear the refusal banner when a new press begins and count the press). Queued to update `#10952` + `row-assets.test.ts` and merge.
 
 **Context:** `#10952` moves refusal messages from above the document (scrolled out of view on long pages) to a fixed top-of-window overlay with a **Dismiss** button. However, `row-assets.test.ts` (~L3110) fails because if a refusal banner covers part of a reviewed control or its confirmed value, the trusted-UI occlusion check (`runtime-layers.md` check 4: "A press on a control that was covered or invisible gives no record") refuses *every* subsequent press until the user clicks **Dismiss**.
 
@@ -111,7 +117,9 @@ const look = handler<{ key: { name: string } }, State>(({ key }, s) => {
 </details>
 
 <details>
-<summary><strong>Q4 — #11383: Wished list of records changes compiled plan shape (lockfile mismatch until <code>--update-lock</code>)</strong></summary>
+<summary><strong>Q4 (DECIDED — Option A + Pre-Launch No-Back-Compat Policy, Dec 27) — #11383: Wished list of records changes compiled plan shape</strong></summary>
+
+> **Decision (Berni, Dec 27):** Approved (**Option A** — merge `#11383` now). Standing pre-launch policy: backwards compatibility is **not** required except for the `topics` pattern (and even there a migration is fine if necessary). Queued for sync, lock update where needed, and merge.
 
 **Pattern snippet:**
 ```tsx
@@ -145,14 +153,12 @@ export default pattern<State>((s) => (
 ));
 ```
 
-`#11140` passed its complete run (`51882785457` + follow-up repair `e38f1af64d` for `CLIENT-25` busy handling). Two trade-offs are open before merging:
-1. **Worst-case update latency (2.3 s at 16,384 reference paths / 151 linked instances):**
-   - *Option A (Merge `#11140` now, follow immediately with `#11348`):* Unlocks root pages reading linked instances right away; `#11348` (next in queue) caches per-reference composition so diamond/deep graphs stop recomposing exponentially.
-   - *Option B (Hold `#11140` until `#11348` + root-engine memoization land together):* Avoids shipping an intermediate O(paths) worst case, at the cost of holding `#11140` and everything stacked behind it.
-2. **One narrow UI case waits for the server (corrected Dec 26 by `#11140`'s session):** Stored values wait for the server on both `main` and `#11140`, and tab-only values show at once on both. The ONLY difference is a section that opens for a tab-only value on a main page that shows (or has a slot for) another instance — it opens at once on `main` and after the server's answer on `#11140` (**no pattern in the repository has this case**).
+`#11140` passed its earlier complete run (`51882785457` + follow-up repair `e38f1af64d` for `CLIENT-25` busy handling).
+1. **Worst-case update latency (previously 2.3 s at 16,384 reference paths / 151 linked instances): RESOLVED on `main`!** `#11348` (`1dc1d7c208`, compose-once) is ALREADY merged on `main`, eliminating the exponential recomposition.
+2. **Only remaining question — one narrow unused UI corner case waits for the server (corrected Dec 26 by `#11140`'s session):** Stored values wait for the server on both `main` and `#11140`, and tab-only values show at once on both. The ONLY difference is a section that opens for a tab-only value on a main page that shows (or has a slot for) another instance — it opens at once on `main` and after the server's answer on `#11140` (**no pattern in the repository has this case**).
    - *Option A (Recommended — Accept for `#11140`, restore in `show-changes-at-once` follow-up):* Unblocks cross-instance root displays immediately with zero regression on any repo pattern.
    - *Option B (Require that edge case to stay instant before merging `#11140`):* Delays `#11140` while designing client-side linked-slot prediction for that corner case.
-- **Why the spec does not already answer it:** Correctness is fully specified (`DATA-34` / cross-instance projection); these are pure performance/UX rollout sequencing choices.
+- **Why the spec does not already answer it:** Correctness is fully specified (`DATA-34` / cross-instance projection); this is a narrow UX sequencing choice.
 
 </details>
 
@@ -167,11 +173,11 @@ export default pattern<State>((s) => (
 const echoed = remoteCard.echoRow({ item: s.items[0] });
 ```
 
-- **Option A (Recommended if `main` doesn't actually support round-tripping own rows across servers — verify & merge):**
-  - *User impact:* Prevents a remote server from forging a row identifier that looks like a local row of the caller's space. If cross-server own-row round-tripping doesn't work on `main` today anyway, nothing is lost.
+- **Option A (Recommended — Merge `#11362` as a pure safety win; `topics` does not round-trip own rows across servers, and pre-launch back-compat is not required):**
+  - *User impact:* Prevents a remote server from forging a row identifier that looks like a local row of the caller's space. Under the Dec 27 pre-launch compatibility policy, no legacy pattern needs cross-server own-row round-tripping preserved.
 - **Option B (Allow cross-server round-tripped row handles if verified cryptographically or scoped):**
-  - *User impact:* Preserves round-trip handle identity across federated servers if any pattern relies on it.
-- **Why the spec does not already answer it:** `docs/development/runtime-layers.md` states infrastructure never treats another server as *less trusted* for label decisions, while row-identity provenance across federation boundaries is not yet spelled out as a required feature. *(Action: we will check on `main` whether round-tripping works today; if not, `#11362` has zero functional downside.)*
+  - *User impact:* Preserves round-trip handle identity across federated servers if a future pattern needs it.
+- **Why the spec does not already answer it:** `docs/development/runtime-layers.md` states infrastructure never treats another server as *less trusted* for label decisions, while row-identity provenance across federation boundaries is not yet spelled out as a required feature.
 
 </details>
 
@@ -180,8 +186,8 @@ const echoed = remoteCard.echoRow({ item: s.items[0] });
 
 **Context:** On measured pages, 251 KB of 354 KB (71% of initial load bytes) is resending immutable compiled plans on every opening (134 ms at 15 Mbit/s). `#11373` caches plans in browser storage and sends up to 64 cached hashes on `open` (tag 17) so the server skips resending them.
 
-- **Option A — Accept the three storage/metadata trade-offs and merge `#11373` (after reading browser part):**
-  - *User impact:* Major speedup on repeat page loads (cutting up to ~70% of wire bytes). Trade-offs: (1) private pattern plan text persists in browser storage on the user's device, (2) a malicious/false server can learn which plan hashes the browser already holds for that origin/space, (3) an older build leaves cached plans in storage longer.
+- **Option A — Accept the two storage/metadata trade-offs and merge `#11373` (after reading browser part):**
+  - *User impact:* Major speedup on repeat page loads (cutting up to ~70% of wire bytes). Remaining trade-offs: (1) private pattern plan text persists in browser storage on the user's device, (2) a malicious/false server can learn which plan hashes the browser already holds for that origin/space. *(The older-build cache retention note is retired under the Dec 27 pre-launch no-back-compat policy.)*
 - **Option B — Scope cache to public/system plans only, or encrypt/evict aggressively:**
   - *User impact:* Avoids persisting private plan text on disk and narrows hash probing; loses part of the speedup for private patterns and adds complexity.
 - **Why the spec does not already answer it:** Browser-side client caching and offline device-storage threat models sit outside the CFC runtime kernel spec.
@@ -281,14 +287,16 @@ type State = {
 </details>
 
 <details>
-<summary><strong>Q13 — Upgrade policy questions (Q3–Q11, Q15 from <code>plan-upgrades.md</code> — all recommended Yes)</strong></summary>
+<summary><strong>Q13 — Upgrade policy questions (<code>plan-upgrades.md</code> — simplified by Dec 27 no-back-compat policy)</strong></summary>
 
-- **Q3–Q5 (Background conversion of unused spaces):** Start converting 1 day after server learns of a new format (Q3); only server operators see remaining count for now (Q4); build it only when we first need to drop an old format (Q5). *Impact:* Avoids premature complexity while keeping a clear upgrade path when formats retire.
-- **Q6–Q7 (Blind runs on hidden data):** Servers dry-run an update on hidden data during rollout before switching over (Q6); Watershed writes rough counts/kinds to a maintainer-only server file (Q7). *Impact:* Catches breaking runtime updates before users hit them without exposing user data.
-- **Q8–Q9 (Docs & rollback design):** Add plan-comparison line to `AGENTS.md` (Q8); write a short automatic-rollback design for Watershed covering open-tab typed text (Q9).
-- **Q10 (Deleted-field 1-day recovery window):** If an author removes a field/embedded pattern and restores it unchanged within ~1 day, restore old values *unless* someone new could see them; otherwise start empty and notify on save. *Impact:* Protects authors from accidental field deletion without introducing a confidentiality leak.
-- **Q11 (`claude/child-session-state-66b773`):** Open PR for session values in embedded patterns once tested and reviewed.
-- **Q15 (Updates that break connected patterns):** Allow saving an update that breaks a connected pattern; warn the author which patterns are affected, and fail their calls visibly rather than silently or blocking the save. *Impact:* Keeps authors unblocked while making breakages obvious instead of mysterious.
+- **Deferred until launch under Dec 27 policy (no back-compat needed except `topics`, where migration is fine):**
+  - **Q3–Q5 (Background conversion of old formats):** Defer until we actually launch and need to retire live user data formats.
+  - **Q6–Q7 (Blind dry-runs on hidden user data) & Q9 (Watershed auto-rollback design):** Defer until launch; `topics` can migrate explicitly if needed.
+- **Remaining 4 calls (all recommended Yes):**
+  - **Q8 (Docs):** Add one line about plan comparison to the CI checks list in `AGENTS.md`.
+  - **Q10 (Deleted-field 1-day recovery window):** If an author removes a field/embedded pattern and restores it unchanged within ~1 day, restore old values *unless* someone new could see them; otherwise start empty and notify on save. *Impact:* Protects authors from accidental field deletion without introducing a confidentiality leak.
+  - **Q11 (`claude/child-session-state-66b773`):** Open PR for session values in embedded patterns once tested and reviewed.
+  - **Q15 (Updates that break connected patterns):** Allow saving an update that breaks a connected pattern; warn the author which patterns are affected, and fail their calls visibly rather than silently or blocking the save. *Impact:* Keeps authors unblocked while making breakages obvious instead of mysterious.
 
 </details>
 
