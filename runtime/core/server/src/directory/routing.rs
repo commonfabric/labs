@@ -1473,6 +1473,11 @@ pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool 
 pub(super) struct Waves {
     pub epoch: u64,
     pub reserved: BTreeMap<SpaceId, Arc<CancellationToken>>,
+    /// The last wave or run that needs each space. A wave that is waiting for
+    /// a predecessor or a pause has its place here but does not block writers.
+    tails: BTreeMap<SpaceId, Arc<CancellationToken>>,
+    /// Until when another round has to leave each space free (VIEW-112).
+    pauses: BTreeMap<SpaceId, tokio::time::Instant>,
     /// The queued rules that a wave runs, retries later, or failed to run.
     owned: BTreeSet<i64>,
     /// The writer's session for each rule that a fenced space or a refused plan
@@ -1485,18 +1490,75 @@ pub(super) struct Waves {
 }
 
 impl Waves {
+    /// Records the pause before giving up the turns or the reservation. A later
+    /// change can have a different task even when it needs the same space.
+    fn pause(&mut self, spaces: &BTreeSet<SpaceId>, elapsed: std::time::Duration) {
+        let now = tokio::time::Instant::now();
+        self.pauses.retain(|_, until| *until > now);
+        let until = now + elapsed;
+        for &space in spaces {
+            let end = self.pauses.entry(space).or_insert(until);
+            *end = (*end).max(until);
+        }
+    }
+
+    fn paused_until(&self, spaces: &BTreeSet<SpaceId>) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        spaces
+            .iter()
+            .filter_map(|id| self.pauses.get(id).copied())
+            .max()
+            .filter(|until| *until > now)
+    }
+
+    fn enqueue(
+        &mut self,
+        spaces: &BTreeSet<SpaceId>,
+        token: &Arc<CancellationToken>,
+    ) -> Vec<Arc<CancellationToken>> {
+        spaces
+            .iter()
+            .filter_map(|id| self.tails.insert(*id, token.clone()))
+            .collect()
+    }
+
+    fn release(&mut self, spaces: &BTreeSet<SpaceId>, token: &Arc<CancellationToken>) {
+        for id in spaces {
+            if self.reserved.get(id).is_some_and(|t| Arc::ptr_eq(t, token)) {
+                self.reserved.remove(id);
+            }
+            if self.tails.get(id).is_some_and(|t| Arc::ptr_eq(t, token)) {
+                self.tails.remove(id);
+            }
+        }
+        token.cancel();
+    }
+
+    /// Reserves the turns only when the wave can start. No run or earlier
+    /// wave can start between the deadline check and this reservation.
+    fn admit_wave(
+        &mut self,
+        spaces: &BTreeSet<SpaceId>,
+        token: &Arc<CancellationToken>,
+    ) -> Option<tokio::time::Instant> {
+        let until = self.paused_until(spaces);
+        if until.is_none() {
+            self.reserve(spaces, token);
+        }
+        until
+    }
+
     pub(super) fn reserve(
         &mut self,
         participants: &BTreeSet<SpaceId>,
         token: &Arc<CancellationToken>,
-    ) -> Vec<Arc<CancellationToken>> {
+    ) {
         if !participants.is_empty() {
             self.epoch += 1;
         }
-        participants
-            .iter()
-            .filter_map(|id| self.reserved.insert(*id, token.clone()))
-            .collect()
+        for id in participants {
+            self.reserved.insert(*id, token.clone());
+        }
     }
 
     /// Leaves `rule` in the durable queue for when its spaces reopen.
@@ -3611,10 +3673,11 @@ impl Shared {
             }
             participants.extend(ranks.iter().flat_map(|g| g.keys().copied()));
         }
-        // Reserve the whole wave before its first rank. A later overlapping
-        // wave inherits the fence and waits without owning a writer turn.
+        // Establish the order during publication. An uncontended wave reserves
+        // its spaces before the writer of the source gives up its turn.
         let token = Arc::new(CancellationToken::new());
-        let prior = waves.reserve(&participants, &token);
+        let prior = waves.enqueue(&participants, &token);
+        let reserved = prior.is_empty() && waves.admit_wave(&participants, &token).is_none();
         let owned: Vec<_> = pending.iter().map(|item| item.id).collect();
         for id in &owned {
             waves.owned.insert(*id);
@@ -3625,8 +3688,20 @@ impl Shared {
             for predecessor in prior {
                 predecessor.cancelled().await;
             }
-            let round = std::time::Instant::now();
+            if !reserved {
+                loop {
+                    let until = directory
+                        .waves
+                        .lock()
+                        .unwrap()
+                        .admit_wave(&participants, &token);
+                    let Some(until) = until else { break };
+                    tokio::time::sleep_until(until).await;
+                }
+            }
+            // A writer can have changed the source during the pause.
             let cut = pending.first().map(|item| item.cut);
+            let round = std::time::Instant::now();
             // A space the gate refuses defers the wave rather than failing
             // it: its rules stay queued until the gate's answer changes, and
             // `current_cut` never opens a space's database outside the gate.
@@ -3825,14 +3900,8 @@ impl Shared {
             }
             {
                 let mut waves = directory.waves.lock().unwrap();
-                for id in &participants {
-                    if waves
-                        .reserved
-                        .get(id)
-                        .is_some_and(|t| Arc::ptr_eq(t, &token))
-                    {
-                        waves.reserved.remove(id);
-                    }
+                if deadline.is_some() && !failed && refused.is_none() {
+                    waves.pause(&participants, round);
                 }
                 // A failed wave keeps its rules until a restart. A refused or
                 // deferred one keeps those that no fence and no refused plan
@@ -3850,7 +3919,7 @@ impl Shared {
                         waves.stall(id, peer.as_ref());
                     }
                 }
-                token.cancel();
+                waves.release(&participants, &token);
             }
             if failed {
                 return;
@@ -4095,7 +4164,7 @@ impl Shared {
         let acquire = async {
             let (turns, place) = loop {
                 let mut turns = BTreeMap::new();
-                let (mut ready, place) = match runs {
+                let (mut ready, mut place) = match runs {
                     true => directory.run_place(&held).await,
                     false => Default::default(),
                 };
@@ -4141,16 +4210,34 @@ impl Shared {
                     }
                     turns.insert(space, turn);
                 }
-                let wave = {
-                    let waves = directory.waves.lock().unwrap();
-                    let mut reserved = held.iter().filter_map(|id| waves.reserved.get(id));
-                    reserved.next().filter(|_| runs).cloned()
-                };
-                let Some(wave) = wave else {
+                if !runs {
                     break (turns, place);
+                }
+                let (wave, pause) = {
+                    let mut waves = directory.waves.lock().unwrap();
+                    let wave = held
+                        .iter()
+                        .find_map(|id| waves.tails.get(id).or_else(|| waves.reserved.get(id)))
+                        .cloned();
+                    let pause = waves.paused_until(&held);
+                    if wave.is_none() && pause.is_none() {
+                        place.begin(&directory, &mut waves, &held);
+                    }
+                    (wave, pause)
                 };
-                drop((turns, place));
-                wave.cancelled().await;
+                // Another run can have finished while this one waited for a
+                // turn. Give up the turns and the worker during its pause.
+                match (wave, pause) {
+                    (Some(wave), _) => {
+                        drop((turns, place));
+                        wave.cancelled().await;
+                    }
+                    (None, Some(until)) => {
+                        drop((turns, place));
+                        tokio::time::sleep_until(until).await;
+                    }
+                    (None, None) => break (turns, place),
+                }
             };
             if runs {
                 return Ok((turns, place));
@@ -7164,6 +7251,39 @@ pub(super) mod tests {
     use commonfabric_core_exec::space_instance::{Genesis, PublishedRoles, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::{binding::Store, members::Subject};
+
+    #[tokio::test]
+    async fn overlapping_rounds_leave_their_shared_spaces_free() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let [first, common, last, other] = [1, 2, 3, 4].map(|n| [n; 32]);
+        let earlier = BTreeSet::from([first, common]);
+        let later = BTreeSet::from([common, last]);
+        let token = Arc::new(CancellationToken::new());
+        let next = Arc::new(CancellationToken::new());
+        {
+            let mut waves = shared.waves.lock().unwrap();
+            assert!(waves.enqueue(&earlier, &token).is_empty());
+            assert!(waves.admit_wave(&earlier, &token).is_none());
+            let prior = waves.enqueue(&later, &next);
+            waves.pause(&earlier, std::time::Duration::from_secs(60));
+            waves.release(&earlier, &token);
+            assert!(prior[0].is_cancelled());
+            let until = waves.admit_wave(&later, &next).unwrap();
+            waves.pause(&later, std::time::Duration::from_secs(1));
+            assert_eq!(waves.paused_until(&later), Some(until));
+            assert_eq!(waves.paused_until(&BTreeSet::from([other])), None);
+        }
+        let turn = shared.turn_holding(common, None);
+        drop(tokio::time::timeout(std::time::Duration::from_secs(10), turn).await?);
+        let mut waves = shared.waves.lock().unwrap();
+        waves.pauses.clear();
+        assert!(waves.admit_wave(&later, &next).is_none());
+        assert!(waves.reserved.contains_key(&common));
+        waves.release(&later, &next);
+        Ok(())
+    }
 
     pub(in crate::directory) fn connect(
         host: &Deployment,
