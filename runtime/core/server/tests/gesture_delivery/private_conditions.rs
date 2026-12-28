@@ -708,6 +708,44 @@ async fn a_tab_leaves_out_an_element_in_a_row_that_its_own_private_value_brings(
     }
 }
 
+/// The browser computes what a list of the tab brings, because the server does not
+/// have the list. The label of the list still decides about the element.
+#[tokio::test]
+async fn a_tab_leaves_out_an_element_that_its_own_private_list_brings() {
+    let answer = r#"<h2>{generateText({ prompt: "" }).result ?? "idle"}</h2>"#;
+    let many = "box.many > 0 && <p>ELEMENT</p>";
+    // The compiler refuses these rows for a private list.
+    let rows = "s.notes.map((note) => <p>{note.text}ELEMENT</p>)";
+    let lists = ["Private<Default<Note[], []>>", "Default<Note[], []>"];
+    for (condition, list, there) in [
+        (many, lists[0], false),
+        (many, lists[1], true),
+        (rows, lists[1], true),
+        (r#"s.title !== "" && <p>ELEMENT</p>"#, lists[0], true),
+    ] {
+        for (element, served) in [(PLAIN, ""), (PLAIN, answer), (COPY, ""), (COPY, answer)] {
+            let body = format!(
+                "const box = {{ many: s.notes.length, title: s.title }};@@<b>{{s.notes.length}}</b>{{{condition}}}{served}"
+            )
+            .replace("ELEMENT", element);
+            let mut modules = modules("PerSession", "CurrentPrincipal", &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            *source = source
+                .replace("  type PerSession,", "  generateText, type PerSession,")
+                .replace(lists[0], list);
+            let mut app = Harness::install(compile_modules(modules), &[1]).await;
+            for button in ["Add", "Write"] {
+                app.fire(0, click(button)).await;
+            }
+            let view = app.view(0);
+            assert_eq!(texts(view, "b"), ["1"], "{body}");
+            assert_eq!(view.all("p").count(), 1, "{body}");
+            assert_eq!(handed(view), usize::from(there), "{list} {body}");
+            app.shutdown().await;
+        }
+    }
+}
+
 /// Whether an element is there is the same for each private value, also for one
 /// that fails, or that ends the function of a step.
 #[tokio::test]
