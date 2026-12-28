@@ -293,13 +293,17 @@ type SubscriptionReply = Extract<
 interface Subscription {
   policyEpoch?: number;
   readonly view: ViewSubscription;
+
+  /** The view on the screen. A page request leaves the choice to the server. */
+  selected: { subId: number; view: number };
+
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
 
   /**
-   * The plans that the core held at the last baseline of this view. Of the
-   * view's own pattern, only the version that it shows is one of them.
+   * Plans this subscription can reuse on reconnect. A baseline that
+   * identifies its own executable pins only that version of the pattern.
    */
   heldPlanHashes?: readonly string[];
 
@@ -538,6 +542,7 @@ export class RowClientHost {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
       parts: this.#parts,
+      guestSpace: (id) => this.#subscriptions.get(id)?.view.space,
       isPage: (id) => id === this.#page,
       files: (id) => {
         const view = this.#subscriptions.get(id)?.view;
@@ -627,6 +632,7 @@ export class RowClientHost {
     if (view.page === undefined) this.#page ??= view.subId;
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
+      selected: { subId: view.subId, view: view.view },
       window: copyWindow(view.window),
       loading: false,
       includeChanges: view.includeChanges,
@@ -838,6 +844,7 @@ export class RowClientHost {
       });
       return positions && {
         positions,
+        selected: sub.selected,
         render: render && bindings ? { seq: render.seq, bindings } : undefined,
       };
     };
@@ -942,7 +949,7 @@ export class RowClientHost {
             const review = describe(positions, target.owningRow ?? instance);
             return templateEvidence(
               shown,
-              sub.view,
+              sub.selected,
               positions,
               gesturePayload(review, values, time),
               target.path,
@@ -976,7 +983,7 @@ export class RowClientHost {
           pinned = pin();
         }
         if (!pinned || (direct && !pinned.render)) return;
-        const { positions, render } = pinned;
+        const { positions, render, selected } = pinned;
         // The server would refuse a text that it does not have.
         if (disclosure() === "superseded") return this.#refusePress(target);
         const confirmation = confirm(describe(positions, owningRow));
@@ -1013,7 +1020,7 @@ export class RowClientHost {
         const evidence = render
           ? templateEvidence(
             render,
-            sub.view,
+            selected,
             positions,
             proof.payload,
             target.path,
@@ -1590,9 +1597,9 @@ export class RowClientHost {
    * core lists the caret rooms of this view alone.
    */
   #inView({ place }: BoundEditor): boolean {
-    const view = place && this.#subscriptions.get(place.subId)?.view;
-    return !!view && (view.page !== undefined || view.view === place.view) &&
-      view.instance === place.instance;
+    const sub = place && this.#subscriptions.get(place.subId);
+    return !!sub && sub.selected.view === place.view &&
+      sub.view.instance === place.instance;
   }
 
   /** Keeps the view unsettled until an editor's work is done. */
@@ -2612,6 +2619,9 @@ export class RowClientHost {
             ids.identifier();
             ids.identifier();
             sub.heldPlanHashes = [ids.bytes(32).toHex()];
+            if (sub.view.page) {
+              sub.selected = { subId: message.subId, view: ids.u32() };
+            }
           } else sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (

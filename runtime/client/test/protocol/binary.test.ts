@@ -20,10 +20,10 @@ describe("binary", () => {
     }
 
     it("names the number of patterns that a page can hold", () => {
-      const error = failure("limit_exceeded", "plans 32");
+      const error = failure("limit_exceeded", "plans 256");
 
       expect(error.message).toBe(
-        "This page loaded more than 32 compiled patterns, the most that one page can hold.",
+        "This page loaded more than 256 compiled patterns, the most that one page can hold.",
       );
       expect(error.cause).toBe("limit_exceeded");
     });

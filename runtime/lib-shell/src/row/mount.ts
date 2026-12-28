@@ -301,7 +301,6 @@ export async function mountPattern(
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
-      sub.space,
       device.principal,
       () => current.welcome,
       report,

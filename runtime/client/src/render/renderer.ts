@@ -406,6 +406,10 @@ export interface RendererOptions {
     target: ReviewTarget,
   ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
+
+  /** Space that holds the guest files for this subscription. */
+  readonly guestSpace?: (subId: number) => string | undefined;
+
   readonly onGuest?: SubmitGuest;
 
   /**
@@ -1021,9 +1025,10 @@ export class Renderer {
     for (const { path, node, index } of blueprint.guests) {
       const element = atPath(fragment, path);
       const { guests, onGuest } = this.#options;
+      const space = this.#options.guestSpace?.(subId);
       // The first paint has no authenticated transport. Keep the frame
       // inert until the live renderer takes ownership.
-      if (!guests || !onGuest || !(element instanceof HTMLElement)) {
+      if (!guests || !space || !onGuest || !(element instanceof HTMLElement)) {
         for (const { hole } of node.bindings) {
           if (hole !== undefined) holes.set(hole, []);
         }
@@ -1031,6 +1036,7 @@ export class Renderer {
       }
       const guest = bindGuest(
         guests,
+        space,
         element,
         node,
         templateKey.planHash,
