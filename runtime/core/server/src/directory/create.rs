@@ -3659,5 +3659,5 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
 #[test]
 fn a_space_that_each_step_moves_is_small() {
     let size = size_of::<Live>();
-    assert!(size <= 4096, "{size}");
+    assert!(size <= 2560, "{size}");
 }
