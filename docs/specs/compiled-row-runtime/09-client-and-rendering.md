@@ -766,8 +766,12 @@ the only source of confirmed state.
   stay on the page. When another person signs in, the page starts with new
   identifiers. The outcome of the client event _e_ that created a row lists
   the identifiers the server minted, each with its allocation site and the
-  ordinal at that site (DATA-17), and the core rekeys the rows whose sites
-  and ordinals match. The server's run can allocate differently from the
+  ordinal at that site (DATA-17). The core keeps elements at a site only
+  when both runs created the same number of rows there, the confirmed
+  values at each ordinal match the predicted values, and all those rows
+  have distinct values. Otherwise it removes the predicted elements at
+  that site and creates elements for the confirmed rows. The server's
+  run can allocate differently from the
   prediction, because another commit changed what the handler read. A later
   event therefore names a predicted row by its cause within _e_: the
   allocation site and the _place_ of the creation. The place is a digest of
@@ -825,10 +829,14 @@ the only source of confirmed state.
     arrives.
 - **CLIENT-50.** A handler that needs a row the client does not hold is not
   predicted. Its event is sent, and its outcome arrives in a frame. The
-  compiler reports, for each event binding, whether its handler can be
-  predicted and which holes of the template the prediction covers.
+  compiler reports whether a handler can run from the rows on the page.
+  A verb input also needs a binding to such a handler in the parent.
+  The client draws the affected lists, summaries and embedded patterns
+  from the same copy of the rows with pending writes applied in order.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
-  only.
+  only. This includes the selection of its rows and branches. A prediction
+  supplies no evidence of authorship to `principalOf`, even where the
+  handler copied a value from a confirmed row.
 
 ### The sign on a pressed control
 

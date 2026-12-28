@@ -410,6 +410,10 @@ pub(super) struct Refresh<'a> {
 }
 
 impl Decoded {
+    pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        self.rows.get(key)
+    }
+
     pub fn refresh(
         &self,
         confirmed: &Confirmed,

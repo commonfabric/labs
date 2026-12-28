@@ -179,7 +179,7 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
         ),
         (
             "{s.items.map(item => <button onClick={() => press({ item })}>Tick</button>)}",
-            Step::Rows,
+            Step::Predicted,
             Shown::All,
             false,
         ),
