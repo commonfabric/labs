@@ -213,8 +213,7 @@ impl ExecSpaceCore {
             return Ok(Err(End::Withheld));
         }
         let dictionary = &mut projection.dictionary;
-        let (_, viewer) =
-            checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+        let (_, viewer) = checked(policy.session(&host.browser(actor), 0, dictionary))?;
         let mut reader = read.sequencer.store().reader()?;
         EditorProjection {
             labels: read.labels,

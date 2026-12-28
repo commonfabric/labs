@@ -90,11 +90,17 @@ function rowId(read: FrameReader): string {
 function parent(read: FrameReader): MountParent {
   switch (read.u8()) {
     case 0:
-      return { kind: "root" };
+      return { kind: "root", subId: read.u32() };
     case 1:
       return { kind: "list-item", list: listRef(read) };
     case 2:
       return { kind: "slot", instance: instance(read), slot: read.u32() };
+    case 3: {
+      const owner = instance(read);
+      const slot = read.u32();
+      const step = { template: read.u32(), row: rowId(read), slot };
+      return { kind: "slot", instance: owner, slot, step };
+    }
     default:
       throw new TypeError("Invalid parent tag");
   }

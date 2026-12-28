@@ -1,5 +1,5 @@
-//! Reads what a session states with an event (CLIENT-140). The server decides
-//! nothing with it.
+//! Reads the place and provenance a session states with an event (CLIENT-140).
+//! The server checks the place against the mounted view.
 
 use commonfabric_core_protocol::{
     Error,
