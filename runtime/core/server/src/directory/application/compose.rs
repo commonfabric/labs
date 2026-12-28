@@ -5094,20 +5094,9 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 
 // The browser uses the values that a press left in the tab only in the frame
 // with the outcome, so they do not wait with the title.
-#[test]
-fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
-    // The test runs the presses itself, which needs the stack of a server thread.
-    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-    let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-    let test = || {
-        let test = foreign_windows(RENAMED, Check::Press { rule: false });
-        runtime.unwrap().block_on(test).unwrap();
-    };
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(STACK);
-        thread.spawn_scoped(scope, test).unwrap().join().unwrap();
-    });
+#[tokio::test]
+async fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() -> HostResult<()> {
+    foreign_windows(RENAMED, Check::Press { rule: false }).await
 }
 
 // The event of the rule reaches the page before the outcome of the press.
@@ -5259,8 +5248,26 @@ impl crate::interconnect::InterconnectGate for Served {
     }
 }
 
+/// Runs a check on a thread with the stack of a server thread. The check composes
+/// pages and presses on its own thread, and a thread of a test is too small for it.
 #[cfg(test)]
 async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
+    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+    // The thread also drops the runtime, which a test's own runtime may not do.
+    let run = || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build()?;
+        runtime.block_on(check_foreign_windows(provider, check))
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        let result = thread.spawn_scoped(scope, run)?.join();
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[cfg(test)]
+async fn check_foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use crate::{
         auth::Auth,
         compile::{CompileConfig, CompileMode},
