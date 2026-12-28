@@ -6674,7 +6674,6 @@ impl Live {
             &fields,
             &message.session_values,
             &projection.labels,
-            false,
         )?;
         (!edits.is_empty()).then_some((edits, projection.positions.space))
     }

@@ -206,6 +206,7 @@ pub(super) fn members_label(live: &Live) -> Label {
     for (subject, role) in live.core.queue_roles() {
         if role.can_read() {
             match subject {
+                Subject::Group(_) => {}
                 Subject::Everyone => return Label::default(),
                 Subject::Principal(id) => {
                     readers.push(Atom::User(crate::auth::did(&id.0)));
@@ -1110,10 +1111,7 @@ fn unavailable(row: &commonfabric_core_store::instances::Instance) -> Kind {
 }
 
 fn subject(s: Subject) -> Value {
-    Value::Bytes(match s {
-        Subject::Everyone => vec![],
-        Subject::Principal(p) => p.0.to_vec(),
-    })
+    Value::Bytes(s.key().into_owned())
 }
 
 fn role(r: Role) -> Value {
@@ -1132,7 +1130,6 @@ fn cause(c: ChangeCause) -> Value {
 }
 
 pub(super) struct Demand {
-    pub(super) resumed: bool,
     pub request: u32,
     pub(super) view: u32,
     pub window: ViewWindow,
@@ -1176,7 +1173,6 @@ impl Demand {
                 .ok()??;
             return Some(Self {
                 request: m.request_id,
-                resumed: m.positions.is_some(),
                 parameters: m.parameters.clone(),
                 presented,
                 row: None,
@@ -1241,7 +1237,6 @@ impl Demand {
         }
         Some(Self {
             request: m.request_id,
-            resumed: m.positions.is_some(),
             parameters: m.parameters.clone(),
             presented,
             row,
@@ -1503,7 +1498,9 @@ impl Demand {
             3 => {
                 // A row keeps its place when its role changes (READ-21).
                 let mut members = live.core.members(actor).ok()?;
-                members.sort_unstable_by_key(|member| member.subject);
+                members.sort_by_cached_key(|member| {
+                    commonfabric_core_exec::runtime::MemberSubject::from(member.subject)
+                });
                 for member in members {
                     let entry = live.core.store().members().entry(member.subject)?;
                     let key = content_hash(&entry.id);

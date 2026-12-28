@@ -571,6 +571,38 @@ ends.
   end is `return;`, `return undefined`, the end of the body, or the call of a
   function that gives no value, as in `if (s.open) return close(s);`. A handler
   that gives a value elsewhere cannot return an assignment or a change itself.
+  A parameter
+  of a helper can be optional, as in `note?: string`, or have a default value,
+  as in `width = 3`. A call can leave out the last arguments whose
+  parameters have a `?` or a default value. A default value stands for `undefined` and
+  not for `null`. It is computed at each call that leaves the argument out or
+  passes `undefined`. It can use the parameters before it, and what it reads,
+  writes and calls belongs to the function. A record can leave out the
+  optional fields of the type that is read, as an argument, as an item of a
+  list, as a result, and as one of the two values of `?:`, `??` or `||`. A
+  value can also have fields that its type lacks. An argument keeps them, and
+  so do a constant, the result of a function, and the values of `?:`, `??`,
+  `||` and a list literal whose type is not declared. A spread and a rest
+  pattern copy them. Where a declared type has no place for a field
+  that the type of the value names, the compiler refuses the record. In a
+  spread, or where neither type names the field, the copy leaves it out. The
+  compiler then refuses to read the copy, or any copy of the copy, through a
+  type that names the field, since the value would seem to lack it. It tells
+  types apart by their fields, so it refuses this for every record that has
+  the fields of the copy. A stored row is different. It keeps only the fields
+  that the type of the pushed or assigned value names, and lacks the others
+  without a refusal, as the result of `JSON.parse` does (LANG-141).
+  `Object.keys`, `Object.values`, `Object.entries` and `JSON.stringify` give
+  only the fields that the type names. A field that a
+  handler takes from its event, or that a callback takes from a row, can have
+  a default value too, as in `({ title, size = 1 }) => ...`. A default for the
+  whole event is refused, because a handler always gets one. A default for a
+  whole row is refused in a view's `filter` or `toSorted` over stored rows,
+  for the same reason, and a default for a whole value in every comparator,
+  because a sort puts `undefined` last without comparing it. A record as the
+  default of a parameter does not stand for a stored row that is absent. The
+  call chooses, as in `row ? show(row) : show()`. A default for a state field
+  stands in the state type (LANG-19), so it is refused in the parameter.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -1276,8 +1308,11 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
-  reads and never writes: each row has `subject`, a `Principal`, or
-  `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
+  reads and never writes. Each row has a `role`, typed as `myRole` is.
+  A person's entry has a `subject` of type `Principal`. A group's entry has
+  a `group` string that identifies the group. Only the `everyone` entry has
+  both fields `undefined`. A plan whose member record has only `role` and
+  `subject` sees no group entries, including in counts and insertion rules.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
   keyed by it keeps a row's state while the entry's role changes. The
