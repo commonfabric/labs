@@ -1010,10 +1010,7 @@ async fn a_tab_gets_one_answer_for_a_hidden_and_for_an_absent_row() {
     ];
     for (choose, held) in [
         (r#"s.pair = { word: "pair", note };"#, "s.pair"),
-        (
-            r#"s.lines.push({ word: "line", note });"#,
-            "s.lines.at(0)",
-        ),
+        (r#"s.lines.push({ word: "line", note });"#, "s.lines.at(0)"),
     ] {
         for (using, naming, seen) in forms {
             let using = format!("const held = {held}; if (held !== undefined) {{ {using} }}");
