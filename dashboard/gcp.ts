@@ -49,11 +49,11 @@ async function accessToken(env: (k: string) => string | undefined): Promise<stri
 // scalar as a string). Exported for tests.
 export function bqRows(json: unknown): string[][] {
   const j = json as { jobComplete?: boolean; rows?: { f?: { v?: unknown }[] }[] };
-  if (j.jobComplete === false) throw new Error("bigquery job did not complete in time");
+  if (j.jobComplete !== true) throw new Error("bigquery job did not complete in time");
   return (j.rows ?? []).map((r) => (r.f ?? []).map((c) => (c.v == null ? "" : String(c.v))));
 }
 
-/** A request that BigQuery answered with something other than success. */
+/** A query that BigQuery did not run, such as one on a missing table. */
 export class BigQueryError extends Error {
   constructor(readonly status: number) {
     super(`bigquery query failed: HTTP ${status}`);
@@ -73,13 +73,13 @@ export async function bigQuery(
   const token = await accessToken(env);
   const queries =
     `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(project)}/queries`;
-  const ask = async (url: string, init: RequestInit) => {
+  const ask = async (url: string, init: RequestInit, failed: (status: number) => Error) => {
     const res = await fetch(url, {
       ...init,
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       signal: AbortSignal.timeout(30_000),
     });
-    if (!res.ok) throw new BigQueryError(res.status);
+    if (!res.ok) throw failed(res.status);
     return await res.json() as {
       pageToken?: string;
       jobReference?: { jobId?: string; location?: string };
@@ -88,14 +88,19 @@ export async function bigQuery(
   let page = await ask(queries, {
     method: "POST",
     body: JSON.stringify({ query: sql, useLegacySql: false, timeoutMs: 25_000 }),
-  });
+  }, (status) => new BigQueryError(status));
   const { jobId, location } = page.jobReference ?? {};
   const pages = [bqRows(page)];
   while (page.pageToken) {
     if (!jobId) throw new Error("bigquery returned a further page without its job");
     const next = new URLSearchParams({ pageToken: page.pageToken });
     if (location) next.set("location", location);
-    page = await ask(`${queries}/${encodeURIComponent(jobId)}?${next}`, { method: "GET" });
+    page = await ask(
+      `${queries}/${encodeURIComponent(jobId)}?${next}`,
+      { method: "GET" },
+      (status) => new Error(`a further page of a bigquery answer failed: HTTP ${status}`),
+    );
+    if (page.pageToken === next.get("pageToken")) throw new Error("bigquery returned the same page again");
     pages.push(bqRows(page));
   }
   return pages.flat();

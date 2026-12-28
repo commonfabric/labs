@@ -156,6 +156,28 @@ describe("router-usage", () => {
         .toMatchObject([{ covered: 1500 }]);
     });
 
+    it("adds up parts that used different resources, once each", () => {
+      const part = (covered_secs: number, ...resources: string[]) =>
+        resources.map((resource) =>
+          report(A, HOUR, "space", resource, { covered_secs })
+        );
+      const covered = (...rows: string[][]) =>
+        totals(routersOf(read(...rows)))[0].covered;
+      expect(covered(
+        ...part(600, "requests", "bytes-to-client"),
+        ...part(900, "bytes-from-client"),
+      )).toBe(1500);
+      expect(covered(
+        ...part(600, "requests", "bytes-to-client"),
+        report(A, HOUR, "space", "requests", { covered_secs: 600, max: 2 }),
+      )).toBe(1200);
+      const [, next] = totals(routersOf(read(
+        report(A, HOUR, "space", "requests"),
+        report(A, HOUR + HOUR_MS, "space", "bytes-to-client"),
+      )));
+      expect(next.covered).toBe(3600);
+    });
+
     it("adds up what adds up and takes the highest of the rest", () => {
       const usage = read(
         ...[A, B].flatMap((host, index) => [
@@ -204,6 +226,13 @@ describe("router-usage", () => {
 
     it("counts a router that has not reported the newest hour yet", () => {
       expect(clients(of(B, HOUR - HOUR_MS, 500), of(A, HOUR, 11))).toBe(511);
+    });
+
+    it("leaves out the part of an hour in which a router stopped", () => {
+      const stopped = [...of(B, HOUR - HOUR_MS, 10)];
+      stopped[0] = String(HOUR - 30 * 60_000);
+      expect(clients(stopped, of(A, HOUR - HOUR_MS, 10), of(A, HOUR, 10)))
+        .toBe(10);
     });
 
     it("leaves out a router that stopped before", () => {
@@ -319,7 +348,7 @@ describe("router-usage", () => {
       expect(found(
         report(A, HOUR, "principal", "requests", { uncounted: 2 }),
         report(A, HOUR, "space", "requests", { uncounted: 3 }),
-      )).toEqual([["fault", "5 additions not counted"]]);
+      )).toEqual([["fault", "some use was not counted"]]);
     });
 
     it("finds a settings file that the last report does not apply", () => {
@@ -333,6 +362,14 @@ describe("router-usage", () => {
       expect(found(settings(before, "refused"), settings(HOUR, "applied")))
         .toEqual([]);
       expect(found(settings(HOUR, null))).toEqual([]);
+    });
+
+    it("lets a router start before its settings file arrives", () => {
+      const started = (settings: string, covered_secs: number) =>
+        report(A, HOUR, "everything", "requests", { settings, covered_secs });
+      expect(found(started("missing", 1800))).toEqual([]);
+      expect(found(started("missing", 3599))).toHaveLength(1);
+      expect(found(started("refused", 1800))).toHaveLength(1);
     });
 
     it("finds damaged lines of the last two hours", () => {

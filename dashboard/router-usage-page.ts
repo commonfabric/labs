@@ -21,6 +21,7 @@ import {
   type Router,
   type Totals,
   totals,
+  WHOLE_HOUR_SECS,
 } from "./router-usage.ts";
 import { statusDotRules } from "./status-dot.ts";
 import {
@@ -102,7 +103,9 @@ const utc = (time: number) =>
 
 /** Says so when less than the whole hour was counted. */
 const counted = ({ covered }: Totals) =>
-  covered >= 3600 ? "" : `, ${Math.floor(covered / 60)} minutes counted`;
+  covered >= WHOLE_HOUR_SECS
+    ? ""
+    : `, ${Math.floor(covered / 60)} minutes counted`;
 
 const WIDTH = 320;
 const HEIGHT = 90;
@@ -180,7 +183,15 @@ function router(one: Router, now: number, end: number): string {
 }
 
 function deployment(one: Deployment, now: number, end: number): string {
-  return `<section><h2>${escapeHtml(one.name)}</h2>
+  const ceilings = one.routers.some(({ hours }) =>
+    hours.some(({ usage }) =>
+      [...usage.values()].some(({ ceiling }) => ceiling !== undefined)
+    )
+  );
+  const note = ceilings
+    ? ""
+    : `<p class="note">No report of these routers gives a ceiling, so nothing here says what is near one.</p>`;
+  return `<section><h2>${escapeHtml(one.name)}</h2>${note}
     <h3>all routers<small>bytes, requests, clients, keys and addresses are added up; the other numbers are the highest of any router</small></h3>
     ${charts(one.routers, end)}
     ${
@@ -253,21 +264,11 @@ export function routerUsagePage(
   }
   const found = findings(usage, now);
   const end = Math.ceil(now / HOUR_MS) * HOUR_MS;
-  const list = found.length > 0
-    ? found.map(itemFor).join("")
-    : item("good", "No limit was passed in the reports of the last two hours.");
-  const ceilings =
-    usage.deployments.some(({ routers }) =>
-        routers.some(({ hours }) =>
-          hours.some((hour) =>
-            [...hour.usage.values()].some(({ ceiling }) =>
-              ceiling !== undefined
-            )
-          )
-        )
-      )
-      ? ""
-      : `<p class="note">No report gives a ceiling, so nothing here says what is near one.</p>`;
+  const nothing = failure ? "" : item(
+    "good",
+    "No limit was passed in the reports of the last two hours.",
+  );
+  const list = found.length > 0 ? found.map(itemFor).join("") : nothing;
   const damaged = usage.damaged.length === 0
     ? ""
     : `<p class="note">Damaged lines that were left out: ${usage.damaged.length}.</p>`;
@@ -285,7 +286,7 @@ export function routerUsagePage(
       : found.length > 0
       ? FINDING_STATUS[found[0].kind]
       : "good",
-    body: `<ul class="found">${failed}${list}</ul>${ceilings}${damaged}${
+    body: `<ul class="found">${failed}${list}</ul>${damaged}${
       usage.deployments.map((one) => deployment(one, now, end)).join("")
     }${WHO}`,
   };

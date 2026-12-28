@@ -4,7 +4,7 @@
  * is captured and inspected, and the responses are canned.
  */
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { encodeBase64 } from "@std/encoding/base64";
 import { bigQuery, BigQueryError, METADATA_TOKEN_URL } from "./gcp.ts";
 import { test } from "@commonfabric/test-support/test";
@@ -161,6 +161,7 @@ test("bigQuery: the rows of every page are returned, asked for by the job's name
 
 test("bigQuery: a further page that cannot be asked for, or fails, is an error", async () => {
   const first = { jobComplete: true, pageToken: "a", rows: [] };
+  const named = () => json({ ...first, jobReference: { jobId: "j" } });
   const run = (...answers: Response[]) =>
     withFetch(
       (_c, i) => i === 0 ? json({ access_token: "t" }) : answers[i - 1],
@@ -169,10 +170,15 @@ test("bigQuery: a further page that cannot be asked for, or fails, is an error",
   const nameless = await assertRejects(() => run(json(first)), Error);
   assertEquals(nameless.message, "bigquery returned a further page without its job");
   const failed = await assertRejects(
-    () => run(json({ ...first, jobReference: { jobId: "j" } }), json({}, 500)),
-    BigQueryError,
+    () => run(named(), json({}, 404)),
+    Error,
   );
-  assertEquals(failed.status, 500);
+  // The query ran, so its table is there.
+  assert(!(failed instanceof BigQueryError));
+  assertEquals(failed.message, "a further page of a bigquery answer failed: HTTP 404");
+  await assertRejects(() => run(named(), json({ jobComplete: false })), Error, "did not complete");
+  await assertRejects(() => run(named(), json({})), Error, "did not complete");
+  await assertRejects(() => run(named(), json(first)), Error, "the same page again");
 });
 
 test("token exchange rejected: the status is reported, not swallowed into a token", async () => {

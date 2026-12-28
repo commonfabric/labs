@@ -79,9 +79,18 @@ describe("routerUsagePage()", () => {
   it("says that nearness is not known until a report gives a ceiling", () => {
     const of = (numbers: Record<string, unknown>) =>
       page(report(A, HOUR, "space", "requests", numbers)).body;
-    expect(of({})).toContain("No report gives a ceiling");
-    expect(of({ ceiling: null })).toContain("No report gives a ceiling");
-    expect(of({ ceiling: 9 })).not.toContain("No report gives a ceiling");
+    expect(of({})).toContain("No report of these routers gives a ceiling");
+    expect(of({ ceiling: null })).toContain(
+      "No report of these routers gives a ceiling",
+    );
+    expect(of({ ceiling: 9 })).not.toContain(
+      "No report of these routers gives a ceiling",
+    );
+    const both = page(
+      report("memory-router-y-cccc", HOUR, "space", "requests"),
+      report(A, HOUR, "space", "requests", { ceiling: 9 }),
+    ).body;
+    expect(both.match(/No report of these routers/g)).toHaveLength(1);
   });
 
   it("is gray and says why while the reports cannot be read", () => {
@@ -95,6 +104,7 @@ describe("routerUsagePage()", () => {
       expect(status).toBe("unknown");
       expect(body).toContain("cannot be read since 2026-12-22 06:26 UTC");
       expect(body).toContain("HTTP 403 &lt;b&gt;");
+      expect(body).not.toContain("No limit was passed");
     }
   });
 

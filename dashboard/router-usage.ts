@@ -30,6 +30,9 @@ const HOUR_MS = 3_600_000;
  */
 const COUNTS_MS = 2 * HOUR_MS;
 
+/** The least that a router counts of an hour it ran in from start to end. */
+export const WHOLE_HOUR_SECS = 3599;
+
 /** How far a router's clock may be ahead of the time a line was written. */
 const CLOCK_MS = 60_000;
 
@@ -47,9 +50,6 @@ export interface Usage {
   /** How many totals were dropped, or spaces left out. */
   uncounted: number;
 
-  /** How many seconds of the hour were counted. */
-  covered: number;
-
   /** The ceiling, from a router that reports it and has one. */
   ceiling?: number;
 }
@@ -61,6 +61,9 @@ export interface RouterHour {
 
   /** When the last line of the report was written, in milliseconds. */
   written: number;
+
+  /** How many seconds of the hour were counted, in all its parts. */
+  covered: number;
 
   /** What last came of the router's settings file, if it has one. */
   settings?: string;
@@ -185,7 +188,6 @@ function textIn(event: Record<string, unknown>, field: string): string {
  */
 function joined(key: string, one: Usage, other: Usage): Usage {
   const uncounted = one.uncounted + other.uncounted;
-  const covered = one.covered + other.covered;
   const most = (field: "scopes" | "median" | "p99" | "max" | "past") =>
     Math.max(one[field], other[field]);
   const { ceiling } = other;
@@ -198,7 +200,6 @@ function joined(key: string, one: Usage, other: Usage): Usage {
       max: total,
       past: most("past"),
       uncounted,
-      covered,
       ceiling,
     };
   }
@@ -209,13 +210,14 @@ function joined(key: string, one: Usage, other: Usage): Usage {
     max: most("max"),
     past: most("past"),
     uncounted,
-    covered,
     ceiling,
   };
 }
 
 /** What one router's lines read so far say. */
 interface Lines {
+  /** The part of an hour that the last line belongs to, and what it has. */
+  part?: { hour: number; covered: number; keys: Set<string> };
   hours: Map<number, RouterHour>;
   ceilingsPassed: Router["ceilingsPassed"];
 }
@@ -248,15 +250,25 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
         max: numberIn(event, "max"),
         past: numberIn(event, "past_ceiling"),
         uncounted: numberIn(event, "uncounted"),
-        covered: numberIn(event, "covered_secs"),
         ceiling: typeof event.ceiling === "number" ? event.ceiling : undefined,
       };
+      const covered = numberIn(event, "covered_secs");
       // A line that is stored twice counts once.
       const line = `${host} ${JSON.stringify(event)}`;
       if (seen.has(line)) continue;
       seen.add(line);
       const report: RouterHour = router.hours.get(hour) ??
-        { hour, written, usage: new Map() };
+        { hour, written, covered: 0, usage: new Map() };
+      // A part has one line for each scope and resource that was used.
+      const { part } = router;
+      if (
+        part?.hour === hour && part.covered === covered && !part.keys.has(key)
+      ) {
+        part.keys.add(key);
+      } else {
+        router.part = { hour, covered, keys: new Set([key]) };
+        report.covered += covered;
+      }
       const before = report.usage.get(key);
       report.usage.set(key, before ? joined(key, before, usage) : usage);
       report.written = Math.max(report.written, written);
@@ -347,11 +359,7 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
   const highest = (numbers: number[]) => maxOf([0, ...numbers]);
   return {
     hour,
-    covered: minOf(
-      reports.map(({ usage }) =>
-        highest([...usage.values()].map(({ covered }) => covered))
-      ),
-    ),
+    covered: minOf(reports.map(({ covered }) => covered)),
     bytesToClients: sum(all("everything", "bytes-to-client", "max")),
     bytesFromClients: sum(all("everything", "bytes-from-client", "max")),
     requests: sum(all("everything", "requests", "max")),
@@ -387,7 +395,8 @@ export function totals(routers: readonly Router[]): Totals[] {
 /**
  * The last hour that `routers` reported, taken together, or undefined without
  * one. A router that has not reported that hour yet counts with the hour
- * before it. An hour that has not ended at `now` counts for a router that has
+ * before it, unless it stopped in that one: a router that stops writes the
+ * hour's report before the hour has ended. An hour that has not ended at `now` counts for a router that has
  * reported no other.
  */
 export function lastHour(
@@ -399,7 +408,13 @@ export function lastHour(
   );
   if (last.length === 0) return undefined;
   const hour = maxOf(last.map((report) => report.hour));
-  return together(hour, last.filter((one) => one.hour >= hour - HOUR_MS));
+  return together(
+    hour,
+    last.filter((one) => {
+      const ended = one.hour + HOUR_MS;
+      return one.hour === hour || (ended === hour && one.written >= ended);
+    }),
+  );
 }
 
 /** What a finding is about, the most urgent first. */
@@ -435,11 +450,11 @@ const EVERYTHING = "all clients together";
 /** What `report` says is past a limit, near one, or not counted. */
 function findingsIn(report: RouterHour): Pick<Finding, "kind" | "what">[] {
   const found: Pick<Finding, "kind" | "what">[] = [];
-  let uncounted = 0;
+  let uncounted = false;
   for (const [key, usage] of report.usage) {
     const [scope, resource] = key.split(" ");
     const names = SCOPES[scope];
-    uncounted += usage.uncounted;
+    uncounted ||= usage.uncounted > 0;
     if (resource === "connections-past-limit" && usage.scopes > 0) {
       const what = `${usage.scopes} past the limit on connections`;
       found.push({ kind: "past", what });
@@ -458,8 +473,8 @@ function findingsIn(report: RouterHour): Pick<Finding, "kind" | "what">[] {
       found.push({ kind: "near", what });
     }
   }
-  if (uncounted > 0) {
-    found.push({ kind: "fault", what: `${uncounted} additions not counted` });
+  if (uncounted) {
+    found.push({ kind: "fault", what: "some use was not counted" });
   }
   return found;
 }
@@ -490,7 +505,12 @@ export function findings(usage: AllUsage, now: number): Finding[] {
       }
     }
     const last = recent.at(-1);
-    if (last?.settings !== undefined && last.settings !== "applied") {
+    // A router can start before the file arrives.
+    const starting = last?.settings === "missing" &&
+      last.covered < WHOLE_HOUR_SECS;
+    if (
+      last?.settings !== undefined && last.settings !== "applied" && !starting
+    ) {
       const what = `the settings file is ${last.settings}`;
       add({ kind: "fault", what, router: router.name, hour: last.hour });
     }

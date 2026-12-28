@@ -83,7 +83,8 @@ describe("router usage tile", () => {
   });
 
   it("fails when a table cannot be read, and its page says so", async () => {
-    const tile = createRouterUsage(() => NOW);
+    let now = NOW;
+    const tile = createRouterUsage(() => now);
     answers.x_usage = () =>
       queryResult([report(HOST, HOUR, "space", "requests")]);
     answers.y_usage = answers.x_usage;
@@ -92,8 +93,10 @@ describe("router usage tile", () => {
 
     answers.x_usage = () => new Response("", { status: 403 });
     await expect(tile.collect(context(TABLES))).rejects.toThrow("HTTP 403");
+    now += 60_000;
+    await expect(tile.collect(context(TABLES))).rejects.toThrow("HTTP 403");
     const { html } = await pageOf(tile);
-    expect(html).toContain("cannot be read since");
+    expect(html).toContain("cannot be read since 2026-12-22 06:26 UTC");
     expect(html).toContain(HOST);
 
     answers.x_usage = answers.y_usage;
@@ -127,6 +130,14 @@ describe("router usage tile", () => {
       expect(await tile.collect(context(TABLES))).toMatchObject(missing);
       expect((await pageOf(tile)).html).toContain("in p.y_usage.reports");
     }
+  });
+
+  it("counts the deployments without a report", async () => {
+    answers.x_usage = () =>
+      queryResult([report(HOST, HOUR, "space", "requests")]);
+    const tables = `${TABLES},p.z_usage.reports`;
+    expect(await createRouterUsage(() => NOW).collect(context(tables)))
+      .toMatchObject({ sub: "2 without one in 72 hours" });
   });
 
   it("is red for a passed ceiling before the first report", async () => {
@@ -195,6 +206,17 @@ describe("router usage tile", () => {
       return (await tile.collect(context(TABLES))).extra;
     };
     expect(await drawn(9)).not.toBe(await drawn(1));
+  });
+
+  it("shows an hour that has ended, not the part of the present one", async () => {
+    const part = report(HOST, HOUR + HOUR_MS, "principal", "requests");
+    answers.x_usage = answers.y_usage = () =>
+      queryResult([
+        report(HOST, HOUR, "principal", "requests", { scopes: 5 }),
+        [String(NOW), part[1], part[2]],
+      ]);
+    expect(await createRouterUsage(() => NOW).collect(context(TABLES)))
+      .toMatchObject({ value: "10 clients" });
   });
 
   it("is orange near a limit or with faulty reports, and red past one", async () => {
