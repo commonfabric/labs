@@ -1646,6 +1646,7 @@ impl Store {
             self.readers.clone(),
             self.lock.is_none() && !self.projection,
         )?;
+        unwanted::watch(&reader.db.db);
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -2388,16 +2389,14 @@ impl Drop for Reader {
 
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
-        let db = if memory {
-            let db = Database::memory(path)?;
-            db.batch("PRAGMA query_only = ON")?;
-            db
-        } else {
-            Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        };
-        unwanted::watch(&db.db);
         Ok(Self {
-            db,
+            db: if memory {
+                let db = Database::memory(path)?;
+                db.batch("PRAGMA query_only = ON")?;
+                db
+            } else {
+                Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            },
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,

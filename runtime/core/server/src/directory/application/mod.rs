@@ -42,7 +42,7 @@ use crate::{
     HostResult,
     auth::did,
     connectors::OutboxDispatcher,
-    exec_core::{ExecSpaceCore, Receipts},
+    exec_core::{ExecSpaceCore, Receipts, roots::check_local_shapes},
     lifecycle::now,
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
@@ -52,13 +52,14 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    roles::SpaceRoles,
     space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
+use commonfabric_core_kernel::{FactoredLabel, Label, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::{Row, Store},
@@ -638,20 +639,14 @@ impl Worker {
         Ok(None)
     }
 
-    pub(super) fn engine(policy: &CreationPolicy) -> HostResult<ExecSpaceCore> {
+    pub(super) fn engine(policy: &CreationPolicy) -> ExecSpaceCore {
         let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
-        for (target, ceiling) in &policy.outcome_policies {
-            core.set_outcome_policy(
-                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
-                *ceiling,
-            );
-        }
         core.require_reviews(policy.reviewed_verbs());
-        Ok(core)
+        core
     }
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
-        let core = Self::engine(policy)?;
+        let core = Self::engine(policy);
         store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
@@ -811,10 +806,15 @@ impl ProviderExpiry {
     }
 }
 
+#[derive(Clone)]
 enum Capture {
     Window(Option<subscription::Publication>),
     Provider,
+    /// Another instance of the space, from which a page or an event only reads.
+    Member,
     Preview,
+    /// The root of the space, for the wishes of a read or a handler.
+    Root,
 }
 
 struct HistoricalRender {
@@ -854,6 +854,14 @@ struct Projection {
     positions: Positions,
     dependencies: std::collections::BTreeSet<[u8; 32]>,
     omissions: BTreeMap<(QueryId, commonfabric_core_exec::RowKey), (PlanHash, ViewId)>,
+}
+
+/// A label that no clearance allows.
+pub(crate) fn nobody() -> Label {
+    Label {
+        confidentiality: vec![vec![]],
+        integrity: vec![],
+    }
 }
 
 // The short partition selects a user clock. Check the full principal and
@@ -964,11 +972,20 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        if plan.plan.policies.is_empty() {
+        // A person's first press can be on a branch. Its log needs the class
+        // of the tab's arguments even if the person has never written on the main line.
+        let from_page = plan.branch.is_some() && plan.ui.is_some();
+        if plan.plan.policies.is_empty() && !from_page {
             return Ok(self);
         }
         let mut labels = LabelStore::open(self.core.store())?;
-        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        let mut missing = self.missing_audiences(actor, instance, plan, &labels)?;
+        if from_page {
+            let supplied = event::authored(actor);
+            if labels.find_class(&supplied.clone().try_into()?).is_none() {
+                missing.push(supplied);
+            }
+        }
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -1042,6 +1059,8 @@ impl Live {
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
+    /// `wishes` also reads what the plan wishes for from the root. An event does
+    /// that itself, for its handler alone.
     #[allow(clippy::too_many_arguments)]
     fn projection_of(
         &self,
@@ -1052,11 +1071,12 @@ impl Live {
         named: Option<cursor::Named>,
         windows: &std::collections::BTreeSet<RelationId>,
         capture: Option<Capture>,
+        wishes: bool,
     ) -> Option<Projection> {
         let mut execution = self.execution();
         execution.capture = capture;
         execution.windows = Some(windows);
-        let current = execution.project_with(
+        let mut current = execution.project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -1065,7 +1085,12 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
+        let trail = Trail::new(instance);
+        if wishes {
+            return self.compose_projection(peer, installed, skip, current, &trail);
+        }
+        self.compose_handles(peer, installed, skip, &mut current, &trail)?;
+        Some(current)
     }
 }
 
@@ -1173,6 +1198,7 @@ impl Execution<'_> {
         let count = &self.application.projections;
         count.set(count.get() + 1);
         let plan = &installed.plan;
+        let root_read = matches!(self.capture, Some(Capture::Root));
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
             let person = p.verified.reader(&core.space_id())?;
@@ -1581,7 +1607,9 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
+                if !root_read
+                    && !cursor::bounded(granted, || cursor::admits_every_class(&store, peer))
+                {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
@@ -1823,6 +1851,25 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
+        // The session of a peer can have a limit, or read for a person. A page
+        // with a value beyond that is refused as a whole. The root is read for
+        // single wishes, so it keeps such a value under a label that nobody
+        // satisfies, and only a wish that reads the value is withheld.
+        let own = peer
+            .filter(|peer| root_read && peer.verified.has_read_grant())
+            .and_then(|peer| peer.direct_read(self.live?))
+            .filter(|role| role.can_read())
+            .map(|_| actor);
+        let admits = |store: &LabelStore, shape: &FactoredLabel, label: &Label| {
+            peer.is_none_or(|peer| {
+                if !root_read || !peer.verified.has_read_grant() {
+                    return peer.verified.admits_label(label);
+                }
+                let shape = std::iter::once(Some(shape));
+                let auth = &peer.verified;
+                check_local_shapes(auth, own, delegated, store, time, shape).is_ok()
+            })
+        };
         // Skip queries operate on the visible set before windowing. The rows
         // left out here still refuse a query that needs the whole collection.
         // Keep exact queries and invocation inputs intact for their release check.
@@ -1830,16 +1877,15 @@ impl Execution<'_> {
         if skip {
             let mut visible = Vec::new();
             for row in rows {
-                let class = store
-                    .dictionary()
-                    .resolve(store.label(row.row.labels.existence)?)
-                    .ok()?;
-                if !plan.relations[&row.relation].allow_skip
-                    || clearance.allows(class)
+                let existence = row.row.labels.existence;
+                let class = store.dictionary().resolve(store.label(existence)?).ok()?;
+                let known = clearance.allows(class)
                     || delegated.is_some_and(|p| {
                         crate::describe::clearance_at(p, &store, time).allows(class)
-                    })
-                {
+                    });
+                let admitted = !root_read
+                    || bindings::portable(class).is_some_and(|label| admits(&store, class, &label));
+                if !plan.relations[&row.relation].allow_skip || known && admitted {
                     visible.push(row);
                 } else if !row.expired(time) {
                     let key = commonfabric_core_exec::RowKey {
@@ -1854,7 +1900,7 @@ impl Execution<'_> {
         let person = delegated
             .map(|person| crate::describe::clearance_at(person, &store, time))
             .zip(peer);
-        let admits = |label: &FactoredLabel| {
+        let readable = |label: &FactoredLabel| {
             clearance.allows(label)
                 || person.as_ref().is_some_and(|(person, peer)| {
                     person.allows(label)
@@ -1872,12 +1918,11 @@ impl Execution<'_> {
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
-                    || peer.session.acts_for
-                    || !peer.verified.unrestricted()
+                    || !root_read && (peer.session.acts_for || !peer.verified.unrestricted())
                 {
                     return None;
                 }
-                let reference = reader
+                let mut reference = reader
                     .read(|snapshot| {
                         let plan = |hash| declared(snapshot, hash);
                         inputs::reference(snapshot, &mut store, binding, plan, |id| {
@@ -1885,12 +1930,28 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&did(&actor.0), admits, policy.time) {
+                // The same question as for a row. Only a wish that reads this field
+                // goes without it.
+                if root_read {
+                    let label = reference.label(&did(&actor.0));
+                    let admitted = !reference.expired(time)
+                        && label.is_some_and(|shape| {
+                            bindings::portable(&shape)
+                                .is_some_and(|label| admits(&store, &shape, &label))
+                        });
+                    if !admitted {
+                        reference.withhold()?;
+                    }
+                    dependencies.insert(edge.instance);
+                    references.insert(input, reference);
+                    continue;
+                }
+                if !reference.readable(&did(&actor.0), readable, policy.time) {
                     return None;
                 }
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, admits)?;
+                inputs::readable(binding, &store, readable)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
@@ -1899,24 +1960,28 @@ impl Execution<'_> {
         } else {
             BTreeMap::new()
         };
-        if matches!(self.capture, Some(Capture::Provider))
-            && installed.branch.is_none()
-            && historical.is_none()
-        {
-            // A remote read can precede the actor's first direct subscription.
-            // Resolve the same policy classes on this read snapshot alone.
-            // The provider cache takes portable labels before the snapshot drops.
+        if matches!(
+            self.capture,
+            Some(Capture::Provider | Capture::Member | Capture::Root)
+        ) {
+            // The actor can read this instance through another one before they
+            // open it. Resolve the same policy classes on this read snapshot
+            // alone. The reader gets portable labels, and no class number.
             let principal = did(&actor.0);
             for definition in plan.policies.values() {
-                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
-                store.stage_class(&shape.try_into().ok()?).ok()?;
+                // A configured page has no roster here. Binding its policies
+                // below still requires every audience to resolve.
+                if let Ok(shape) = crate::exec_core::audience(definition, &principal, &roles) {
+                    store.stage_class(&shape.try_into().ok()?).ok()?;
+                }
             }
         }
         if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
-        } else if inputs::uses_principal(plan)
+        } else if root_read
+            || inputs::uses_principal(plan)
             || plan.policies.values().any(|p| {
                 p.authorized_writers.is_some()
                     || p.authorship.is_some()
@@ -2207,16 +2272,24 @@ impl Execution<'_> {
             .chain(withheld_membership.iter().map(|(_, id)| id))
         {
             let shape = cursor::resolved_class(&store, id)?;
-            classes.insert(id, labels.intern(bindings::portable(shape)?).ok()?);
+            let label = Some(bindings::portable(shape)?)
+                .filter(|label| !root_read || admits(&store, shape, label))
+                .unwrap_or_else(nobody);
+            classes.insert(id, labels.intern(label).ok()?);
         }
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
-        // A window adds the periods of the views that its template can show.
-        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window(_))) {
-            ProviderExpiry::default()
-        } else {
-            ProviderExpiry::plan(plan, policy.time)
-        };
+        // A window adds the periods of the views that its template can show, and
+        // a read of the root those of the exports that it uses.
+        let mut provider_expiry =
+            if matches!(self.capture, Some(Capture::Window(_) | Capture::Root)) {
+                ProviderExpiry::default()
+            } else {
+                ProviderExpiry::plan(plan, policy.time)
+            };
+        if root_read {
+            provider_expiry.include(inputs::reference_expiry(&references, policy.time));
+        }
         for row in &rows {
             provider_expiry.include(ProviderExpiry::row(row.row.expiry, policy.time));
             // Class validation already visits the loaded rows. Record only
@@ -2258,14 +2331,18 @@ impl Execution<'_> {
                     if !shape.exchange_units().is_empty() {
                         return None;
                     }
-                    let label = commonfabric_core_kernel::Label {
+                    let mut label = Label {
                         confidentiality: shape.confidentiality().to_vec(),
                         integrity: shape.integrity().to_vec(),
                     };
-                    if id == 0 && label != Default::default()
-                        || peer.is_some_and(|p| !p.verified.admits_label(&label))
-                    {
+                    if id == 0 && label != Default::default() {
                         return None;
+                    }
+                    if !admits(&store, shape, &label) {
+                        if !root_read {
+                            return None;
+                        }
+                        label = nobody();
                     }
                     slot.insert(labels.intern(label).ok()?);
                 }
@@ -2354,7 +2431,7 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
-                Capture::Window(_) => {}
+                Capture::Window(_) | Capture::Member | Capture::Root => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
@@ -2487,18 +2564,21 @@ impl Execution<'_> {
                     &store,
                     &caller,
                     &self.application.effects,
-                    &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
+                    self.core.and_then(|core| {
+                        let creator = core.instance_creator(Id::from_bytes(policy.instance))?;
+                        Some((
+                            core.space_id(),
+                            SpaceRoles::new(core.store().members()),
+                            creator,
+                        ))
+                    }),
                 ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.
                 if installed.branch.is_some() {
-                    host.wait_over_rate();
+                    host.wait_for_requests();
                 } else {
                     requests = Some(host);
                 }
@@ -2543,10 +2623,7 @@ impl Execution<'_> {
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
             if let (Some(live), Some(peer)) = (self.live, peer)
-                && peer.verified.unrestricted()
-                && !peer.session.acts_for
-                && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
-                && (!configured || readable)
+                && peer.read_access(live).is_some_and(|role| role.can_read())
             {
                 for (&input, slot) in &plan.inputs {
                     let Some(wish) = &slot.wish else { continue };
@@ -2569,9 +2646,7 @@ impl Execution<'_> {
                         Offer::Missing(root) => root,
                         Offer::Other => continue,
                     };
-                    if readable {
-                        world.wishes.no_export(installed.hash, input);
-                    }
+                    world.wishes.no_export(installed.hash, input);
                     for (&q, query) in &plan.queries {
                         for param in &query.parameters {
                             if matches!(param.source,ParameterSource::Input{input:i} if i==input) {
@@ -2601,7 +2676,7 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
-                let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
+                let admitted = |shape: &FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
@@ -2609,11 +2684,14 @@ impl Execution<'_> {
                         && auth.admits_read_label(&label);
                     (own || via_person).then_some(())
                 };
-                for value in classes.values() {
-                    admitted(labels.resolve(value).ok()?)?;
-                }
-                for reference in references.values() {
-                    admitted(&reference.label(&did(&actor.0))?)?;
+                // The labels of a root are checked where they are loaded.
+                if !root_read {
+                    for value in classes.values() {
+                        admitted(labels.resolve(value).ok()?)?;
+                    }
+                    for reference in references.values() {
+                        admitted(&reference.label(&did(&actor.0))?)?;
+                    }
                 }
                 for label in restricted.values().flat_map(|readers| readers.labels()) {
                     admitted(&label.clone().try_into().ok()?)?;

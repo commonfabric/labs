@@ -27,9 +27,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use commonfabric_core_exec::outbox::{SinkSpec, State, idempotency_key};
+use commonfabric_core_exec::outbox::State;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     connectors::{
         OutboxDispatcher,
@@ -43,7 +42,6 @@ use commonfabric_core_server::{
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     events::{PrincipalId, pending_internal},
-    labels::{Grant, LabelStore},
     log::{read_batch, trim_batch_log},
     members::{Role, Subject},
     outbox::{Failure, OutboxResponse},
@@ -61,9 +59,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 use socket::*;
 
-const SINK: [u8; 32] = [8; 32];
-const GRANT: [u8; 32] = [9; 32];
-const SITE: SiteId = SiteId([10; 32]);
 const RECEIVER: HandlerId = HandlerId(1);
 
 fn principal() -> PrincipalId {
@@ -226,38 +221,6 @@ fn application(demand: bool) -> ExecutablePlan {
     p
 }
 
-fn install_grant(store: &mut Store, grant: bool) {
-    LabelStore::open(store)
-        .unwrap()
-        .write(store, |tx| {
-            tx.intern_class(Label::default())?;
-            if grant {
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    resource: SINK,
-                    kind: "send".into(),
-                    grantee: Atom::User(key(1).did().to_string()),
-                    deadline: None,
-                })?;
-            }
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn spec() -> SinkSpec {
-    SinkSpec {
-        sink_id: SINK,
-        ceiling: vec![],
-        integrity: vec![],
-        response_confidentiality: vec![],
-        repeatable: true,
-        idempotent: true,
-        max_retries: 0,
-        max_response_bytes: 4096,
-    }
-}
-
 /// The sink records a logical write before it acknowledges the HTTP request.
 struct Sink {
     listener: TcpListener,
@@ -309,6 +272,18 @@ impl Sink {
         reader.into_inner()
     }
 
+    /// The request that the only logical write came with.
+    fn request_id(&self) -> [u8; 32] {
+        assert_eq!(self.keys.len(), 1);
+        let key = self.keys.first().unwrap();
+        std::array::from_fn(|i| u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    /// Answers a question to a model.
+    async fn answer(mut stream: TcpStream) {
+        stream.write_all(&connectors::answer("done")).await.unwrap();
+    }
+
     async fn reply(mut stream: TcpStream) {
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
@@ -327,28 +302,21 @@ impl Drop for ServerProcess {
     }
 }
 
-fn effect_config(
-    addr: SocketAddr,
-    hash: PlanHash,
-    derived: Option<(EffectId, SiteId)>,
-) -> serde_json::Value {
-    let (effect, site) = derived.unwrap_or((EffectId(1), SITE));
-    let connector = if derived.is_some() {
-        json!({"post":{"path":"/write"}})
+/// The service with the name that the test plans state.
+fn delivery(addr: SocketAddr, model: bool) -> serde_json::Value {
+    let mut service = if model {
+        json!({"kind":"model", "address":format!("http://{addr}/write"), "models":["small"]})
     } else {
-        json!({"http":{"methods":["POST"]}})
+        json!({
+            "kind":"http", "address":format!("http://{addr}/"), "methods":["GET","POST"],
+            "recipient":"deployment", "idempotent":true
+        })
     };
-    json!([{
-        "space":key(10).did().as_str(), "credential_file":"http.json",
-        "url":format!("http://{addr}/"), "sink_id":hex(&SINK),
-        "connector":connector, "timeout_ms":30_000, "max_response_bytes":4096,
-        "idempotent":true, "repeatable":true,
-        "bindings":[{
-            "plan_hash":hex(&hash.0), "effect":effect.0, "name":"delivery",
-            "site":hex(&site.0), "grant":hex(&GRANT), "lifetime_ms":60_000,
-            "demand_installer":derived.map(|_| key(1).did().to_string())
-        }]
-    }])
+    service["credential_file"] = json!("http.json");
+    service["limits"] = json!({
+        "attempt_ms":30_000, "request_ms":60_000, "max_response_bytes":4096
+    });
+    json!({"delivery":service})
 }
 
 /// Run the stock listener in a child so the parent can interrupt sync.
@@ -415,16 +383,16 @@ async fn start_host(root: &Path, single_thread: bool) -> (ServerProcess, SocketA
         .unwrap();
     (child, addr)
 }
-fn compiled_demand() -> ExecutablePlan {
+/// Two questions, each with a view that shows whether its answer is there.
+fn compiled_demand() -> (ExecutablePlan, [ViewId; 2]) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
-    let source = r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
-interface Input { query: PerSpace<string> }
-export const Search = pattern<Input, { waiting: boolean }>(s => {
-    const answer = embed({ sink: "delivery", text: s.query });
-    return { waiting: answer.pending };
-});"#;
+    let source = r#"import { generateText, pattern } from "@commonfabric/pattern-language";
+export const Search = pattern<{}, { one: boolean; two: boolean }>(() => ({
+    one: generateText({ sink: "delivery", prompt: "one" }).pending,
+    two: generateText({ sink: "delivery", prompt: "two" }).pending,
+}));"#;
     let result = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -440,32 +408,19 @@ export const Search = pattern<Input, { waiting: boolean }>(s => {
     else {
         panic!("{result:?}")
     };
-    decode_plan(&p.with_debug()).unwrap().executable
+    let views = &p.updated_lock.views.active;
+    let views = ["one", "two"].map(|name| ViewId(views[&format!("entry#Search.{name}")]));
+    (decode_plan(&p.with_debug()).unwrap().executable, views)
 }
 
-async fn subscribe_in(
-    socket: &mut Socket,
-    space: [u8; 32],
-    view: ViewId,
-    instance: &[u8],
-    text: &str,
-) -> u64 {
-    let digest =
-        commonfabric_core_exec::outbox::derived::request_digest(SINK, &[], text.as_bytes());
-    let mut parameters = 2u32.to_le_bytes().to_vec();
-    parameters.push(4);
-    parameters.extend((text.encode_utf16().count() as u32).to_le_bytes());
-    parameters.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-    parameters.push(5);
-    parameters.extend(32u32.to_le_bytes());
-    parameters.extend(digest);
+async fn subscribe_in(socket: &mut Socket, space: [u8; 32], view: ViewId, instance: &[u8]) -> u64 {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,
         space: space.to_vec(),
         instance: instance.to_vec(),
         view: view.0,
-        parameters,
+        parameters: vec![],
         window: ViewWindow {
             cursor: vec![],
             count: 1,
@@ -487,9 +442,9 @@ async fn subscribe_in(
     first.positions.space
 }
 
-fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::Site, sink: &Sink) {
+fn verify_compiled(path: &Path, relation: RelationKey, sink: &Sink) {
     let store = Store::open(path).unwrap();
-    let (origin, received, row) = store
+    let (received, row) = store
         .reader()
         .unwrap()
         .read(|s| {
@@ -500,22 +455,17 @@ fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::
             assert_eq!((first.events.len(), second.events.len()), (1, 1));
             assert!(first.events[0].outcome.applied() && second.events[0].outcome.applied());
             assert!(pending_internal(s)?.is_empty());
-            let rows = s.scan_relation(site.relation)?;
+            let rows = s.scan_relation(relation)?;
             assert_eq!(rows.len(), 1);
-            Ok((
-                first.events[0].ingress,
-                second.events[0].ingress,
-                rows.into_iter().next().unwrap(),
-            ))
+            Ok((second.events[0].ingress, rows.into_iter().next().unwrap()))
         })
         .unwrap();
-    let key = idempotency_key(&store.space_identity().unwrap(), origin, site.call_site, 0);
-    assert_eq!(sink.keys, BTreeSet::from([hex(&key)]));
-    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    let key = sink.request_id();
+    let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
     let outbox = dispatcher.outbox();
     let request = outbox.request(key).unwrap().unwrap();
     assert_eq!(request.state, State::Completed);
-    assert_eq!(request.payload_bytes, b"one");
+    assert_eq!(request.payload_bytes, br#"{"prompt":"one"}"#);
     assert_eq!(request.principal, principal());
     assert_eq!(request.binding.owning_row, Some(row.id));
     assert_eq!(row.fields[&5], Stored::Bytes(key.to_vec()));
@@ -525,10 +475,11 @@ fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::
     let OutboxResponse::Ok(bytes) = response.response else {
         panic!()
     };
-    assert_eq!(HttpResponse::decode(&bytes).unwrap().1, b"done");
+    assert_eq!(bytes, br#"{"text":"done"}"#);
     assert_eq!(row.fields[&10], Stored::Bytes(bytes));
     assert!(outbox.ready().unwrap().is_empty());
 }
+
 async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
     use commonfabric_core_abi::session::{ClientKind, Control, Open};
     use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_proof};
@@ -577,29 +528,18 @@ async fn exchange(socket: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
 }
 
 fn directory_config(root: &Path, sink: &Sink) -> PlanHash {
-    directory_plan(root, sink, &application(false), None)
+    directory_plan(root, sink, &application(false), false)
 }
 
-fn directory_plan(
-    root: &Path,
-    sink: &Sink,
-    plan: &ExecutablePlan,
-    derived: Option<(EffectId, SiteId)>,
-) -> PlanHash {
-    let hash = executable_hash(plan).unwrap();
+fn directory_plan(root: &Path, sink: &Sink, plan: &ExecutablePlan, model: bool) -> PlanHash {
     fs::create_dir(root.join("public")).unwrap();
     for n in [10, 11] {
         installed::synthetic(root, n, plan);
     }
-    let effects = effect_config(sink.listener.local_addr().unwrap(), hash, derived);
-    connectors::credential(
-        root,
-        "http.json",
-        &format!("http://{}", sink.listener.local_addr().unwrap()),
-        "fetch-token",
-    );
-    connectors::deployment(root, effects);
-    hash
+    let addr = sink.listener.local_addr().unwrap();
+    connectors::credential(root, "http.json", &format!("http://{addr}"), "fetch-token");
+    connectors::deployment(root, delivery(addr, model));
+    executable_hash(plan).unwrap()
 }
 
 async fn create_root(addr: SocketAddr, signer: u8) -> ([u8; 32], [u8; 32]) {
@@ -650,7 +590,6 @@ async fn directory_event(
     space: [u8; 32],
     entity: [u8; 32],
     hash: PlanHash,
-    granted: bool,
 ) -> Socket {
     let (mut owner, _) = subscription(
         signed_socket(addr, 1).await,
@@ -671,19 +610,14 @@ async fn directory_event(
         panic!("Missing event receipt")
     };
     assert_eq!(frame.outcomes.len(), 1);
-    match &frame.outcomes[0].kind {
-        Outcome::Committed { .. } if granted => assert_eq!(frame.deltas.len(), 1),
-        Outcome::Refused { reason } if !granted => {
-            assert_eq!(reason.class(), ReasonClass::Policy);
-            assert!(frame.deltas.is_empty());
-        }
-        other => panic!("Unexpected directory event outcome {other:?}"),
-    }
+    let kind = &frame.outcomes[0].kind;
+    assert!(matches!(kind, Outcome::Committed { .. }), "{kind:?}");
+    assert_eq!(frame.deltas.len(), 1);
     owner
 }
 
 #[tokio::test]
-async fn serve_binds_http_and_model_credentials_to_their_spaces_and_requires_a_send_grant() {
+async fn serve_finds_each_service_and_its_credential_by_name_in_every_space() {
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -701,60 +635,35 @@ async fn serve_binds_http_and_model_credentials_to_their_spaces_and_requires_a_s
             panic!()
         };
         *bytes = Bytes(br#"{"prompt":"hello"}"#.to_vec());
+        model.effects.get_mut(&EffectId(1)).unwrap().sink = "model".into();
         let fetch = executable_hash(&http).unwrap();
         let generate = executable_hash(&model).unwrap();
-        let mut sinks = effect_config(addr, fetch, None);
-        let mut provider = effect_config(addr, generate, None)[0].take();
-        provider["space"] = json!(key(11).did().as_str());
-        provider["url"] = json!(format!("{origin}/generate"));
-        provider["credential_file"] = json!("model.json");
-        provider["connector"] = json!({"model":{"default":"small","allowed":["small"]}});
-        sinks.as_array_mut().unwrap().push(provider.clone());
-        provider["space"] = json!(key(13).did().as_str());
-        sinks.as_array_mut().unwrap().push(provider);
+        let mut services = delivery(addr, false);
+        services["model"] = json!({
+            "kind":"model", "address":format!("{origin}/generate"), "models":["small"],
+            "credential_file":"model.json"
+        });
         connectors::credential(root, "http.json", &origin, "fetch-token");
         connectors::credential(root, "model.json", &origin, "model-token");
-        connectors::deployment(root, sinks);
-
-        // The neighboring space has the same plan, sink ID and grant ID.
-        for (n, plan, grant) in [
-            (10, &http, true),
-            (11, &model, true),
-            (12, &http, true),
-            (13, &model, false),
-        ] {
+        connectors::deployment(root, services);
+        for (n, plan) in [(10, &http), (11, &model), (12, &http)] {
             installed::synthetic(root, n, plan);
-            let mut store = Store::open(installed::path(root, n)).unwrap();
-            install_grant(&mut store, grant);
-            store.park().unwrap();
         }
         let (server, listener) = binary(root).await;
-        let (space, entity) = create_root(listener, 10).await;
-        let (neighbor, other) = create_root(listener, 12).await;
-        let (provider, target) = create_root(listener, 11).await;
-        drop(directory_event(listener, neighbor, other, fetch, false).await);
-        let (ungranted, denied) = create_root(listener, 13).await;
-        drop(directory_event(listener, ungranted, denied, generate, false).await);
-        let mut owner = directory_event(listener, space, entity, fetch, true).await;
-        Sink::reply(sink.accept().await).await;
+        for n in [10, 12] {
+            let (space, entity) = create_root(listener, n).await;
+            let mut owner = directory_event(listener, space, entity, fetch).await;
+            Sink::reply(sink.accept().await).await;
+            settled(&mut owner).await;
+        }
+        let (space, entity) = create_root(listener, 11).await;
+        let mut owner = directory_event(listener, space, entity, generate).await;
+        let question = connectors::question("hello");
+        let mut stream = sink.request("/generate", "model-token", &question).await;
+        stream.write_all(&connectors::answer("hi")).await.unwrap();
         settled(&mut owner).await;
-        drop(owner);
+        assert_eq!(sink.keys.len(), 3);
         assert!(sink.listener.accept().now_or_never().is_none());
-        let mut owner = directory_event(listener, provider, target, generate, true).await;
-        let mut stream = sink
-            .request(
-                "/generate",
-                "model-token",
-                br#"{"model":"small","prompt":"hello"}"#,
-            )
-            .await;
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
-            )
-            .await
-            .unwrap();
-        settled(&mut owner).await;
         drop((owner, server));
     })
     .await
@@ -768,7 +677,6 @@ async fn serve_refuses_missing_public_or_mismatched_credentials_before_listening
     let root = dir.path();
     fs::create_dir(root.join("public")).unwrap();
     let addr = Sink::new().await.listener.local_addr().unwrap();
-    let config = effect_config(addr, PlanHash([1; 32]), None);
     for (name, origin, bearer) in [
         ("missing", "", ""),
         (
@@ -783,9 +691,9 @@ async fn serve_refuses_missing_public_or_mismatched_credentials_before_listening
         if name != "missing" {
             connectors::credential(root, name, origin, bearer);
         }
-        let mut sinks = config.clone();
-        sinks[0]["credential_file"] = json!(name);
-        let options = connectors::deployment(root, sinks);
+        let mut services = delivery(addr, false);
+        services["delivery"]["credential_file"] = json!(name);
+        let options = connectors::deployment(root, services);
         let (ready, _started) = oneshot::channel();
         let error = timeout(
             LIMIT,
@@ -796,14 +704,14 @@ async fn serve_refuses_missing_public_or_mismatched_credentials_before_listening
         .unwrap_err();
         let message = error.to_string();
         assert!(!message.contains("private-token"));
-        match name {
-            "missing" => assert_eq!(
-                error.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::NotFound
-            ),
-            "public/token" => assert!(message.contains("private files")),
-            _ => assert!(message.contains("Unauthorized connector origin")),
-        }
+        assert!(message.contains(r#"The service "delivery""#), "{message}");
+        let reason = match name {
+            "missing" => "missing",
+            "public/token" => "a file that the server does not publish",
+            "empty" => "bearer token",
+            _ => "another origin",
+        };
+        assert!(message.contains(reason), "{message}");
     }
 }
 
@@ -816,29 +724,20 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         let hash = directory_config(root, &sink);
         let (child, addr) = binary(root).await;
         let (space, entity) = create_root(addr, 10).await;
-        let (neighbor, other) = create_root(addr, 11).await;
-        drop(child);
-
-        // A connector names an existing grant. Provision it under the
-        // exclusive writer lock, independently of the signed genesis.
+        create_root(addr, 11).await;
         let data = sharded_path(&root.join("spaces/data"), space);
-        let mut store = Store::open(data.join("space.sqlite")).unwrap();
-        install_grant(&mut store, true);
-        store.park().unwrap();
-
-        let (child, addr) = binary(root).await;
-        let refused = directory_event(addr, neighbor, other, hash, false).await;
-        let owner = directory_event(addr, space, entity, hash, true).await;
+        let owner = directory_event(addr, space, entity, hash).await;
         let held = sink.accept().await;
         drop(child);
-        drop((owner, refused, held));
+        drop((owner, held));
         let spaces = root.join("spaces");
         let untouched = dormant::neighbors(&spaces);
-        // A restart without the connector must leave delivery recoverable.
-        drop(
+        // A restart without the service must leave delivery recoverable.
+        let without =
             commonfabric_core_server::directory::Directory::open(&spaces, Default::default())
-                .unwrap(),
-        );
+                .unwrap();
+        without.shutdown().await;
+        drop(without);
 
         let (child, addr) = binary(root).await;
         let retry = sink.accept().await;
@@ -860,8 +759,6 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         let row = verify(&data, &sink, 0, false);
         assert!(!first.rows.windows(32).any(|v| v == row));
         assert!(delta.windows(32).any(|v| v == row));
-        let denied = sharded_path(&root.join("spaces/data"), neighbor);
-        verify_refused(&denied, false);
         untouched();
     })
     .await
@@ -893,18 +790,12 @@ async fn overlapping_requests(retry: bool, single_thread: bool) {
             let path = root.join("server.json");
             let mut config: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            config["sinks"][0]["max_retries"] = json!(1);
+            config["services"]["delivery"]["limits"]["max_retries"] = json!(1);
             fs::write(path, config.to_string()).unwrap();
         }
-        let (child, addr) = binary(root).await;
-        let (space, entity) = create_root(addr, 10).await;
-        drop(child);
-        let data = sharded_path(&root.join("spaces/data"), space);
-        let mut store = Store::open(data.join("space.sqlite")).unwrap();
-        install_grant(&mut store, true);
-        store.park().unwrap();
         let (_child, addr) = start_host(root, single_thread).await;
-        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        let (space, entity) = create_root(addr, 10).await;
+        let mut owner = directory_event(addr, space, entity, hash).await;
         let mut first = sink.accept().await;
         if retry {
             drop(first);
@@ -949,9 +840,6 @@ async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
         let (space, entity) = create_root(addr, 10).await;
         drop(child);
         let data = sharded_path(&root.join("spaces/data"), space);
-        let mut store = Store::open(data.join("space.sqlite")).unwrap();
-        install_grant(&mut store, true);
-        store.park().unwrap();
         fs::write(
             root.join("spaces/parking.json"),
             r#"{"idle_ms":0,"sweep_ms":10}"#,
@@ -959,7 +847,7 @@ async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
         .unwrap();
 
         let (child, addr) = binary(root).await;
-        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        let mut owner = directory_event(addr, space, entity, hash).await;
         Sink::reply(sink.accept().await).await;
         let delta = settled(&mut owner).await;
         drop(owner);
@@ -992,9 +880,8 @@ async fn signed_directory_compiled_demand_publishes_pending_and_settled_position
     directory_demand(false).await
 }
 
-// The compiler's internal demand view projects the request tuple. Neither
-// recording the request nor settling it changes that tuple. Check the durable
-// positions on explicit window replies and reject unsolicited empty deltas.
+/// Waits until this view has read the space at the position `space`. The page
+/// changes when the answer arrives, and not when the request is recorded.
 async fn assert_position(socket: &mut Socket, space: u64) {
     for request_id in 43.. {
         let window = ClientMessage::Window(commonfabric_core_server::protocol::WindowMessage {
@@ -1009,38 +896,38 @@ async fn assert_position(socket: &mut Socket, space: u64) {
             .send(Message::Binary(window.encode().unwrap().into()))
             .await
             .unwrap();
-        let reply = receive(socket).await;
-        let ServerMessage::Frame(frame) = reply else {
-            panic!("{reply:?}")
+        // An update can arrive before the answer to this window.
+        let position = loop {
+            let reply = receive(socket).await;
+            let ServerMessage::Frame(frame) = reply else {
+                panic!("{reply:?}")
+            };
+            let [delta] = frame.deltas.as_slice() else {
+                panic!("{frame:?}")
+            };
+            assert_eq!(delta.sub_id, 1);
+            if delta.request_id == Some(request_id) {
+                break delta.positions.space;
+            }
         };
-        assert_eq!(frame.deltas.len(), 1);
-        let delta = &frame.deltas[0];
-        assert_eq!(delta.sub_id, 1);
-        assert_eq!(delta.request_id, Some(request_id));
-        if delta.positions.space == space {
+        if position == space {
             return;
         }
         // The reply can race the connector's durable commit.
-        assert_eq!(delta.positions.space, space - 1);
+        assert_eq!(position, space - 1);
     }
 }
 
 async fn directory_demand(restart: bool) {
-    use commonfabric_core_exec::outbox::derived::Site;
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut sink = Sink::new().await;
-        let plan = compiled_demand();
-        let (&rule, def) = plan.rules.iter().next().unwrap();
-        let RuleTrigger::Demand { view } = def.trigger else {
-            panic!()
-        };
-        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
-        let site = Site::from_plan(&verified, [0; 32], rule, "delivery").unwrap();
-        directory_plan(root, &sink, &plan, Some((EffectId(rule.0), site.call_site)));
+        let (plan, [one, two]) = compiled_demand();
+        let lineage = plan.header.lineage;
+        directory_plan(root, &sink, &plan, true);
         let (child, addr) = binary(root).await;
-        let (space, instance) = create_plan_root(addr, 10, plan.header.lineage).await;
+        let (space, instance) = create_plan_root(addr, 10, lineage).await;
         drop(child);
         let path = sharded_path(&root.join("spaces/data"),space)
             .join("space.sqlite");
@@ -1051,39 +938,39 @@ async fn directory_demand(restart: bool) {
                 Some(Role::Reader),
             )
             .unwrap();
-        install_grant(&mut store, true);
         store.park().unwrap();
         let (child, addr) = binary(root).await;
         let mut viewer = signed_socket(addr, 2).await;
         assert!(sink.listener.accept().now_or_never().is_none());
         assert_eq!(
-            subscribe_in(&mut viewer, space, view, &instance, "one").await,
+            subscribe_in(&mut viewer, space, one, &instance).await,
             0
         );
-        let held = sink.accept().await;
+        let question = connectors::question("one");
+        let held = sink.accept_body(&question).await;
         assert_position(&mut viewer, 1).await;
         let (child, addr, viewer) = if restart {
             drop((child, viewer, held));
             let (child, addr) = binary(root).await;
-            let retry = sink.accept().await;
+            let retry = sink.accept_body(&question).await;
             assert_eq!(sink.attempts.len(), 2);
             assert_eq!(sink.keys.len(), 1);
             let mut viewer = signed_socket(addr, 2).await;
             assert_eq!(
-                subscribe_in(&mut viewer, space, view, &instance, "one").await,
+                subscribe_in(&mut viewer, space, one, &instance).await,
                 1
             );
-            Sink::reply(retry).await;
+            Sink::answer(retry).await;
             assert_position(&mut viewer, 2).await;
             (child, addr, viewer)
         } else {
-            Sink::reply(held).await;
+            Sink::answer(held).await;
             assert_position(&mut viewer, 2).await;
             (child, addr, viewer)
         };
         let mut equal = signed_socket(addr, 1).await;
         assert_eq!(
-            subscribe_in(&mut equal, space, view, &instance, "one").await,
+            subscribe_in(&mut equal, space, one, &instance).await,
             2
         );
         assert!(sink.listener.accept().now_or_never().is_none());
@@ -1096,17 +983,29 @@ async fn directory_demand(restart: bool) {
         let bytes = exchange(&mut equal, resolve.encode().unwrap()).await;
         assert!(matches!(ResolvedMessage::decode(&bytes).unwrap().result, Resolved::Found { entity, .. } if entity == instance));
         drop((viewer, equal, child));
-        verify_compiled(&path, &site, &sink);
+        // The first rule in the order of the numbers can be that of either view.
+        let relation = |rule: &RuleId| RelationKey {
+            lineage,
+            relation: RelationId(rule.0),
+        };
+        let store = Store::open(&path).unwrap();
+        let mut reader = store.reader().unwrap();
+        let mut asked = plan.rules.keys().map(relation).collect::<Vec<_>>();
+        asked.retain(|&key| !reader.read(|s| s.scan_relation(key)).unwrap().is_empty());
+        assert_eq!(asked.len(), 1);
+        drop(reader);
+        store.park().unwrap();
+        verify_compiled(&path, asked[0], &sink);
         if !restart {
             let (child, addr) = binary(root).await;
             let mut different = signed_socket(addr, 2).await;
             assert_eq!(
-                subscribe_in(&mut different, space, view, &instance, "two").await,
+                subscribe_in(&mut different, space, two, &instance).await,
                 2
             );
-            let held = sink.accept_body(b"two").await;
+            let held = sink.accept_body(&connectors::question("two")).await;
             assert_position(&mut different, 3).await;
-            Sink::reply(held).await;
+            Sink::answer(held).await;
             assert_position(&mut different, 4).await;
             assert_eq!(sink.keys.len(), 2);
             drop(child);
@@ -1122,11 +1021,11 @@ async fn signed_branch_records_an_unsent_effect_and_dispatches_only_on_merge() {
 }
 
 #[tokio::test]
-async fn signed_branch_merge_rechecks_the_grant_before_committing_rows() {
+async fn signed_branch_merge_rechecks_the_recipient_before_committing_rows() {
     timeout(LIMIT, branch_effect(false)).await.unwrap();
 }
 
-async fn branch_effect(granted: bool) {
+async fn branch_effect(served: bool) {
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::SpaceVerbId;
     use commonfabric_core_server::protocol::{Disposition, EventMessage, FrameMessage, Shown};
@@ -1140,9 +1039,8 @@ async fn branch_effect(granted: bool) {
     drop(child);
     let data = sharded_path(&root.join("spaces/data"), space);
     let path = data.join("space.sqlite");
-    let mut store = Store::open(&path).unwrap();
+    let store = Store::open(&path).unwrap();
     let admin = commonfabric_core_server::resolve::space_instance(&store).unwrap();
-    install_grant(&mut store, true);
     store.park().unwrap();
     let command = |verb: SpaceVerbId, n: u64| {
         ClientMessage::Event(EventMessage {
@@ -1201,7 +1099,7 @@ async fn branch_effect(granted: bool) {
     let image = Branch::open(&store, principal(), branch).unwrap();
     assert_eq!(image.effects().len(), 1);
     assert_eq!(image.effects()[0].payload, payload());
-    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
     assert!(dispatcher.outbox().ready().unwrap().is_empty());
     assert!(
         dispatcher
@@ -1211,10 +1109,11 @@ async fn branch_effect(granted: bool) {
             .is_none()
     );
     dispatcher.into_store().park().unwrap();
-    if !granted {
-        let mut effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
-        effects[0]["bindings"][0]["grant"] = json!(hex(&[42; 32]));
-        connectors::deployment(root, effects);
+    if !served {
+        // Not everybody may read this space.
+        let mut services = delivery(sink.listener.local_addr().unwrap(), false);
+        services["delivery"]["recipient"] = json!("everyone");
+        connectors::deployment(root, services);
     }
     let (child, addr) = binary(root).await;
     let (mut owner, _) = subscription(
@@ -1233,11 +1132,11 @@ async fn branch_effect(granted: bool) {
     let [Some(Stored::Record(fields))] = outcomes.as_slice() else {
         panic!("{outcomes:?}")
     };
-    if !granted {
+    if !served {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
         assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy.code().into()));
         drop((owner, child));
-        verify_refused(&data, true);
+        verify_refused(&data);
         assert!(sink.listener.accept().now_or_never().is_none());
         return;
     }
@@ -1268,26 +1167,24 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         let path = root.join("server.json");
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let config_sink = &mut config["sinks"][0];
-        config_sink["max_response_bytes"] = json!(LIMIT_BYTES);
         // All requests are sent before the first response arrives.
-        config_sink["timeout_ms"] = json!(600_000);
-        config_sink["bindings"][0]["lifetime_ms"] = json!(600_000);
+        config["services"]["delivery"]["limits"] = json!({
+            "attempt_ms":600_000, "request_ms":600_000, "max_response_bytes":LIMIT_BYTES
+        });
         fs::write(path, config.to_string()).unwrap();
         let (child, addr) = binary(root).await;
         let (space, entity) = create_root(addr, 10).await;
         drop(child);
         let data = sharded_path(&root.join("spaces/data"), space);
         let mut store = Store::open(data.join("space.sqlite")).unwrap();
-        install_grant(&mut store, true);
         let reader = PrincipalId(key(2).did().digest());
         store
-            .set_member(Subject::Principal(reader), Some(Role::Writer))
+            .set_member(Subject::Principal(reader), Some(Role::Reader))
             .unwrap();
         store.park().unwrap();
 
         let (child, addr) = binary(root).await;
-        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        let mut owner = directory_event(addr, space, entity, hash).await;
         let event = |socket: &Socket, n: u8| {
             let mut event = browser_event(socket, 1, hash, &[n; 32]);
             event.space = space.to_vec();
@@ -1320,7 +1217,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
             settled(&mut owner).await;
             settled(&mut other).await;
         }
-        // The space still answers. Only the owner has the grant to send.
+        // The space still answers. Only the owner may write.
         let bytes = event(&other, 11);
         let bytes = exchange(&mut other, bytes).await;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
@@ -1328,7 +1225,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         };
         assert!(matches!(
             &frame.outcomes[0].kind,
-            Outcome::Refused { reason } if reason.class() == ReasonClass::Policy
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Writer)
         ));
         drop((owner, other, child));
 
@@ -1344,7 +1241,7 @@ async fn a_response_larger_than_a_write_holds_back_no_other() {
         let store = Store::open(data.join("space.sqlite")).unwrap();
         let mut reader = store.reader().unwrap();
         assert!(reader.read(pending_internal).unwrap().is_empty());
-        let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+        let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
         let outbox = dispatcher.outbox();
         assert!(outbox.ready().unwrap().is_empty());
         let sizes = sink.attempts.iter().map(|key| {
@@ -1378,9 +1275,9 @@ async fn serve_refuses_a_response_limit_that_no_event_can_carry() {
     let sink = Sink::new().await;
     directory_config(root, &sink);
     let addr = sink.listener.local_addr().unwrap();
-    let mut sinks = effect_config(addr, PlanHash([1; 32]), None);
-    sinks[0]["max_response_bytes"] = json!(largest_response() + 1);
-    let options = connectors::deployment(root, sinks);
+    let mut services = delivery(addr, false);
+    services["delivery"]["limits"]["max_response_bytes"] = json!(largest_response() + 1);
+    let options = connectors::deployment(root, services);
     let (ready, _started) = oneshot::channel();
     let error = timeout(
         LIMIT,
@@ -1437,11 +1334,7 @@ async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sink = Sink::new().await;
-    let effect = plan.effects.keys().next().copied().unwrap_or(EffectId(1));
-    let hash = directory_plan(root, &sink, &plan, None);
-    let mut effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
-    effects[0]["bindings"][0]["effect"] = json!(effect.0);
-    connectors::deployment(root, effects);
+    let hash = directory_plan(root, &sink, &plan, false);
     let (child, addr) = binary(root).await;
     let (space, instance) = create_plan_root(addr, 10, plan.header.lineage).await;
     drop(child);
@@ -1461,7 +1354,6 @@ async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
     store
         .install_plans_with_source(&[saved], &files.record("compiler").unwrap(), Some(&files))
         .unwrap();
-    install_grant(&mut store, true);
     store.park().unwrap();
 
     let (child, addr) = binary(root).await;
@@ -1557,7 +1449,6 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
     drop(child);
     let data = sharded_path(&root.join("spaces/data"), space);
     let mut store = Store::open(data.join("space.sqlite")).unwrap();
-    install_grant(&mut store, true);
     let neighbor = PrincipalId(key(2).did().to_bytes());
     store
         .set_member(Subject::Principal(neighbor), Some(Role::Writer))
@@ -1565,7 +1456,7 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
     store.park().unwrap();
 
     let (child, addr) = binary(root).await;
-    let mut owner = directory_event(addr, space, entity, hash, true).await;
+    let mut owner = directory_event(addr, space, entity, hash).await;
     let first = sink.accept().await;
     send_event(&mut owner, 10, hash, &[8; 32]).await;
     let sent = outcome(&mut owner, &[8; 32]).await;
@@ -1599,11 +1490,10 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
         settled(&mut neighbor).await;
     }
     send_event(&mut neighbor, 10, hash, &[9; 32]).await;
-    let ungranted = outcome(&mut neighbor, &[9; 32]).await;
-    assert!(
-        matches!(&ungranted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
-        "{ungranted:?}"
-    );
+    let sent = outcome(&mut neighbor, &[9; 32]).await;
+    assert!(matches!(sent, Outcome::Committed { .. }), "{sent:?}");
+    Sink::reply(sink.accept().await).await;
+    settled(&mut neighbor).await;
     drop(neighbor);
     wait_for_park(&data).await;
     drop(child);
@@ -1620,7 +1510,8 @@ async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
         .unwrap();
     assert!(pending.is_empty());
     let answers = rows.iter().filter(|r| r.fields[&0] == Stored::Int(0));
-    assert_eq!((rows.len(), answers.count()), (2 + applied, applied));
+    let applied = applied + 1;
+    assert_eq!((rows.len(), answers.count()), (3 + applied, applied));
 }
 
 /// Runs retention at `at` with requests that expire at `expiry`.
@@ -1691,7 +1582,7 @@ fn verify(root: &Path, sink: &Sink, status: i64, merged: bool) -> [u8; 32] {
         lineage: LineageId([1; 32]),
         relation: fixture::REL,
     };
-    let (origin, received, id) = store
+    let (received, id) = store
         .reader()
         .unwrap()
         .read(|s| {
@@ -1710,16 +1601,11 @@ fn verify(root: &Path, sink: &Sink, status: i64, merged: bool) -> [u8; 32] {
                 .iter()
                 .find(|r| r.fields[&0] == Stored::Int(status))
                 .unwrap();
-            Ok((
-                first.events[0].ingress,
-                second.events[0].ingress,
-                response.id,
-            ))
+            Ok((second.events[0].ingress, response.id))
         })
         .unwrap();
-    let key = idempotency_key(&store.space_identity().unwrap(), origin, SITE, 0);
-    assert_eq!(sink.keys, BTreeSet::from([hex(&key)]));
-    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    let key = sink.request_id();
+    let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
     let outbox = dispatcher.outbox();
     let request = outbox.request(key).unwrap().unwrap();
     assert_eq!(request.batch, if merged { 2 } else { 1 });
@@ -1741,14 +1627,14 @@ fn verify(root: &Path, sink: &Sink, status: i64, merged: bool) -> [u8; 32] {
     id
 }
 
-fn verify_refused(root: &Path, merged: bool) {
+fn verify_refused(root: &Path) {
     let store = Store::open(root.join("space.sqlite")).unwrap();
     store
         .reader()
         .unwrap()
         .read(|s| {
             let head = s.image_positions()?;
-            let batch = read_batch(s, head.generation, head.batch - u64::from(merged))?.unwrap();
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
             assert!(!batch.events[0].outcome.applied());
             assert!(
                 s.scan_relation(RelationKey {
@@ -1760,7 +1646,7 @@ fn verify_refused(root: &Path, merged: bool) {
             Ok(())
         })
         .unwrap();
-    let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+    let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
     assert!(dispatcher.outbox().ready().unwrap().is_empty());
 }
 

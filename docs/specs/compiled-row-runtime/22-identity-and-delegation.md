@@ -36,8 +36,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   [CONN-8](17-connection-and-compatibility.md#opening-a-session) gives
   one: tagged, with the algorithm alone in its protected header and an
   empty unprotected header. A delegation, a revocation, a release
-  statement, an upgrade record, a succession statement, an endorsement of
-  a plan and its revocation, the evidence of a reviewed space verb, and the
+  statement, an upgrade record, the evidence of a reviewed space verb, and the
   evidence of a gesture each carry their statement as the payload. The
   evidence of a reviewed installation and the genesis of a space leave the
   payload out, as the proof of an `open` and the signature of a `welcome`
@@ -91,8 +90,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   and a statement that a client submits for recording are in the current
   form alone, and a revocation in the current form revokes a delegation in
   either. A client reads a release statement that a server serves in
-  either form, and verifies it the same way. Where the engine reads a stored succession
-  statement or endorsement in an earlier version of its format, or a replay
+  either form, and verifies it the same way. Where the engine reads a replay
   record that names its signer by a digest of the key's bytes, it refuses
   the record and logs a warning that says so. The signed
   bytes do not name the signer for the signature's

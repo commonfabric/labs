@@ -1459,8 +1459,11 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
                 idempotent: false,
                 max_retries: 0,
                 max_response_bytes: 100,
+                recipient: Default::default(),
             };
-            registry.register(spec, Silent, vec![]).unwrap();
+            registry
+                .register("silent", Duration::from_secs(60), spec, Silent)
+                .unwrap();
             let policy = CreationPolicy {
                 journal_retention_ms,
                 ..policy()
@@ -1476,7 +1479,6 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
         let journal = || drop(OutboxDispatcher::open(open(), Default::default()).unwrap());
         journal();
         let binding = Binding {
-            grant: [3; 32],
             idempotent: false,
             response_label: Default::default(),
             instance: [22; 32],

@@ -988,8 +988,7 @@ server's durable store (DATA-24).
   read anything that the space stores. Nothing is returned in these cases:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
-  - An outcome policy or the label of the instance can hide the outcome
-    (CALL-16).
+  - The label of the instance can hide the outcome (CALL-16).
   - One of the values is a pattern reference or names a row of a session-scope
     list, whose rows the client's run creates.
   - The handler belongs to a parent pattern and an embedded child calls it.
@@ -1439,9 +1438,10 @@ collaboration were compared against the real-time targets:
   a restore as well.
 - **CLIENT-70.** The deployment decides whether a verified template
   binding needs independent endorsement. With `require_plan_endorsement`
-  set, it requires an explicit binding or endorsement of the plan by hash
-  (or a recompilation under LABEL-126, or a valid succession chain under
-  LABEL-97). Empty lists admit none. With the flag off (the temporary
+  set, it requires an explicit binding or endorsement of the plan by hash.
+  The runtime does not yet extend endorsements to recompilations of the
+  same bundle as LABEL-126 specifies. Empty lists admit none. With the
+  flag off (the temporary
   default), the plan may declare its own reviewed bindings. This exception
   applies only to the verified template and grants no trust in the plan
   for other purposes. An explicitly configured binding constrains the
