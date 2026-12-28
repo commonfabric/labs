@@ -259,6 +259,7 @@ function refuseSessions(page: Page) {
   return Object.assign(counts, {
     ready,
     next(count: number) {
+      alternating = false;
       refusals = count;
     },
     alternate() {
@@ -1539,6 +1540,14 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(refuse.refused).toBeGreaterThanOrEqual(4);
         // The persona has one Home and one profile.
         expect(refuse.created).toBe(2);
+
+        // The page first asks the person's own Home for the persona.
+        const before = refuse.refused;
+        refuse.next(2);
+        await page.reload();
+        await page.getByText("Connection interrupted.").waitFor();
+        await page.getByText("No profile yet.").waitFor();
+        expect(refuse.refused).toBe(before + 2);
       },
       false,
       [],

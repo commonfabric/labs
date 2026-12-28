@@ -15,7 +15,9 @@ import {
   type Bytes,
   type Control,
   decodeControl,
+  decodeServerMessage,
   encodeControl,
+  encodeMessage,
   spaceArguments,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -33,6 +35,7 @@ import {
 } from "../../client/integration/directory.ts";
 import { newestBuild } from "../../client/src/boot/reload.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
+import { hasRoute } from "../../client/src/protocol/codec.ts";
 import {
   detachDelegation,
   didFromDigest,
@@ -247,6 +250,12 @@ interface Network {
 
   /** Called for each socket that the server refused as unavailable. */
   onUnavailable?: () => void;
+
+  /**
+   * The first session that opens with this chain is refused its view, and the
+   * next two sockets are refused as unavailable.
+   */
+  withheld?: string;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -324,6 +333,28 @@ async function routeSessions(page: Page, server: string, network: Network) {
       upstream.send(message);
     });
     upstream.onMessage((message) => {
+      if (session.chain && session.chain === network.withheld) {
+        const bytes = new Uint8Array(message as Buffer);
+        const reply = hasRoute(bytes[5])
+          ? decodeServerMessage(bytes)
+          : undefined;
+        const asked = reply?.kind === "first"
+          ? reply
+          : reply?.kind === "frame"
+          ? reply.deltas.find((d) => d.requestId)
+          : undefined;
+        if (reply && "seq" in reply && asked?.requestId) {
+          network.unavailable = 2;
+          route.send(Buffer.from(encodeMessage({
+            kind: "refusal",
+            seq: reply.seq,
+            subId: asked.subId,
+            requestId: asked.requestId,
+            reason: "refused",
+          })));
+          return;
+        }
+      }
       if (session.chain !== network.silent || !session.chain) {
         route.send(message);
       }
@@ -698,6 +729,30 @@ async function drive(page: Page) {
         await page.evaluate(() => host.close("third"));
         served.set(core, readable);
         await counter("first", 7).waitFor();
+
+        // The host hears that a view is gone when the server refuses it and
+        // is then unavailable. The connection was not lost before.
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const barred = delegation(
+          owner,
+          did,
+          deployment.identity,
+          3_000_000n,
+        );
+        network.withheld = detached(barred);
+        network.onUnavailable = () => network.withheld = undefined;
+        await page.evaluate((s) => host.renew(s), barred);
+        await heard(false);
+        await heard(true);
+        await counter("first", 7).waitFor();
+        expect(network.unavailable).toBe(0);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true]);
+        expect((await page.evaluate(() => host.errors.splice(0))).length)
+          .toBeGreaterThan(0);
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);

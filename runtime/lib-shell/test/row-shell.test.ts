@@ -896,6 +896,67 @@ describe("Compiled-row shell", () => {
     expect(connections).toEqual([]);
   });
 
+  it("waits before each further attempt of a mount's first session as long as the server asks (CONN-11)", async () => {
+    const { server, device } = await handshake();
+    using time = new FakeTime();
+    const start = Date.now();
+    const attempts: number[] = [];
+    const connections: boolean[] = [];
+    const element = { isConnected: true, replaceChildren() {} };
+    const opening = mountAddress(
+      element as unknown as HTMLElement,
+      "cf://" + origin.host + "/" + device.principal,
+      {
+        deployment: {
+          ...server,
+          channels: {
+            ...server.channels,
+            open() {
+              attempts.push(Date.now() - start);
+              const socket = Object.assign(new EventTarget(), {
+                readyState: Number(WebSocket.OPEN),
+                close() {
+                  socket.readyState = WebSocket.CLOSED;
+                },
+              });
+              setTimeout(() =>
+                socket.dispatchEvent(
+                  new MessageEvent("message", {
+                    data: encodeControl({
+                      kind: "refused",
+                      reason: "unavailable",
+                      features: [],
+                      retryAfterMs: 3000,
+                    }).slice().buffer,
+                  }),
+                )
+              );
+              return Promise.resolve({
+                socket: socket as unknown as WebSocket,
+              });
+            },
+          },
+        },
+        device,
+        assets: { worker: "/worker.js", wasm: "/core.wasm" },
+        onConnectionChange: (connected) => connections.push(connected),
+      },
+    );
+    let over = false;
+    const failed = expect(opening).rejects.toThrow("The element left the page")
+      .finally(() => over = true);
+    while (attempts.length < 3) await time.nextAsync();
+    for (const [i, attempt] of attempts.slice(1).entries()) {
+      expect(attempt - attempts[i]).toBeGreaterThanOrEqual(3000);
+      expect(attempt - attempts[i]).toBeLessThanOrEqual(4500);
+    }
+    element.isConnected = false;
+    while (!over) await time.nextAsync();
+    await failed;
+    expect(attempts).toHaveLength(3);
+    expect(connections).toEqual([]);
+  });
+
   it("rejects a device welcome that arrives before the challenge", async () => {
     const { server, device, socket, listening, deliver } = await handshake();
     const pending = connectDevice(

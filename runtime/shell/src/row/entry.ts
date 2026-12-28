@@ -1015,9 +1015,11 @@ async function browserRuntime(
                 label,
                 opened,
               );
-              const conn = rootDevice === device
-                ? await connect(rootDevice.principal)
-                : await opened(() => connectRoot(rootDevice.principal));
+              const conn = await opened(() =>
+                rootDevice === device
+                  ? connect(rootDevice.principal)
+                  : connectRoot(rootDevice.principal)
+              );
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(

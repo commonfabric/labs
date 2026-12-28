@@ -17,6 +17,7 @@ import {
   RowSession,
   RowUnavailable,
   ServerUnavailable,
+  whenAvailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -1500,6 +1501,26 @@ describe("identityConnections()", () => {
     expect(await pool.connect(home)).toBe(current);
     current.socket.dispatchEvent(new CloseEvent("close"));
     expect((await pool.connect(other)).socket).not.toBe(current.socket);
+    expect(opens).toBe(3);
+  });
+
+  it("opens again inside a wait for an unavailable server (CONN-11)", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    let opens = 0;
+    const pool = identityConnections(
+      () =>
+        ++opens < 3
+          ? Promise.reject(new ServerUnavailable(1))
+          : Promise.resolve(lease),
+      () => false,
+    );
+    const conn = await whenAvailable(
+      () => pool.connect(identity.device.principal),
+      undefined,
+      () => Promise.resolve(),
+    );
+    expect(conn.socket).toBe(lease.socket);
     expect(opens).toBe(3);
   });
 

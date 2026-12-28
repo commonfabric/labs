@@ -609,8 +609,9 @@ export interface MountOptions extends MountCallbacks {
 
   /**
    * Says that the view has lost its connection (`false`), and that it has one
-   * again (`true`). In between, the view shows what it last received, and its
-   * actions wait in the journal. The mount says nothing of its first
+   * again (`true`). In between, the view shows what it last received, or
+   * nothing after the server refused the view, and its actions wait in the
+   * journal. The mount says nothing of its first
    * connection, of a renewed delegation, or after it has ended.
    */
   onConnectionChange?: (connected: boolean) => void;
@@ -658,9 +659,10 @@ export interface Mount {
  * keeps what it has drawn, focus, text not yet committed, and the values that
  * belong to this tab. While the server cannot be reached, the mount keeps the
  * view, tries again, and says so with `onConnectionChange`. While the server
- * says that it is unavailable, the first session waits too, until the element
- * leaves the page. When the server refuses the view, the mount opens the
- * address again and draws it from the start. Either way the journal checks
+ * says that it is unavailable, the first session waits too. If the element
+ * leaves the page meanwhile, the mount fails when that wait is over. When the
+ * server refuses the view, the mount opens the address again and draws it from
+ * the start. Either way the journal checks
  * unconfirmed actions and retries eligible ordinary writes under their
  * original identifiers. Reviewed actions require a fresh gesture after a
  * conclusive miss. Any other end of a session ends the mount, and `ended`
@@ -783,8 +785,12 @@ export async function mountAddress(
     return connection;
   };
 
-  /** Boots the session, again after each restart the server announces. */
-  async function open() {
+  /**
+   * Boots the session, again after each restart the server announces. With
+   * `again`, the host had a view, and hears that it has no connection when the
+   * server is unavailable.
+   */
+  async function open(again = false) {
     while (!done && !ending) {
       await waited(restartDelay !== undefined);
       if (done || ending) return;
@@ -801,6 +807,7 @@ export async function mountAddress(
         ) return;
         if (error instanceof ServerUnavailable) {
           restartDelay = error.retryAfterMs ?? 0;
+          if (again && !done && !ending) sayConnected(false);
         }
         if (restartDelay === undefined) throw error;
       }
@@ -809,7 +816,7 @@ export async function mountAddress(
 
   function reopen() {
     release();
-    open().catch((error) => finish({ kind: "failed", error }));
+    open(true).catch((error) => finish({ kind: "failed", error }));
   }
 
   /** Moves the view to a new session when the socket it is on closes. */
