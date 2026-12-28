@@ -80,15 +80,20 @@ export interface Router {
 
   /** What last came of the router's settings file, if it has one. */
   settings?: Settings;
+
+  /** When the router started, if its first line shows a start. */
+  started?: number;
 }
 
-/** What came of a router's settings file, by the line that says so. */
+/** What last came of a router's settings file. */
 export interface Settings {
   result: string;
-  written: number;
 
-  /** Whether the router may have started before the file arrived. */
-  starting: boolean;
+  /** When the router first said so, with no other result since. */
+  since: number;
+
+  /** When it last said so. */
+  written: number;
 }
 
 /** The routers of one deployment, by name. */
@@ -226,19 +231,29 @@ function joined(key: string, one: Usage, other: Usage): Usage {
 }
 
 /** What one router's lines read so far say. */
-interface Lines {
-  /** The part of an hour that the last line belongs to, and what it has. */
-  part?: { hour: number; covered: number; keys: Set<string> };
+interface Lines
+  extends Pick<Router, "ceilingsPassed" | "settings" | "started"> {
   hours: Map<number, RouterHour>;
-  ceilingsPassed: Router["ceilingsPassed"];
-  settings?: Settings;
 }
+
+/** The settings after a router said `result`, which it may have said before. */
+const saying = (
+  before: Settings | undefined,
+  result: string,
+  written: number,
+): Settings => ({
+  result,
+  since: before?.result === result ? before.since : written,
+  written,
+});
 
 /** The reports in `rows` of time written, labels and text, oldest first. */
 export function readUsage(rows: readonly string[][]): RouterUsage {
   const routers = new Map<string, Lines>();
   const seen = new Set<string>();
   const damaged: number[] = [];
+  // The parts in which each hour was reported: what they counted, and of what.
+  const parts = new Map<RouterHour, { covered: number; keys: Set<string> }[]>();
   for (const [at, labels, text] of rows) {
     const written = Number(at);
     try {
@@ -248,8 +263,13 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
         { hours: new Map(), ceilingsPassed: [] };
       if (event.event === "memory-router-client-settings") {
         const result = textIn(event, "verdict");
-        const starting = result === "missing";
-        router.settings = { result, written, starting };
+        // The first line of a router that starts says one of these.
+        if (
+          !routers.has(host) && (result === "applied" || result === "missing")
+        ) {
+          router.started = written;
+        }
+        router.settings = saying(router.settings, result, written);
         routers.set(host, router);
         continue;
       }
@@ -279,22 +299,21 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
       const report: RouterHour = router.hours.get(hour) ??
         { hour, written, covered: 0, usage: new Map() };
       // A part has one line for each scope and resource that was used.
-      const { part } = router;
-      if (
-        part?.hour === hour && part.covered === covered && !part.keys.has(key)
-      ) {
+      const known = parts.get(report) ?? [];
+      const part = known.find((one) =>
+        one.covered === covered && !one.keys.has(key)
+      );
+      if (part) {
         part.keys.add(key);
       } else {
-        router.part = { hour, covered, keys: new Set([key]) };
+        parts.set(report, [...known, { covered, keys: new Set([key]) }]);
         report.covered += covered;
       }
       const before = report.usage.get(key);
       report.usage.set(key, before ? joined(key, before, usage) : usage);
       report.written = Math.max(report.written, written);
       if (typeof event.settings === "string") {
-        const starting = event.settings === "missing" &&
-          report.covered < WHOLE_HOUR_SECS;
-        router.settings = { result: event.settings, written, starting };
+        router.settings = saying(router.settings, event.settings, written);
       }
       router.hours.set(hour, report);
       routers.set(host, router);
@@ -306,15 +325,14 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
   // An instance group names a host after the deployment, with a random ending.
   const deployments = new Map<string, Router[]>();
   for (
-    const [name, { hours, ceilingsPassed, settings }] of [...routers].sort()
+    const [name, { hours, ...lines }] of [...routers].sort()
   ) {
     const deployment = name.slice(0, name.lastIndexOf("-"));
     const members = deployments.get(deployment) ?? [];
     members.push({
+      ...lines,
       name,
       hours: [...hours.values()].sort((a, b) => a.hour - b.hour),
-      ceilingsPassed,
-      settings,
     });
     deployments.set(deployment, members);
   }
@@ -419,11 +437,17 @@ export function totals(routers: readonly Router[]): Totals[] {
 }
 
 /**
+ * Whether `report` was written before its hour had ended, as a router does when
+ * it stops. A router's clock may be a little ahead.
+ */
+const cutShort = ({ hour, written }: RouterHour) =>
+  written < hour + HOUR_MS - CLOCK_MS;
+
+/**
  * The last hour that `routers` reported, taken together, or undefined without
  * one. A router that has not reported that hour yet counts with the hour
- * before it, unless it stopped in that one: a router that stops writes the
- * hour's report before the hour has ended. An hour that has not ended at `now` counts for a router that has
- * reported no other.
+ * before it, unless it stopped in that one. An hour that has not ended at `now`
+ * counts for a router that has reported no other.
  */
 export function lastHour(
   routers: readonly Router[],
@@ -436,10 +460,9 @@ export function lastHour(
   const hour = maxOf(last.map((report) => report.hour));
   return together(
     hour,
-    last.filter((one) => {
-      const ended = one.hour + HOUR_MS;
-      return one.hour === hour || (ended === hour && one.written >= ended);
-    }),
+    last.filter((one) =>
+      one.hour === hour || (one.hour + HOUR_MS === hour && !cutShort(one))
+    ),
   );
 }
 
@@ -506,20 +529,35 @@ function findingsIn(report: RouterHour): Pick<Finding, "kind" | "what">[] {
 }
 
 /**
- * Whether the last thing `router` wrote is the report that a router writes when
- * it stops, which comes before the reported hour has ended.
+ * What is wrong with the settings file of `router`, or undefined. What the
+ * router last said counts until it says something else. A file may arrive
+ * within an hour after a start.
+ *
+ * A router that is gone says nothing else. So after two hours its word counts
+ * no longer if the last thing it wrote is the report of a router that stops, or
+ * if a router of its `deployment` started later and took the file.
  */
-function stopped({ hours, settings }: Router): boolean {
+function settingsFault(
+  { hours, settings }: Router,
+  deployment: Deployment,
+  now: number,
+): string | undefined {
+  if (settings === undefined || settings.result === "applied") return undefined;
+  const { result, since, written } = settings;
+  if (result === "missing" && now - since < HOUR_MS) return undefined;
   const last = hours.at(-1);
-  return last !== undefined && last.written < last.hour + HOUR_MS &&
-    (settings?.written ?? 0) <= last.written;
+  const stopped = last && cutShort(last) && written <= last.written;
+  const replaced = deployment.routers.some((other) =>
+    other.settings?.result === "applied" && (other.started ?? 0) > since
+  );
+  if (now - written > COUNTS_MS && (stopped || replaced)) return undefined;
+  return `the settings file is ${result}`;
 }
 
 /**
  * What in `usage` is past a limit or near one, and what makes the reports
- * incomplete. A line counts for two hours after it was written. What a router
- * last said of its settings file counts until it says something else, or for two
- * hours if the router stopped.
+ * incomplete. A line counts for two hours after it was written, but for what
+ * `settingsFault` says of a settings file.
  */
 export function findings(usage: AllUsage, now: number): Finding[] {
   const counts = (written: number) => now - written <= COUNTS_MS;
@@ -528,7 +566,10 @@ export function findings(usage: AllUsage, now: number): Finding[] {
     const { router, hour, what } = finding;
     found.set(JSON.stringify([router, hour, what]), finding);
   };
-  for (const router of usage.deployments.flatMap((one) => one.routers)) {
+  const members = usage.deployments.flatMap((deployment) =>
+    deployment.routers.map((router) => ({ deployment, router }))
+  );
+  for (const { deployment, router } of members) {
     for (const { hour, written, resource } of router.ceilingsPassed) {
       const what = `${EVERYTHING} passed the ceiling on ${resource}`;
       if (counts(written)) {
@@ -541,14 +582,8 @@ export function findings(usage: AllUsage, now: number): Finding[] {
         add({ ...finding, router: router.name, hour: report.hour });
       }
     }
-    const { settings } = router;
-    if (
-      settings && settings.result !== "applied" && !settings.starting &&
-      (counts(settings.written) || !stopped(router))
-    ) {
-      const what = `the settings file is ${settings.result}`;
-      add({ kind: "fault", what, router: router.name });
-    }
+    const what = settingsFault(router, deployment, now);
+    if (what !== undefined) add({ kind: "fault", what, router: router.name });
   }
   const damaged = usage.damaged.filter(counts).length;
   if (damaged > 0) {

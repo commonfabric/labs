@@ -150,7 +150,11 @@ describe("router-usage", () => {
         read(first, [String(NOW), labels, text]),
       );
       expect(hours[0].written).toBe(NOW);
-      expect(settings).toMatchObject({ result: "applied", written: NOW });
+      expect(settings).toEqual({
+        result: "applied",
+        since: NOW,
+        written: NOW,
+      });
     });
   });
 
@@ -179,6 +183,11 @@ describe("router-usage", () => {
         ...part(600, "requests", "bytes-to-client"),
         report(A, HOUR, "space", "requests", { covered_secs: 600, max: 2 }),
       )).toBe(1200);
+      const [first, second] = [
+        part(600, "requests", "bytes-to-client"),
+        part(900, "requests", "bytes-to-client"),
+      ];
+      expect(covered(first[0], second[0], first[1], second[1])).toBe(1500);
       const [, next] = totals(routersOf(read(
         report(A, HOUR, "space", "requests"),
         report(A, HOUR + HOUR_MS, "space", "bytes-to-client"),
@@ -241,6 +250,12 @@ describe("router-usage", () => {
       stopped[0] = String(HOUR - 30 * 60_000);
       expect(clients(stopped, of(A, HOUR - HOUR_MS, 10), of(A, HOUR, 10)))
         .toBe(10);
+    });
+
+    it("counts a router whose clock is a little ahead", () => {
+      const early = [...of(B, HOUR - HOUR_MS, 10)];
+      early[0] = String(HOUR - 2000);
+      expect(clients(early, of(A, HOUR, 10))).toBe(20);
     });
 
     it("leaves out a router that stopped before", () => {
@@ -359,54 +374,90 @@ describe("router-usage", () => {
       )).toEqual([["fault", "some use was not counted"]]);
     });
 
-    it("finds a settings file that the last report does not apply", () => {
-      const settings = (hour: number, settings: string | null) =>
-        report(A, hour, "everything", "requests", { settings });
-      const before = HOUR - HOUR_MS;
-      for (const result of ["refused", "missing", "unreadable", "unwatched"]) {
-        expect(found(settings(before, "applied"), settings(HOUR, result)))
-          .toEqual([["fault", `the settings file is ${result}`]]);
-      }
-      expect(found(settings(before, "refused"), settings(HOUR, "applied")))
-        .toEqual([]);
-      expect(found(settings(HOUR, null))).toEqual([]);
-    });
-
-    it("lets a router start before its settings file arrives", () => {
-      const started = (settings: string, covered_secs: number) =>
-        report(A, HOUR, "everything", "requests", { settings, covered_secs });
-      expect(found(started("missing", 1800))).toEqual([]);
-      expect(found(started("missing", 3599))).toHaveLength(1);
-      expect(found(started("refused", 1800))).toHaveLength(1);
-    });
-
-    it("follows what a router last said of its settings file", () => {
-      const said = (verdict: string, hoursAgo: number) =>
-        settingsLine(A, verdict, NOW - hoursAgo * HOUR_MS);
-      const refused = [["fault", "the settings file is refused"]];
-      expect(found(said("refused", 0))).toEqual(refused);
-      expect(found(said("refused", 60))).toEqual(refused);
-      expect(found(said("refused", 60), said("applied", 1))).toEqual([]);
-      expect(found(said("applied", 60), said("refused", 50))).toEqual(refused);
-      // A start, at which the file comes a moment later or not at all.
-      expect(found(said("missing", 1))).toEqual([]);
-    });
-
-    it("keeps a refused file of an idle router, and not of one that stopped", () => {
-      const last = (hoursAgo: number, minutesAfterStart: number) => {
+    describe("of settings files", () => {
+      const said = (host: string, verdict: string, hoursAgo: number) =>
+        settingsLine(host, verdict, NOW - hoursAgo * HOUR_MS);
+      const hourly = (
+        settings: string | null,
+        hoursAgo: number,
+        minutesAfterStart: number,
+      ) => {
         const hour = HOUR - hoursAgo * HOUR_MS;
         const [, labels, text] = report(A, hour, "everything", "requests", {
-          settings: "refused",
+          settings,
         });
         return [String(hour + minutesAfterStart * 60_000), labels, text];
       };
-      expect(found(last(9, 61))).toHaveLength(1);
-      expect(found(last(9, 60))).toHaveLength(1);
-      expect(found(last(9, 59))).toEqual([]);
-      expect(found(last(0, 59))).toHaveLength(1);
-      // It started again, with the same file.
-      const again = settingsLine(A, "refused", HOUR - 8 * HOUR_MS);
-      expect(found(last(9, 59), again)).toHaveLength(1);
+      const fault = (result: string) => [
+        ["fault", `the settings file is ${result}`],
+      ];
+
+      it("follows what the router last said", () => {
+        for (const result of ["refused", "unreadable", "unwatched"]) {
+          expect(found(said(A, result, 0))).toEqual(fault(result));
+          expect(found(said(A, result, 60))).toEqual(fault(result));
+          expect(found(hourly("applied", 1, 61), hourly(result, 0, 61)))
+            .toEqual(fault(result));
+          expect(found(said(A, result, 60), said(A, "applied", 1)))
+            .toEqual([]);
+          expect(found(said(A, "applied", 60), said(A, result, 50)))
+            .toEqual(fault(result));
+        }
+        expect(found(hourly(null, 0, 61))).toEqual([]);
+      });
+
+      it("lets a file arrive within an hour", () => {
+        expect(found(said(A, "missing", 0.9))).toEqual([]);
+        expect(found(said(A, "missing", 1))).toEqual(fault("missing"));
+        expect(found(said(A, "missing", 7), hourly("missing", 0, 61)))
+          .toEqual(fault("missing"));
+        expect(found(said(A, "applied", 7), said(A, "missing", 6)))
+          .toEqual(fault("missing"));
+        expect(found(said(A, "applied", 7), said(A, "missing", 0.5)))
+          .toEqual([]);
+      });
+
+      it("drops the word of a router that stopped, after two hours", () => {
+        expect(found(hourly("refused", 9, 61))).toEqual(fault("refused"));
+        expect(found(hourly("refused", 9, 58))).toEqual([]);
+        expect(found(hourly("refused", 0, 58))).toEqual(fault("refused"));
+
+        // A clock that is a little ahead, and a start after the stop.
+        expect(found(hourly("refused", 9, 59.9))).toEqual(fault("refused"));
+        const again = settingsLine(A, "refused", HOUR - 8 * HOUR_MS);
+        expect(found(hourly("refused", 9, 58), again))
+          .toEqual(fault("refused"));
+      });
+
+      it("drops the word of a router that was replaced, after two hours", () => {
+        const replaced = (verdict: string, hoursAgo: number) => [
+          said(B, "missing", hoursAgo),
+          said(B, verdict, hoursAgo),
+        ];
+        expect(found(said(A, "refused", 9), ...replaced("applied", 8)))
+          .toEqual([]);
+        expect(found(said(A, "refused", 9), said(B, "applied", 8)))
+          .toEqual([]);
+        expect(found(said(A, "refused", 1.5), ...replaced("applied", 1)))
+          .toEqual(fault("refused"));
+        expect(found(said(A, "refused", 9), ...replaced("refused", 8)))
+          .toHaveLength(2);
+      });
+
+      it("keeps it when a router that ran before takes the file", () => {
+        const refused = said(A, "refused", 9);
+        expect(found(said(B, "applied", 10), refused, said(B, "applied", 8)))
+          .toEqual(fault("refused"));
+        expect(found(refused, said(B, "refused", 8.9), said(B, "applied", 8)))
+          .toEqual(fault("refused"));
+        expect(found(
+          refused,
+          report(B, HOUR - 8 * HOUR_MS, "space", "requests"),
+          said(B, "applied", 6),
+        )).toEqual(fault("refused"));
+        expect(found(refused, said(OTHER, "applied", 8)))
+          .toEqual(fault("refused"));
+      });
     });
 
     it("finds damaged lines of the last two hours", () => {

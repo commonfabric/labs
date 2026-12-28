@@ -53,7 +53,7 @@ export function bqRows(json: unknown): string[][] {
   return (j.rows ?? []).map((r) => (r.f ?? []).map((c) => (c.v == null ? "" : String(c.v))));
 }
 
-/** A query that BigQuery did not run, such as one on a missing table. */
+/** A query that BigQuery answered with an error, such as one on a missing table. */
 export class BigQueryError extends Error {
   constructor(readonly status: number) {
     super(`bigquery query failed: HTTP ${status}`);
