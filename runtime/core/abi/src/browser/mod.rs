@@ -101,6 +101,10 @@ impl Core {
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
                             blob_out(&mut output, &event_message(&event)?)?;
+                            output.len(result.independent_of.len())?;
+                            for id in &result.independent_of {
+                                blob_out(&mut output, id)?;
+                            }
                         }
                         Ok(output)
                     })
@@ -753,7 +757,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)
@@ -992,6 +996,35 @@ fn row_target(
     }
 }
 
+/// Encodes the tab's values for an event. It names all of those in
+/// `spare_values`, and has as many of their values as fit. The handler's own
+/// values come first.
+fn event_values(event: &Event) -> Result<Vec<u8>> {
+    let mut kept = event.session_values.clone();
+    let mut room = MAX_SESSION_VALUES;
+    room = room.saturating_sub(tab_values(&kept, &event.causes)?.len());
+    for named in [true, false] {
+        for (slot, value) in &event.spare_values {
+            if event.session_values.fields.contains_key(slot) {
+                continue;
+            }
+            let mut value = value.clone();
+            if named {
+                value.value = Value::Reason(UnavailableReason::Refused).into();
+            }
+            fit(
+                &mut kept.fields,
+                &mut room,
+                slot.clone(),
+                value,
+                &event.causes,
+                named,
+            )?;
+        }
+    }
+    tab_values(&kept, &event.causes)
+}
+
 fn event_message(event: &Event) -> Result<Vec<u8>> {
     let mut output = Writer::message(3);
     blob_out(&mut output, &event.id)?;
@@ -1055,35 +1088,6 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     let length = (bytes.len() - body) as u32;
     bytes[body - 4..body].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
-}
-
-/// Encodes the tab's values for an event. It names all of those in
-/// `spare_values`, and has as many of their values as fit. The handler's own
-/// values come first.
-fn event_values(event: &Event) -> Result<Vec<u8>> {
-    let mut kept = event.session_values.clone();
-    let mut room = MAX_SESSION_VALUES;
-    room = room.saturating_sub(tab_values(&kept, &event.causes)?.len());
-    for named in [true, false] {
-        for (slot, value) in &event.spare_values {
-            if event.session_values.fields.contains_key(slot) {
-                continue;
-            }
-            let mut value = value.clone();
-            if named {
-                value.value = Value::Reason(UnavailableReason::Refused).into();
-            }
-            fit(
-                &mut kept.fields,
-                &mut room,
-                slot.clone(),
-                value,
-                &event.causes,
-                named,
-            )?;
-        }
-    }
-    tab_values(&kept, &event.causes)
 }
 
 /// Adds a session field to those that a message carries. Unless it has to be

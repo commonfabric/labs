@@ -235,6 +235,15 @@ fn fixture(count: u32, private: bool) -> (Files, Space<'static>) {
 }
 
 fn fixture_with_expiry(count: u32, private: bool, expiry: Option<i64>) -> (Files, Space<'static>) {
+    source_fixture(count, private, expiry, true)
+}
+
+fn source_fixture(
+    count: u32,
+    private: bool,
+    expiry: Option<i64>,
+    named: bool,
+) -> (Files, Space<'static>) {
     let path = std::env::temp_dir().join(format!(
         "remote-{}-{:?}",
         std::process::id(),
@@ -244,6 +253,9 @@ fn fixture_with_expiry(count: u32, private: bool, expiry: Option<i64>) -> (Files
     let files = Files(path);
     let mut store = Store::open(files.0.join("source")).unwrap();
     store.install_plan(&plan()).unwrap();
+    if named {
+        store.name_index(REL, INDEX).unwrap();
+    }
     LabelStore::open(&store)
         .unwrap()
         .write(&mut store, |w| {
@@ -821,6 +833,34 @@ fn commit(space: &mut Space<'_>, n: u32, value: Option<i64>) {
             .unwrap()
             .accepted,
         1
+    );
+}
+
+#[test]
+fn a_mirror_without_index_history_refreshes_a_row_that_kept_its_place() {
+    let (_files, mut space) = source_fixture(24, false, None, false);
+    let plan = plan();
+    let p = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let stage = stage(&p, false);
+    let q = request(space.durable().generation);
+    let policy = policy();
+    let sub = subscription(&policy);
+    let (lease, image) = stage.issue(&space, &q, &viewer(), sub).unwrap();
+    let mut mirror = Mirror::install(verified(lease), PEER, image.clone(), 100).unwrap();
+    commit(&mut space, 22, Some(123));
+    let latest = direct(&stage, &space, &q, &viewer());
+    assert_eq!(image.rows[0].id, latest.rows[0].id);
+    assert_ne!(image.rows[0], latest.rows[0]);
+    let gap = RepairRequest::from_image(policy.id, &image, latest.source_position);
+    let update = stage
+        .changes(&space, &q, &viewer(), &gap, sub)
+        .unwrap()
+        .verify(|lease| *lease == terms(&latest))
+        .unwrap();
+    mirror.push(update, 120).unwrap();
+    assert_eq!(
+        mirror.read(&reader(), 120, DISPLAY).unwrap().rows,
+        latest.rows
     );
 }
 
