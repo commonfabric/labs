@@ -650,7 +650,6 @@ impl Live {
                         self.core.store(),
                         &peer.verified,
                         instance,
-                        content_hash(&target),
                         &mut receipt,
                         None,
                     )?;

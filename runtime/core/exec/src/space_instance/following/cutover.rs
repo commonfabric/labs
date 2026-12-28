@@ -28,7 +28,6 @@ pub struct Cutover<'a> {
     pub follow: Follow,
     pub ingress: Hash,
     pub number: u64,
-    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
     pub migration: Option<binding::ReleaseMigration>,
     pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
@@ -632,7 +631,6 @@ impl SpaceInstance {
                     digest,
                     restored_position: offer.restored_position,
                     migration: offer.migration.as_ref(),
-                    evidence: offer.evidence,
                 },
             )?;
             if let Some(previous) = offer.previous

@@ -103,6 +103,21 @@ pub(super) struct DirectoryInputs {
     pub roles: BTreeMap<InputId, Vec<String>>,
 }
 
+/// Reads a plan for its declarations, from the loaded plans if it is one of them.
+fn declared_plan(
+    assets: &PlanAssets,
+    snapshot: &binding::Snapshot<'_>,
+    hash: PlanHash,
+) -> binding::Result<Option<Declared>> {
+    Ok(match assets.installed_plan(hash) {
+        Some(asset) => Some(Declared::Verified(asset.clone())),
+        None => {
+            commonfabric_core_exec::space_instance::following::executable_bytes(snapshot, hash)?
+                .and_then(|bytes| declared(hash, &bytes))
+        }
+    })
+}
+
 impl DirectoryInputs {
     #[cfg(test)]
     pub(super) fn unbound(instance: [u8; 32], creator: PrincipalId, plan: PlanHash) -> Self {
@@ -268,14 +283,7 @@ impl DirectoryInputs {
         assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
-        let plan = |hash| {
-            Ok(match assets.installed_plan(hash) {
-                Some(asset) => Some(Declared::Verified(asset.clone())),
-                None => snapshot
-                    .plan_bytes(hash)?
-                    .and_then(|bytes| declared(hash, &bytes)),
-            })
-        };
+        let plan = |hash| declared_plan(assets, snapshot, hash);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
             let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
@@ -448,6 +456,8 @@ impl DirectoryInputs {
 
 pub(super) struct State {
     pub lineage: LineageId,
+    /// Who made the instance, if the space lists it.
+    pub creator: Option<PrincipalId>,
     pub selection: Arc<Selection>,
     pub members: BTreeMap<u32, MemberInput>,
     pub owner: [u8; 32],
@@ -804,6 +814,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.creator = space.instance_creator(owner);
             state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
@@ -842,12 +853,22 @@ impl BrowserBindings {
                 let lenders = inputs::lenders(&plan, &bindings);
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) =
-                        inputs::collection_owner(snapshot, &plan, relation, &mut bindings, |id| {
-                            space.live_instance(id)
-                        })?
-                    {
-                        borrowed.insert(relation, id);
+                    if let Some(lender) = inputs::collection_owner(
+                        snapshot,
+                        (instance.id, instance.plan, &plan, &lenders),
+                        relation,
+                        &mut bindings,
+                        labels.as_ref(),
+                        |hash| {
+                            // Only the directory applies OwnerReaders to an unreadable
+                            // declaration. The engine would load the supplier's rows.
+                            let plan = declared_plan(&self.assets, snapshot, hash)?;
+                            plan.map(Some)
+                                .ok_or(binding::Error::Format("the list owner cannot run"))
+                        },
+                        |id| space.live_instance(id),
+                    )? {
+                        borrowed.insert(relation, lender.instance);
                     }
                 }
                 Ok((bindings, borrowed, lenders))
@@ -899,6 +920,7 @@ impl BrowserBindings {
                 owner,
                 State {
                     lineage,
+                    creator: Some(view.created_by),
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
@@ -1362,6 +1384,7 @@ impl BrowserBindings {
                     owner,
                     State {
                         lineage,
+                        creator: None,
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,
