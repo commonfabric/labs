@@ -5,7 +5,10 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, embedded, install},
+    exec_core::{
+        demand::{passes_collection, shows_members},
+        embedded, install,
+    },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -277,7 +280,7 @@ fn slots(
     let mut named = names(&installed.plan);
     if let Some(assets) = assets {
         let mut needs_window = false;
-        for hash in assets.delivery_hashes([installed.hash]).ok()? {
+        for hash in assets.part_hashes([installed.hash]).ok()? {
             let part = assets.entries.get(&hash)?.installed.verified();
             named |= names(&part);
             needs_window |=
@@ -313,24 +316,22 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     let Some(assets) = assets else {
         return Some(false);
     };
-    if !assets
-        .entries
-        .get(&installed.hash)?
-        .parts
-        .composed()
-        .is_empty()
-    {
+    let parts = &assets.entries.get(&installed.hash)?.parts;
+    if !parts.composed().is_empty() {
         return Some(true);
     }
     let mut plans = vec![];
-    for hash in assets.delivery_hashes([installed.hash]).ok()? {
+    for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
         if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
         plans.push(child.executable());
     }
-    Some(passes_collection(assets, plans))
+    // The browser does not get an instance that a row names. Only it has the
+    // fields that a part keeps.
+    let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
+    Some(shows || passes_collection(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
@@ -471,12 +472,13 @@ impl Live {
     /// As [`Self::part_watchers`], for an instance of this space.
     pub(in crate::directory) fn watchers(&self, peer: &Peer, id: Id) -> Option<Label> {
         peer.read_access(self).filter(|role| role.can_read())?;
-        self.visible_instance(peer, id, None)?;
+        let Ok(visible) = self.try_visible_instance(peer, id, None) else {
+            return Some(Label::default());
+        };
+        let (row, _) = visible?;
         let members = self.core.store().members();
-        self.inspect_plan(peer, *id.as_bytes(), |_, plan| {
-            embedded::watchers(plan, members)
-        })
-        .unwrap_or_else(|| Some(Label::default()))
+        self.inspect_row_plan(&row, |_, plan| embedded::watchers(plan, members))
+            .unwrap_or_else(|| Some(Label::default()))
     }
 
     pub(super) fn release_links(
@@ -737,19 +739,31 @@ pub(super) fn collection<'a>(
     )))
 }
 
-/// Checks the values that a browser sends for session fields of its mount. A
-/// new session has not been sent a row yet, so its values may not name one.
+/// Checks the values that a browser sends for session fields of its mount.
 pub(crate) fn checked_controls(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     fields: &PlanKeys<FieldUse>,
     bytes: &[u8],
     labels: &LabelDictionary,
-    new_session: bool,
 ) -> Option<Controls> {
+    controls(plan, policy, fields, bytes, labels, false)?.collect()
+}
+
+/// Returns each value of the message, or nothing in the place of an invalid
+/// one. A `subscribe` may not name a row, because the server may not have sent
+/// that row to this session.
+fn controls<'a>(
+    plan: &'a ExecutablePlan,
+    policy: &'a BrowserPolicy,
+    fields: &'a PlanKeys<FieldUse>,
+    bytes: &[u8],
+    labels: &'a LabelDictionary,
+    subscribe: bool,
+) -> Option<impl Iterator<Item = Option<(FieldUse, views::Field)>> + 'a> {
     let inputs =
         commonfabric_core_abi::Core::session_inputs(bytes, &labels.public(), &Default::default())?;
-    let checked = inputs.into_iter().map(|((row, field), value)| {
+    Some(inputs.into_iter().map(move |((row, field), value)| {
         let slot = FieldUse {
             relation: row.relation,
             field,
@@ -761,34 +775,32 @@ pub(crate) fn checked_controls(
         let ty = &plan.relations[&slot.relation].fields[&field].ty;
         if !crate::resolve::valid_principals(&value)
             || !client::valid_input(plan, ty, &value)
-            || new_session && client::refers_to_row(&value)
+            || subscribe && client::refers_to_row(&value)
         {
             return None;
         }
         Some((slot, views::Field::pack(plan, ty, &value, labels).ok()?))
-    });
-    checked.collect()
+    }))
 }
 
-/// Returns the values that a tab brings to a new session (CLIENT-7), or none
-/// if one of them is invalid. The views then show the declared defaults. A tab
-/// that does not hold the plan gave its values to the fields of another one.
+/// Returns the values that a tab brings to a view that it subscribes to again
+/// (CLIENT-7). The tab can have given them to an older version of the pattern.
+/// A field keeps its number in every version. The value of a removed field, of
+/// a field that no view reads any more, or of a field with another type has no
+/// place here.
 pub(crate) fn resumed_controls(
     plan: &ExecutablePlan,
-    hash: PlanHash,
     policy: &BrowserPolicy,
-    held: &[[u8; 32]],
     bytes: &[u8],
     labels: &LabelDictionary,
 ) -> Controls {
-    if bytes.is_empty()
-        || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
-        || !held.contains(&hash.0)
-    {
+    if bytes.is_empty() || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES {
         return Controls::default();
     }
     let fields = views::session_fields(plan, policy, plan.views.keys().copied());
-    checked_controls(plan, policy, &fields, bytes, labels, true).unwrap_or_default()
+    controls(plan, policy, &fields, bytes, labels, true)
+        .map(|values| values.flatten().collect())
+        .unwrap_or_default()
 }
 
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
@@ -1299,14 +1311,7 @@ impl Subscription {
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
             let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
-            let resumed = resumed_controls(
-                plan,
-                installed.hash,
-                &projection.policy,
-                &mount.held,
-                &resumed,
-                &projection.labels,
-            );
+            let resumed = resumed_controls(plan, &projection.policy, &resumed, &projection.labels);
             for (field, value) in resumed {
                 // A sibling subscription can hold a newer value.
                 let mut mounted = mount.controls.lock().ok()?;

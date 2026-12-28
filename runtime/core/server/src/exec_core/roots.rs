@@ -61,8 +61,9 @@ pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
     pub(crate) closed: ClosedSpaces,
-    /// The wishes for another type than the one on offer. The log names each
-    /// once, because a page finds the same one at every refresh.
+    /// The wishes for another type than the one on offer, and those with a field
+    /// whose required integrity nothing checks. The log names each once, because
+    /// a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
 }
 
@@ -78,7 +79,7 @@ impl Homes {
                 known.clear();
             }
             if known.insert(found) {
-                diagnostics::misfit(found.plan, found.input);
+                diagnostics::misfit(found.plan, found.input, found.unchecked);
             }
         }));
     }
@@ -657,6 +658,24 @@ fn class_counts(
         }
     }
     Ok(counts)
+}
+
+/// The relations that an export reads if its inputs have one of these columns.
+fn reads_with<'a>(
+    plan: &ExecutablePlan,
+    id: ViewId,
+    instances: impl Iterator<Item = &'a BTreeMap<InputId, FieldUse>> + Clone,
+) -> BTreeSet<RelationId> {
+    let inputs = &plan.views[&id].inputs;
+    let mut reads = demand::collections(plan, inputs.iter().cloned());
+    for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+        if let ViewInput::Binding { input } = dependency {
+            let columns = instances.clone().filter_map(|inputs| inputs.get(&input));
+            reads.extend(columns.map(|f| f.relation));
+        }
+    }
+    demand::include_targets(plan, &mut reads);
+    reads
 }
 
 fn plan_exports_instance_handles(plan: &ExecutablePlan) -> bool {
@@ -1288,15 +1307,49 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
-            return false;
+        self.visibility(actor, store, labels, instance)
+            .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
+    }
+
+    /// Checks the same instance visibility against the snapshot of a writer turn.
+    pub(super) fn sees_in(
+        &self,
+        actor: ActingSession,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
+            return Some(true);
         };
-        class.is_none_or(|class| {
-            labels
-                .label(class)
-                .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
-        })
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
+        Some(admits(label))
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
@@ -1433,6 +1486,24 @@ impl Roots {
     ) -> WishInputs {
         Self::clear_wish_parameters(plan, world);
         self.designate(actor, plan, world)
+    }
+
+    /// What the Homes that a page of this session can read offer now.
+    pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
+        let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
+        [Some(actor.principal), person].map(|id| self.homes.get(id?.0))
+    }
+
+    /// Whether a Home published another snapshot while a page was loading.
+    pub(super) fn offers_changed(
+        &self,
+        actor: ActingSession,
+        before: &[Option<Arc<Snapshot>>; 2],
+    ) -> bool {
+        before
+            .iter()
+            .zip(self.home_offers(actor))
+            .any(|(old, now)| old.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr))
     }
 
     /// Attaches the roots that a part reads. Parameters that the page has bound
@@ -1585,21 +1656,11 @@ impl BrowserBindings {
                 .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
-    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
-        let inputs = &plan.views[&id].inputs;
-        let mut reads = demand::collections(plan, inputs.iter().cloned());
-        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-            if let ViewInput::Binding { input } = dependency {
-                reads.extend(
-                    self.installations
-                        .values()
-                        .filter(|s| s.lineage == plan.header.lineage)
-                        .filter_map(|s| s.inputs.get(&input).map(|f| f.relation)),
-                );
-            }
-        }
-        demand::include_targets(plan, &mut reads);
-        reads
+    /// The relations that an export reads for any instance of its pattern.
+    pub(super) fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let instances = self.installations.values();
+        let same = instances.filter(|s| s.lineage == plan.header.lineage);
+        reads_with(plan, id, same.map(|s| &s.inputs))
     }
 
     fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
@@ -1613,7 +1674,7 @@ impl BrowserBindings {
 
     /// Reads the space's root, unless this build refuses its plan. Such a root
     /// publishes nothing.
-    fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
+    pub(super) fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
         let root = store.read(|s| s.root_instance())?;
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
     }
@@ -1625,20 +1686,7 @@ impl BrowserBindings {
         plan: &ExecutablePlan,
         instance: [u8; 32],
     ) -> HostResult<()> {
-        let mut relations = plan
-            .interface
-            .outputs
-            .keys()
-            .flat_map(|&id| self.export_reads(plan, id))
-            .collect::<BTreeSet<_>>();
-        relations.extend(
-            self.installations
-                .get(&instance)
-                .ok_or("Missing export provider")?
-                .inputs
-                .values()
-                .map(|f| f.relation),
-        );
+        let relations = self.export_relations(plan, instance, plan.interface.outputs.keys())?;
         world::promote(
             &self.publication.dependencies,
             image,
@@ -1646,6 +1694,25 @@ impl BrowserBindings {
             plan,
             relations,
         )
+    }
+
+    /// The relations that some exports of an instance read, and those of its inputs.
+    pub(super) fn export_relations<'a>(
+        &self,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+        exports: impl IntoIterator<Item = &'a ViewId>,
+    ) -> HostResult<BTreeSet<RelationId>> {
+        let state = self.installations.get(&instance);
+        let inputs = &state.ok_or("Missing export provider")?.inputs;
+        // A page asks this for each instance that it shows, so the other
+        // instances of the space are not searched.
+        let mut relations = exports
+            .into_iter()
+            .flat_map(|&id| reads_with(plan, id, std::iter::once(inputs)))
+            .collect::<BTreeSet<_>>();
+        relations.extend(inputs.values().map(|f| f.relation));
+        Ok(relations)
     }
 
     /// Offers what the root of the space exports at this commit. The rows that
@@ -1991,7 +2058,11 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
         supplied
     };
     assert_eq!(cache.mark_projection(), Some(false));
+    let offers = roots.home_offers(actor);
+    assert!(!roots.offers_changed(actor, &offers));
     roots.homes.park(actor.principal.0, snapshot(2));
+    assert!(roots.offers_changed(actor, &offers));
+    drop(offers);
     assert!(old.upgrade().is_none());
     assert!(supplied.upgrade().is_none());
     Ok(())

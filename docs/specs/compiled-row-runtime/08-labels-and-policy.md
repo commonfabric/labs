@@ -57,7 +57,9 @@ across viewers is in
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
   is typed as LABEL-91 says. The outcome carries the confidentiality of
   the value tested, and where it decides which rows appear it goes to
-  their existence (LABEL-36). Nothing gains integrity by being read. This
+  their existence (LABEL-36). Nothing gains integrity by being read. An
+  input that its page leaves out has no value to test. It reads as the
+  default that the reader declares, which carries no integrity. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-93.** A handler that requires integrity of an input is not run
@@ -327,8 +329,7 @@ Checks run in four places:
   does attest that a row represents the principal. What the delegate writes
   to a field that declares authorship carries
   `AuthoredFor { principal, delegate }` (§4.9.6), minted by the server from
-  the authenticated delegation, where the deployment sets
-  `record_delegate_authors`. Without the setting it carries no authorship. The atom states that the
+  the authenticated delegation. The atom states that the
   delegate wrote the value in a session that acts for the principal. It does
   not state that the principal asked for the value or saw it. It belongs to
   one value, as `AuthoredBy` does: a computed or replaced value does not
@@ -507,6 +508,11 @@ fault and its code, the fuel a run used, a count of rows read or withheld, a
 timing the engine reports, and an audit record.
 
 - **LABEL-32.** Every observation carries the label of what it depends on.
+  When an argument names an instance of the same space, the server joins
+  the label of its existence to the reference before running the event.
+  A handler can keep the reference only where that label allows it. A sender
+  who may not know of the instance gets the refusal for one that does not
+  exist.
 - **LABEL-33.** A caller who may not read that label receives one uniform
   refusal in the observation's place. The refusal is the same whether the
   cause was a result, a fault, or an assertion.
@@ -797,6 +803,18 @@ none (D6).
   | The reference | Whoever passes it | What a write through this reference must carry, in addition. A reference passed for reading only states a requirement its recipient cannot meet. |
   | The input | The recipient's plan | What the supplier of a reference must carry before the recipient writes through it |
 
+  A handler can write to a collection that its instance got as an input. The
+  plan of the instance that owns the rows states the requirements of the field,
+  resolved with that instance's inputs and with the person who created it. The
+  handler that writes is one of the recipient's plan, so a write policy that
+  names a handler of the owner does not admit it (LABEL-103). A protected field
+  that the handler leaves out of a new row gets the default of the owner's plan
+  (LANG-120), so the recipient does not choose that value.
+
+  An instance that reads such a collection shows a row by the rules of its own
+  plan. Where the owner names the readers by a role, that plan has to name the
+  same people or some of them. Otherwise it would show the rows to people whom
+  the owner excludes, so the collection is not available there.
 - **LABEL-48.** Counting the supplier's integrity applies whether or not the
   recipient states a requirement on its input. It keeps code that is trusted
   to write from lending that trust to an untrusted supplier's choice of
@@ -1283,8 +1301,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-45. What a delegate writes.** A person's session and a session
   that acts for them each write the same words to a field that declares
   `authored-by` and a field that declares `authored-for`, and each uploads a
-  file. With the setting off, only the person's writes hold a claim. With it
-  on, the delegate's writes to the two declaring fields and the file hold
+  file. The delegate's writes to the two declaring fields and the file hold
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 

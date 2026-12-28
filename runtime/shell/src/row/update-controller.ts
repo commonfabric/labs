@@ -25,8 +25,7 @@ export function showUnconfirmed(
 ) {
   const notice = document.createElement("dialog");
   const heading = document.createElement("h2");
-  heading.textContent =
-    "Update paused. These unconfirmed actions could not be saved.";
+  heading.textContent = "These unconfirmed actions could not be saved.";
   const list = document.createElement("ol");
   for (const { label, space, instance, clientEventId } of actions) {
     const item = document.createElement("li");
@@ -130,8 +129,10 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     discard: (space, reason) => peer.discard(space, reason),
     buildScope: "startup",
     replace(build) {
-      // The new build restores this tab's actions.
+      // The new build restores this tab's actions. The person can have moved
+      // to a history entry that does not name the tab.
       writeLocation();
+      showLocation(tab);
       return peer.replace(build);
     },
     warn: showUnconfirmed,

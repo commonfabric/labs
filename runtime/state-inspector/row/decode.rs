@@ -1,7 +1,7 @@
 //! Decodes a private scratch image with the native store. The store can
 //! recover journals on open, so the input backup never enters this process.
 
-use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
+use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance};
 use commonfabric_core_ir::plan::{
     PlanHash, SubPlanTarget, decode_hashed_executable, executable_hash,
 };
@@ -161,7 +161,7 @@ fn main() -> Result<()> {
             .map_err(|_| "Missing member history")?
         {
             changes.push(json!({"position":c.at,"by":c.by.map(|by|hex(&by.0)),"cause":format!("{:?}",c.cause),
-                "subject":match c.subject {Subject::Everyone=>String::new(),Subject::Principal(id)=>hex(&id.0)},
+                "subject":hex(&c.subject.key()),
                 "before":c.before.map(|v|v as u8),"role":c.after.map(|v|v as u8)}));
         }
         let actor = PrincipalId(owner);
