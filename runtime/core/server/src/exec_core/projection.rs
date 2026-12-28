@@ -1333,7 +1333,12 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    places: Default::default(),
+                    places: mounts::Places::naming_parts(
+                        self.roots
+                            .sessions
+                            .get(&self.actor.id)
+                            .is_none_or(|verified| verified.failed_parts),
+                    ),
                 };
                 parts = mounts::collect(
                     &mut children,
