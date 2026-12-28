@@ -174,6 +174,7 @@ impl Service {
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: [(
                 0,
                 Datum::new(

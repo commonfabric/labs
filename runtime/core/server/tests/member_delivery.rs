@@ -47,6 +47,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcom
         session_values: Default::default(),
         spare_values: Default::default(),
         owning_row: None,
+        provenance: Default::default(),
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

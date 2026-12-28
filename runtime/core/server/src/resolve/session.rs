@@ -1260,6 +1260,7 @@ mod visibility_tests {
             spare_values: Default::default(),
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments: Default::default(),
             dependencies: vec![],
         };
@@ -1347,6 +1348,7 @@ mod visibility_tests {
             session_values: vec![0; 4],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         assert!(ids.permits(&event, 4));
         let mut delta = 1u32.to_le_bytes().to_vec();

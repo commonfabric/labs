@@ -534,7 +534,16 @@ impl Pending {
         Some(run)
     }
 
-    pub(super) fn record(&mut self, run: Option<crate::runtime::Run>) {
+    pub(super) fn record(&mut self, plan: &ExecutablePlan, run: Option<crate::runtime::Run>) {
+        let varied = match &run {
+            Some(run) => !matching::same_rows(plan, &self.edits, &run.changes),
+            None => matching::creates(plan, &self.edits),
+        };
+        if varied {
+            self.varied
+                .get_or_insert_with(PlanSet::new)
+                .extend(matching::created_ids(plan, &self.edits));
+        }
         if let Some(run) = run {
             self.edits = run.changes;
             self.allocations = run.observations.allocations;

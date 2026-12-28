@@ -1616,6 +1616,7 @@ impl Runner<'_> {
                 spare_values: Default::default(),
                 created_at: self.time as f64,
                 owning_row: None,
+                provenance: Default::default(),
                 arguments: fields.clone(),
                 dependencies: vec![],
             })

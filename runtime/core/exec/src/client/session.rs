@@ -242,27 +242,42 @@ impl BrowserCore {
             }
         }
         let mut edits = vec![];
-        let mut collect = |of: &[u8], instance: &[u8], plan, entries: &[Staged], returned| {
-            if of == space
-                && let Ok(instance) = <[u8; 32]>::try_from(instance)
-            {
-                for entry in entries {
-                    if let RowChange::Set(row, field, value) = &entry.change
-                        && *row == session_key(instance, row.relation, policy.partition)
-                    {
-                        let slot = (row.clone(), *field);
-                        edits.push((instance, plan, slot, value.clone(), returned));
+        let mut collect =
+            |ordinal, of: &[u8], instance: &[u8], plan, entries: &[Staged], returned| {
+                if of == space
+                    && let Ok(instance) = <[u8; 32]>::try_from(instance)
+                {
+                    for entry in entries {
+                        if let RowChange::Set(row, field, value) = &entry.change
+                            && *row == session_key(instance, row.relation, policy.partition)
+                        {
+                            let slot = (row.clone(), *field);
+                            edits.push((ordinal, instance, plan, slot, value.clone(), returned));
+                        }
                     }
                 }
-            }
-        };
+            };
         for state in &self.session_local {
             let (space, instance) = (&state.space, &state.instance);
-            collect(space, instance, state.plan, &state.edits, state.returned);
+            collect(
+                state.ordinal,
+                space,
+                instance,
+                state.plan,
+                &state.edits,
+                state.returned,
+            );
         }
         for event in &self.pending {
             let (space, instance) = (&event.space, &event.instance);
-            collect(space, instance, event.plan, &event.edits, false);
+            collect(
+                event.ordinal,
+                space,
+                instance,
+                event.plan,
+                &event.edits,
+                false,
+            );
         }
         // Names a field without its value.
         let lacking = Datum::new(
@@ -270,8 +285,10 @@ impl BrowserCore {
             self.labels.public(),
         );
         let mut fields = SessionFields::new();
-        // The latest edit of a field comes last.
-        for (instance, hash, slot, mut value, returned) in edits {
+        // An earlier event can still be pending after the person types
+        // again. Keep writes of the same run in their original order.
+        edits.sort_by_key(|edit| edit.0);
+        for (_, instance, hash, slot, mut value, returned) in edits {
             let Some(plan) = self.plans.get(&hash).cloned() else {
                 continue;
             };

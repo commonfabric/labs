@@ -45,7 +45,7 @@ export default Page;"#
 const ADDED: &str = "{s.kinds.map(row=><row.kind text={s.text} secret={s.secret}/>)}";
 
 /// A program that adds its part to the page.
-fn adder(input: &str, content: &str) -> String {
+pub(super) fn adder(input: &str, content: &str) -> String {
     format!(
         "{SHARED}
 const Part = pattern((s:PatternState<{input}>)=>({{[UI]:<p>{content}</p>}}));
@@ -56,11 +56,11 @@ export default Page;"
     )
 }
 
-fn lineage(n: u8) -> PlanLock {
+pub(super) fn lineage(n: u8) -> PlanLock {
     PlanLock::new(hex::encode([100 + n; 32])).unwrap()
 }
 
-fn text(name: &'static str, value: &str) -> Vec<(&'static str, Argument)> {
+pub(super) fn text(name: &'static str, value: &str) -> Vec<(&'static str, Argument)> {
     vec![(name, Argument::Text(value.into()))]
 }
 

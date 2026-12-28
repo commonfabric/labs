@@ -116,18 +116,19 @@ pub fn fields(plan: &ExecutablePlan, policy: &BrowserPolicy, root: ViewId) -> Pl
             }
         }
         result.extend(plan.queries[&def.query].presence_fields(plan));
-        if let Some(editors) = plan.interface.text_editors.get(&view) {
+        let mut add = |editors: Option<&PlanMap<HoleId, InputId>>| {
             result.extend(
-                editors
-                    .values()
-                    .filter_map(|i| policy.inputs.get(i).cloned()),
+                (editors.into_iter().flat_map(|holes| holes.values()))
+                    .filter_map(|input| policy.inputs.get(input).cloned()),
             );
-        }
+        };
+        add(plan.interface.text_editors.get(&view));
         templates.extend(def.template);
         while let Some(template) = templates.pop() {
             if !visited.insert(template) {
                 continue;
             }
+            add(plan.interface.region_editors.get(&template));
             let mut nodes = vec![&plan.templates[&template].root];
             while let Some(node) = nodes.pop() {
                 match node {
