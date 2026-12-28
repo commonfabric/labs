@@ -2740,6 +2740,18 @@ fn the_changed_rows_of_an_owner_include_those_that_left() {
             .submit(vec![event(number)], &mut run, BatchOptions::default())
             .unwrap();
     }
+    // Each class can take fewer steps than the SQLite progress interval.
+    let mut reader = sequencer.store().reader().unwrap();
+    let stopped = reader.read(|snapshot| {
+        commonfabric_core_store::binding::read_unless(
+            || true,
+            || snapshot.changed_rows(RELATION, &id(500), 0),
+        )
+    });
+    assert!(matches!(
+        stopped,
+        Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    ));
     let changed = |owner, after| -> Vec<_> {
         let mut reader = sequencer.store().reader().unwrap();
         let changed = reader.read(|s| s.changed_rows(RELATION, &id(owner), after));

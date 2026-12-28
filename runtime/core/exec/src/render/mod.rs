@@ -25,7 +25,7 @@ pub struct ListRef {
 /// Destination of a new explicit mount.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Parent {
-    Root,
+    Root(u32),
     ListItem(ListRef),
 }
 
@@ -94,6 +94,9 @@ pub enum Change {
     },
     /// The batch paints the new baseline of a view that the page already showed.
     Baseline,
+    /// The page shows a new version of its pattern, which has no place for a
+    /// text that the person typed.
+    TextLost,
     /// The element of a gesture is gone, or stands for another row or view.
     Outdated,
     /// A handler refused its gesture in the browser with this message.
@@ -141,20 +144,21 @@ pub(crate) struct Node {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Scene {
-    /// Visit the owners in a fresh mount's command order. Lists mount from
+    /// Visit each visible template, including a static root without a row.
+    /// Follow a fresh mount's command order. Lists mount from
     /// the end so each item can name its already mounted successor. The last
     /// argument of `visit` holds the labels of what selected the template: the
     /// rows around it, and the selector of each region that it is in.
-    pub(crate) fn visit_owners(
+    pub(crate) fn visit_templates(
         self,
         plan: &ExecutablePlan,
-        mut visit: impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+        mut visit: impl FnMut(TemplateId, Option<OutputRow>, &[TimedLabel]),
     ) {
         fn walk(
             node: Node,
             plan: &ExecutablePlan,
             selected_by: &mut Vec<TimedLabel>,
-            visit: &mut impl FnMut(TemplateId, OutputRow, &[TimedLabel]),
+            visit: &mut impl FnMut(TemplateId, Option<OutputRow>, &[TimedLabel]),
         ) {
             let outer = selected_by.len();
             let def = &plan.templates[&node.template];
@@ -166,9 +170,7 @@ impl Scene {
             };
             let selectors: Vec<_> = region_selectors(&def.root).iter().map(label).collect();
             let row = node.row.as_ref().map(|row| row.record.label.clone());
-            if let Some(row) = node.row {
-                visit(node.template, row, selected_by);
-            }
+            visit(node.template, node.row, selected_by);
             selected_by.extend(row);
             for (selector, (_, child)) in selectors.into_iter().zip(node.regions) {
                 if let Some(child) = child {
@@ -776,6 +778,29 @@ mod tests {
     use crate::{browser_fixture as fixture, runtime::QueryOrder};
     use commonfabric_core_kernel::LabelDictionary;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_static_root_is_visible_without_an_output_row() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::Fragment { children: vec![] };
+        let shown = scene(
+            &plan,
+            executable_hash(&plan).unwrap(),
+            fixture::VIEW,
+            &[],
+            None,
+            &mut |_, _| unreachable!(),
+            &mut |_, _, _, _| unreachable!(),
+        )
+        .unwrap();
+        let mut visible = Vec::new();
+        shown.visit_templates(&plan, |id, row, _| visible.push((id, row.is_some())));
+        assert_eq!(visible, [(TemplateId(0), false)]);
+    }
+
     #[test]
     fn list_bindings_follow_their_keys_and_recheck_display_access() {
         let mut plan = fixture::fixture();
@@ -827,7 +852,7 @@ mod tests {
             .unwrap();
             let mut batch = RenderBatch::default();
             let root = renderer
-                .render(previous, scene, &mut batch)
+                .render(1, previous, scene, &mut batch)
                 .unwrap()
                 .unwrap();
             (root, batch)

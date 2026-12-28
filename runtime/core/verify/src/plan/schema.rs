@@ -118,15 +118,24 @@ impl<'a> Schema<'a> {
     }
 
     pub(super) fn member_record(&self, id: TypeId) -> Check {
-        let (role, subject) = match self.ty(id)? {
-            TypeDef::Record { fields } if fields.len() == 2 => (fields.get(&0), fields.get(&1)),
-            TypeDef::Row { fields } if fields.len() == 2 => {
-                (fields.get(&FieldId(0)), fields.get(&FieldId(1)))
-            }
+        let fields = match self.ty(id)? {
+            TypeDef::Record { fields } => RecordFields::Record(fields),
+            TypeDef::Row { fields } => RecordFields::Row(fields),
             _ => return Err(InvalidBinding),
         };
-        let role = role.ok_or(InvalidBinding)?;
-        let subject = subject.ok_or(InvalidBinding)?;
+        let offset = u32::from(fields.len() != 2);
+        if offset != 0 {
+            let group = fields.get(0).ok_or(InvalidBinding)?;
+            require(
+                fields.len() == 3
+                    && group.optional
+                    && group.requires_integrity.is_none()
+                    && matches!(self.ty(group.ty)?, TypeDef::String),
+                InvalidBinding,
+            )?;
+        }
+        let role = fields.get(offset).ok_or(InvalidBinding)?;
+        let subject = fields.get(offset + 1).ok_or(InvalidBinding)?;
         require(
             !role.optional
                 && subject.optional

@@ -126,9 +126,17 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
         for entry in &p.space_members {
             write.bytes(entry.id.as_bytes())?;
             write.byte(entry.role as u8)?;
-            write.byte(u8::from(entry.subject.is_some()))?;
-            if let Some(subject) = entry.subject {
-                write.bytes(&subject)?;
+            use commonfabric_core_exec::runtime::MemberSubject;
+            match &entry.subject {
+                MemberSubject::Everyone => write.byte(0)?,
+                MemberSubject::Principal(subject) => {
+                    write.byte(1)?;
+                    write.bytes(subject)?;
+                }
+                MemberSubject::Group(name) => {
+                    write.byte(2)?;
+                    write.text(&name.to_utf16())?;
+                }
             }
         }
     }
@@ -666,6 +674,11 @@ mod tests {
         };
         let prior = [window(1), window(2)];
         let expected = BrowserPolicy {
+            space_members: vec![commonfabric_core_exec::runtime::SpaceMember {
+                id: id_from_bytes(&[9; 32]),
+                subject: commonfabric_core_exec::runtime::MemberSubject::Group("group".into()),
+                role: commonfabric_core_store::schema::Role::Reader,
+            }],
             mounts: Some(vec![window(3), window(1), window(2)]),
             undrawn: vec![Undrawn {
                 parent: 1,

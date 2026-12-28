@@ -29,12 +29,22 @@ pub fn contains_instance_handle(plan: &ExecutablePlan, ty: TypeId) -> bool {
 /// Replaces each instance handle in `datum` by what `name` returns for it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn rename_handles(datum: &mut Datum, name: &impl Fn(Id) -> Id) {
-    let rename = |item: &mut Datum| rename_handles(item, name);
+    rename_references(datum, &|reference| {
+        if let Reference::Handle(id) = reference {
+            *id = name(*id);
+        }
+    });
+}
+
+/// Visits references in values, including the bindings of a configured pattern.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn rename_references(datum: &mut Datum, name: &impl Fn(&mut Reference)) {
+    let rename = |item: &mut Datum| rename_references(item, name);
     match std::rc::Rc::make_mut(&mut datum.value) {
-        Value::Reference(Reference::Handle(id)) => *id = name(*id),
         Value::Reference(Reference::Pattern { bindings, .. }) => {
             bindings.values_mut().for_each(rename)
         }
+        Value::Reference(reference) => name(reference),
         Value::Record(fields) => fields.values_mut().for_each(rename),
         Value::Object(fields) => fields.iter_mut().map(|(_, item)| item).for_each(rename),
         Value::Array(items) | Value::Set(items) => items.iter_mut().for_each(rename),

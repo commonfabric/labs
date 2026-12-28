@@ -108,6 +108,9 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// By how much each reading of `issue_time` moves it on.
+    #[cfg(test)]
+    pub(super) issue_step: u64,
     /// After this server time the oldest history can be old enough to remove.
     trim_after: i64,
     #[cfg(test)]
@@ -115,11 +118,21 @@ pub(super) struct Worker {
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Leaves the rules of a commit to the next opening of the space, as a stop
+    /// of the server does.
+    #[cfg(test)]
+    pub(super) leaves_rules: bool,
     /// Asks for the comparison of `CF_CHECK_LOADS` for one trigger query, and
     /// runs between its two evaluations.
     #[cfg(test)]
     pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// The instance whose rules the next round starts with, because the last one
+    /// ended before it.
+    next_instance: Option<commonfabric_core_ir::identity::Id>,
+    /// The queued changes of other spaces for which the rules that run as a
+    /// person have run. The rest of their events is sent in later rounds.
+    served_causes: std::collections::BTreeSet<i64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
@@ -407,6 +420,28 @@ impl Sequencing {
 }
 
 impl Worker {
+    /// The time that a test has set for the events of rules.
+    #[cfg(test)]
+    fn test_time(&mut self) -> Option<u64> {
+        let time = self.issue_time?;
+        self.issue_time = Some(time + self.issue_step);
+        Some(time)
+    }
+
+    /// How long a round sends events for which nobody waits, if a test decides
+    /// it. Where the test sets the time, the events can take as long as they do.
+    fn round_limit(&self) -> Option<Duration> {
+        #[cfg(test)]
+        {
+            let directory = self.directory.upgrade();
+            let rounds = directory.and_then(|d| d.rounds.lock().unwrap().clone());
+            let limit = rounds.map(|rounds| rounds.limit);
+            limit.or(self.issue_time.and(Some(Duration::MAX)))
+        }
+        #[cfg(not(test))]
+        None
+    }
+
     /// Records what a failed projection has read.
     fn failed(&self, read: std::collections::BTreeSet<super::SpaceId>) {
         if let Some(failed) = &mut *self.failed_reads.borrow_mut() {
@@ -633,6 +668,12 @@ impl Worker {
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        // A read can keep the log full for long, and small commits then need the
+        // room that a merge would take.
+        let store = core.store();
+        if store.is_read() && store.log_is_full()? {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
         core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
@@ -681,11 +722,17 @@ impl Worker {
             rule_sources: None,
             #[cfg(test)]
             issue_time: None,
+            #[cfg(test)]
+            issue_step: 0,
+            next_instance: None,
+            served_causes: Default::default(),
             trim_after: i64::MAX,
             #[cfg(test)]
             trim_time: None,
             #[cfg(test)]
             after_rule_read: None,
+            #[cfg(test)]
+            leaves_rules: false,
             #[cfg(test)]
             between_rule_reads: None,
             changed: None,
@@ -885,6 +932,8 @@ thread_local! {
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    // The projection of the pressed application, for this invocation only.
+    applied: Option<Box<std::cell::Cell<Option<windows::Application>>>>,
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
     /// What the handler of a rule's event used, for the label of its refusal.
@@ -1136,6 +1185,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            applied: None,
             render_slice: Default::default(),
             used: Default::default(),
             render_positions: None,
@@ -2989,7 +3039,11 @@ pub(crate) fn input_columns(
 /// Labels each required field without a value that has its value `elsewhere`,
 /// and removes the label of the others. The store takes a row without a
 /// required value only if it has a label for it (STORE-23).
-pub(crate) fn label_absent(def: &RelationDef, row: &mut Row, elsewhere: impl Fn(FieldId) -> bool) {
+pub fn label_absent(
+    def: &RelationDef,
+    row: &mut commonfabric_core_store::binding::Row,
+    elsewhere: impl Fn(FieldId) -> bool,
+) {
     for (field, column) in &def.fields {
         if column.ty.optional || row.fields.contains_key(&field.0) {
             continue;
@@ -3005,7 +3059,7 @@ pub(crate) fn label_absent(def: &RelationDef, row: &mut Row, elsewhere: impl Fn(
 
 /// The columns of the inputs that a wish supplies. [`input_columns`] leaves
 /// them out.
-pub(crate) fn wish_columns(
+pub fn wish_columns(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
 ) -> std::collections::BTreeSet<FieldUse> {

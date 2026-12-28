@@ -67,6 +67,7 @@ describe("Compiled guest calls", () => {
     expect(result).toEqual({ kind: "committed" });
     expect(sent).toEqual([{
       instance: 1,
+      subId: 1,
       bindingIndex: 4,
       eventType: "bump",
       handles: { item: rows[1][0] },

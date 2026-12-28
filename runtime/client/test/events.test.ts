@@ -1134,30 +1134,46 @@ describe("events", () => {
     expect(events).toEqual([
       {
         instance: 2,
+        subId: 1,
         bindingIndex: 1,
         eventType: "change",
         handles: { checked: false },
       },
       {
         instance: 2,
+        subId: 1,
         bindingIndex: 2,
         eventType: "input",
         handles: { value: "one\ud800" },
       },
-      { instance: 2, bindingIndex: 0, eventType: "submit", handles: {} },
+      {
+        instance: 2,
+        subId: 1,
+        bindingIndex: 0,
+        eventType: "submit",
+        handles: {},
+      },
       {
         instance: 3,
+        subId: 1,
         bindingIndex: 1,
         eventType: "change",
         handles: { checked: true },
       },
       {
         instance: 3,
+        subId: 1,
         bindingIndex: 2,
         eventType: "input",
         handles: { value: "two" },
       },
-      { instance: 3, bindingIndex: 0, eventType: "submit", handles: {} },
+      {
+        instance: 3,
+        subId: 1,
+        bindingIndex: 0,
+        eventType: "submit",
+        handles: {},
+      },
     ]);
   });
 
@@ -1198,6 +1214,7 @@ describe("events", () => {
     input.dispatch(new CustomEvent("cf-submit", { detail }));
     expect(events).toEqual([{
       instance: 1,
+      subId: 1,
       bindingIndex: 0,
       eventType: "cf-submit",
       handles: { card },
@@ -1291,29 +1308,39 @@ describe("events", () => {
     expect(events).toEqual([
       {
         instance: 1,
+        subId: 1,
         bindingIndex: 2,
         eventType: "input",
         handles: { value: "編集" },
       },
       {
         instance: 1,
+        subId: 1,
         bindingIndex: 3,
         eventType: "keydown",
         handles: { key: "Enter" },
       },
       {
         instance: 1,
+        subId: 1,
         bindingIndex: 9,
         eventType: "cf-keydown",
         handles: { key: "Enter" },
       },
       {
         instance: 1,
+        subId: 1,
         bindingIndex: 10,
         eventType: "cf-keypress",
         handles: { key: "Enter" },
       },
-      { instance: 1, bindingIndex: 1, eventType: "cf-submit", handles: {} },
+      {
+        instance: 1,
+        subId: 1,
+        bindingIndex: 1,
+        eventType: "cf-submit",
+        handles: {},
+      },
     ]);
   });
 

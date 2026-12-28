@@ -88,7 +88,7 @@ export function binding(...names: string[]): EventBinding {
 export const mount = (
   instance: InstanceId,
   templateId: number,
-  parent: MountParent = { kind: "root" },
+  parent: MountParent = { kind: "root", subId: 1 },
 ): Change => ({
   kind: "Mount",
   instance,

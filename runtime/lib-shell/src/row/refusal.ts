@@ -1,12 +1,11 @@
 /**
  * Tells a person that an action did nothing, or that a value from it is lost,
- * until a later one succeeds.
+ * until the next press or a later success.
  */
 
 import type { EventOutcome, NotKept } from "@commonfabric/client/protocol";
 
-/** What the message needs of its element. */
-type Alert = Pick<Element, "remove" | "setAttribute" | "textContent">;
+import type { Notice } from "./notice.ts";
 
 /** What the message needs to know of an outcome. */
 type Settled = Pick<EventOutcome, "clientEventId" | "kind"> & {
@@ -29,10 +28,9 @@ function notKeptMessage({ fields, others }: NotKept): string {
 /** The order of invocations distinguishes edits made in the same millisecond. */
 type Made = { at: number; order: number };
 
-/** The message about the last action that failed, above the view it belongs to. */
-export class RefusalNotice<A extends Alert> {
-  readonly #root: { prepend(alert: A): void };
-  readonly #alert: A;
+/** The message about the last refused action of a view. */
+export class RefusalNotice {
+  readonly #notice: Notice;
 
   /** When the person made each event that has no outcome yet. */
   readonly #made = new Map<string, Made>();
@@ -41,19 +39,16 @@ export class RefusalNotice<A extends Alert> {
   /** When the person made the edit that the message says was lost. */
   #lostAt?: Made;
 
-  /** Constructs an instance that shows its message in `alert` within `root`. */
-  constructor(root: { prepend(alert: NoInfer<A>): void }, alert: A) {
-    alert.setAttribute("role", "alert");
-    this.#root = root;
-    this.#alert = alert;
+  /** Constructs an instance that shows its message with `notice`. */
+  constructor(notice: Notice) {
+    this.#notice = notice;
   }
 
   /** Shows a message in place of the one before it. */
   show(message: string): void {
     this.#shownAt = Date.now();
     this.#lostAt = undefined;
-    this.#alert.textContent = message;
-    this.#root.prepend(this.#alert);
+    this.#notice.show(message);
   }
 
   /** Notes when the person made an event. */
@@ -85,13 +80,13 @@ export class RefusalNotice<A extends Alert> {
       this.show(notKeptMessage(outcome.notKept));
       this.#lostAt = madeAt;
     } else if (madeAt && madeAt.at > this.#shownAt) {
-      this.remove();
+      this.hide();
     }
   }
 
   /** Removes the message, for example when its view closes. */
-  remove(): void {
+  hide(): void {
     this.#lostAt = undefined;
-    this.#alert.remove();
+    this.#notice.hide();
   }
 }

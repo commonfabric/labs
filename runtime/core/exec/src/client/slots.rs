@@ -39,6 +39,7 @@ struct Tree {
 }
 
 pub(super) struct Context {
+    pub(super) view: ViewId,
     key: ChildKey,
     hash: PlanHash,
     instance: Vec<u8>,
@@ -263,15 +264,16 @@ impl Trees {
         if let Some(windows) = &tree.windows {
             return windows.occurrence(&painted, subscription);
         }
-        let (key, plan, template, row) = tree.composition.mounted(&painted)?;
+        let (key, path, node) = tree.composition.mounted_path(&painted)?;
+        let plan = node.plan;
         let context = (tree.active.iter()).find(|c| c.hash == plan && c.key == *key)?;
         Some(Occurrence {
             subscription,
             instance: &context.instance,
-            path: &[],
+            path,
             plan,
-            template,
-            row,
+            template: node.template,
+            row: node.row.as_ref(),
             owner: Owner::Child(context),
         })
     }
@@ -420,6 +422,7 @@ impl Trees {
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
                     | Change::Baseline
+                    | Change::TextLost
                     | Change::Outdated
                     | Change::Threw { .. } => {}
                 },
@@ -885,7 +888,7 @@ impl render::Snapshot for Library<'_> {
             self.state,
             &self.request.space,
             &instance,
-            hash,
+            &verified,
             self.policy.partition,
         );
         let mut arrays = PlanTable::new();
@@ -929,6 +932,7 @@ impl render::Snapshot for Library<'_> {
         self.count.set(n + 1);
         let ctx = page[n % 256].get_or_init(|| {
             Rc::new(Context {
+                view,
                 key: key.clone(),
                 hash,
                 instance: instance.clone(),
