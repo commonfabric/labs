@@ -476,7 +476,7 @@ impl Root {
             .get(&source)
             .and_then(|image| image.reference(field))
             .expect("Declared reference column");
-        if let Some(reference) = column.get(slot) {
+        if let Some(reference) = column.get(slot).filter(|r| !r.gone()) {
             let target = self
                 .relations
                 .get(&column.target)
@@ -508,8 +508,9 @@ impl Root {
         let lookup = |id| target.and_then(|image| image.lookup_slot(&id));
         let mut edits = Vec::new();
         for (id, slot) in column.references() {
+            let reference = column.get(slot).expect("Live reference");
             let resolved = lookup(id);
-            if column.get(slot).expect("Live reference").slot() != resolved {
+            if !reference.gone() && reference.slot() != resolved {
                 edits.push((slot, resolved));
             }
         }

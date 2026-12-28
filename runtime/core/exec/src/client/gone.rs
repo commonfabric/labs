@@ -177,7 +177,7 @@ impl<F: FnMut(&RowKey) -> bool> Walk<'_, F> {
             }
             (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
                 if let Some(ty) = cases.get(tag) {
-                    self.absent(*ty, false, payload);
+                    self.optional(*ty, false, payload);
                 }
             }
             _ => {}

@@ -2189,6 +2189,9 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
     let union = add(TypeDef::Union {
         cases: [(1, reference)].into(),
     });
+    let maybe_case = add(TypeDef::Union {
+        cases: [(1, optional)].into(),
+    });
     let mut naming = plan.relations[&REL].clone();
     let column = naming.fields[&KEY].clone();
     let forms = [
@@ -2198,6 +2201,7 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
         field(holes),
         field(record),
         field(union),
+        field(maybe_case),
     ];
     naming.fields = (1..)
         .zip(forms)
@@ -2234,6 +2238,7 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
                 (4, Stored::Array(both)),
                 (5, Stored::Record(pair)),
                 (6, Stored::Union(1, Some(Box::new(id.clone())))),
+                (7, Stored::Union(1, Some(Box::new(id.clone())))),
             ]
             .into(),
             ..Default::default()
@@ -2286,10 +2291,10 @@ fn a_reference_is_absent_only_if_its_row_was_looked_for() {
             _ => unreachable!("{value:?}"),
         }
     }
-    let kept = "2 2 [1,2] [some(1),some(2)] {2,2} case(2)";
+    let kept = "2 2 [1,2] [some(1),some(2)] {2,2} case(2) case(some(2))";
     assert_eq!(read(&gone, Some(true)), (kept.into(), 0));
     assert_eq!(read(&gone, None), (kept.into(), 0));
     // The required ones keep the name of the row, and no read finds it.
-    let absent = "2 - [1] [some(1),-] {2,-} case(2)";
+    let absent = "2 - [1] [some(1),-] {2,-} case(2) case(-)";
     assert_eq!(read(&gone, Some(false)), (absent.into(), 1));
 }

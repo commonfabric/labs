@@ -44,6 +44,11 @@ impl Selection {
         self.directory.is_some() || !self.excluded.is_empty()
     }
 
+    /// See `demand::unlent`.
+    pub(super) fn unlent(&self) -> Option<&BTreeSet<RelationId>> {
+        self.directory.as_ref().map(|directory| &directory.unlent)
+    }
+
     /// The sole owner whose rows the selection can include. A configured
     /// collection can contain shared rows from many owners.
     pub(super) fn owner(
@@ -93,8 +98,25 @@ pub(super) struct DirectoryInputs {
     pub(super) plan: PlanHash,
     references: Option<inputs::References>,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
+    /// See `demand::unlent`.
+    pub(super) unlent: BTreeSet<RelationId>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
+}
+
+/// Reads a plan for its declarations, from the loaded plans if it is one of them.
+fn declared_plan(
+    assets: &PlanAssets,
+    snapshot: &binding::Snapshot<'_>,
+    hash: PlanHash,
+) -> binding::Result<Option<Declared>> {
+    Ok(match assets.installed_plan(hash) {
+        Some(asset) => Some(Declared::Verified(asset.clone())),
+        None => {
+            commonfabric_core_exec::space_instance::following::executable_bytes(snapshot, hash)?
+                .and_then(|bytes| declared(hash, &bytes))
+        }
+    })
 }
 
 impl DirectoryInputs {
@@ -106,6 +128,7 @@ impl DirectoryInputs {
             plan,
             bindings: Some(Default::default()),
             borrowed: Default::default(),
+            unlent: Default::default(),
             lock: None,
             references: Some(Default::default()),
             roles: Default::default(),
@@ -260,14 +283,7 @@ impl DirectoryInputs {
         assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
-        let plan = |hash| {
-            Ok(match assets.installed_plan(hash) {
-                Some(asset) => Some(Declared::Verified(asset.clone())),
-                None => snapshot
-                    .plan_bytes(hash)?
-                    .and_then(|bytes| declared(hash, &bytes)),
-            })
-        };
+        let plan = |hash| declared_plan(assets, snapshot, hash);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
             let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
@@ -753,15 +769,22 @@ impl BrowserBindings {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) = inputs::collection_owner(
+                    if let Some(lender) = inputs::collection_owner(
                         snapshot,
                         &plan,
                         relation,
                         &mut bindings,
                         labels.as_ref(),
+                        |hash| {
+                            // Only the directory applies OwnerReaders to an unreadable
+                            // declaration. The engine would load the supplier's rows.
+                            let plan = declared_plan(&self.assets, snapshot, hash)?;
+                            plan.map(Some)
+                                .ok_or(binding::Error::Format("the list owner cannot run"))
+                        },
                         |id| space.live_instance(id),
                     )? {
-                        borrowed.insert(relation, id);
+                        borrowed.insert(relation, lender.instance);
                     }
                 }
                 Ok((bindings, borrowed))
@@ -784,6 +807,7 @@ impl BrowserBindings {
                 instance: owner,
                 creator: view.created_by,
                 bindings,
+                unlent: super::demand::unlent(&plan, &borrowed),
                 borrowed,
                 lock: lock.clone(),
                 plan: instance.plan,

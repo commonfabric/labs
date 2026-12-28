@@ -1456,7 +1456,7 @@ impl BrowserBindings {
         if owner.is_some_and(|id| {
             client::tab_lists::has_row(&values.lists, &id)
                 || !evaluator.may_name_owner(&id, dictionary)
-        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        }) || !client::tab_lists::may_hold(&evaluator, &values.lists, dictionary)
         {
             return decline(ReasonClass::NotFound);
         }

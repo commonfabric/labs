@@ -624,19 +624,24 @@ impl Read<'_> {
         let (actual, expected) = for_recipient(
             || self.departed(),
             || {
+                let offers = cursor::check_loads().then(|| self.roots.home_offers(self.actor));
                 let actual = self.to_recipient(|| {
                     self.project_at(verified, demand, worlds, ProjectionMode::Live)
                 });
-                let expected = cursor::check_loads()
-                    .then(|| self.to_recipient(|| self.fresh(verified, demand)));
+                let expected = offers.map(|before| {
+                    let fresh = self.to_recipient(|| self.fresh(verified, demand));
+                    (before, fresh)
+                });
                 (actual, expected)
             },
         );
-        if let Some(expected) = expected {
-            // Compare complete checked windows, including child mounts.
+        if let Some((before, expected)) = expected {
+            // A Home can publish a new snapshot between loads. That publication
+            // asks for another projection with the new offers.
             assert!(
-                actual.as_ref().map_err(ToString::to_string)
-                    == expected.as_ref().map_err(ToString::to_string),
+                self.roots.offers_changed(self.actor, &before)
+                    || actual.as_ref().map_err(ToString::to_string)
+                        == expected.as_ref().map_err(ToString::to_string),
                 "Incremental projection disagrees with fresh hydration"
             );
         }

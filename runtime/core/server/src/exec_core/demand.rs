@@ -840,6 +840,20 @@ pub(super) fn named_relations(plan: &ExecutablePlan, relation: RelationId) -> BT
     relations_named_by(plan, types.map(|f| f.ty.ty).collect())
 }
 
+/// The relations of this instance that cannot say whether a row is there. A row of
+/// a list that another instance lends can name a row of its owner's other lists,
+/// and this instance does not have those.
+pub(crate) fn unlent(
+    plan: &ExecutablePlan,
+    borrowed: &BTreeMap<RelationId, [u8; 32]>,
+) -> BTreeSet<RelationId> {
+    let named = borrowed.iter().flat_map(|(&list, owner)| {
+        let named = named_relations(plan, list).into_iter();
+        named.filter(move |relation| borrowed.get(relation) != Some(owner))
+    });
+    named.collect()
+}
+
 /// The relations whose rows a value of one of the types names itself.
 pub(super) fn relations_named_by(
     plan: &ExecutablePlan,

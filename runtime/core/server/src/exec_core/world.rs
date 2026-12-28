@@ -150,6 +150,8 @@ pub(super) struct Projection {
     pub(super) loaded: BTreeSet<RelationId>,
     // Complete for this reader only. No partial window belongs in this set.
     pub(super) activated: BTreeSet<RelationId>,
+    /// See `demand::unlent`.
+    unlent: BTreeSet<RelationId>,
     pub(super) inspected: BTreeMap<RelationId, usize>,
     references: BTreeMap<[u8; 32], RelationId>,
     /// The rows that a loaded row names and this reader does not have. If one
@@ -663,8 +665,8 @@ pub(super) fn row(
     Some(row)
 }
 
-/// The labels of a row that the reader has, or `None` if `root` does not have
-/// the relation.
+/// The labels of a row that the reader has, or `None` if `root` cannot say
+/// whether there is one.
 pub(super) fn header(
     root: &image::Root,
     plan: &ExecutablePlan,
@@ -672,6 +674,10 @@ pub(super) fn header(
     relation: RelationId,
     id: &[u8; 32],
 ) -> Option<Option<image::RowLabels>> {
+    let unlent = reader.selection.unlent();
+    if unlent.is_some_and(|unlent| unlent.contains(&relation)) {
+        return None;
+    }
     let source = root.relation(key(plan, relation))?;
     let row = source.slot(id).and_then(|slot| source.row_header(slot));
     Some(row.and_then(|row| reader.visible(plan, relation, &row).then_some(row.labels)))
@@ -1333,6 +1339,7 @@ impl Worlds {
                 plan: Some(verified.hash()),
                 session,
                 loaded: required,
+                unlent: reader.selection.unlent().cloned().unwrap_or_default(),
                 head,
                 dirty: std::mem::take(&mut entry.dirty),
                 ..Default::default()
@@ -1637,7 +1644,8 @@ impl Projection {
                 let gone = gone(plan, ty, |relation| {
                     let whole =
                         self.loaded.contains(&relation) || self.activated.contains(&relation);
-                    whole.then(|| self.references.contains_key(id))
+                    (whole && !self.unlent.contains(&relation))
+                        .then(|| self.references.contains_key(id))
                 });
                 if gone {
                     self.lost.insert(*id);
@@ -2188,11 +2196,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn deleting_a_referenced_row_gives_the_same_absent_reference_as_cold_hydration()
-    -> HostResult<()> {
+    const LINKS: RelationId = RelationId(1);
+
+    /// A plan with a list whose rows name rows of the other one.
+    fn linked() -> ExecutablePlan {
         let mut source = fixture::fixture();
-        let links = RelationId(1);
         let mut relation = source.relations[&fixture::REL].clone();
         relation.row_type = TypeId(source.types.len() as u32);
         let reference = fixture::field(fixture::REF);
@@ -2200,7 +2208,42 @@ mod tests {
         source.types.push(TypeDef::Row {
             fields: [(fixture::KEY, reference)].into(),
         });
-        source.relations.insert(links, relation);
+        source.relations.insert(LINKS, relation);
+        source
+    }
+
+    /// One link, and the row that it names if that is `there`.
+    fn linked_image(
+        source: &ExecutablePlan,
+        batch: u64,
+        there: bool,
+    ) -> HostResult<(MemoryImage, StoredKey)> {
+        let head = image::Positions {
+            batch,
+            ..Default::default()
+        };
+        let mut image = MemoryImage::new(head.clone());
+        let target = fixture::confirmed(1, 1).row;
+        let name = (key(source, fixture::REL), target.id);
+        let link = image::Row {
+            id: [2; 32],
+            fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
+            ..Default::default()
+        };
+        for (r, row) in [(fixture::REL, there.then_some(target)), (LINKS, Some(link))] {
+            let columns = client::storage_columns(source, r).unwrap();
+            let data = image
+                .accounting()
+                .build_relation(key(source, r), &columns, row)?;
+            image.install_relation(data, &head, &[])?;
+        }
+        Ok((image, name))
+    }
+
+    #[test]
+    fn deleting_a_referenced_row_gives_the_same_absent_reference_as_cold_hydration()
+    -> HostResult<()> {
+        let source = linked();
         let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
         let labels = LabelStore::default();
         let policy = BrowserPolicy {
@@ -2209,30 +2252,10 @@ mod tests {
         };
         let mut cache = Worlds::default();
         for batch in [1, 2, 3] {
-            let head = image::Positions {
-                batch,
-                ..Default::default()
-            };
-            let mut image = MemoryImage::new(head.clone());
-            let target = fixture::confirmed(1, 1).row;
-            let link = image::Row {
-                id: [2; 32],
-                fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
-                ..Default::default()
-            };
+            let (image, target) = linked_image(&source, batch, batch != 2)?;
             if batch > 1 {
-                cache.mark_changed([(key(&source, fixture::REL), target.id)].into_iter());
+                cache.mark_changed([target].into_iter());
                 cache.advance(0, batch);
-            }
-            for (r, row) in [
-                (fixture::REL, (batch != 2).then_some(target)),
-                (links, Some(link)),
-            ] {
-                let columns = client::storage_columns(&source, r).unwrap();
-                let data = image
-                    .accounting()
-                    .build_relation(key(&source, r), &columns, row)?;
-                image.install_relation(data, &head, &[])?;
             }
             let found = |world: &World| (world.rows.len(), world.gone.len());
             let read = |worlds: &mut Worlds| {
@@ -2265,6 +2288,41 @@ mod tests {
             assert_eq!(cold?, expected);
             assert_eq!(deferred?, expected);
             assert_eq!(read(&mut cache)?, expected);
+        }
+        Ok(())
+    }
+
+    /// The page lends the links. The card knows of a removed row only if the page
+    /// lends that list too.
+    #[test]
+    fn a_link_of_a_lent_list_is_absent_only_if_its_target_is_lent_too() -> HostResult<()> {
+        const PAGE: [u8; 32] = [0; 32];
+        const OTHER: [u8; 32] = [8; 32];
+        let source = linked();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        for there in [true, false] {
+            let (image, _) = linked_image(&source, 1, there)?;
+            for lender in [Some(PAGE), Some(OTHER), None] {
+                let person = PrincipalId([9; 32]);
+                let mut directory =
+                    super::super::install::DirectoryInputs::unbound([7; 32], person, plan.hash());
+                let notes = lender.map(|lender| (fixture::REL, lender));
+                directory.borrowed = [(LINKS, PAGE)].into_iter().chain(notes).collect();
+                directory.unlent = demand::unlent(&source, &directory.borrowed);
+                let mut viewer = columns::Viewer::from(person);
+                Arc::make_mut(&mut viewer.reader.selection).directory = Some(directory);
+                let found = Worlds::default()
+                    .project(&plan, viewer, &policy, &labels, image.sequenced(), None)
+                    .map(|p| (p.world.rows.len(), p.world.gone.len()));
+                let known = if there { (2, 0) } else { (1, 1) };
+                let expected = (lender == Some(PAGE)).then_some(known);
+                assert_eq!(found.ok(), expected, "{there} {lender:?}");
+            }
         }
         Ok(())
     }

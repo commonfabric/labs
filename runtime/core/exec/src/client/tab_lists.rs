@@ -186,10 +186,10 @@ pub fn valid_lists(
     })
 }
 
-/// Whether the person may name every row that the stated rows refer to. The
-/// stated rows themselves have to be in the evaluator's world.
+/// Whether the tab may hold every value of the stated rows (`Evaluator::may_hold`).
+/// The stated rows themselves have to be in the evaluator's world.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDictionary) -> bool {
+pub fn may_hold(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDictionary) -> bool {
     let rows = lists.values().flatten();
     rows.flat_map(|row| row.fields.values())
         .all(|value| evaluator.may_hold(value, labels))

@@ -441,9 +441,7 @@ impl RefColumn {
     }
 
     pub(super) fn resolve(&mut self, arena: &MemoryAccounting, source: Slot, target: Option<Slot>) {
-        if let Some(reference) = self.get(source)
-            && !reference.gone()
-        {
+        if let Some(reference) = self.get(source) {
             let target = target.map_or(Target::Missing, Target::At);
             let id = reference.id;
             self.values

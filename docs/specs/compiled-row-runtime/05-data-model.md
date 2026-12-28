@@ -190,6 +190,9 @@ A _reference_ is a value that names something. There are seven kinds:
   - The handler that removes the row still finds the references to it, so that
     it can compare them with the row and remove what names it (DATA-14). A read
     through one is refused as DATA-61 says. The next event finds them absent.
+  - Only a row that was looked for can be absent. An instance that another one
+    gives a list does not have the owner's other lists, so it does not read a
+    reference to a row of those as absent.
   - The tab says itself what its `PerSession` values are. A handler that would
     store or send a reference from them to a row that the person does not have
     is refused as DATA-61 says, unless a stored field that the person may read

@@ -181,6 +181,21 @@ pub(super) async fn outcome(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> Outcome {
+    verb_reply(caller, target, verb, n, arguments)
+        .await
+        .outcomes[0]
+        .kind
+        .clone()
+}
+
+/// Returns the whole frame so callers can distinguish a rejection from a refusal.
+pub(super) async fn verb_reply(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> FrameMessage {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -206,7 +221,7 @@ pub(super) async fn outcome(
                 let time = std::time::Duration::from_millis((*retry_after_ms).into());
                 tokio::time::sleep(time).await;
             }
-            final_outcome => return final_outcome.clone(),
+            _ => return reply,
         }
     }
 }
