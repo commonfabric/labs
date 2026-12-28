@@ -25,9 +25,10 @@ the guide.
   same for a label that comes from the plan. They differ for `TransformedBy`.
 - `depend` adds a `TimedLabel` to an `Observed` set of dependencies and returns
   `Result<(), KernelFault>`.
-- `computed` gives a new value the label of its dependencies. `passed_on`
-  gives an unchanged value a label based on its sources and what led to it.
-  Both produce a `TimedLabel`. See [Target](#target).
+- `computed` returns the `TimedLabel` of a new value from its dependencies.
+- `passed_on` gives an unchanged value a label based on its sources and what
+  led to it. It returns `Result<TimedLabel, KernelFault>`. Callers must handle
+  a failure to resolve or combine the labels. See [Target](#target).
 
 Paths below are in `runtime/core/`. "Keeps" and "drops" refer to who wrote
 the value.
@@ -85,17 +86,18 @@ and it cannot be used as the label of a value by accident.
 
 ```rust
 /// Limits, and certificates that every input has.
-pub struct Observed(TimedLabel);
+pub struct Observed(Option<TimedLabel>);
 
 impl LabelDictionary {
     /// Adds an input to what a result depends on.
-    pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel);
+    pub fn depend(&mut self, on: &mut Observed, input: &TimedLabel)
+        -> Result<(), KernelFault>;
     /// The label of a new value.
     pub fn computed(&self, from: &Observed) -> TimedLabel;
     /// The label of an unchanged value. With several sources of one equal
     /// value, it keeps the evidence that all of them have.
     pub fn passed_on(&mut self, sources: &[&TimedLabel], by: LedBy<'_>)
-        -> TimedLabel;
+        -> Result<TimedLabel, KernelFault>;
 }
 pub enum LedBy<'a> { Data(&'a Observed), Declared(&'a TimedLabel) }
 ```
