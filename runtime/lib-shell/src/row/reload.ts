@@ -601,8 +601,8 @@ export class RowSession {
 
   /**
    * Loads the page again for an end that asks for an update of the page. After
-   * an end for a message that the server could not read, the actions that can
-   * be the cause are kept out of storage.
+   * an end for a message that the server could not read, the action that caused
+   * it is kept out of storage, once it can be only one.
    */
   async end(message: EndSession) {
     if (message.kind === "closing" && message.reason === "protocol") {

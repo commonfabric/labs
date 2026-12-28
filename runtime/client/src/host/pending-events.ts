@@ -101,6 +101,9 @@ interface Pending {
 
   /** Whether snapshots leave the event out. */
   withheld?: boolean;
+
+  /** Whether the server has to answer it before it gets another event. */
+  alone?: boolean;
 }
 
 /** Encoded event and retry state. */
@@ -241,7 +244,10 @@ export class PendingEvents {
    * event keeps its place among those of its space. The delivery
    * it names belongs to an earlier connection.
    */
-  restore(action: UnconfirmedAction & { held?: true }, bytes: Bytes): void {
+  restore(
+    action: UnconfirmedAction & { held?: true; alone?: true },
+    bytes: Bytes,
+  ): void {
     const event = decodeClientMessage(bytes);
     if (
       event.kind !== "event" || event.clientEventId !== action.clientEventId ||
@@ -262,6 +268,7 @@ export class PendingEvents {
       action.label,
       action.sentGeneration,
     );
+    this.#events.get(event.clientEventId)!.alone = action.alone;
     if (
       action.held || event.evidence !== undefined ||
       event.instance.length === 64
@@ -306,20 +313,36 @@ export class PendingEvents {
   }
 
   /**
-   * Leaves out of later snapshots each event that the server may have failed to
-   * read on this connection, and each one that depends on it.
+   * Finds the event that the server failed to read on this connection. If it
+   * can be only one, later snapshots leave out that one and each one that
+   * depends on it. Several are marked, to be sent one at a time.
    */
   withhold(): void {
     const unread = new Set(this.#unread.map(({ id }) => id));
+    for (const [id, { transmission }] of this.#events) {
+      if (transmission?.querying) unread.add(id);
+    }
+    if (unread.size > 1) {
+      for (const id of unread) {
+        const pending = this.#events.get(id);
+        if (pending) pending.alone = true;
+      }
+      return;
+    }
     for (const [id, pending] of this.#events) {
       if (
-        unread.has(id) || pending.transmission?.querying ||
+        unread.has(id) ||
         pending.dependencies.some((dependency) => unread.has(dependency))
       ) {
         unread.add(id);
         pending.withheld = true;
       }
     }
+  }
+
+  /** Whether an event waits that has to be sent alone. */
+  get alone(): boolean {
+    return this.#events.values().some(({ alone }) => alone);
   }
 
   /** The actions that snapshots leave out, in order. */
@@ -334,12 +357,15 @@ export class PendingEvents {
   /** Projects only unsettled wire images and their action labels. */
   snapshot() {
     const records = [];
-    for (const { action, transmission, withheld } of this.#events.values()) {
+    for (
+      const { action, transmission, withheld, alone } of this.#events.values()
+    ) {
       if (action && transmission && !withheld) {
         records.push({
           ...action,
           bytes: transmission.bytes.slice(),
           ...(transmission.held ? { held: true as const } : {}),
+          ...(alone ? { alone: true as const } : {}),
         });
       }
     }
@@ -826,8 +852,9 @@ export class PendingEventsStore {
   }
 
   /**
-   * Keeps the actions that the server may have failed to read out of storage,
-   * and removes those that an earlier page stored.
+   * Keeps the action that the server failed to read out of storage, and removes
+   * it if an earlier page stored it. While it can be one of several, storage
+   * says that they are sent one at a time.
    */
   async withhold() {
     this.#queue.withhold();
@@ -957,7 +984,11 @@ export class PendingEventsStore {
    * `closing` is the number of views that a closing tab gives up afterwards.
    */
   flush(send: (bytes: Bytes) => boolean, now: number, closing?: number) {
-    const limit = closing === undefined ? EVENT_WINDOW : LAST_WINDOW - closing;
+    const limit = closing !== undefined
+      ? LAST_WINDOW - closing
+      : this.#queue.alone
+      ? 1
+      : EVENT_WINDOW;
     return this.#queue.flush(now, new Map(), send, { limit });
   }
 

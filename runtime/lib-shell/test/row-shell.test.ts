@@ -1816,7 +1816,7 @@ describe("Compiled-row shell", () => {
     const ids = (actions: readonly { clientEventId: string }[]) =>
       actions.map((action) => action.clientEventId);
 
-    it("names the actions that the server may not have read, and stores the others", async () => {
+    it("names the action that the server did not read, and stores the others", async () => {
       const test = run(disk());
       await test.original.boot();
       const [e1, e2, e3] = test.events;
@@ -1842,29 +1842,45 @@ describe("Compiled-row shell", () => {
       expect(test.snapshots.map(([queue]) => ids(queue))).toEqual([["e2"]]);
     });
 
-    it("removes them from what an earlier page has stored", async () => {
+    it("sends several one at a time after an earlier page has stored them, and gives up one", async () => {
       const storage = disk();
+      const stored = () => [...storage.queues.values()].map(ids);
       const test = run(storage);
-      test.submit();
+      const events = test.events.map((event) => ({
+        ...event,
+        dependencies: [],
+      }));
+      events.forEach((event) => test.original.submit(event, "Action"));
       await test.original.reload();
-      expect([...storage.queues.values()].map(ids)).toEqual([
-        ["e1", "e2", "e3"],
-      ]);
+      const sent = () =>
+        ids(
+          test.sent.splice(0).map(decodeClientMessage) as EventMessage[],
+        );
+      sent();
 
-      const next = test.open();
-      await next.boot();
-      expect(ids(test.sent.map(decodeClientMessage) as EventMessage[]))
-        .toEqual(["e1", "e2", "e3", "e1", "e2", "e3"]);
-      await next.settle(committed("e1"));
-      expect(await next.end(unread)).toBe(false);
-      expect(storage.queues.size).toBe(0);
+      const second = test.open();
+      await second.boot();
+      expect(sent()).toEqual(["e1", "e2", "e3"]);
+      expect(await second.end(unread)).toBe(false);
+      expect(stored()).toEqual([["e1", "e2", "e3"]]);
 
-      // A page that is loaded in any other way has nothing to send.
-      const sent = test.sent.length;
+      const third = test.open();
+      await third.boot();
+      expect(sent()).toEqual(["e1"]);
+      await third.settle(committed("e1"));
+      expect(sent()).toEqual(["e2"]);
+      expect(await third.end(unread)).toBe(false);
+      expect(stored()).toEqual([["e3"]]);
+
       const last = test.open();
       await last.boot();
-      expect(last.pending).toEqual([]);
-      expect(test.sent).toHaveLength(sent);
+      expect(sent()).toEqual(["e3"]);
+      await last.settle(committed("e3"));
+      expect(stored()).toEqual([]);
+      // Later actions do not wait for one another.
+      last.submit({ ...events[0], clientEventId: "e4" }, "Action");
+      last.submit({ ...events[0], clientEventId: "e5" }, "Action");
+      expect(sent()).toEqual(["e4", "e5"]);
     });
 
     it("gives up the action that the page was asking about", async () => {
