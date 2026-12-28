@@ -164,6 +164,8 @@ function recoveryHost(
     },
     codec: {
       encodeGesture: () => bytes(),
+      encodeLocate: () => bytes(),
+      decodeLocate: () => [],
       decodeSubmit: () => ({ subId: 1, event, changes: [] }),
       decodeChanges: () => ({ changes: [] }),
       encodeDelivery: (b) => b,
