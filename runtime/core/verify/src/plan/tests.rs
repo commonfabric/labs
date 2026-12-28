@@ -908,7 +908,8 @@ fn bound_mark_must_match_direct_and_reference_bindings() {
 }
 
 fn event_mut(plan: &mut ExecutablePlan) -> &mut EventBinding {
-    let TemplateNode::Element { events, .. } = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
+        &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
     else {
         unreachable!()
     };
@@ -940,6 +941,70 @@ fn verifies_scalar_payloads_and_reserves_handles_for_references() {
             },
         );
     });
+}
+
+#[test]
+fn a_drop_handle_supplies_a_row_directly_or_alone_in_detail() {
+    let mut plan = query_fixture();
+    plan.effects.clear();
+    let detail = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(ROW_REF))].into(),
+    });
+    let argument = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, field(detail))].into(),
+    });
+    plan.types[EVENT_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument],
+        result: UNIT,
+    };
+    plan.functions[1].body.parameters[0] = argument;
+    plan.handlers.get_mut(&RECEIVE).unwrap().argument_row_type = argument;
+    let mut event = event_mut(&mut plan).clone();
+    event.argument_row_type = argument;
+    event.arguments.insert(
+        FIELD,
+        EventArgument::Handle {
+            name: "sourceCell".into(),
+        },
+    );
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+        component: "cf-drop-zone".into(),
+        properties: Default::default(),
+        children: vec![],
+        events: [("cf-drop".into(), event)].into(),
+    };
+    verify_plan(&plan).unwrap();
+
+    mutation(&plan, InvalidEventBinding, |changed| {
+        event_mut(changed).arguments.insert(
+            FIELD,
+            EventArgument::Payload {
+                name: "detail".into(),
+            },
+        );
+    });
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        event_mut(changed)
+            .arguments
+            .insert(FIELD, EventArgument::Handle { name: "".into() });
+    });
+    // A wrapper cannot turn a handle into a scalar, grant a writable
+    // reference, or supply another field beside the dropped row.
+    for fields in [
+        [(0, field(STRING))].into(),
+        [(0, field(WRITABLE))].into(),
+        [(0, field(ROW_REF)), (1, field(INT))].into(),
+    ] {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.types[detail.0 as usize] = TypeDef::Record { fields };
+        });
+    }
+    plan.types[argument.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(ROW_REF))].into(),
+    };
+    verify_plan(&plan).unwrap();
 }
 
 #[derive(Clone, Copy)]
