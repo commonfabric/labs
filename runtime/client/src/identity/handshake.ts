@@ -4,15 +4,12 @@
  * server's description (CONN-4).
  */
 
-import { readCoseSign1 } from "@commonfabric/identity/cose";
-import {
-  type SigningKey,
-  verifyCose,
-  verifySignature,
-} from "@commonfabric/identity/principal";
+import { coseSign1, readCoseSign1 } from "@commonfabric/identity/cose";
+import { verifyCose, verifySignature } from "@commonfabric/identity/principal";
 
 import type { Bytes } from "../protocol/binary.ts";
 import { joseToBeSigned, readJws } from "../protocol/jose.ts";
+import { type SessionKey, type Signs, signWith } from "./device-key.ts";
 
 const utf8 = new TextEncoder();
 
@@ -37,17 +34,17 @@ export function openStatement(
  *
  * @returns The `COSE_Sign1` that the `open` carries as its signature.
  */
-export function proveOpen(
-  key: SigningKey,
+export function proveOpen<K extends SessionKey>(
+  key: K,
   challenge: { nonce: Bytes; identity: string },
   authority: string,
-): Bytes {
+): Signs<K, Bytes> {
   const statement = openStatement(
     challenge.nonce,
     challenge.identity,
     authority,
   );
-  return key.signCoseSign1(statement);
+  return signWith(key, statement, coseSign1);
 }
 
 /**
@@ -63,8 +60,11 @@ export function renewStatement(nonce: Bytes): Bytes {
  *
  * @returns The signature alone, which the `renew` carries.
  */
-export function proveRenewal(key: SigningKey, nonce: Bytes): Bytes {
-  return key.signCose(renewStatement(nonce));
+export function proveRenewal<K extends SessionKey>(
+  key: K,
+  nonce: Bytes,
+): Signs<K, Bytes> {
+  return signWith(key, renewStatement(nonce), (signature) => signature);
 }
 
 /**

@@ -462,6 +462,7 @@ fn t_xspace_17_once_overlays_fifty_indexed_changes_then_promotes_only_consumers(
         let path = dir.path().join(i.to_string());
         let mut store = Store::open(&path).unwrap();
         store.install_plan(&plan()).unwrap();
+        store.name_index(REL, INDEX).unwrap();
         let mut inputs = vec![];
         if i > 0 {
             let source = [C, B][i - 1];
@@ -703,12 +704,24 @@ fn overlapping_local_commit_recomputes_branch_before_join() {
 
 #[test]
 fn cold_seek_reads_only_the_bound_group() {
+    cold_seek(true);
+}
+
+#[test]
+fn a_cold_seek_without_index_history_refreshes_the_bound_group() {
+    cold_seek(false);
+}
+
+fn cold_seek(named: bool) {
     let root = tempfile::tempdir().unwrap();
     let mut nodes = vec![];
     for space in [C, B] {
         let path = root.path().join(space[0].to_string());
         let mut store = Store::open(&path).unwrap();
         store.install_plan(&plan()).unwrap();
+        if named {
+            store.name_index(REL, INDEX).unwrap();
+        }
         let mut inputs = vec![];
         if space == C {
             let mut source = Space::open(C, store, 0, |_| Ok(())).unwrap();
@@ -766,6 +779,7 @@ fn cold_seek_reads_only_the_bound_group() {
     let work = ColdCatchup::default()
         .run(&nodes, Demand::Once, 100, &mut engine)
         .unwrap();
+    assert_eq!(engine.refreshed[0].1.full, !named);
     assert_eq!(work[&C].rows_decoded, 2);
     assert!(work[&C].rows_read < 100);
     assert_eq!(

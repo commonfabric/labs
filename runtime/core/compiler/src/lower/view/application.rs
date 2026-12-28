@@ -568,6 +568,7 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
+        let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -579,6 +580,23 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("unknown child input"))?,
             );
             let field = &app.inputs[&name];
+            if schema::requires_own_claim(field)
+                && matches!(field.ty.present(), Ty::Array(..))
+                && let ArgumentValue::Expression(e) = arg
+                && self.makes_list(&f.file, e)
+            {
+                return Err(self.plan_error(
+                    &f.file,
+                    e.span(),
+                    format!(
+                        "`{name}` requires integrity that belongs to one value, such as its \
+                         author, and a list that a view makes has none. Pass a stored list, or \
+                         let the pattern take one value and show it for each: \
+                         `{{list.map((item) => <Pattern {name}={{item}} />)}}`. A value that the \
+                         view computes has no author either.",
+                    ),
+                ));
+            }
             if matches!(field.ty, Ty::Verb(_))
                 && let ArgumentValue::Expression(e) = arg
                 && let Some(handler) = self.verb(f, e)?
@@ -638,11 +656,18 @@ impl<'a> Lower<'a, '_> {
             // The view reads the projected value. A handler also needs the
             // original field reference, including when forwarding a binding.
             if app.handler_fields.contains(&name) && !matches!(field.ty, Ty::Instance(_)) {
-                let ArgumentValue::Expression(e) = arg else {
-                    return Err(f.fail("pass a field for child handler state"));
+                let (at, source) = match arg {
+                    ArgumentValue::Expression(e) => (e.span(), self.binding(f, e)),
+                    _ => (span, None),
                 };
-                let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a field for child handler state"));
+                let Some(Binding::Field(source)) = source else {
+                    return Err(self.plan_error(
+                        &f.file,
+                        at,
+                        format!(
+                            "The state of a handler in `{child}` has `{name}`, so pass a stored field of this page. To pass another value, leave `{name}` out of the state and send it with the event, as in `onClick={{() => press(s)({{ {name}: s.{name} }})}}`.",
+                        ),
+                    ));
                 };
                 let writable = self.state[&source]
                     .writable
@@ -651,6 +676,27 @@ impl<'a> Lower<'a, '_> {
                     InputId(self.lock.exports.active[&format!("state:{}.{}", app.target, name)]);
                 self.providers.forward(state, &self.state[&source])?;
                 bindings.insert(state, Capture::Input { input: writable });
+            }
+            // Where the child refers to a stored row, an object is none, and a page
+            // that stores no row of the type has nothing to refer to.
+            let object = matches!(arg, ArgumentValue::Expression(e)
+                if matches!(e.get_inner_expression(), Expression::ObjectExpression(_)));
+            if let Some(key) = schema::referenced_row(field)
+                && app.rows.contains(key)
+                && (object || !self.row_types.contains_key(key))
+            {
+                let at = match arg {
+                    ArgumentValue::Expression(e) => e.span(),
+                    _ => span,
+                };
+                let row = self.graph.interface_name(key);
+                return Err(self.plan_error(
+                    &f.file,
+                    at,
+                    format!(
+                        "`{child}` takes a stored row as `{name}`, because its type is the interface `{row}`. To pass an object, declare the type as `type {row} = {{ … }}`.",
+                    ),
+                ));
             }
             let ty = self.scalar(&field.ty)?;
             let value = match arg {
@@ -729,5 +775,51 @@ impl<'a> Lower<'a, '_> {
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// Whether the expression always gives a list that the view makes. A stored
+    /// list or the list of another instance can be one of several results, and
+    /// then the answer is no.
+    fn makes_list(&self, file: &str, list: &Expression<'a>) -> bool {
+        match self.list_initializer(file, list) {
+            Expression::ArrayExpression(_) => true,
+            Expression::ConditionalExpression(c) => {
+                self.makes_list(file, &c.consequent) && self.makes_list(file, &c.alternate)
+            }
+            Expression::CallExpression(call) => {
+                let Ok(Ty::Method(receiver, name)) = self.graph.operation(file, call) else {
+                    return false;
+                };
+                match &**receiver {
+                    Ty::Array(..) => matches!(
+                        name.as_str(),
+                        "concat"
+                            | "entries"
+                            | "filter"
+                            | "flat"
+                            | "flatMap"
+                            | "keys"
+                            | "map"
+                            | "slice"
+                            | "toReversed"
+                            | "toSorted"
+                            | "toSpliced"
+                            | "values"
+                            | "with"
+                    ),
+                    Ty::String | Ty::Text | Ty::Literal(_) => {
+                        matches!(name.as_str(), "matchAll" | "split")
+                    }
+                    Ty::Builtin(owner) => matches!(
+                        (owner.as_str(), name.as_str()),
+                        ("Array", "from")
+                            | ("JSON", "parse")
+                            | ("Object", "entries" | "keys" | "values")
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 }

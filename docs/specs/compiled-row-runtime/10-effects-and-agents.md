@@ -34,8 +34,9 @@ A _sink_ is a named destination outside the engine. A _connector_ is the
 code that reaches it: it holds a credential or waits on a network. Connectors
 are outside the core. The language-model service
 ([provider boundary](../../features/llm-provider-boundary.md)), the fetch
-service ([connector timeouts](../../development/cf.md#bind-a-space-to-a-connector)), and
-the blob service are connectors.
+service, and the blob service are connectors. The operator of a deployment
+[configures](../../development/cf.md#configure-services) its sinks as
+_services_, each under a name.
 
 A sink's declaration holds:
 
@@ -43,18 +44,26 @@ A sink's declaration holds:
 | --- | --- |
 | Name and connector | Which connector handles a request |
 | Request and response types | What the core encodes and decodes at the boundary |
-| Ceiling | The most confidential label a request to this sink may carry. The integrity of a request, such as who typed a text in it, does not count |
+| Recipient | Who learns what the sink receives: the service of the deployment alone, or everyone |
+| Ceiling | The most confidential label a request to this sink may carry. A service has the empty one, which admits a request whose label names no readers. The integrity of a request, such as who typed a text in it, does not count |
 | Response label | The integrity and the confidentiality a response carries, beyond what the request carried |
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
 | Budget class and deadline | What a request is charged to, and when it is abandoned |
 | Largest response | The number of bytes above which a response fails its request |
 
-- **EFFECT-1.** A plan declares each sink it uses by name and types. Which
-  concrete sink a name is bound to in a space is a binding that the
-  installing principal makes, and it is a row like any other binding.
-- **EFFECT-2.** A sink's ceiling is a property of the sink, checked at the
-  boundary. It is not interned as a label class (LABEL-8).
+- **EFFECT-1.** A plan declares each sink it uses by name and types. The name
+  alone finds the service of the deployment, in every space, for every
+  pattern and version. No space, pattern or person needs a grant or a
+  binding of its own. A request whose name has no service is not sent, and
+  its value reads as an error. The identity of a sink is a digest of the
+  service's name, its kind and the response headers it may return, so stored
+  responses stay with the service when its address changes.
+- **EFFECT-2.** A sink's ceiling and its recipient are properties of the sink,
+  checked at the boundary. The ceiling is not interned as a label class
+  (LABEL-8). Data without declared readers has no label that names the readers
+  of its space. So a sink whose recipient is everyone takes requests only from
+  a space that everybody may read, at the commit and again at each attempt.
 - **EFFECT-3.** The core holds no credential. The server host adds the
   credential to a request after the commit that enqueued it is durable.
 - **EFFECT-4.** A response is decoded against the sink's response type where
@@ -104,9 +113,9 @@ firings with no session-event ancestor).
   1. **Commit.** The request row is durable with the batch that wrote it.
   2. **Verify again.** At dispatch the dispatcher checks, against current
      state, that the payload matches its digest, that the payload's label
-     still flows to the sink's ceiling, that the principal's authority and
-     grants still hold, and that the request has not expired or been
-     canceled.
+     still flows to the sink's ceiling, that the sink's recipient may still
+     have requests of this space, that the principal may still write in it,
+     and that the request has not expired or been canceled.
   3. **Reserve.** An attempt record is written and synced (and journaled in
      [SERVER-48](11-server-host.md#configuration-deployment-and-backup)
      before step 4). It binds the endpoint, the payload digest, the
@@ -134,6 +143,7 @@ firings with no session-event ancestor).
   | --- | --- |
   | A request with no attempt reserved | Dispatch from step 2 |
   | An attempt reserved, no egress record, the sink honors idempotency keys | Send again with the same key |
+  | An attempt reserved, no egress record, the deployment does not have the sink any more, the sink honored idempotency keys | Leave it until the sink is back or the request expires (EFFECT-82) |
   | An attempt reserved, no egress record, the sink does not | Fence the request. It is not sent again. It is shown to the space's owner for reconciliation, and its response is of kind `unknown`. |
   | An egress record, the outbox row not cleared | Clear and deliver |
 
@@ -145,10 +155,10 @@ firings with no session-event ancestor).
   decides whether the time is over, in a sweep and after a restore.
 
   Such a backup can also hold a response whose handler had not run yet. The
-  handler runs after the restore, and a request that it makes is a new one with
-  a new deadline. It is sent, also if the handler had made the same request
-  before the loss. A deployment avoids this by restoring no backup that is older
-  than the time it sets.
+  handler runs after the restore. In a stored plan whose response handler can
+  make requests (EFFECT-88), each such request has a new deadline. It is sent
+  even if the handler made the same request before the loss. A deployment
+  avoids this by restoring no backup that is older than the time it sets.
 
 - **EFFECT-13.** A connector that fails or throws is an outcome. It is
   recorded for the attempt, and the sink's retry policy decides whether a new
@@ -165,6 +175,13 @@ firings with no session-event ancestor).
   that waits for the space runs before the next of these turns, so it does not
   wait for all of them. A response counts until the space has recorded its
   timeout, so none is lost because the space was busy at its deadline.
+- **EFFECT-88.** The handler that receives a response has no state and no
+  effects: it can pass the response on and do nothing else. The compiler writes
+  this handler, and no author can name another one. A space refuses a new plan
+  in which it has state or effects, also if another compiler made the plan. The
+  reason is IDENT-14: the event of a response runs without the session that made
+  the request, so a handler that can act would not have that session's limits.
+  A space that already has such a plan still opens.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -175,8 +192,8 @@ firings with no session-event ancestor).
   delay, as LABEL-55 states.
 - **EFFECT-18.** Handlers do not wait. A handler that needs a response ends
   after it enqueues the request, and the response's event runs another
-  handler. Work that would be a long loop in a handler is a sequence of
-  events.
+  handler (EFFECT-88). Work that would be a long loop in a handler is a
+  sequence of events.
 
 ### Requests from derived values
 
@@ -218,9 +235,10 @@ declares one.
 - **EFFECT-20.** A request value with a consumer and no response row reads
   as pending. The author's expression never observes the difference between
   "not yet issued" and "issued and waiting".
-- **EFFECT-21.** A sink used in a derived value is declared repeatable, and
-  its binding says that requests triggered by demand may be sent to it
-  (D14).
+- **EFFECT-21.** A sink used in a derived value is declared repeatable (D14).
+  A service for models is repeatable, and so is one for web requests that
+  allows `GET`, for the `GET` requests of a page. A service that takes a body
+  at one address is not.
   The compiler rejects a derived value that requests from any other sink,
   and the plan verifier rejects a plan that does. An effect that changes the
   outside world is enqueued by a handler: from a person's event, from a
@@ -267,7 +285,11 @@ declares one.
   equal, because the key follows from the computed value. If a row changed
   between them, the request that is sent is for the current value, which is
   the one the consumer reads next. A request whose key already has a response
-  row is not sent.
+  row is not sent. The rows include the members of other instances. If another
+  space that the request reads is in use or sealed for a move at that moment,
+  the request waits for the next interval, and its value reads as pending until
+  then. A request that reads an instance on another server is not supported yet.
+  It is not sent, and its value stays pending.
 - **EFFECT-29.** The rule has a budget per call site and label class: fuel,
   requests per interval, and what the sink charges. A request over budget is
   not issued in that interval. A viewer reads an error that says so, and the
@@ -277,12 +299,11 @@ declares one.
   read the error could store it, and the error would then outlast the
   interval. At a call site whose budget admits no request, a viewer and a
   rule both read the error.
-- **EFFECT-53.** Who pays for a request that demand triggers is
-  configuration and not a rule of the engine. The budget of EFFECT-29 names
-  a payer, chosen per sink from the principal that installed the instance,
-  the viewer whose demand fired the rule, and a budget the space's owner
-  sets. A request with no payer configured is not issued, and its value
-  reads as an error that says so.
+- **EFFECT-53.** A request that demand triggers is sent for the person who
+  created the instance, or for an owner of the space if the creator may not
+  write in it any more. This person is the request's payer. If there is
+  nobody, the request is not issued, and its value reads as an error that
+  says so.
 - **EFFECT-30.** A response row removed by retention is issued again on the
   next demand. This is safe because the sink is repeatable.
 - **EFFECT-82.** A failed request keeps its response row, and its value reads
@@ -290,6 +311,25 @@ declares one.
   freshness interval ends, or retention removes the row. The attempts made
   before a request counts as failed are the sink's to decide (EFFECT-13).
   The failure of one row's request does not hold back another row's.
+  Every stored request ends at its `expires_at_ms` or before. Its answer or
+  its failure is stored in its response row also if the person for whom it
+  was sent has lost their role. If this person loses the role before an
+  attempt is reserved, the request is canceled and its row is removed
+  (EFFECT-25), so a consumer that still needs it asks again. A request whose
+  service the deployment does not have any more waits for that service until it
+  expires. One without a reserved attempt is then canceled in the same way. A
+  consumer reads a stored answer also when a new request could not be sent.
+  A page and the rule that sends its requests each compute the request. A
+  page can have more fuel than the rule. Storing a request costs one unit for
+  the row and one per byte. If that exceeds the rule's entire budget and no
+  response is stored, the page reads `Unsent` without using a rate slot.
+  For other failures to store a request, the server remembers up to 256 per
+  instance for one hour in memory. A failure belongs to the response and its
+  label. A page reads `Unsent` for these and can still show pending for
+  further failures. Each new evaluation tries again.
+  Other requests can proceed. A request over the rate or waiting for a busy
+  source is tried again in the next interval. A rule that reads an unsent
+  request sees it as pending.
 - **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
   `ok`, which is true for a status from 200 to 299, the body as `text`, and
   `headers`. A response of any status is a result. The results of `fetchText`
@@ -300,14 +340,15 @@ declares one.
     same way, and gives `undefined` for a header that the response did not
     have. The values of a repeated header are joined by a comma and a space.
     The compiler refuses any other name.
-  - The sink's binding lists the headers that it may return. A request that
-    lists another one is refused before it is sent, and reads as an error. The
+  - The service lists the headers that it may return. A request that lists
+    another one is refused before it is sent, and reads as an error. The
     connector stores only the headers that the request lists. A response or a
-    refusal that is stored stays as it is, so another list needs a new sink ID.
+    refusal that is stored stays as it is. The list is part of the sink's
+    identity, so another list starts without them (EFFECT-1).
   - Cookies and the headers of HTTP authentication can be in neither list, nor
     can any name that contains `cookie`, `authenticat` or `authoriz`. The
     compiler refuses the request, and the server does not start with such a
-    binding.
+    service.
   - Each byte of a header is the character with the same number, as in the
     `Headers` of the Fetch standard.
   - The status and the headers have the label of the body.
@@ -346,16 +387,21 @@ leaves from a handler's commit.
   identifier minted from the marker (DATA-17), so the event is admitted once
   however often the firing is delivered (VIEW-65). The key is the instance, the
   call site, the owning row, the user in the user scope, and the author's key.
-  It holds no digest of the event and no label class: the event is computed
-  once, by the firing's handler, as the firing's acting principal. A marker is
-  owned by the instance or the row its call belongs to (DATA-77). It is removed
-  with its owner and returns with it on an undo or a recovery, and nothing else
-  removes one, so no retention makes a key send twice. A marker whose key names
-  a user is in that user's partition. A firing is held to the budget and the
-  hop limit of every rule (VIEW-69, VIEW-70). A firing past the hop limit is
-  refused, and so is one that its refusal causes, until no call has an event
-  left to send. Each firing carries the label of what triggered it (VIEW-68),
-  so the verb's handler writes only where that label may flow.
+  A value of a literal union contributes its text to the author's key. Adding
+  another text leaves markers under these keys valid. If no such marker is
+  found, the engine looks for a marker under the text's current position in
+  the union. After reordering, a marker stored by position can match a
+  different text or go unmatched. The key holds no digest of the event and
+  no label class. The event is
+  computed once, by the firing's handler, as the firing's acting principal. A
+  marker is owned by the instance or the row its call belongs to (DATA-77). It
+  is removed with its owner and returns with it on an undo or a recovery, and
+  nothing else removes one, so no retention makes a key send twice. A marker
+  whose key names a user is in that user's partition. A firing is held to the
+  budget and the hop limit of every rule (VIEW-69, VIEW-70). A firing past the
+  hop limit is refused, and so is one that its refusal causes, until no call
+  has an event left to send. Each firing carries the label of what triggered
+  it (VIEW-68), so the verb's handler writes only where that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
@@ -388,7 +434,14 @@ leaves from a handler's commit.
   then carries no more than the ceiling admits (IDENT-26), so a run under a
   ceiling cannot read what would make its result unreadable where the ceiling
   says it must be readable. With no ceiling stated, the result and the
-  progress carry the label of what the run read. An input reaches the run as a
+  progress carry the label of what the run read. Where not everyone may read
+  the request's space, the prompt and the inputs carry the label of what that
+  space governs (D38). A stated ceiling then admits what the space governs
+  too, the harness reads the request in a session bounded by the requester,
+  and what the run writes back needs no label for what the space already
+  governs. A profile whose ceiling does not admit that label ends the
+  request before the first model request, and the error says which settings
+  prevent it. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. No part of the prompt is a
@@ -399,9 +452,12 @@ leaves from a handler's commit.
   request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
-  response row, and a run that fails or is canceled gives an error. While no
+  response row, and a run that fails or is canceled gives an error. A harness
+  that ends a request without a run records the reason as plain text, which is
+  no JSON and so no result, and the call reads it as its `error`. While no
   harness holds the requester's chain, the request waits and the call reads as
-  pending. What a person is shown about a request that waits, and where they
+  pending. A deployment without an agent queue stores no request, and the call
+  reads as the error `unsupported`. What a person is shown about a request that waits, and where they
   add a harness, is their home pattern's to decide: it has the notices in the
   home to show it from (EFFECT-64), and the engine holds nothing more for it
   ([SHARE-2](23-sharing-and-invitations.md)).
@@ -419,9 +475,9 @@ leaves from a handler's commit.
   passes it into another run's prompt passes context.
 - **EFFECT-64.** Each request to the harness's sink is announced in its
   requester's home space. In the commit that writes a request's row, the
-  connector writes an event for the `HarnessRequests` instance of the
-  requester's home space ([XSPACE-10](12-across-spaces-and-servers.md)), with
-  the requester as its acting principal. The event adds a _notice_: the
+  connector writes an event for the root instance of the requester's home
+  space ([XSPACE-10](12-across-spaces-and-servers.md)), with the requester as
+  its acting principal. The event adds a _notice_: the
   request's identifier and a reference to the request's row (DATA-16). A
   notice holds no part of the prompt, no input, and no result. A person's home
   space is found from their principal alone (DATA-90), so a harness that
@@ -435,8 +491,23 @@ leaves from a handler's commit.
   identifier, the addresses of its space and its queue, and its status, so
   that the person can find a request that has ended. A third event removes the
   run when the request's row is removed. A notice or a run is a row of the
-  requester's home and is read by nobody else. Where the requester has no home
-  space, no notice is written and the request waits.
+  requester's home and is read by nobody else: its values, and the fact that
+  the event ran, carry the requester's private label, whatever the home's
+  pattern declares. A home can run another version of the server's pattern, or
+  a pattern of its owner's. The server sends the event to the verb
+  `announceAgent` of the installed plan and finds the arguments `queue`,
+  `requestId`, `space` and `status` by name in the lock that the plan was saved
+  with. Where the requester has no home space, or its pattern has no such verb
+  that takes these texts and needs no other argument and no reviewed press, no
+  notice is written. The request waits in its queue, and a verb that the home
+  gets later does not learn of it. An event that the home does not take stays
+  with the request. That happens for example while this build refuses the
+  home's plan, or where the pattern writes the notices to a field that does not
+  declare the requester as its only reader. Such a field admits neither the
+  notice nor the fact that a request was made in another space (PLAN-87). The
+  server sends the event again, with the request's latest status, when the
+  space of the request next delivers effects or is opened. A change of the
+  home alone does not send it.
 
 ### Streaming
 
@@ -613,6 +684,103 @@ and the server treats its events as it treats any session's.
   cancellation commits, `claim`, `renew`, `recordProgress` and `recordResult`
   are refused, so an expired lease cannot be taken over. A claim that commits
   first does not prevent the cancellation.
+- **EFFECT-84.** A request can have a _lease_, with which the harness of the
+  person who asked takes it from the space that asked. A lease is a row of the
+  space's store beside the outbox request. It records who holds the request and
+  until when, how often it was claimed, the holder's latest milestone, and the
+  result. The space instance shows the leases in the view `requests` and
+  changes them with these verbs:
+
+  | Verb | Arguments | Admitted |
+  | --- | --- | --- |
+  | `claim-request` | `requestId`, `leaseMs?` | If the request waits or its lease has ended |
+  | `renew-request` | `requestId`, `leaseMs?` | From the holder, before the lease ends |
+  | `report-request` | `requestId`, `message` | From the holder, before the lease ends |
+  | `settle-request` | `requestId`, `result` | From the holder, before the lease ends |
+  | `cancel-request` | `requestId` | If the request waits or is claimed |
+  | `remove-request` | `requestId` | Once the pattern that asked has applied the answer |
+
+  The holder is the session's signing key. `leaseMs` is 30,000 if absent and at
+  most 300,000. The first of `cancel-request` and `settle-request` to commit
+  stands. After the time for an answer has passed, only `remove-request`
+  changes the lease. A lease that ends says nothing about the run, so the
+  number of claims is no count of failures. Nothing is written when a lease
+  ends or the time for an answer passes. A session that has the row compares
+  `leaseUntilMs` and `expiresAtMs` with its clock.
+
+  `remove-request` deletes the text of the request, the milestone, the result
+  and the answer. The outbox keeps the request's key and the digest of its text,
+  so the same request is never sent again. The lease keeps its label
+  (EFFECT-85), and is never opened again. The files that the space keeps for a
+  restore and its history hold the deleted texts until their own retention ends.
+
+  The history of the space records each step of a lease, but not that a lease
+  was opened. A store that replays the history has every lease that had a step
+  (`leases.rs`, `the_steps_in_the_history_keep_their_bytes`). A lease without a
+  step has to be opened again.
+
+  The stock connector opens no lease. Its requests are rows of
+  `HarnessRequests` (EFFECT-55).
+- **EFFECT-85.** The view `requests` and the verbs of EFFECT-84 serve the
+  person who asked, while they are a member of the space, and a session that
+  acts for them
+  ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)). The view
+  needs a role that can read. Such a session can send the verbs that its
+  delegation names, also `cancel-request` and `remove-request`, because an
+  agent has the access of its person. An owner of the space has no part in
+  these requests.
+
+  Labels decide what the view shows. The prompt, the inputs, the tools, the
+  profile and the schema have the label of the request. The instance that asked
+  also has the label of its existence. A lease has one label for the state, the
+  claims, the times, the milestone and the result, because the course of a run
+  can depend on what the run read. It is at first the label that the pattern
+  declared for the answer. If the request declares no ceiling, each milestone
+  and the result add the read limits that the session which wrote them stated
+  when it opened (IDENT-26). Nothing takes them away again, also not a claim by
+  another harness, which is admitted only because the run before it did not
+  settle.
+
+  A value that the session may not read is absent, and the rest of the row
+  stays. A session that may not read the request sees no row. If the first
+  milestone adds limits that a session does not meet, the state disappears for
+  that session, which tells it that a run wrote something (IDENT-26). A text of
+  more than 1,048,576 UTF-16 units is absent too, because no message carries it.
+
+  The requests that wait for an answer come first in the view, the oldest
+  first, and then the others, the latest first. A page of the space instance
+  ends early where the values of its rows would exceed 4 MiB together, and says
+  that there are more. If a request ends while a reader goes through the pages,
+  its row moves, and the pages after it can leave out rows. A reader that needs
+  all of them starts again with the first page.
+
+  What a harness writes has the label that the request declared for its answer.
+  A session whose read limits exceed that label writes nothing. A run without a
+  declared ceiling can still report and settle, and its limits are added to the
+  label of the lease (IDENT-26). Everybody who may read a request sees that it
+  was removed, and knows then that the pattern had its answer. So a session can
+  remove a request only if it may read the state, and one that acts for the
+  person only if its read limits do not exceed the label of the request.
+
+  A verb that is not admitted gets one of these replies (CALL-14):
+
+  | Reply | When |
+  | --- | --- |
+  | `not-found` | The request does not exist, was removed, is somebody else's, or is one that the session may not read, or the delegation does not admit the verb |
+  | `policy` | The session's read limits exceed the label of what it would write, the session would tell a state that it may not read, or the request no longer meets the rules of its sink |
+  | `invalid` | The arguments do not have the declared form, or a lease is longer than 300,000 milliseconds |
+  | `budget` | The result is larger than the sink's responses may be |
+  | `guard` | The state of the request does not admit the step, or the time for an answer has passed |
+
+  An outcome that tells the state of a request is `Undisclosed` (CALL-16) for a
+  session that may not read the state, whether the step committed or not.
+
+  A session whose bound on reads does not admit the space
+  ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)) does not
+  have the view. It can still send the verbs, because a harness writes a public
+  answer through a session with a public bound. Each outcome is `Undisclosed`
+  for it, and it gets `not-found` in place of `policy` and `budget`. Another
+  session of the harness, which reads for the person, looks up the outcome.
 
 ### Results that are large
 
@@ -670,6 +838,41 @@ to them.
   the hash, the media type, the size, and a time at which it lapses. The
   response is the same in bytes and in what it does whether or not the
   store already held those bytes.
+- **EFFECT-76.** A client may instead give the server the web address of a
+  picture, in the body of a request that is authenticated as an upload is.
+  The server downloads the picture, stores it as an upload of the session's
+  principal, and returns a receipt as for an upload. The receipt's code also
+  covers that the server downloaded the file, so the label of the stored
+  picture says so (LABEL-105).
+  - A person and a session that acts for one may both make the request. The
+    owner ruled on 2026-12-25 that an agent's request for a picture is treated
+    as its request for text. An agent chooses the address itself and could
+    write into it what it has read. As for text, that is checked where the
+    agent runs: a tool of the harness that asks for this download has the
+    destination `open-internet` in its profile entry, so AGENT-56 applies to
+    it as to `web_fetch`. No tool of the harness asks for it yet. **The server
+    makes no such check**, since it does not know what the agent has read. The
+    host lets no pattern supply the address (CLIENT-92).
+  - The server checks the role before it resolves the address, and again before
+    it stores the file.
+  - The request is a GET with no cookie, credential, referrer or body, over
+    HTTP or HTTPS. Its `User-Agent` is the same for every person and server.
+    The server resolves the host itself, refuses the address unless every
+    answer is a public address that is on none of its own networks, and
+    connects to the answer it checked. It does the same for each redirect,
+    and follows at most five.
+  - The server reads no more than one file's size allows, and stops after 30
+    seconds or when the session closes. It makes one such request at a time
+    for a principal, and at most 16 at a time in all. A name lookup that the
+    operating system cannot stop counts until it ends.
+  - The bytes decide whether the reply is a picture, and which media type the
+    file has. PNG, JPEG, GIF and WebP are pictures here. SVG is not, because
+    an SVG document can hold text and script. The type that the reply
+    declares decides nothing.
+  - A refusal says whether the reply was too large or was no picture. It
+    gives one answer for an address that is not public, a host that does not
+    answer, and a reply with an error status. No event, label or log has the
+    address, and the response does not repeat it.
 - **EFFECT-58.** An event's argument of type `BlobRef` that a client
   supplies carries a receipt. Admission verifies the receipt's code, and
   that it names this space and the acting principal and has not lapsed.
@@ -701,7 +904,8 @@ to them.
   for bytes that no row ever held. Removing the last row that holds a
   file therefore removes the file's bytes. A row brought back by an undo
   or a recovery after its bytes were removed holds a reference whose
-  fetch is refused (EFFECT-59).
+  fetch is refused (EFFECT-59). The retention time is not shorter than the
+  history window (STORE-64), so an undo also brings back a file.
 
 ## Failure modes this design rules out
 
@@ -719,6 +923,8 @@ to them.
 | A generation runs again each time a view is opened or an event is retried | EFFECT-10, EFFECT-24, EFFECT-52 | T-EFFECT-5, T-EFFECT-15 | B-114 |
 | A long loop in a handler holds the space's sequencer | EFFECT-18, EFFECT-39 | T-EFFECT-12 | A-344 |
 | Many responses arrive together, and every event of the space waits until all are stored | EFFECT-83 | T-EFFECT-24 | None |
+| Two harnesses of a person carry out one request, or somebody else's harness takes it | EFFECT-84, EFFECT-85 | T-EFFECT-25, T-EFFECT-27 | None |
+| The state of a run shows a session something that it may not read | EFFECT-85 | T-EFFECT-26 | None |
 | A stream's clearance is checked when a viewer subscribes and never again | EFFECT-33 | T-EFFECT-10 | C-166 |
 | Streaming is specified against a model of a stream, with no connector, no network, and no frame | T-EFFECT-10, T-EFFECT-17 | T-EFFECT-10 | C-166 |
 | The timing of a request reveals data that does not flow to its sink | EFFECT-17, LABEL-55 | T-EFFECT-8 | A-115 |
@@ -748,10 +954,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   times out, and one that closes its socket: each attempt has a recorded
   outcome, retries follow the sink's policy, and no request is left without a
   state in the database.
-- **T-EFFECT-4. Authority at dispatch.** Between commit and dispatch: a
-  grant is revoked, the principal loses its role, the request is canceled,
-  and the request expires. In each of the four cases nothing is sent and the
-  response is an error.
+- **T-EFFECT-4. Authority at dispatch.** Between commit and dispatch: the
+  space of a request to a sink whose recipient is everyone becomes private,
+  the principal loses its role, the request is canceled, and the request
+  expires. In each of the four cases nothing is sent and the response is an
+  error.
 - **T-EFFECT-5. Demand.** With no consumer, zero requests. A consumer
   appears: one request. A second consumer of the same label class: still
   one. A consumer of another label class: a second request. The consumer
@@ -760,7 +967,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   ask for the same digest, and one changes to another digest before an
   attempt is reserved: the request is not canceled. A row changes from one
   digest to another and back before an attempt is reserved: one request is
-  pending for the first digest at the end.
+  pending for the first digest at the end. The person who created the
+  instance leaves the space while the service works: the page shows the
+  answer, and the next request is sent for the owner. The operator removes
+  the service while a request waits: its value reads as an error.
 - **T-EFFECT-6. A request that changes quickly.** Twenty changes to a request
   value in one second issue the number of requests the coalescing interval
   allows. The value never shows a response for a digest other than the
@@ -814,9 +1024,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   refused, and the dialog shows the refusal.
 - **T-EFFECT-14. Decoding.** A response that does not match the declared
   type yields a response of kind `error` and no value of that type. A header
-  that the request and the binding list arrives, with the values of a repeated
+  that the request and the service list arrives, with the values of a repeated
   one joined. One that the request does not list and `Set-Cookie` do not. A
-  request for a header that the binding does not list is not sent.
+  request for a header that the service does not list is not sent.
 - **T-EFFECT-15. Once.** A generated image: the view is closed and reopened
   during generation, the event that started it is delivered again, and the
   server restarts. The connector records one generation, and the row holds a
@@ -833,9 +1043,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   composed into one string with other text. A changing call the run makes on
   either is refused, and its result is still written. Ben marks Ana's task
   ready: the run is Ben's, Ana's text is quoted material to it, and it
-  changes nothing. Editing the text starts no second run, and
-  changing the key starts one. With no harness holding the requester's chain,
-  the call reads as pending, and a harness that is given the chain later
+  changes nothing. Editing the text starts no second run, and changing the key
+  starts one. In a deployment without an agent queue the call reads as the
+  error `unsupported`. With a queue and no harness that holds the requester's
+  chain, it reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a
   derived value. A run given a list through `inputs` reads its rows as the
   requester, a row the requester may not read is refused to it, and the
@@ -858,7 +1069,7 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request that waits. With `PerUser` around the result type, Ana and Ben each
   get a run on their own harness when each first opens the view, each result
   is in its owner's partition and is shown to its owner alone, and Cy, who
-  never opens it, has none. Dee, who has no grant to send to the harness,
+  never opens it, has none. Dee, who may read the space and not write in it,
   reads the call as pending and then as an error with the refusal's reason,
   and no request row is written for Dee.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
@@ -883,6 +1094,15 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   A page that shows a file of another space gives its bytes to a reader
   with a role in both spaces, and refuses a reader without one in the
   other space.
+  A writer has the server add a picture by its address, and its event stores
+  the file that a second member fetches. The label of the stored picture says
+  that it is from the web, and no part of it is the address. An address on the
+  server's own machine or a private network, one that redirects there, a reply
+  over the size bound, a reply that is not a picture, and a reply with an error
+  status each store nothing, and the server connects to no address that is
+  not public. The server makes no request for a `reader`, or while it already
+  makes one for the same principal. It makes one for a session that acts for a
+  writer.
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
@@ -911,6 +1131,34 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   acting for the requester, another writer and that writer's agent are refused
   both verbs. A request that has not ended cannot be removed. After every
   request is removed the queue is empty and the responses remain.
+- **T-EFFECT-25. One harness of the person carries out a request.** A space has
+  a leased request of Ada. Ada reads it as waiting, with its prompt. Ben, who
+  can write in the space, and Ben's harness see no row, and their verbs find no
+  request. The verbs of a harness that may read Ada's private values are
+  refused, because the pattern declared the answer public. Ada's first harness
+  claims the request, and the claim of the second is refused. Only the holder
+  of the lease can renew, report and settle. After the lease ends, the second
+  one claims the request, and the first can do nothing more. A milestone that
+  is sent twice as one event counts once. Ada reads the milestone and the
+  result. A lease above 300,000 milliseconds is invalid, a result above the
+  sink's limit is refused, and so is a removal before the pattern has the
+  answer. After that a harness removes the request, the other one gets the same
+  outcome for the same event, and nobody finds the request again.
+- **T-EFFECT-26. A delegation limits what a harness sees and does.** A request
+  names no read ceiling. A session whose delegation names no verb reads the
+  state and claims nothing. A harness that may read only public values claims
+  the request. Its run, which may read Ada's values, reports. The harness then
+  sees the prompt, and neither the state nor a milestone, also not one that it
+  reports itself. It cannot remove the request. A session of Ada herself that
+  reads only public values also sees no state and cannot remove it. A second
+  harness that may read only public values takes the request over after the
+  lease has ended, and sees no more. The outcomes of the verbs of both are
+  undisclosed, those that commit and those that are refused, also to another
+  session that sends the same event. Ada reads the milestones and the result.
+- **T-EFFECT-27. A canceled request takes no result.** An agent that acts for
+  Ada cancels a request that a harness holds. The harness can neither settle
+  nor claim it, and the view shows it as canceled. It also does so if the
+  prompt is longer than a message can carry, and leaves the prompt out.
 
 ## Interfaces to other modules
 
@@ -945,9 +1193,14 @@ supplier's integrity counted.
 
 ## Open questions
 
-- **Who pays for a request that demand triggers.** EFFECT-53 makes the
-  payer configuration. Which payer is the default, and who may change it,
-  are not decided.
+- **Who pays for a request that demand triggers.** EFFECT-53 names the
+  person who created the instance. Change 2a of
+  [the plan for services](../../plans/runtime-layers/06-services.md) counts
+  the request for the person whose page is open.
+- **What an agent writes into a web address.** What an agent has read should
+  mark what it writes, so that the server can compare an address that the
+  agent writes with the open internet itself. This is one piece of work for
+  text and for pictures (EFFECT-23, EFFECT-76), and neither waits for it.
 - **Read-only access to SQLite for connectors.** A connector may need to
   read a space's data from outside the engine. If it does, it reads a
   snapshot through an interface that enforces labels, and never the store's
@@ -960,11 +1213,8 @@ supplier's integrity counted.
   looked at again once the workloads run.
 - **What the sink learns.** A sink sees that a request was made and when.
   For a request per viewer it may also learn who looked. Issuing on demand
-  is permitted only for a sink whose binding allows it (EFFECT-21). The
-  default is that a binding states two things, both off unless set: that
-  requests triggered by demand may be sent, and that a request made for
-  one viewer may be sent. What more a binding has to state is looked at
-  again once connectors exist.
+  is permitted only for a repeatable sink (EFFECT-21). Whether a service has
+  to state more is looked at again once connectors exist.
 - **The freshness bucket.** Whether buckets are aligned across call sites or
   offset per call site changes how many requests leave at a boundary, and
   what their timing reveals.
@@ -984,6 +1234,6 @@ supplier's integrity counted.
 - **The size of one file, and uploads that resume.** The size bound is
   configuration with no default, and EFFECT-57 sends a file in one
   request.
-- **Binding a sink.** EFFECT-1 makes the binding a row. What a person sees
-  when a pattern asks for a sink the space has not bound is a product
-  decision.
+- **A name without a service.** What a person sees when a pattern asks for a
+  service that the deployment does not have is a product decision. The value
+  reads as an error (EFFECT-1).

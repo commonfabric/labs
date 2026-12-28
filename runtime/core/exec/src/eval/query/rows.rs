@@ -101,6 +101,8 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
+            writes: Default::default(),
         };
         let prepared = read.prepare(query, steps);
         let prepared = prepared.map_err(|refusal| read.refused(refusal))?;

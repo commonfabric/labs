@@ -62,13 +62,13 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
     let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
     let start = now() / 1000 * 1000;
     let month = 30 * 86_400_000u64;
-    let link = |issuer, kind, start, lifetime| {
+    let scoped = |issuer, kind, scope, start, lifetime| {
         Delegation::issue(
             &key(issuer),
             key(2).did().clone(),
             Some(key(99).did().clone()),
             kind,
-            Scope::ALL,
+            scope,
             start,
             Some(start + lifetime),
         )
@@ -76,7 +76,17 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         .encode()
         .unwrap()
     };
-    let grant = link(1, Kind::Represents, start, month);
+    let link = |issuer, kind, start, lifetime| scoped(issuer, kind, Scope::ALL, start, lifetime);
+    // The scope that the browser shell gives a device.
+    let device = Scope {
+        further: false,
+        ..Scope::ALL
+    };
+    let grant = scoped(1, Kind::Represents, device.clone(), start, month);
+    let reader = Scope {
+        role: commonfabric_core_identity::Role::Reader,
+        ..device
+    };
     let enroll = |chain, home| {
         open_enrolled(
             server.addr,
@@ -105,6 +115,10 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         ),
         (link(1, Kind::ActsFor, start, 60_000), genesis(1, 1, start)),
         (
+            scoped(1, Kind::Represents, reader, start, month),
+            genesis(1, 1, start),
+        ),
+        (
             link(1, Kind::Represents, start, month + 1000),
             genesis(1, 1, start),
         ),
@@ -121,8 +135,11 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         server.open(2, vec![grant.clone()]).await.1,
         Control::Refused { .. }
     ));
-    for time in [start, start + 1] {
-        let (_, reply, _) = enroll(grant.clone(), genesis(1, 1, time)).await;
+    for (chain, time) in [
+        (grant.clone(), start),
+        (link(1, Kind::Represents, start, month), start + 1),
+    ] {
+        let (_, reply, _) = enroll(chain, genesis(1, 1, time)).await;
         assert!(matches!(reply, Control::Welcome { .. }));
     }
     assert!(matches!(
@@ -331,6 +348,68 @@ async fn a_revocation_ends_an_agents_month_of_access_at_once() {
         server.open(2, chain).await.1,
         Control::Refused { .. }
     ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_delegation_that_home_holds_is_rejected_and_leaves_no_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::Represents,
+        Scope::ALL,
+        start,
+        Some(start + 60_000),
+    )
+    .unwrap();
+    let arguments = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(link.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+    let record = |n| {
+        event(
+            home,
+            n,
+            SpaceVerbId::RecordDelegation,
+            arguments.clone(),
+            None,
+        )
+    };
+    assert!(matches!(
+        invoke(&mut owner, record(7)).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+
+    let file = sharded_path(&temp.path().join("directory/data"), home.0).join("space.sqlite");
+    let store =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    // Every connection sees another's commit as a new version.
+    let version = || -> i64 {
+        store
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = version();
+    for _ in 0..2 {
+        assert!(matches!(
+            &invoke(&mut owner, record(8)).await.replies[0].kind,
+            Outcome::Rejected { reason } if reason.class() == ReasonClass::Guard
+        ));
+    }
+    assert_eq!(version(), before);
+    // The same event still returns its own outcome.
+    assert!(matches!(
+        invoke(&mut owner, record(7)).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    drop(store);
     server.stop().await;
 }
 
@@ -614,6 +693,9 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         br#""Deleted""#,
     )
     .unwrap();
+    // A stop interrupted the removal of a third space.
+    let moved = root.join("data").join(format!(".tmp-{}", hex(&id(12))));
+    fs::create_dir(&moved).unwrap();
     remove_catalog(&root);
     fs::write(root.join("catalog.sqlite"), [b'x'; 4096]).unwrap();
     for _ in 0..2 {
@@ -622,6 +704,7 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         };
         assert!(refusal.to_string().contains("catalog.sqlite"), "{refusal}");
         assert!(data.iter().all(|d| d.join("space.sqlite").is_file()));
+        assert!(moved.exists());
     }
 
     // The registrations give the catalog again, and with it the deletion that
@@ -631,6 +714,7 @@ async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
         drop(Directory::open(&root, policy()).unwrap());
         assert!(data[0].join("space.sqlite").is_file());
         assert!(!data[1].exists());
+        assert!(!moved.exists());
     }
 }
 
@@ -1106,6 +1190,8 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
         .copied()
         .chain(core::following::VIEWS.iter().map(|v| v.1))
         .chain(core::following::VERBS.iter().map(|v| v.0))
+        .chain([core::requests::VIEW.1])
+        .chain(core::requests::VERBS.iter().map(|v| v.0))
         .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
         .filter(|name| {
             !matches!(

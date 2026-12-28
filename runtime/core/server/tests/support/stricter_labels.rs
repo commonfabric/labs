@@ -143,7 +143,7 @@ struct Shelf {
 }
 
 /// Whether a message holds `text`, in either of its two encodings.
-fn holds(bytes: &[u8], text: &str) -> bool {
+pub(super) fn holds(bytes: &[u8], text: &str) -> bool {
     let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
     holds(&units) || holds(text.as_bytes())
@@ -538,61 +538,70 @@ async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
     shelf.server.stop().await;
 }
 
-/// The rows of a deleted field or list stay stored. On a branch from before the save
-/// they keep the rule of the last version that had the field or the list. The version
-/// that deletes them declares no rule at all.
+/// The rows of a deleted list stay stored. A deleted field loses its values, and a branch
+/// restores the value of a row that changed after the fork from the log. Both keep the
+/// rule of the last version that had the field or the list. The version that deletes them
+/// declares no rule at all.
+///
+/// A branch opens no page of an instance for anybody if a list was deleted and its earlier
+/// versions declare it differently. So the test does not ask what the owner sees of a list.
 #[tokio::test]
 async fn a_private_field_stays_private_after_a_save_deletes_it() {
-    let page = [LIST, "{s.items.map(item => <i>{`rank ${item.rank}`}</i>)}"].concat();
+    let push = r#"s.items.push({ rank: 1, text: "alpha" });"#;
+    let change = r#"
+    for (const item of s.items) item.text = "beta";
+    if (s.items.length === 0) s.items.push({ rank: 1, text: "alpha" });
+"#;
+    let source = SHELF.replace("PAGE", LIST).replace(push, change);
     let field = [
         ("rank: number; text: Words<string>", "rank: number"),
-        (r#"{ rank: 1, text: "alpha" }"#, "{ rank: 1 }"),
+        (change, "s.items.push({ rank: 1 });"),
         (LIST, ""),
     ];
     let list = [
         ("items: Items<Default<Item[], []>>;", ""),
-        (r#"s.items.push({ rank: 1, text: "alpha" });"#, ""),
-        (page.as_str(), ""),
+        (change, ""),
+        (LIST, ""),
     ];
     for (deleted, edits) in [("field", field), ("list", list)] {
-        let mut shelf = Shelf::start(&page).await;
+        let mut shelf = Shelf::open(source.clone(), false).await;
         shelf.promote().await;
         let mut branches = Vec::new();
         for person in [OWNER, OTHER] {
             branches.push((person, shelf.fork(person, 20 + person).await));
         }
-        let view = shelf.view("[UI]");
+        invoke_unit(&mut shelf.owner, shelf.shelf, "add", 6).await;
         shelf.restrict(&["Words"], &[]).await;
         shelf.restrict(&[], &edits).await;
         for (person, branch) in branches {
             let case = format!("{deleted} deleted, person {person}");
-            let page = shelf.page(person, Some(branch), shelf.shelf, view).await;
-            // A branch can refuse everybody a page that shows a deleted field.
-            let Some(page) = page else {
-                assert_eq!(deleted, "field", "{case}");
-                continue;
-            };
-            assert_eq!(holds(&page, "list alpha"), person == OWNER, "{case}");
-            assert!(holds(&page, "rank 1"), "{case}");
+            let private = shelf.shows(person, Some(branch), "[UI]", "list alpha");
+            let private = private.await;
+            assert!(person == OWNER || !private, "{case}");
+            if deleted == "field" {
+                assert_eq!(private, person == OWNER, "{case}");
+                let title = shelf.shows(person, Some(branch), "title", "alpha").await;
+                assert!(title, "{case}");
+            }
         }
         shelf.server.stop().await;
     }
 }
 
 /// A server that cannot read the version of the page does not know the rules for
-/// the list that the page gave away. It withholds the list, and the rest of the
-/// instance's page opens.
+/// the list that the page gave away. It withholds the list, and an output of the
+/// instance that does not show the list still opens.
 #[tokio::test]
 async fn a_list_is_withheld_if_the_version_of_its_owner_cannot_be_read() {
     use commonfabric_core_ir::plan::{PlanHash, UNREADABLE};
-    // The name belongs to the instance, and no constant of a handler holds it.
     let source = LENDER
         .replace("LentState = {", "LentState = { name: string;")
-        .replace("<div>", "<div><p>{s.name}</p>")
+        .replace("    [UI]: <div>", "    name: s.name,\n    [UI]: <div>")
         .replace("Lent({", "Lent({ name: `name ${s.lines.length}`,");
     let mut shelf = Shelf::open(source, false).await;
     let lent = shelf.lend().await;
-    let view = shelf.lock.views.active["entry#Lent.[UI]"];
+    let [name, list] =
+        ["name", "[UI]"].map(|v| shelf.lock.views.active[&format!("entry#Lent.{v}")]);
     shelf.restrict(&["Words"], &[]).await;
     let describe = Describe {
         request_id: 1,
@@ -606,10 +615,10 @@ async fn a_list_is_withheld_if_the_version_of_its_owner_cannot_be_read() {
             UNREADABLE.lock().unwrap().insert(version);
             shelf = shelf.restart().await;
         }
-        let page = shelf.page(OWNER, None, lent, view).await.unwrap();
-        assert!(holds(&page, "name 1"), "readable: {readable}");
-        assert_eq!(holds(&page, "alpha 0"), readable);
-        assert_eq!(holds(&page, "rank 1"), readable);
+        let shown = shelf.receives(OWNER, None, lent, list, "alpha 0").await;
+        assert_eq!(shown, readable);
+        let named = shelf.receives(OWNER, None, lent, name, "name 1").await;
+        assert!(named, "readable: {readable}");
     }
     UNREADABLE.lock().unwrap().remove(&version);
     shelf.server.stop().await;

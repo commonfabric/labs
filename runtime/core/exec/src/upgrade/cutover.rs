@@ -593,15 +593,22 @@ impl<'s> UpgradeSpace<'s> {
         {
             return Ok(sequencer.submit(events, &mut run, options)?);
         }
-        // The commit checker sees only applied handlers whose guards passed.
-        // Mark deletions even when an inherited row has no local copy yet.
-        let deletes = std::cell::RefCell::new(BTreeSet::new());
+        // The commit checker sees only handlers whose guards passed. The
+        // sequencer can still refuse the later ones when the batch exceeds its
+        // page bound, so each event keeps its own deletions. Mark them
+        // even when an inherited row has no local copy yet.
+        let deletes = std::cell::RefCell::new(Vec::new());
         let mut check = options.check;
         let mut record = |event: &QueuedEvent, view: &OverlayView<'_>, overlay: &EventOverlay| {
             if let Some(previous) = check.as_deref_mut() {
                 previous.check(event, view, overlay)?;
             }
-            deletes.borrow_mut().extend(overlay.deletes.iter().copied());
+            let actor = PrincipalId(event.principal);
+            if !overlay.deletes.is_empty() {
+                deletes
+                    .borrow_mut()
+                    .push((event.ingress, actor, overlay.deletes.clone()));
+            }
             Ok(())
         };
         let previous = options.write_plane;
@@ -614,10 +621,15 @@ impl<'s> UpgradeSpace<'s> {
                 value: Stored::Unit,
                 label: 0,
             };
-            for &(key, id) in deletes.borrow().iter() {
-                writer.handle_state(deletion(key), Id::from_bytes(id), &marker, |_, _| {
-                    Ok(marker.clone())
-                })?;
+            for (ingress, actor, rows) in deletes.borrow().iter() {
+                if writer.applied_batch(*ingress, *actor)?.is_none() {
+                    continue;
+                }
+                for &(key, id) in rows {
+                    writer.handle_state(deletion(key), Id::from_bytes(id), &marker, |_, _| {
+                        Ok(marker.clone())
+                    })?;
+                }
             }
             Ok(())
         };
@@ -635,7 +647,17 @@ impl<'s> UpgradeSpace<'s> {
         };
         let mut report = sequencer.submit(events, &mut run, options)?;
         let mut changes: BTreeSet<_> = report.changed.into_iter().collect();
-        changes.extend(deletes.into_inner());
+        let applied: BTreeSet<_> = report
+            .outcomes
+            .iter()
+            .filter(|(_, outcome)| outcome.applied())
+            .map(|&(ingress, _)| ingress)
+            .collect();
+        for (ingress, _, rows) in deletes.into_inner() {
+            if applied.contains(&ingress) {
+                changes.extend(rows);
+            }
+        }
         report.changed = changes.into_iter().collect();
         Ok(report)
     }

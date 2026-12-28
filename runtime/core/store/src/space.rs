@@ -3,6 +3,7 @@
 mod delegation;
 pub mod follow;
 pub(crate) mod genesis;
+pub mod leases;
 pub(crate) mod replay;
 pub mod writer_audit;
 

@@ -828,7 +828,7 @@ fn an_embedded_pattern_that_receives_other_data_is_listed() {
     assert!(!found.iter().any(|(kind, ..)| writes(kind)), "{found:?}");
 }
 
-/// T-LIFE-31. What a compiler loosens counts in the plan that forbids it and in each
+/// T-LIFE-32. What a compiler loosens counts in the plan that forbids it and in each
 /// plan that this one links, also where the root did not change itself.
 #[test]
 fn a_plan_forbids_a_later_compile_to_loosen_it_and_what_it_links() {

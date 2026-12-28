@@ -4,6 +4,7 @@ use crate::{
     AUTHORING_MODULE, Analysis, Diagnostic,
     frontend::{Exports, Origin, literal},
     limits::Budget,
+    lines::Lines,
     resolve::Path,
     table,
 };
@@ -28,6 +29,7 @@ mod groups;
 pub(crate) mod matches;
 mod temporal;
 pub(crate) use bodies::finite;
+pub(crate) use calls::OPENS_ONE_TYPE;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 pub(crate) use temporal::{DateUse, Temporal};
@@ -303,8 +305,21 @@ impl Ty {
     pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
+    /// Whether a page can show this value in one place: elements, or an instance
+    /// that can be absent or `null`.
+    pub(crate) fn placed(&self) -> bool {
+        matches!(self, Self::View) || self.shows_instance()
+    }
+    /// Whether this is an instance, or nothing in its place.
+    pub(crate) fn shows_instance(&self) -> bool {
+        matches!(self.present(), Self::Instance(_))
+    }
     pub(crate) fn nullable_view(&self) -> bool {
         matches!(self, Self::Nullable(t) if **t == Self::View)
+    }
+    /// Whether this is a list of elements or of instances.
+    pub(crate) fn placed_list(&self) -> bool {
+        matches!(self.present(), Self::Array(item, _) if item.placed() || item.nullable_view())
     }
     pub(crate) fn printable(&self) -> bool {
         match self {
@@ -491,6 +506,8 @@ pub(crate) struct Taken<'a> {
 
     /// Whether the variable takes one item of `value` after another.
     pub each: bool,
+
+    pub kind: VariableDeclarationKind,
 }
 
 /// A variable that a parameter declares.
@@ -506,6 +523,7 @@ pub(crate) struct Parameter<'a> {
 
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
+    lines: Lines,
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
@@ -534,7 +552,8 @@ pub(crate) struct Source<'a> {
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
-    stable: Set<SymbolId>,
+    /// The names that nothing assigns after their declaration.
+    pub stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
     assigned: Map<u32, SymbolId>,
     /// The variables that a function inside their own function assigns.
@@ -543,6 +562,19 @@ pub(crate) struct Source<'a> {
     calls: Map<u32, usize>,
 }
 impl<'a> Source<'a> {
+    /// An error at the start of `span` in this source, which `file` names.
+    pub(crate) fn error(
+        &self,
+        file: &str,
+        span: Span,
+        rule: &str,
+        message: impl Into<String>,
+    ) -> Diagnostic {
+        let text = self.program.source_text;
+        let position = self.lines.position(text, span.start as usize);
+        Diagnostic::positioned(file, position, rule, message)
+    }
+
     pub(crate) fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
@@ -561,6 +593,7 @@ impl<'a> Source<'a> {
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
+            lines: Lines::new(program.source_text),
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
@@ -606,13 +639,13 @@ impl<'a> Source<'a> {
             }
             AstKind::VariableDeclarator(v) if v.id.get_binding_identifier().is_none() => {
                 if let Some(value) = &v.init {
-                    self.take(&v.id, value, false);
+                    self.take(v, value, false);
                 }
             }
             AstKind::ForOfStatement(f) => {
                 if let ForStatementLeft::VariableDeclaration(left) = &f.left {
                     for v in &left.declarations {
-                        self.take(&v.id, &f.right, true);
+                        self.take(v, &f.right, true);
                     }
                 }
             }
@@ -720,13 +753,14 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn take(&mut self, pattern: &'a BindingPattern<'a>, value: &'a Expression<'a>, each: bool) {
-        let names = pattern.get_binding_identifiers();
+    fn take(&mut self, v: &'a VariableDeclarator<'a>, value: &'a Expression<'a>, each: bool) {
+        let names = v.id.get_binding_identifiers();
         for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
             let taken = Taken {
-                pattern,
+                pattern: &v.id,
                 value,
                 each,
+                kind: v.kind,
             };
             self.taken.insert(symbol, taken);
         }
@@ -792,11 +826,18 @@ pub(crate) struct Facts<'a> {
     /// The type of each variable and parameter, by the position of its name.
     pub bindings: Map<(String, u32), Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    /// Arguments in an event arrow that hold a value of the event, by their
+    /// place, with the name under which the host sends the value.
+    pub event_values: Map<(String, u32, u32), String>,
     /// Calls and properties that `dates.ts` answers, by their place.
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
+    /// Calls of `map` that a page shows and that give instances.
+    pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
+    /// The inputs that each element or call of a pattern gives.
+    pub given: Map<(String, u32), Set<String>>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
     pub instance_args: Map<(String, u32), Ty>,
@@ -808,7 +849,15 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
-    pub handler_returns: Set<(String, u32, u32)>,
+    /// The operand of each `return` of a handler, and whether it calls `open`.
+    pub handler_returns: Map<(String, u32, u32), bool>,
+    /// The handlers that return what `open` gives (LANG-139).
+    pub opened_handlers: Set<(String, u32)>,
+    /// The bodies of functions that can end in more than one place.
+    pub several_ends: Set<(String, u32)>,
+    /// The result of each handler that returns a value before its end, or that
+    /// can end in more than one place.
+    pub handler_results: Map<(String, u32), Ty>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
     /// The calls of `map` over groups that each have a first row (LANG-128).
@@ -831,55 +880,133 @@ pub(crate) struct Generic<'a> {
 struct Instantiation<'a> {
     arguments: Vec<Ty>,
     signature: Ty,
-    /// The types in the body. Empty while this use is selected.
-    body: Facts<'a>,
+    /// Empty while this use is selected.
+    body: BodyFacts<'a>,
+}
+
+/// The facts about the body of a generic function that can depend on its type
+/// arguments.
+#[derive(Default)]
+struct BodyFacts<'a> {
+    expressions: Map<(String, u32, u32), Ty>,
+    bindings: Map<(String, u32), Ty>,
+    calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    dates: Map<(String, u32, u32), DateUse<'a>>,
+    shown: Set<(String, u32, u32)>,
+    issue_attributes: Map<(String, u32), Attributes>,
+    writes: Set<(String, u32)>,
 }
 
 /// The work of moving one fact.
 const FACT_WORK: usize = 32;
 
 impl<'a> Facts<'a> {
+    /// Whether `e` is an assignment, or a call that changes stored data, a
+    /// `Map` or a `Set`. A function that ends with one gives no value.
+    pub fn only_changes(&self, file: &str, e: &Expression) -> bool {
+        match e.get_inner_expression() {
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => true,
+            Expression::CallExpression(c) => {
+                let call = self
+                    .calls
+                    .get(&(file.into(), c.span.start, c.span.end))
+                    .map(|(_, called, _)| called);
+                let Some(Ty::Method(of, name)) = call else {
+                    return false;
+                };
+                match (&**of, name.as_str()) {
+                    (Ty::Map(..), "set") | (Ty::Set(_), "add") => true,
+                    // These give a value, such as the length after a `push`.
+                    (Ty::Array(_, Mode::Mutable), _) => false,
+                    _ => self.writes.contains(&(file.into(), c.span.start)),
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Removes the facts about a part of a file that can depend on a type
-    /// argument, and returns them.
-    fn take(&mut self, file: &str, span: Span) -> Self {
+    /// argument, and returns them. The pattern names every field, so that a new
+    /// one has to go to one of the two groups.
+    fn take(&mut self, file: &str, span: Span) -> BodyFacts<'a> {
+        let Self {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+            // These are about patterns, handlers and views, which no generic
+            // function gives, or are the same for every type argument.
+            presentations: _,
+            never_relax: _,
+            declarations: _,
+            guests: _,
+            conditions: _,
+            event_values: _,
+            public_boundary: _,
+            regions: _,
+            applications: _,
+            given: _,
+            slots: _,
+            bound_contracts: _,
+            instance_args: _,
+            instance_sites: _,
+            listing_permissions: _,
+            record_policies: _,
+            decorated_records: _,
+            sender_handlers: _,
+            handler_returns: _,
+            opened_handlers: _,
+            several_ends: _,
+            handler_results: _,
+            owner_handlers: _,
+            group_maps: _,
+            instance_writes: _,
+            generic: _,
+        } = self;
         let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);
         let sites = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
-        Self {
-            expressions: self
-                .expressions
-                .extract_if(sites.clone(), |_, _| true)
-                .collect(),
-            bindings: self
-                .bindings
+        BodyFacts {
+            expressions: expressions.extract_if(sites.clone(), |_, _| true).collect(),
+            bindings: bindings.extract_if(names.clone(), |_, _| true).collect(),
+            calls: calls.extract_if(sites.clone(), |_, _| true).collect(),
+            dates: dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: shown.extract_if(sites, |_| true).collect(),
+            issue_attributes: issue_attributes
                 .extract_if(names.clone(), |_, _| true)
                 .collect(),
-            calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
-            dates: self.dates.extract_if(sites, |_, _| true).collect(),
-            issue_attributes: self
-                .issue_attributes
-                .extract_if(names.clone(), |_, _| true)
-                .collect(),
-            writes: self.writes.extract_if(names, |_| true).collect(),
-            ..Self::default()
+            writes: writes.extract_if(names, |_| true).collect(),
         }
     }
 
     /// Adds facts that `take` removed. Returns the work.
-    fn put(&mut self, body: Self) -> usize {
-        let work = FACT_WORK
-            * (body.expressions.len()
-                + body.bindings.len()
-                + body.calls.len()
-                + body.dates.len()
-                + body.issue_attributes.len()
-                + body.writes.len());
-        self.expressions.extend(body.expressions);
-        self.bindings.extend(body.bindings);
-        self.calls.extend(body.calls);
-        self.dates.extend(body.dates);
-        self.issue_attributes.extend(body.issue_attributes);
-        self.writes.extend(body.writes);
-        work
+    fn put(&mut self, body: BodyFacts<'a>) -> usize {
+        let BodyFacts {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+        } = body;
+        let count = expressions.len()
+            + bindings.len()
+            + calls.len()
+            + dates.len()
+            + shown.len()
+            + issue_attributes.len()
+            + writes.len();
+        self.expressions.extend(expressions);
+        self.bindings.extend(bindings);
+        self.calls.extend(calls);
+        self.dates.extend(dates);
+        self.shown.extend(shown);
+        self.issue_attributes.extend(issue_attributes);
+        self.writes.extend(writes);
+        FACT_WORK * count
     }
 
     /// Adds a use of a generic function whose body was just checked. `selected`
@@ -888,11 +1015,11 @@ impl<'a> Facts<'a> {
         &mut self,
         key: &Key,
         span: Span,
-        selected: Self,
+        selected: BodyFacts<'a>,
         arguments: Vec<Ty>,
         signature: Ty,
     ) -> usize {
-        let mut body = Self::default();
+        let mut body = BodyFacts::default();
         let mut work = 0;
         if self.generic.contains_key(key) {
             body = self.take(&key.0, span);
@@ -982,6 +1109,15 @@ struct Checker<'a, 'b> {
     session_reads: usize,
     session_bindings: Set<Key>,
     session_guard: bool,
+    /// The expression that stands as a child of an element, just before it is
+    /// checked. A page can show another kind of value in each arm of it.
+    place: Option<Span>,
+    /// What the callback of each `map` that stands as a child returns. Each row
+    /// shows it as a child too.
+    placed_results: Set<(String, u32, u32)>,
+    /// The left side of a logical expression that stands as a child, just before
+    /// it is checked, and the operator.
+    left_side: Option<(Span, &'a str)>,
     /// The spread arguments of calls, by the position of the list.
     spreads: Set<(String, u32)>,
     /// The reads of the first row of a group that has one (only the group of
@@ -989,6 +1125,14 @@ struct Checker<'a, 'b> {
     first_rows: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
+
+    /// Whether the function being checked gives no value where it ends with a
+    /// change.
+    gives_no_change: bool,
+
+    /// Whether nothing uses the result of the next function to check: a handler
+    /// or a callback of `forEach`.
+    result_unused: bool,
     for_each: Option<Span>,
     inline_reducer: Option<&'a FunctionBody<'a>>,
     functions: Vec<(Key, bool)>,
@@ -1031,10 +1175,15 @@ pub(crate) fn check<'a>(
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
+        place: None,
+        placed_results: Set::new(),
+        left_side: None,
         spreads: Set::new(),
         first_rows: Set::new(),
         depth: 0,
         bodies: vec![],
+        gives_no_change: false,
+        result_unused: false,
         for_each: None,
         inline_reducer: None,
         functions: vec![],
@@ -1103,22 +1252,10 @@ impl<'a> Checker<'a, '_> {
         &self.sources[self.file.as_str()]
     }
     fn bad(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Unresolved type",
-            msg,
-        )
+        self.source().error(&self.file, s, "Unresolved type", msg)
     }
     fn error(&self, s: Span, msg: &str) -> Diagnostic {
-        Diagnostic::at(
-            &self.file,
-            self.source().program.source_text,
-            s.start as usize,
-            "Type error",
-            msg,
-        )
+        self.source().error(&self.file, s, "Type error", msg)
     }
     fn step<V>(&mut self, f: impl FnOnce(&mut Self) -> Result<V>) -> Result<V> {
         self.budget.charge(&self.file, 1)?;
@@ -1293,9 +1430,88 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 .into();
+            } else if let Some(reason) = self.unfit(a, b)? {
+                message = reason;
             }
             Err(self.error(s, &message))
         }
+    }
+    /// Names a field for which an instance or a pattern does not fit the
+    /// interface that `b` asks for.
+    fn unfit(&mut self, a: &Ty, b: &Ty) -> Result<Option<String>> {
+        let b = match b {
+            T::Optional(b) => &**b,
+            b => b,
+        };
+        let ((T::Instance(given), T::Instance(asked))
+        | (T::Pattern(_, given), T::Pattern(_, asked))) = (a, b)
+        else {
+            return Ok(None);
+        };
+        if let (T::Pattern(takes, _), T::Pattern(passes, _)) = (a, b)
+            && let Some(reason) = self.unfit_input(takes, passes)?
+        {
+            return Ok(Some(reason));
+        }
+        for (name, field) in asked.fields().into_iter().flatten() {
+            let Some(found) = given.fields().and_then(|fields| fields.get(name)) else {
+                if matches!(field.ty, T::Optional(_)) {
+                    continue;
+                }
+                return Ok(Some(format!(
+                    "The pattern gives no `{name}`, and this interface asks for it. Return it \
+                     from the pattern, or make it optional in the interface."
+                )));
+            };
+            if !self.assignable(&found.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's `{name}` does not have the type that this interface asks \
+                     for: {} is not assignable to {}.",
+                    found.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
+    }
+    /// Names an input that a pattern `takes` otherwise than its interface `passes`.
+    fn unfit_input(&mut self, takes: &Ty, passes: &Ty) -> Result<Option<String>> {
+        let (Some(takes), Some(passes)) = (takes.fields(), passes.fields()) else {
+            return Ok(None);
+        };
+        if let Some(name) = passes.keys().find(|name| !takes.contains_key(*name)) {
+            return Ok(Some(format!(
+                "The interface passes `{name}`, and the pattern has no such input. Remove it from \
+                 the interface, or do not bind it."
+            )));
+        }
+        for (name, field) in takes {
+            let needed = !field.default && !matches!(field.ty, T::Optional(_));
+            let Some(given) = passes.get(name) else {
+                if needed {
+                    return Ok(Some(format!(
+                        "The pattern needs `{name}`, and this interface does not pass it. Bind it \
+                         with `.bind`, give it a default, or add it to the interface."
+                    )));
+                }
+                continue;
+            };
+            if given.default && needed {
+                return Ok(Some(format!(
+                    "The pattern needs `{name}`, and this interface can leave it out. Give it a \
+                     default in the pattern, or require it in the interface."
+                )));
+            }
+            if !self.assignable(&given.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's input `{name}` does not have the type that this interface \
+                     passes: {} is not assignable to {}.",
+                    given.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
@@ -1436,6 +1652,94 @@ impl<'a> Checker<'a, '_> {
         if a.wide() == b.wide() && !matches!(a, T::Literal(_)) {
             return Ok(a.wide());
         }
+        // One side can be absent, and the other `null`.
+        let (value, optional) = (
+            a.present(),
+            a != a.without_absence() || b != b.without_absence(),
+        );
+        let common = (value == b.present()).then(|| {
+            let value = match a.admits_null() || b.admits_null() {
+                true => T::Nullable(value.into()),
+                false => value,
+            };
+            if optional { value.optional() } else { value }
+        });
         self.union(vec![a, b], s)
+            .or_else(|error| common.ok_or(error))
+    }
+
+    /// Whether a value of one of these types is never one of the other type.
+    fn differ(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
+        let (a, b) = (a.present().wide(), b.present().wide());
+        let text = |ty: &Ty| *ty == T::String || ty.string_enum();
+        Ok(!(text(&a) && text(&b)) && !self.assignable(&a, &b)? && !self.assignable(&b, &a)?)
+    }
+
+    /// The type of `a ?? b` and of `a || b`, whose sides are `sides`. A page
+    /// shows each side in a place of its own if the two are never the same kind
+    /// of value.
+    fn fallback(
+        &mut self,
+        child: bool,
+        sides: [(&'a Expression<'a>, Ty); 2],
+        s: Span,
+    ) -> Result<Ty> {
+        let [(_, a), (_, b)] = &sides;
+        if child && !matches!(b, T::Null | T::Undefined) && self.differ(a, b)? {
+            for (side, ty) in &sides {
+                self.showable(side, ty)?;
+            }
+            return Ok(T::View);
+        }
+        self.choice(child, sides, None, s)
+    }
+
+    /// The type of an expression that gives one of two values. They need no
+    /// common type if a page shows one of them in the place of the other.
+    fn choice(
+        &mut self,
+        child: bool,
+        [(first, a), (second, b)]: [(&'a Expression<'a>, Ty); 2],
+        declared: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        // Instances with different interfaces stand in different places, also
+        // where a text field would tell their records apart.
+        if child
+            && declared.is_none()
+            && a.shows_instance()
+            && b.shows_instance()
+            && self.differ(&a, &b)?
+        {
+            return Ok(T::View);
+        }
+        if !(child && (a.placed_list() || b.placed_list())) {
+            match (self.join(a.clone(), b.clone(), s), declared) {
+                // Two records can differ in a field that the declared type
+                // allows both to have, such as one that can be `null`.
+                (Err(_), Some(declared))
+                    if self.assignable(&a, declared)? && self.assignable(&b, declared)? =>
+                {
+                    return Ok(declared.clone());
+                }
+                (Err(_), _) if a.placed() && b.placed() => return Ok(T::View),
+                (Err(_), _) if [&a, &b].iter().all(|t| t.placed() || t.nullable_view()) => {
+                    return Ok(T::Nullable(T::View.into()));
+                }
+                (Err(error), _) if !child => return Err(error),
+                (Err(_), _) => {}
+                (Ok(ty), _) => {
+                    let partial = child && ty != T::View && ty.present() == T::View;
+                    return Ok(if partial && !ty.nullable_view() {
+                        T::View
+                    } else {
+                        ty
+                    });
+                }
+            }
+        }
+        self.showable(first, &a)?;
+        self.showable(second, &b)?;
+        Ok(T::View)
     }
 }

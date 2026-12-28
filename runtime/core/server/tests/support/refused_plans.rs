@@ -38,7 +38,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// The same page, with a part that is a plan of its own.
-const PARENT: &str = r#"
+pub(super) const PARENT: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>; draft:PerSession<Default<string,"">>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"added"});});
@@ -132,8 +132,14 @@ impl Desk {
     }
 
     pub(super) async fn restart(self) -> Self {
+        self.restart_after(|_| ()).await
+    }
+
+    /// Restarts the server after `change` of its files.
+    pub(super) async fn restart_after(self, change: impl FnOnce(&Path)) -> Self {
         drop(self.owner);
         self.server.stop().await;
+        change(self.dir.path());
         let server = Server::start(self.dir.path(), 99).await;
         let owner = server.connect(1).await;
         Self {
@@ -144,13 +150,13 @@ impl Desk {
     }
 
     /// Restarts the server with a build that refuses `plan`.
-    async fn stricter(self, plan: PlanHash) -> Self {
+    pub(super) async fn stricter(self, plan: PlanHash) -> Self {
         REFUSED.lock().unwrap().insert(plan);
         self.restart().await
     }
 
     /// Restarts the server with a build that accepts `plan` again.
-    async fn repaired(self, plan: PlanHash) -> Self {
+    pub(super) async fn repaired(self, plan: PlanHash) -> Self {
         REFUSED.lock().unwrap().remove(&plan);
         self.restart().await
     }
@@ -178,12 +184,12 @@ impl Desk {
         .to_string()
     }
 
-    async fn tab(&self, person: u8) -> Socket {
+    pub(super) async fn tab(&self, person: u8) -> Socket {
         socket::authenticate_url(format!("ws://{}/ws", self.server.addr), person).await
     }
 
     /// Opens the page of an instance in a new browser.
-    async fn page(&self, app: &App) -> (Socket, ServerMessage) {
+    pub(super) async fn page(&self, app: &App) -> (Socket, ServerMessage) {
         let mut tab = self.tab(1).await;
         let (space, instance) = app.address;
         let reply = exchange(&mut tab, subscription(space, instance, app.page)).await;
@@ -192,7 +198,7 @@ impl Desk {
 
     /// Checks the number that a new page shows and a call reads, and that the
     /// page follows a write.
-    async fn works(&mut self, app: &App, number: u32) {
+    pub(super) async fn works(&mut self, app: &App, number: u32) {
         let shown = |n: u32| Value::Number(f64::from(n).to_bits());
         let (mut tab, reply) = self.page(app).await;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
@@ -211,7 +217,7 @@ impl Desk {
     /// Checks that the members of the space learn that an instance is
     /// unavailable, and that a stranger gets the answers for an instance that
     /// does not exist.
-    async fn withheld(&mut self, app: &App) {
+    pub(super) async fn withheld(&mut self, app: &App) {
         let (space, instance) = app.address;
         let describe = |instance| {
             let request_id = 5;
@@ -343,7 +349,7 @@ async fn a_refused_root_leaves_the_rest_of_its_space_usable() {
 }
 
 /// Returns the hash of the one plan that the plan of `app` links.
-fn linked(desk: &Desk, app: &App) -> PlanHash {
+pub(super) fn linked(desk: &Desk, app: &App) -> PlanHash {
     linked_by(&desk.database(), app.plan)
 }
 
@@ -397,7 +403,11 @@ async fn a_refused_import_withholds_only_the_plans_that_link_it() {
 
 /// Saves `source` as the second version of `app`. Returns the server's answer
 /// and the reason of a refusal.
-async fn replace(desk: &mut Desk, app: &App, source: &str) -> (SaveResult, Option<String>) {
+pub(super) async fn replace(
+    desk: &mut Desk,
+    app: &App,
+    source: &str,
+) -> (SaveResult, Option<String>) {
     replace_on(desk, app, source, None).await
 }
 

@@ -700,6 +700,52 @@ fn a_home_a_store_or_a_file_another_user_can_reach_refuses_every_command() {
 }
 
 #[test]
+fn run_23_a_command_names_the_argument_it_cannot_use_and_exits_with_two() {
+    let world = World::new(vec![], json!({}));
+    for (command, arguments, problem) in [
+        ("fetch", &[][..], "`fetch` is no command."),
+        ("run", &["--profile"], "`--profile` takes a value."),
+        (
+            "run",
+            &["--profile", "main", "--profile", "other", "Say hello."],
+            "`--profile` is stated twice.",
+        ),
+        (
+            "run",
+            &["--profile", "main", "--profile-file", "main.json", "Hello."],
+            "The command takes one of `--profile` and `--profile-file`.",
+        ),
+        (
+            "export",
+            &["--session", "ses-none"],
+            "The command needs `--to`.",
+        ),
+        ("audit", &[], "The audit needs one export directory."),
+        ("serve", &["--stdio", "--console"], "Use `serve "),
+        (
+            "auth",
+            &["login"],
+            "`auth` takes `login`, `key`, or `logout`",
+        ),
+    ] {
+        let refused = world.output(command, arguments);
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "{command} {arguments:?}: {}",
+            text(&refused.stderr)
+        );
+        assert!(refused.stdout.is_empty(), "{command} {arguments:?}");
+        let errors = text(&refused.stderr);
+        assert!(
+            errors.starts_with(&format!("cf-harness: {problem}")),
+            "{command} {arguments:?}: {errors}"
+        );
+    }
+    assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
 fn run_21_the_homes_commands_say_whose_credentials_it_uses_and_show_none() {
     let world = World::new(vec![], json!({}));
     let unnamed = world.output("auth", &["logout", "kit", "--owner", ""]);

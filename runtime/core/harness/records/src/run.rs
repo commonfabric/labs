@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    event::ToolCallOutcome,
     ids::{
         AttemptId, CallId, Class, Handle, ProfileName, ProviderName, ResponseId, RunId, SessionId,
         Timestamp, TurnId,
@@ -20,7 +21,7 @@ use crate::{
     snapshot::ReducedAssurance,
     tool::{
         Attachment, Content, Disposition, EffectClass, Owed, PendingOn, Referent, Resource,
-        ToolOutcome,
+        SourceRead, ToolOutcome,
     },
     usage::RunUsage,
 };
@@ -620,6 +621,87 @@ pub struct CallResource {
     pub resource: Resource,
 }
 
+/// The most sources a terminal report lists.
+const REPORTED_SOURCES: usize = 1000;
+
+/// A source that the model of a run was shown, with the calls that read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReportedSource {
+    /// The source, and whether one of the calls showed the model all of it.
+    #[serde(flatten)]
+    pub read: SourceRead,
+    /// The label of the outcome that showed it. Absent where the outcome had
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+    /// The calls, in the order of their outcomes.
+    pub calls: Vec<CallId>,
+}
+
+/// What a run read, apart from its children, each of which has a report of
+/// its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReportedSources {
+    /// The sources, in the order in which they were first read. A source that
+    /// was read again at the same revision is listed once.
+    pub listed: Vec<ReportedSource>,
+    /// How many more reads of a source there were. The events hold them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+impl ReportedSources {
+    /// Whether the run read nothing that a tool named.
+    pub fn is_empty(&self) -> bool {
+        self.listed.is_empty()
+    }
+
+    /// Adds the sources of `outcome`. One that was withheld showed the model
+    /// nothing.
+    pub fn add(&mut self, outcome: &ToolCallOutcome) {
+        let shown = &outcome.record.outcome;
+        let (Some(view), Some(raw)) = (&shown.view, &outcome.raw) else {
+            return;
+        };
+        let Some(returned) = &raw.outcome else {
+            return;
+        };
+        if matches!(shown.disposition, Disposition::Withheld { .. }) {
+            return;
+        }
+        let attached = returned.view.as_ref().map_or(0, |v| v.attachments.len());
+        let whole = view.cut.is_none() && view.attachments.len() == attached;
+        for source in &returned.sources {
+            let read = SourceRead {
+                whole: source.whole && whole,
+                ..source.clone()
+            };
+            let known = self
+                .listed
+                .iter_mut()
+                .find(|listed| listed.read.source == read.source && listed.label == raw.label);
+            if let Some(known) = known {
+                known.read.whole |= read.whole;
+                if known.calls.last() != Some(&outcome.record.call) {
+                    known.calls.push(outcome.record.call.clone());
+                }
+            } else if self.listed.len() < REPORTED_SOURCES {
+                self.listed.push(ReportedSource {
+                    read,
+                    label: raw.label.clone(),
+                    calls: vec![outcome.record.call.clone()],
+                });
+            } else {
+                self.left_out += 1;
+            }
+        }
+    }
+}
+
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -684,6 +766,9 @@ pub struct TerminalReport {
     /// Every resource the run's outcomes named (TOOL-6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<CallResource>,
+    /// What the run read (TOOL-6).
+    #[serde(default, skip_serializing_if = "ReportedSources::is_empty")]
+    pub sources: ReportedSources,
 }
 
 /// Policy codes shared by the command gate and independent replay.
