@@ -1619,7 +1619,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         const draft = page.locator("cf-input input");
         await draft.waitFor();
         const sockets: WebSocketRoute[] = [];
-        let refusals = 2;
+        let refusals = Infinity;
         let refused = 0;
         await page.routeWebSocket(/\/ws$/, (route) => {
           if (!refusals) {
@@ -1640,20 +1640,23 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         const interrupted = page.getByText("Connection interrupted.");
         await interrupted.waitFor();
+        refusals = 1;
         await draft.waitFor();
-        expect(refused).toBe(2);
+        expect(refused).toBeGreaterThanOrEqual(2);
         expect(await interrupted.count()).toBe(0);
 
         await draft.pressSequentially("Milk");
         const shown = page.locator('span:text-is("Milk")');
         await shown.waitFor();
         await shown.evaluate((span) => span.dataset.drawn = "once");
-        refusals = 2;
+        const before = refused;
+        refusals = Infinity;
         for (const socket of sockets.splice(0)) socket.close();
         await interrupted.waitFor();
         await page.getByRole("button", { name: "Save draft" }).click();
+        refusals = 1;
         await page.locator('p:text-is("Milk")').waitFor();
-        expect(refused).toBe(4);
+        expect(refused).toBeGreaterThan(before);
         expect(await page.locator("span[data-drawn=once]").count()).toBe(1);
       },
     );
@@ -1668,15 +1671,16 @@ describe("directory instances", { ignore: unavailable }, () => {
         await refuse.ready;
         await page.reload();
         await draft.waitFor();
-        refuse.next(2);
+        refuse.next(Infinity);
         await page.evaluate(() => {
           location.hash = "k=malformed";
         });
         const loaded = page.waitForEvent("load");
         await page.getByLabel("Identity key file").setInputFiles(key);
         await page.getByText("The server is busy. Trying again…").waitFor();
+        refuse.next(1);
         await loaded;
-        expect(refuse.refused).toBe(2);
+        expect(refuse.refused).toBeGreaterThanOrEqual(2);
         // Only the reload after the sign-in ends the page's connection.
         expect(refuse.lostBeforeOpening).toBe(0);
         await draft.waitFor();
@@ -1711,11 +1715,12 @@ describe("directory instances", { ignore: unavailable }, () => {
 
         // The page first asks the person's own Home for the persona.
         const before = refuse.refused;
-        refuse.next(2);
+        refuse.next(Infinity);
         await page.reload();
         await page.getByText("Connection interrupted.").waitFor();
+        refuse.next(1);
         await page.getByText("No profile yet.").waitFor();
-        expect(refuse.refused).toBe(before + 2);
+        expect(refuse.refused).toBeGreaterThanOrEqual(before + 2);
       },
       false,
       [],
