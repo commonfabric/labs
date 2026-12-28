@@ -172,7 +172,7 @@ enum Scenario {
     Fired,
     PassedOn,
     Delegated,
-    /// As `Delegated`, where the server records who wrote the text.
+    /// The agent writes the text and the owner starts the run later.
     Recorded,
     Canceled,
     /// The profile admits only what everyone can read.
@@ -569,10 +569,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         &key(4),
         &commonfabric_core_server::directory::system::HOME_ROOT.plan,
     );
-    let policy = commonfabric_core_server::directory::CreationPolicy {
-        record_delegate_authors: scenario == Scenario::Recorded,
-        ..Default::default()
-    };
+    let policy = commonfabric_core_server::directory::CreationPolicy::default();
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
@@ -706,7 +703,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     };
     assert_eq!(
         parts[1].1.integrity.contains(&written_for),
-        scenario == Scenario::Recorded,
+        matches!(scenario, Scenario::Recorded | Scenario::Delegated),
         "{parts:?}"
     );
     assert!(

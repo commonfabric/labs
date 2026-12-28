@@ -67,11 +67,6 @@ pub struct CreationPolicy {
     /// Replaces the network of this machine in a test of downloads (EFFECT-76).
     #[serde(skip)]
     pub network: Option<Arc<dyn commonfabric_core_fetch::Network>>,
-    /// Record an `AuthoredFor` claim on what a
-    /// delegate writes into a field that declares authorship.
-    #[serde(default)]
-    pub record_delegate_authors: bool,
-
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]

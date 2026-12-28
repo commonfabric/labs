@@ -86,12 +86,9 @@ configure
 [reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
 Both modes require the person's signed confirmation.
 
-The `record_delegate_authors` flag in `creation.json` defaults to false. An
-agent's session acts for a person, and what it writes never carries that
-person's authorship. Set the flag to true to store a claim that names both of
-them, as
-[Experimental flags](../../../docs/development/EXPERIMENTAL_OPTIONS.md#recording-what-a-delegate-writes)
-describes.
+An agent's session acts for a person. Fields that declare authorship record both
+the agent and the person in `AuthoredFor`. Only the person's own words carry
+their `AuthoredBy` claim (LABEL-112).
 
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
