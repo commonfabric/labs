@@ -113,6 +113,8 @@ impl Parts {
             Some("gets a `Verb`")
         } else if target.reads_membership() {
             Some("reads who is in the space")
+        } else if !target.interface.reviewed_writers.is_empty() {
+            Some("has a field that only a reviewed control writes")
         } else {
             (target.checked_destinations()).then_some("shows a link, a title or an image")
         };

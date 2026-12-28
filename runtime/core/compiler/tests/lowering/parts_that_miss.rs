@@ -3,7 +3,7 @@
 use super::*;
 
 const PAGE: &str = r#"
-import { type Default, generateText, handler, members, myRole, pattern, type PatternState, type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+import { type Default, generateText, handler, members, myRole, pattern, type PatternState, type PerSession, type TrustedActionWrite, UI, type Verb } from "@commonfabric/pattern-language";
 interface Line { text: string }
 interface State { lines: Default<Line[], []>; count: Default<number, 0>; tab: PerSession<Default<number, 0>>; show: Default<boolean, false>; to: string }
 const more = handler<void, State>((_, s) => { s.count += 1; });
@@ -20,6 +20,8 @@ const Link = pattern((k: PatternState<{ to: string }>) => ({ [UI]: <a href={k.to
 const People = pattern((_: PatternState<{}>) => ({ [UI]: <b>{members().length}</b> }));
 const Role = pattern((_: PatternState<{}>) => ({ [UI]: <b>{myRole() === "owner" ? "mine" : ""}</b> }));
 const May = pattern((k: PatternState<{ go?: Verb<void> }>) => ({ [UI]: <b>{k.go === undefined ? "none" : "go"}</b> }));
+const save = handler<{ detail: { value: string } }, { kept: TrustedActionWrite<Default<string, "">, typeof save, "Save", "Room"> }>(({ detail }, k) => { k.kept = detail.value; });
+const Saver = pattern((k: PatternState<{ kept: TrustedActionWrite<Default<string, "">, typeof save, "Save", "Room"> }>) => ({ [UI]: <b>{k.kept}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" oncf-submit={save(k)} /></b> }));
 const Outer = pattern((_: PatternState<{}>) => ({ [UI]: <p><Toggle /></p> }));
 const Deep = pattern((k: PatternState<{ lines: Line[] }>) => ({ [UI]: <p><Lines lines={k.lines} /></p> }));
 const Whole = pattern((k: PatternState<{ lines: Line[] }>) => ({ [UI]: <p><Toggle /><Lines lines={k.lines} /></p> }));
@@ -153,6 +155,20 @@ fn a_page_that_cannot_draw_all_of_its_patterns_has_a_notice() {
         assert!(message.starts_with(&start), "{elements}: {message}");
         assert_eq!(place, at, "{elements}");
     }
+}
+
+/// The pattern has a notice of its own for its control, which cannot run yet.
+#[test]
+fn a_reviewed_control_beside_a_tab_field_has_a_notice() {
+    let own = notices("<Saver />");
+    assert_eq!(own.len(), 1, "{own:?}");
+    let found = notices("<Toggle /><Saver />");
+    let [(message, place), control] = &found[..] else {
+        panic!("{found:?}")
+    };
+    let start = "`Toggle` keeps the `PerSession` field `open`, and `Saver` has a field that only a reviewed control writes. ";
+    assert!(message.starts_with(start), "{message}");
+    assert_eq!((place.as_str(), control), ("<Toggle", &own[0]));
 }
 
 /// The browser or the server can draw all patterns of these pages.
