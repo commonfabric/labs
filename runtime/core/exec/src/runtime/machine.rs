@@ -872,6 +872,15 @@ impl<'p> Machine<'p, '_, '_> {
         try_map(ids, |&id| self.arg(frame, id))
     }
 
+    /// The operand `id` as a new part of a container.
+    fn part(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        Ok(self.arg(frame, id)?.held())
+    }
+
+    fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        try_map(ids, |&id| self.part(frame, id))
+    }
+
     /// Reads values that the operation only puts into a new container. The label
     /// of each stays on it. It does not say how many there are, or where they
     /// are (LABEL-117).

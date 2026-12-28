@@ -133,7 +133,7 @@ impl Machine<'_, '_, '_> {
         let value = match &instruction.operation {
             ArrayNew { elements } => {
                 self.elements(elements.len())?;
-                let elements = self.members(|vm| vm.args(frame, elements))?;
+                let elements = self.members(|vm| vm.parts(frame, elements))?;
                 return self.result(Value::Array(elements), true).map(Some);
             }
             ArrayConcat { arrays } => {
@@ -220,7 +220,7 @@ impl Machine<'_, '_, '_> {
                             }
                             _ => items.len(),
                         };
-                        let value = self.added(|vm| vm.arg(frame, *value))?;
+                        let value = self.added(|vm| vm.part(frame, *value))?;
                         let length = items.len().max(position + 1);
                         drop(datum);
                         let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
@@ -287,7 +287,7 @@ impl Machine<'_, '_, '_> {
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
-                        let insert = self.added(|vm| vm.args(frame, insert))?;
+                        let insert = self.added(|vm| vm.parts(frame, insert))?;
                         let mut items = items.clone();
                         let removed = items.splice(start..start + delete, insert).collect();
                         self.mutate(&slot, Value::Array(items))?;
@@ -301,7 +301,7 @@ impl Machine<'_, '_, '_> {
                         value, start, end, ..
                     } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let value = self.added(|vm| vm.arg(frame, *value))?;
+                        let value = self.added(|vm| vm.part(frame, *value))?;
                         let mut items = items.clone();
                         items
                             .get_mut(limits)
@@ -402,7 +402,7 @@ impl Machine<'_, '_, '_> {
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
                     let key = self.arg(frame, pair.key)?;
-                    let value = self.added(|vm| vm.arg(frame, pair.value))?;
+                    let value = self.added(|vm| vm.part(frame, pair.value))?;
                     self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
@@ -443,7 +443,7 @@ impl Machine<'_, '_, '_> {
         if matches!(op, MapSet { .. } | SetAdd { .. }) {
             drop(current);
             let value = match op {
-                MapSet { value, .. } => Some(self.added(|vm| vm.arg(frame, *value))?),
+                MapSet { value, .. } => Some(self.added(|vm| vm.part(frame, *value))?),
                 _ => None,
             };
             self.put(&slot, probe.ok_or(RunFault::InvalidPlan)?, value)?;
