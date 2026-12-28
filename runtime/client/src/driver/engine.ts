@@ -2,9 +2,10 @@
 
 import {
   bindBootstrapKey,
-  nextSigningSequence,
   onSigningLookup,
+  sendInOrder,
 } from "../host/transport.ts";
+import { signingQueue } from "../host/signing-queue.ts";
 import {
   type Bytes,
   type Described,
@@ -150,8 +151,7 @@ export class EngineSession {
       opening.target?.space !== sub.space ||
       opening.target.instance !== sub.instance || sub.branch !== undefined ||
       sub.parameters.length || sub.window.cursor.length ||
-      sub.window.count !== 65536 ||
-      sub.includeChanges
+      sub.window.count !== 65536
     ) return;
     this.#opening = undefined;
     opening.callbacks.settle = settle;
@@ -193,9 +193,9 @@ export class EngineSession {
     return ++this.#request;
   }
 
-  /** Uses the same signing sequence for exported verbs and rendered gestures. */
-  nextSequence() {
-    return nextSigningSequence(this.#socket);
+  /** The one order of exported verbs and rendered gestures. */
+  get signing() {
+    return signingQueue(this.#socket);
   }
 
   /** Makes verified directory coordinates available to gestures in any view. */
@@ -219,6 +219,21 @@ export class EngineSession {
       if (!deltas.length && !refusals?.length && !outcomes.length) return;
       return { ...message, deltas, refusals, outcomes };
     }
+    if (message.kind === "editors") {
+      // One message can hold texts for several views. Each host picks out
+      // the updates for its own editors.
+      const ids = message.updates.flatMap((u) => u.editors.map((e) => e.subId));
+      for (const id of new Set(ids)) {
+        this.#views.get(id)?.receive(message, bytes);
+      }
+      return;
+    }
+    // Only these fields find the view below. A kind that has none of them
+    // needs a branch of its own, or its views never get it.
+    message satisfies
+      | { subId: number }
+      | { requestId: number }
+      | { clientEventId: Bytes };
     if ("subId" in message && message.subId && this.#mounted(message.subId)) {
       this.#views.get(message.subId)?.receive(message, bytes);
       return;
@@ -328,7 +343,7 @@ export class EngineView {
     const requestId = this.nextRequest();
     const ready = this.expectFirst(requestId);
     this.repeatWith({ ...sub, requestId, heldPlanHashes: [] });
-    this.#socket.send(this.#subscribe!);
+    sendInOrder(this.#socket, this.#subscribe!);
     return ready;
   }
 
@@ -347,7 +362,7 @@ export class EngineView {
     if (!this.#repeatDue || !this.#subscribe) return;
     this.#repeatDue = false;
     if (this.#socket.readyState === WebSocket.OPEN) {
-      this.#socket.send(this.#subscribe);
+      sendInOrder(this.#socket, this.#subscribe);
     }
   }
 
@@ -508,7 +523,8 @@ export class EngineView {
     this.#listener = undefined;
     this.#opening?.reject(new Error("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
-      this.#socket.send(
+      sendInOrder(
+        this.#socket,
         encodeMessage({ kind: "unsubscribe", subId: this.#id }),
       );
     }

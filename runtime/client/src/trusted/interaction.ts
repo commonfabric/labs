@@ -6,7 +6,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   didFromDigest,
   didFromPublicKey,
-  type SigningKey,
+  type SessionKey,
+  type Signs,
+  signWith,
   verifyCose,
 } from "../identity/mod.ts";
 import {
@@ -19,6 +21,8 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { statementTag } from "../protocol/codec.ts";
+import { editorOccurrence } from "../protocol/collaborative.ts";
 import {
   lockModes,
   writeAdministration,
@@ -410,6 +414,8 @@ export interface Event extends Stamp {
     | { kind: "export" }
     | { kind: "space"; surface: number }
     | { kind: "guest"; taint: Bytes };
+  /** What the core states with the event. The signature covers it. */
+  statement?: Bytes;
 }
 export interface Save extends Stamp {
   kind: "save";
@@ -505,6 +511,11 @@ function data(e: Event) {
     w.blob(e.sessionScopeValues);
   });
 }
+/** An event without a statement has the signature that every server expects. */
+function signedData(e: Event) {
+  const { statement } = e;
+  return statement ? cat(data(e), payload((w) => w.blob(statement))) : data(e);
+}
 function review(a: Review, signing: boolean) {
   return payload((w) => {
     w.bytes(fixed(a.templateHash));
@@ -584,7 +595,8 @@ function unsigned(i: Interaction) {
       check(
         [1, 2, 3].includes(a.surface) && i.branch === undefined &&
           !i.afterBurstId && !i.sealedBurst && !i.target.owningRow &&
-          !i.dependencies.length && !i.sessionScopeValues.length,
+          !i.dependencies.length && !i.sessionScopeValues.length &&
+          !i.statement,
       );
       w.u8(2);
       w.u8(a.surface);
@@ -597,10 +609,26 @@ function unsigned(i: Interaction) {
   return w;
 }
 export function encodeSigned(i: Signed) {
-  const w = unsigned(i);
-  w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
-  return w.finishMessage();
+  return withSignature(unsigned(i), advisory(i), i.signature);
 }
+
+/** The fields of `i` that an older server passes over, copied. */
+function advisory(i: Interaction): [number, Bytes][] {
+  return i.kind === "event" && i.statement
+    ? [[statementTag, i.statement.slice()]]
+    : [];
+}
+
+/** Ends a message that `unsigned()` wrote with its signature. */
+function withSignature(
+  message: FrameWriter,
+  fields: [number, Bytes][],
+  signature: Bytes,
+) {
+  message.bytes(fixed(signature, SIGNATURE_LENGTH));
+  return message.finishMessage(fields);
+}
+
 function readAuthority(r: FrameReader): Event["authority"] {
   switch (r.u8()) {
     case 0:
@@ -696,7 +724,16 @@ export function decodeSigned(bytes: Bytes): Signed {
   const r = new FrameReader(body, "payload");
   const i = readAction(kind, r);
   const signature = r.bytes(SIGNATURE_LENGTH);
-  check(!r.endMessage((tag) => check(tag !== 6)).session);
+  let statement: Bytes | undefined;
+  check(
+    !r.endMessage((tag, value) => {
+      check(tag !== 6);
+      if (tag !== statementTag) return;
+      check(!statement && value.length > 0);
+      statement = value;
+    }).session,
+  );
+  if (i.kind === "event" && statement) i.statement = statement;
   unsigned(i);
   return { ...i, signature };
 }
@@ -758,7 +795,7 @@ export function signingPayload(
     i.planHash,
     stamp,
     ordering(i),
-    hash(data(i)),
+    hash(signedData(i)),
   );
   switch (a.kind) {
     case "export":
@@ -774,17 +811,36 @@ export function signingPayload(
       return cat(start("cf-gesture-v2"), body, review(a, true));
   }
 }
-export function sign(
+export function sign<K extends SessionKey>(
   i: Interaction,
   anchor: Bytes,
-  key: SigningKey,
+  key: K,
   sealTarget?: Target,
-): Signed {
-  return {
-    ...i,
-    signature: key.signCose(signingPayload(i, anchor, sealTarget)),
-  };
+): Signs<K, Signed> {
+  return signWith(
+    key,
+    signingPayload(i, anchor, sealTarget),
+    (signature): Signed => ({ ...i, signature }),
+  );
 }
+
+/** Signs `i` for `binding` and returns the message that carries it. */
+function signMessage<K extends SessionKey>(
+  i: Interaction,
+  binding: Session,
+  key: K,
+): Signs<K, Bytes> {
+  // Written before the key answers, so that the message carries the bytes that
+  // were signed even where the caller reuses a buffer in the meantime.
+  const message = unsigned(i);
+  const fields = advisory(i);
+  return signWith(
+    key,
+    signingPayload(i, binding.sessionAnchor),
+    (signature) => withSignature(message, fields, signature),
+  );
+}
+
 export function verify(
   i: Signed,
   session: Session,
@@ -863,7 +919,10 @@ export function checkDelivery(
   delivery: {
     expected: Review;
     renderedAtMs: bigint;
-    validityMs: bigint;
+
+    /** Until when the action can commit (CLIENT-68). */
+    validUntilMs: bigint;
+
     actsFor: boolean;
   },
   evidence: Review,
@@ -874,9 +933,7 @@ export function checkDelivery(
     delivery.actsFor || nowMs < delivery.renderedAtMs ||
     !same(review(delivery.expected, true), review(evidence, true))
   ) return "invalid";
-  if (nowMs - delivery.renderedAtMs > delivery.validityMs) {
-    return "stale-render";
-  }
+  if (nowMs > delivery.validUntilMs) return "stale-render";
   return same(snapshotDigest(current), evidence.snapshotDigest) &&
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
@@ -891,7 +948,11 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "failed-parts",
+  "list-reason",
   "first-view",
+  editorOccurrence,
+  "first-drawing",
   "d52",
   compactEvidence,
 ] as const;
@@ -900,7 +961,11 @@ export const understoodFeatures = [
 export type Feature = typeof understoodFeatures[number];
 
 /** Features that change what the server sends and that a browser core reads. */
-const coreFeatures: readonly Feature[] = ["mount-reuse"];
+const coreFeatures: readonly Feature[] = [
+  "mount-reuse",
+  "failed-parts",
+  "list-reason",
+];
 
 /**
  * Requires compact reviewed evidence on every signed session (CONN-7). A
@@ -914,7 +979,9 @@ export function interactionFeatures(
 ) {
   const features = core ? [...understands, ...coreFeatures] : understands;
   return {
-    understands: [...new Set([...features, "d52", compactEvidence])],
+    understands: [
+      ...new Set([...features, editorOccurrence, "d52", compactEvidence]),
+    ],
     requires: [...new Set([...requires, compactEvidence])],
   };
 }
@@ -1111,16 +1178,16 @@ export function templateEvidence(
 }
 
 /** Signs the logical invocation at send time, including after session replacement. */
-export function signInvocation(
+export function signInvocation<K extends SessionKey>(
   request: EventMessage,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   requestId: number,
   reviewedSpace: boolean | "terminal" = false,
   exported = false,
-) {
+): Signs<K, Bytes> {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
     didFromPublicKey(spaceId) !==
@@ -1140,7 +1207,7 @@ export function signInvocation(
     check(authority.kind === "review");
     r.end();
   }
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "event",
       spaceId,
@@ -1160,10 +1227,12 @@ export function signInvocation(
       sessionScopeValues: request.sessionValues,
       dependencies: dependencyBytes(request.dependencies),
       authority,
+      // The log of a space event has no place for it.
+      statement: reviewedSpace ? undefined : request.statement,
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }
 
 /** Addresses the installation receipt independently of the source request ID. */
@@ -1182,14 +1251,14 @@ export function saveOutcomeQuery(
 }
 
 /** Signs the same source ABI fields consumed by the installation writer. */
-export function signSave(
+export function signSave<K extends SessionKey>(
   request: SavePattern,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   createdAtMs = BigInt(Date.now()),
-) {
+): Signs<K, Bytes> {
   if (
     request.check || !request.clientEventId ||
     didFromPublicKey(spaceId) !==
@@ -1199,7 +1268,7 @@ export function signSave(
   writeAdministration(request, fields);
   const field = (tag: number) =>
     fields.find(([id]) => id === tag)?.[1] ?? new Uint8Array();
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "save",
       requestId: request.requestId,
@@ -1219,7 +1288,7 @@ export function signSave(
         : undefined,
       condition: field(7),
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }

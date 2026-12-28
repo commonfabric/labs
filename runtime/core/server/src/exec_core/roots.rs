@@ -1,17 +1,53 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
+use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish, wish::Root as _};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
+use super::composition::SpaceAccess;
 use crate::lifecycle::chain::Verified;
-use std::sync::{Mutex, RwLock};
+use std::{
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
 
 enum Home {
     Unregistered,
     Ready(Arc<Snapshot>),
     Published(HeadReader),
+}
+
+/// When the server tries a closed space again, and when it found the space
+/// damaged. A damaged space stays closed until a restart.
+type Closed = (Option<Instant>, Option<Instant>);
+
+/// The spaces of this server that cannot be opened now.
+#[derive(Clone, Default)]
+pub(crate) struct ClosedSpaces(Arc<RwLock<BTreeMap<[u8; 32], Closed>>>);
+
+impl ClosedSpaces {
+    /// Notes that a space is closed, and until when, or that it is open.
+    pub fn set(&self, id: [u8; 32], closed: Option<Closed>) {
+        let mut spaces = self.0.write().expect("closed spaces");
+        match closed {
+            Some(times) => spaces.insert(id, times),
+            None => spaces.remove(&id),
+        };
+    }
+
+    fn contains(&self, id: [u8; 32]) -> bool {
+        self.0.read().expect("closed spaces").contains_key(&id)
+    }
+
+    /// How long a client waits before it repeats a request that needs `id`. A
+    /// space that has reopened in the meantime needs no wait.
+    pub fn retry_ms(&self, id: [u8; 32]) -> u32 {
+        let spaces = self.0.read().expect("closed spaces");
+        let now = || (Some(Instant::now()), None);
+        let (reopen_at, damaged_at) = spaces.get(&id).copied().unwrap_or_else(now);
+        crate::directory::retry_ms(reopen_at, damaged_at)
+    }
 }
 
 enum Offers {
@@ -24,6 +60,7 @@ enum Offers {
 pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
+    pub(crate) closed: ClosedSpaces,
     /// The wishes for another type than the one on offer. The log names each
     /// once, because a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
@@ -85,9 +122,16 @@ impl Homes {
                 .map_or(Offers::Unknown, |head| published(&head)),
             Some(Home::Ready(snapshot)) => Offers::From(snapshot.clone()),
             // A caller asks after `load_home`, which fails for a home that
-            // exists and cannot be read now.
+            // exists and cannot be read now, and after `waits`, which names one
+            // that cannot be opened.
             Some(Home::Unregistered) | None => Offers::Nothing,
         }
+    }
+
+    /// Whether the Home `id` cannot be read now, so nobody knows what it
+    /// offers.
+    pub(crate) fn waits(&self, id: [u8; 32]) -> bool {
+        self.closed.contains(id) && self.get(id).is_none()
     }
 
     pub(crate) fn unregistered(&self, id: [u8; 32]) {
@@ -161,6 +205,24 @@ impl Homes {
         Ok(())
     }
 
+    /// The person whose Home answers the wishes that `own` does not.
+    fn person(
+        own: Option<&Snapshot>,
+        auth: &Verified,
+        plan: &ExecutablePlan,
+        parts: &[lookups::Lookup],
+    ) -> Option<PrincipalId> {
+        let person = auth.read_home().filter(|_| auth.admits_read_home())?;
+        plan.inputs
+            .values()
+            .filter_map(|i| i.wish.as_ref())
+            .chain(parts.iter().map(|lookup| &lookup.wish))
+            .filter(|w| w.source == WishSource::Home)
+            .any(|w| own.is_none_or(|s| !s.exports(&w.name)))
+            .then_some(person)
+    }
+
+    /// That person, with a Home that can be read now.
     fn fallback(
         &self,
         own: Option<&Snapshot>,
@@ -168,16 +230,9 @@ impl Homes {
         plan: &ExecutablePlan,
         parts: &[lookups::Lookup],
     ) -> Option<(PrincipalId, Arc<Snapshot>)> {
-        let person = auth.read_home()?;
-        let fallback = plan
-            .inputs
-            .values()
-            .filter_map(|i| i.wish.as_ref())
-            .chain(parts.iter().map(|lookup| &lookup.wish))
-            .filter(|w| w.source == WishSource::Home)
-            .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
+        let person = Self::person(own, auth, plan, parts)?;
         let root = self.get(person.0)?;
-        (fallback && auth.admits_read_home() && root.admits(|l| auth.admits_read_label(l)))
+        root.admits(|label| auth.admits_read_label(label))
             .then_some((person, root))
     }
 
@@ -193,6 +248,12 @@ impl Homes {
     ) -> WishInputs {
         self.report_misfits(world);
         let address = address(actor);
+        let covered = verified.is_none_or(|v| v.covers(&actor.0));
+        let waits = self.waits(actor.0);
+        if waits && covered && verified.is_none_or(Verified::owner_metadata) {
+            world.wishes.close(address, actor.0);
+            return WishInputs::default();
+        }
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.
         if self.heads.get(actor.0).is_none()
@@ -211,26 +272,34 @@ impl Homes {
         }
         // A session that may not read the home does not learn whether it
         // offers something.
-        let offers = match verified {
-            Some(auth) if !auth.covers(&actor.0) => Offers::Unknown,
-            _ => self.find(actor.0),
+        let offers = match covered && !waits {
+            true => self.find(actor.0),
+            false => Offers::Unknown,
         };
         let nothing = matches!(offers, Offers::Nothing);
         let own = match offers {
             Offers::From(home) => Some(home),
             Offers::Nothing | Offers::Unknown => None,
         };
-        if let Some((person, root)) =
-            verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan, parts))
+        if let Some(auth) = verified
+            && let Some(person) = Self::person(own.as_deref(), auth, plan, parts)
         {
-            world.wishes.designate(address, root.clone());
-            return WishInputs {
-                root: Some(root),
-                local: None,
-                empty_home: false,
-                person: Some(person),
-                profile: own.map(|root| (address, root)),
-            };
+            let found = self.fallback(own.as_deref(), auth, plan, parts);
+            let root = found.map(|(_, root)| root);
+            let waits = root.is_none() && self.waits(person.0);
+            if let Some(root) = &root {
+                world.wishes.designate(address, root.clone());
+            } else if waits {
+                world.wishes.close(address, person.0);
+            }
+            if root.is_some() || waits {
+                return WishInputs {
+                    root,
+                    person: Some(person),
+                    profile: own.map(|root| (address, root)),
+                    ..Default::default()
+                };
+            }
         }
         if let Some(root) = own
             && verified
@@ -270,8 +339,13 @@ fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
         && matches!(plan.types[def.ty.0 as usize], TypeDef::Optional { .. })
 }
 
+/// A wish has no value, and what needs it shows nothing.
 #[derive(Debug)]
-pub(super) struct WishRefused;
+pub(super) struct WishRefused {
+    /// How many milliseconds to wait before another attempt, if a space that
+    /// the wish needs cannot be opened now.
+    pub waits: Option<u32>,
+}
 
 impl std::fmt::Display for WishRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -282,6 +356,12 @@ impl std::fmt::Display for WishRefused {
 impl std::error::Error for WishRefused {}
 
 impl WishInputs {
+    /// The person whose Home the session reads. There is none while that Home
+    /// cannot be opened, because its labels are not known then.
+    pub fn reader(&self) -> Option<PrincipalId> {
+        self.root.as_ref().and(self.person)
+    }
+
     /// Uses exactly the roots pinned during attachment, including a profile
     /// override of a delegated home. An explicit binding shadows the wish.
     pub(super) fn track(
@@ -452,10 +532,12 @@ impl WishInputs {
                 {
                     // A handler does not run on an offer below its floor.
                     let optional = selected.is_some() && eval.optional_wish(input);
-                    let value = eval.as_view().looked_up(input, optional, labels);
+                    let value = checked(eval.as_view().looked_up(input, optional, labels))?;
                     values.insert(input, value);
-                    if eval.optional_wish(input) && eval.withheld_wish(input, labels) {
-                        withheld.push(input);
+                    if eval.optional_wish(input)
+                        && let Some(label) = eval.withheld_wish(input, labels)
+                    {
+                        withheld.push((input, label));
                     }
                 }
             }
@@ -472,11 +554,11 @@ impl WishInputs {
                 }
             }
         }
-        for input in withheld {
-            world.wishes.withhold(plan.hash(), input);
+        for (input, label) in withheld {
             if selected.is_none() {
-                values.insert(input, Datum::new(Value::Undefined, labels.public()));
+                values.insert(input, Datum::new(Value::Undefined, label.clone()));
             }
+            world.wishes.withhold(plan.hash(), input, label);
         }
         Ok(values)
     }
@@ -530,8 +612,16 @@ fn class_counts(
     plan: &ExecutablePlan,
     relations: &BTreeSet<RelationId>,
 ) -> HostResult<BTreeMap<u32, usize>> {
-    if let (Some(SnapshotRows::Resident { root, classes, .. }), Some(changed)) =
-        (prior.map(|s| &s.rows), changed)
+    if let (
+        Some(SnapshotRows::Resident {
+            root,
+            classes,
+            relations: counted,
+            ..
+        }),
+        Some(changed),
+    ) = (prior.map(|s| &s.rows), changed)
+        && counted == relations
     {
         let mut counts = classes.clone();
         for &(k, id) in changed {
@@ -539,12 +629,11 @@ fn class_counts(
                 continue;
             }
             let row = |root: &image::Root| {
-                let source = root.relation(k)?;
-                source
-                    .unindexed_row(source.slot(&id)?)
-                    .filter(|r| reader.visible(plan, k.relation, r))
+                let source = root.relation(k).ok_or("Unloaded relation")?;
+                let row = source.slot(&id).and_then(|slot| source.unindexed_row(slot));
+                HostResult::Ok(row.filter(|r| reader.visible(plan, k.relation, r)))
             };
-            if let Some(old) = row(root) {
+            if let Some(old) = row(root)? {
                 for id in row_classes(&old) {
                     let count = counts.get_mut(&id).ok_or("Missing class count")?;
                     *count -= 1;
@@ -553,7 +642,7 @@ fn class_counts(
                     }
                 }
             }
-            if let Some(new) = row(image) {
+            if let Some(new) = row(image)? {
                 for id in row_classes(&new) {
                     *counts.entry(id).or_default() += 1;
                 }
@@ -932,6 +1021,13 @@ impl Snapshot {
         }))
     }
 
+    fn directory(&self) -> Option<(&install::DirectoryInputs, PrincipalId)> {
+        let SnapshotRows::Resident { reader, .. } = &self.rows else {
+            return None;
+        };
+        Some((reader.selection.directory.as_ref()?, reader.principal))
+    }
+
     // An ambient input can change between publications. The most recent
     // boundary advances when any one of the export's time buckets advances.
     fn clock(&self, name: &Text, now: u64) -> u64 {
@@ -951,6 +1047,10 @@ impl Snapshot {
                 ViewInput::NextExpiry { .. } => now,
                 _ => input.period().map_or(0, |period| now - now % period),
             })
+            .chain(
+                self.directory()
+                    .map(|(directory, _)| directory.reference_clock(now)),
+            )
             .max()
             .unwrap_or_default()
     }
@@ -964,7 +1064,11 @@ impl Snapshot {
             .outputs
             .iter()
             .find(|(_, o)| &o.name.current == name);
-        ProviderExpiry::views(plan, export.map(|(id, _)| id), now)
+        let mut expiry = ProviderExpiry::views(plan, export.map(|(id, _)| id), now);
+        if let Some((directory, _)) = self.directory() {
+            expiry.include(directory.reference_expiry(now));
+        }
+        expiry
     }
 
     pub(crate) fn exports(&self, name: &Text) -> bool {
@@ -988,49 +1092,7 @@ impl wish::Root for Snapshot {
         &self.identity
     }
     fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
-        let mut classes = BTreeMap::from([(0, labels.public())]);
-        for (&id, label) in &self.classes {
-            classes.insert(
-                id,
-                labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
-            );
-        }
-        let mut policy = self.policy.clone();
-        policy.time = time;
-        let rows = match &self.rows {
-            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
-            SnapshotRows::Resident {
-                root,
-                reader,
-                relations,
-                defaults,
-                ..
-            } => {
-                let mut rows = world::rows(
-                    root,
-                    &self.plan(),
-                    reader.clone(),
-                    relations.iter().copied(),
-                )
-                .map_err(|_| Refusal::Refused)?;
-                rows.extend(defaults.iter().cloned());
-                if let Some(directory) = &reader.selection.directory {
-                    directory
-                        .bind(&self.plan(), &policy, &mut rows)
-                        .map_err(|_| Refusal::Refused)?;
-                }
-                rows
-            }
-        };
-        let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-        {
-            directory
-                .apply_references(&self.plan(), reader.principal, &mut world, labels)
-                .map_err(|_| Refusal::Refused)?;
-        }
-        Ok(world)
+        self.read_for(time, labels, |_| true)
     }
 
     fn handle(&self, reader: [u8; 32], id: Id) -> Id {
@@ -1051,6 +1113,101 @@ impl wish::Root for Snapshot {
         } else {
             id
         }
+    }
+}
+
+impl Snapshot {
+    fn read_for(
+        &self,
+        time: u64,
+        labels: &mut LabelDictionary,
+        admits: impl Fn(&FactoredLabel) -> bool,
+    ) -> Result<World, Refusal> {
+        let plan = self.plan();
+        let inputs = self
+            .directory()
+            .map(|(directory, reader)| {
+                directory
+                    .for_wishes(&plan, reader, time, &admits)
+                    .map(|selected| (selected, reader))
+            })
+            .transpose()
+            .map_err(|_| Refusal::Refused)?;
+        let mut classes = BTreeMap::from([(0, labels.public())]);
+        for (&id, label) in &self.classes {
+            let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
+            if !admits(&shape) {
+                shape = crate::directory::application::nobody()
+                    .try_into()
+                    .map_err(|_| Refusal::Refused)?;
+            }
+            classes.insert(id, labels.intern(shape).map_err(|_| Refusal::Refused)?);
+        }
+        let mut policy = self.policy.clone();
+        policy.time = time;
+        let rows = match &self.rows {
+            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
+            SnapshotRows::Resident {
+                root,
+                reader,
+                relations,
+                defaults,
+                ..
+            } => {
+                let mut rows = world::rows(root, &plan, reader.clone(), relations.iter().copied())
+                    .map_err(|_| Refusal::Refused)?;
+                rows.extend(defaults.iter().cloned());
+                if let Some((directory, _)) = &inputs {
+                    directory
+                        .bind(&plan, &policy, &mut rows)
+                        .map_err(|_| Refusal::Refused)?;
+                }
+                rows
+            }
+        };
+        let mut world = client::materialize(&policy, &plan, rows, labels, &classes)?;
+        if let Some((directory, reader)) = &inputs {
+            directory
+                .apply_references(&plan, *reader, &mut world, labels)
+                .map_err(|_| Refusal::Refused)?;
+        }
+        Ok(world)
+    }
+}
+
+/// Sessions of one person share the rows of a root. A read grant can allow a
+/// different set of labels on each session, even when both can read the space.
+struct SessionRoot {
+    root: Arc<Snapshot>,
+    auth: Verified,
+    direct: Option<PrincipalId>,
+    reader: Option<PrincipalId>,
+}
+
+impl wish::Root for SessionRoot {
+    fn plan(&self) -> VerifiedPlan<'_> {
+        self.root.plan()
+    }
+    fn identity(&self) -> &SpaceIdentity {
+        self.root.identity()
+    }
+    fn refused(&self, name: &Text) -> bool {
+        self.root.refused(name)
+    }
+    fn handle(&self, reader: [u8; 32], id: Id) -> Id {
+        self.root.handle(reader, id)
+    }
+
+    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        let admits = local_admission(
+            &self.auth,
+            self.direct,
+            self.reader,
+            self.root.policy.position,
+            time,
+        );
+        self.root
+            .read_for(time, labels, |shape| admits(shape).unwrap_or(false))
     }
 }
 
@@ -1083,6 +1240,97 @@ impl Roots {
         let auth = self.sessions.get(&actor.id)?;
         (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
             .then_some(person)
+    }
+
+    /// How a page or a handler of this space reads it for a session, if it may. A
+    /// stated bound does not limit the session's own role here. The server checks the
+    /// bound when it sends something, and what a handler writes stays in the space
+    /// (IDENT-17).
+    pub(super) fn access(&self, actor: ActingSession) -> Option<SpaceAccess> {
+        let auth = self.sessions.get(&actor.id);
+        let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
+            && self.reader(actor).is_some();
+        let access = SpaceAccess::new(role(actor.principal, &self.roles), for_person)?;
+        Some(match auth {
+            Some(auth) => access.with_role(Some(auth.cap())),
+            None => access,
+        })
+    }
+
+    /// The labels that the session may read here: as itself, or as the person
+    /// whom it reads for, within the bound of that grant (IDENT-24).
+    pub(super) fn admits(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        time: u64,
+    ) -> impl Fn(&FactoredLabel) -> bool + use<'_> {
+        let clearance = |reader| crate::describe::clearance_at(reader, labels, time);
+        let own = clearance(actor.principal);
+        let person = self
+            .reader(actor)
+            .map(clearance)
+            .zip(self.sessions.get(&actor.id));
+        move |label| {
+            own.allows(label)
+                || person.as_ref().is_some_and(|(person, auth)| {
+                    person.allows(label)
+                        && portable_shape(label).is_ok_and(|l| auth.admits_read_label(&l))
+                })
+        }
+    }
+
+    /// Whether the session may know of an instance.
+    pub(super) fn sees(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        self.visibility(actor, store, labels, instance)
+            .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
+    }
+
+    /// Checks the same instance visibility against the snapshot of a writer turn.
+    pub(super) fn sees_in(
+        &self,
+        actor: ActingSession,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
+            return Some(true);
+        };
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
+        Some(admits(label))
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
@@ -1165,6 +1413,14 @@ impl Roots {
         auth.is_some_and(|auth| auth.has_read_grant())
     }
 
+    fn direct_reader(&self, actor: ActingSession, auth: &Verified) -> Option<PrincipalId> {
+        (auth.covers(&self.space)
+            && auth.cap().can_read()
+            && auth.admits_space(&self.roles)
+            && role(actor.principal, &self.roles).is_some_and(Role::can_read))
+        .then_some(actor.principal)
+    }
+
     pub(super) fn check_shapes<'a>(
         &self,
         actor: ActingSession,
@@ -1176,11 +1432,7 @@ impl Roots {
         };
         check_local_shapes(
             auth,
-            (auth.covers(&self.space)
-                && auth.cap().can_read()
-                && auth.admits_space(&self.roles)
-                && role(actor.principal, &self.roles).is_some_and(Role::can_read))
-            .then_some(actor.principal),
+            self.direct_reader(actor, auth),
             self.reader(actor),
             labels,
             crate::lifecycle::now() / 1000,
@@ -1217,6 +1469,24 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// What the Homes that a page of this session can read offer now.
+    pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
+        let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
+        [Some(actor.principal), person].map(|id| self.homes.get(id?.0))
+    }
+
+    /// Whether a Home published another snapshot while a page was loading.
+    pub(super) fn offers_changed(
+        &self,
+        actor: ActingSession,
+        before: &[Option<Arc<Snapshot>>; 2],
+    ) -> bool {
+        before
+            .iter()
+            .zip(self.home_offers(actor))
+            .any(|(old, now)| old.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr))
+    }
+
     /// Attaches the roots that a part reads. Parameters that the page has bound
     /// stay as they are.
     fn designate(
@@ -1227,7 +1497,16 @@ impl Roots {
     ) -> WishInputs {
         world.wishes.reset(self.space);
         if let Some(root) = self.local.get(&actor.principal.0) {
-            world.wishes.designate(self.space, root.clone());
+            let source: Arc<dyn wish::Root> = match self.sessions.get(&actor.id) {
+                Some(auth) if auth.has_read_grant() || auth.bounded() => Arc::new(SessionRoot {
+                    root: root.clone(),
+                    auth: auth.clone(),
+                    direct: self.direct_reader(actor, auth),
+                    reader: self.reader(actor),
+                }),
+                _ => root.clone(),
+            };
+            world.wishes.designate(self.space, source);
         } else {
             world.wishes.no_root(self.space);
         }
@@ -1307,6 +1586,10 @@ impl BrowserBindings {
             .iter()
             .filter(|row| self.assets.root(row.plan).is_some())
             .collect::<Vec<_>>();
+        // A space that wakes usually holds all of this already.
+        if rows.is_empty() && store.roots_installed(owner, &instances)? {
+            return Ok(());
+        }
         store.write(|w| {
             let new = w.initialize_root(owner)?;
             for instance in &instances {
@@ -1382,23 +1665,9 @@ impl BrowserBindings {
 
     /// Reads the space's root, unless this build refuses its plan. Such a root
     /// publishes nothing.
-    fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
+    pub(super) fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
         let root = store.read(|s| s.root_instance())?;
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
-    }
-
-    /// Loads a producer's export inputs when its first artifact arrives.
-    pub(super) fn prepare_exports(&self, store: &Store, image: &mut MemoryImage) -> HostResult<()> {
-        let Some(root) = self.published_root(store)? else {
-            return Ok(());
-        };
-        let plan = self
-            .assets
-            .root(root.plan)
-            .ok_or("Unknown root")?
-            .installed
-            .verified();
-        self.promote_exports(store, image, &plan, *root.id.as_bytes())
     }
 
     pub(super) fn promote_exports(
@@ -1431,11 +1700,16 @@ impl BrowserBindings {
         )
     }
 
+    /// Offers what the root of the space exports at this commit. The rows that
+    /// the exports read can be missing in the image, for example if the instance
+    /// has just become the root, or if a page looks something up in the space for
+    /// the first time. They are loaded here, so `image` has to be at the position
+    /// of `store`.
     pub(super) fn publish_roots(
         &mut self,
         store: &Store,
         labels: &LabelStore,
-        image: &image::Root,
+        image: &mut MemoryImage,
         changed: Option<&[commonfabric_core_store::sequencer::RowKey]>,
     ) -> HostResult<()> {
         if !self.root_required() {
@@ -1499,6 +1773,19 @@ impl BrowserBindings {
                 .map(|f| f.relation),
         );
         demand::include_targets(plan, &mut relations);
+        if relations
+            .iter()
+            .any(|&r| image.sequenced().relation(key(plan, r)).is_none())
+        {
+            world::promote(
+                &self.publication.dependencies,
+                image,
+                store,
+                plan,
+                relations.clone(),
+            )?;
+        }
+        let image = image.sequenced();
         let root = Arc::new(image.clone());
         let home = home.then_some(self.roots.space);
         let externals = snapshot_externals_from_image(store, plan, image, home)?;
@@ -1508,7 +1795,7 @@ impl BrowserBindings {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
             }
-            let Some(policy) = self.reader_policy(
+            let Some(policy) = self.input_policy(
                 *instance.id.as_bytes(),
                 plan,
                 labels,
@@ -1517,6 +1804,7 @@ impl BrowserBindings {
                     principal,
                 },
                 0,
+                true,
             )?
             else {
                 continue;
@@ -1621,7 +1909,8 @@ pub(crate) fn check_local_labels(
     )
 }
 
-fn check_local_shapes<'a>(
+/// The same for labels that need no class.
+pub(crate) fn check_local_shapes<'a>(
     auth: &Verified,
     direct: Option<PrincipalId>,
     reader: Option<PrincipalId>,
@@ -1636,19 +1925,41 @@ fn check_local_shapes<'a>(
     if shapes.peek().is_none() {
         return Ok(());
     }
-    let direct = direct.map(|p| crate::describe::clearance_at(p, labels, time));
-    let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
+    let admits = local_admission(auth, direct, reader, labels.position(), time);
     for shape in shapes {
-        let shape = shape.ok_or("Missing label class")?;
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
-        if !own && !via_person {
+        if !admits(shape.ok_or("Missing label class")?)? {
             return Err("Read outside delegation scope".into());
         }
     }
     Ok(())
+}
+
+/// Check each route separately. A fact from the grant cannot satisfy the
+/// session's own clearance, or make the grant wider than its stated bound.
+fn local_admission(
+    auth: &Verified,
+    direct: Option<PrincipalId>,
+    reader: Option<PrincipalId>,
+    position: commonfabric_core_kernel::MemoPosition,
+    time: u64,
+) -> impl Fn(&FactoredLabel) -> HostResult<bool> + '_ {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let clearance = |p| {
+        Clearance::new(
+            &make_principal(time, &[Atom::User(subject(p))]),
+            &[],
+            position,
+        )
+    };
+    let direct = direct.map(clearance);
+    let delegated = reader.map(clearance);
+    move |shape| {
+        let label = portable_shape(shape)?;
+        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
+        let via_person =
+            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
+        Ok(own || via_person)
+    }
 }
 
 #[test]
@@ -1732,7 +2043,11 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
         supplied
     };
     assert_eq!(cache.mark_projection(), Some(false));
+    let offers = roots.home_offers(actor);
+    assert!(!roots.offers_changed(actor, &offers));
     roots.homes.park(actor.principal.0, snapshot(2));
+    assert!(roots.offers_changed(actor, &offers));
+    drop(offers);
     assert!(old.upgrade().is_none());
     assert!(supplied.upgrade().is_none());
     Ok(())

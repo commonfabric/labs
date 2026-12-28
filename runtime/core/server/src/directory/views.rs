@@ -10,7 +10,8 @@ use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
     space_instance::{
-        ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject, following, requests,
+        ChangeCause, RUNTIME_UPDATE_STATEMENTS, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId,
+        Subject, following, requests,
     },
 };
 use commonfabric_core_ir::{
@@ -30,7 +31,7 @@ pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows,requests;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply,claim-request,renew-request,report-request,settle-request,cancel-request,remove-request",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows,requests,runtimeUpdateStatements;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply,claim-request,renew-request,report-request,settle-request,cancel-request,remove-request,runtime-updates",
     ))
 }
 
@@ -126,6 +127,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("lockHash?", "bytes"),
             ("subplans?", "bytes"),
             ("reachDifference?", "text"),
+            ("neverRelax?", "bool"),
         ],
         9 => &[
             ("instance", "bytes"),
@@ -145,6 +147,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("effects", "int"),
         ],
         18 => requests::VIEW.2,
+        19 => &[("lineage", "bytes"), ("neverRelax", "bool")],
         _ => following::VIEWS.iter().find(|v| v.0 == view)?.2,
     })
 }
@@ -307,6 +310,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             ],
             Remove => &[("instance", "bytes")],
             Forget => &[("lineage", "bytes")],
+            RuntimeUpdates => &[("lineage", "bytes"), ("neverRelax", "bool")],
             Recover | Branch => &[("position", "bytes")],
             Merge | Discard => &[("branch", "bytes")],
             Undo => &[("event", "bytes"), ("sender?", "bytes")],
@@ -363,6 +367,14 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         exports.push(e);
     }
     if direct && role.can_read() {
+        if peer.verified.admits_label(&members_label(live)) {
+            let (id, name) = RUNTIME_UPDATE_STATEMENTS;
+            let mut view = export(id, name, ExportKind::View);
+            view.rows = Some(fields(
+                columns(id).expect("runtime update statement columns"),
+            ));
+            exports.push(view);
+        }
         // Everybody has their own requests here, and only those.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
@@ -531,14 +543,22 @@ impl Live {
         peer: &super::Peer,
         id: Id,
         branch: Option<u64>,
-    ) -> Option<(
-        commonfabric_core_store::instances::Instance,
-        commonfabric_core_kernel::Label,
-    )> {
+    ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
+        self.try_visible_instance(peer, id, branch).ok().flatten()
+    }
+
+    /// A missing instance or a known denial gives no row. A failed read leaves
+    /// it unknown whether opening the instance would be visible to others.
+    pub(super) fn try_visible_instance(
+        &self,
+        peer: &super::Peer,
+        id: Id,
+        branch: Option<u64>,
+    ) -> crate::HostResult<Option<(commonfabric_core_store::instances::Instance, Label)>> {
         if !self.core.live_instance(id) {
-            return None;
+            return Ok(None);
         }
-        self.readable_instance(peer, id, branch)
+        self.try_readable_instance(peer, id, branch)
     }
 
     /// Whether a session may read what carries this label: with its own access if
@@ -598,19 +618,37 @@ impl Live {
         id: Id,
         branch: Option<u64>,
     ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
+        self.try_readable_instance(peer, id, branch).ok().flatten()
+    }
+
+    fn try_readable_instance(
+        &self,
+        peer: &super::Peer,
+        id: Id,
+        branch: Option<u64>,
+    ) -> crate::HostResult<Option<(commonfabric_core_store::instances::Instance, Label)>> {
         // A write reaches an instance its session may not read. Each release
         // tests the session's bound on reads with `read_access`.
-        peer.access(self)
-            .or(peer.reader(self).map(|_| Role::Reader))?;
         let direct = peer.access(self).is_some();
-        let mut reader = self.reader.borrow_mut();
-        let row = reader.read(|s| s.instance(id)).ok()??;
-        let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
-            let labels = reader
-                .read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))
-                .ok()?
-                .ok()?;
-            let l = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        if !direct && peer.reader(self).is_none() {
+            return Ok(None);
+        }
+        let Some((row, labeled)) = self.reader.borrow_mut().read(|s| {
+            let Some(row) = s.instance(id)? else {
+                return Ok(None);
+            };
+            let labeled = s
+                .instance_label(id)?
+                .map(|class| (class, commonfabric_core_store::labels::LabelStore::load(s)));
+            Ok(Some((row, labeled)))
+        })?
+        else {
+            return Ok(None);
+        };
+        let existence = if let Some((class, labels)) = labeled {
+            let labels = labels?;
+            let handle = labels.label(class).ok_or("missing instance label class")?;
+            let l = labels.dictionary().resolve(handle)?;
             let label = commonfabric_core_kernel::Label {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
@@ -618,13 +656,13 @@ impl Live {
             if !l.exchange_units().is_empty()
                 || !self.admits(peer, direct, &label, l, &labels, branch)
             {
-                return None;
+                return Ok(None);
             }
             label
         } else {
             Default::default()
         };
-        Some((row, existence))
+        Ok(Some((row, existence)))
     }
 
     /// Reconstructs an audit-only provider from the member at the signed render batch.
@@ -661,6 +699,15 @@ impl Live {
         inspect: impl FnOnce(PlanHash, &PlanAsset) -> T,
     ) -> Option<T> {
         let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
+        self.inspect_row_plan(&row, inspect)
+    }
+
+    /// Inspects the plan of a row whose visibility the caller has checked.
+    pub(super) fn inspect_row_plan<T>(
+        &self,
+        row: &commonfabric_core_store::instances::Instance,
+        inspect: impl FnOnce(PlanHash, &PlanAsset) -> T,
+    ) -> Option<T> {
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
         let retained;
@@ -770,7 +817,7 @@ impl Live {
 
     /// Finds the plan that an instance runs for `peer`, on main or on a branch.
     /// Returns only the instance if this build does not decode a version that
-    /// was saved on the branch.
+    /// was saved on the branch, or the one on main.
     fn located(
         &self,
         peer: &super::Peer,
@@ -807,6 +854,16 @@ impl Live {
                 hash = PlanHash(v.hash);
                 bytes = v.executable.clone();
                 lock = v.lock.clone();
+                // The labels of the version on the main line apply here too
+                // (LIFE-100), so the page is unavailable without them.
+                if hash != row.plan {
+                    let bytes = self.core.executable_bytes(row.plan).ok().flatten();
+                    let plans = &self.application.plans;
+                    let declared = bytes.and_then(|b| plans.declared_in_snapshot(row.plan, &b));
+                    if declared.is_none() {
+                        return Some(Err(row));
+                    }
+                }
             }
             snapshot = Some((view, image));
         }
@@ -1211,6 +1268,11 @@ impl Demand {
         self.application.as_ref()?.limit
     }
 
+    /// The space that the last refused release needed and could not read.
+    pub fn unread(&self) -> Option<super::SpaceId> {
+        self.application.as_ref()?.unread.get()
+    }
+
     /// Checks the live relation before computing even an empty delta.
     pub fn release(
         &mut self,
@@ -1233,7 +1295,8 @@ impl Demand {
         };
         if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
-                || (self.view == 3 && !peer.verified.admits_label(&members_label(live)))
+                || (matches!(self.view, 3 | 19)
+                    && !peer.verified.admits_label(&members_label(live)))
                 || matches!(self.view, 4 | 6..=11 | 15 | 17)
                     && (!access?.is_owner() || !peer.verified.owner_metadata()))
         {
@@ -1325,6 +1388,13 @@ impl Demand {
             }
         };
         match self.view {
+            19 => {
+                let label = peer.verified.redact(members_label(live));
+                for lineage in live.core.runtime_update_statements(actor).ok()? {
+                    existence.insert(lineage.0, label.clone());
+                    add(lineage.0, vec![bytes(lineage.0), Some(Value::Bool(true))]);
+                }
+            }
             18 if branch.is_none() => {
                 for row in super::requests::shown(live, peer).ok()? {
                     let (values, labels) = row.fields.into_iter().unzip();
@@ -1431,7 +1501,10 @@ impl Demand {
                 );
             }
             3 => {
-                for member in live.core.members(actor).ok()? {
+                // A row keeps its place when its role changes (READ-21).
+                let mut members = live.core.members(actor).ok()?;
+                members.sort_unstable_by_key(|member| member.subject);
+                for member in members {
                     let entry = live.core.store().members().entry(member.subject)?;
                     let key = content_hash(&entry.id);
                     add(
@@ -1522,28 +1595,26 @@ impl Demand {
                 }
             }
             8 if image.is_some() => {
+                let statements = live.core.runtime_update_statements(actor).ok()?;
                 for v in image?.versions {
-                    add(
-                        v.lineage,
-                        vec![
-                            bytes(v.lineage),
-                            bytes(v.hash),
-                            int(v.revision),
-                            Some(Value::Bool(v.bundle.is_some())),
-                            v.bundle.and_then(bytes),
-                            Some(Value::Bytes(v.succession)),
-                        ],
-                    );
+                    let mut fields = vec![
+                        bytes(v.lineage),
+                        bytes(v.hash),
+                        int(v.revision),
+                        Some(Value::Bool(v.bundle.is_some())),
+                        v.bundle.and_then(bytes),
+                        Some(Value::Bytes(v.succession)),
+                    ];
+                    if statements.contains(&LineageId(v.lineage)) {
+                        fields.resize(9, None);
+                        fields.push(Some(Value::Bool(true)));
+                    }
+                    add(v.lineage, fields);
                 }
             }
             8 => {
                 for v in live.core.lineages(actor).ok()? {
-                    let mut succession = vec![];
-                    for s in v.succession {
-                        succession.extend(s.predecessor.0);
-                        succession.extend(s.successor.0);
-                        succession.push(s.same_bundle.into());
-                    }
+                    let succession = v.succession.iter().flat_map(|s| s.encode()).collect();
                     let mut fields = vec![
                         bytes(v.lineage.0),
                         bytes(v.plan_hash.0),
@@ -1554,6 +1625,11 @@ impl Demand {
                     ];
                     if let Ok(candidate) = live.core.release_candidate(actor, v.lineage) {
                         fields.extend(candidate.fields());
+                    }
+                    if v.never_relax {
+                        // The columns of a release candidate can be absent.
+                        fields.resize(9, None);
+                        fields.push(Some(Value::Bool(true)));
                     }
                     add(v.lineage.0, fields);
                 }

@@ -448,6 +448,20 @@ describe("events", () => {
           return { ...f, document, type, show, answer };
         }
 
+        it("only keeps text in the field where the person typed it", () => {
+          const f = lost("mine");
+          expect(f.renderer.apply([mount(2, 1)])).toEqual([]);
+          const other = f.root.elements(tag)[1];
+          const event = f.events.at(-1)!;
+          expect(f.renderer.apply([setHole(2, 0, "mine")], event)).toEqual([]);
+          f.document.activeElement = other;
+          Object.assign(other, { getRootNode: () => f.document });
+          f.renderer.pendingEdits.notKept("mine");
+          expect(f.renderer.apply([setHole(2, 0, "theirs")])).toEqual([]);
+          f.renderer.pendingEdits.settle(() => false);
+          expect(other.value).toBe("theirs");
+        });
+
         it("keeps it until the person leaves the field", () => {
           const f = lost("mine");
           f.answer("mine", "default");

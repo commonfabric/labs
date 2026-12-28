@@ -158,9 +158,11 @@ export class PendingEdits {
     this.#text = text;
   }
 
-  /** Whether an answer to an edit is outstanding. */
+  /** Whether a field is waiting for an answer or keeping unsaved text. */
   get open(): boolean {
-    return [...this.#controls.values()].some(({ open }) => open.size > 0);
+    return [...this.#controls.values()].some(({ open, lost }) =>
+      open.size > 0 || lost
+    );
   }
 
   /** Notes from now on when a person changes the value of a control. */
@@ -363,7 +365,9 @@ export class PendingEdits {
   notKept(id: string): void {
     for (const [node, control] of this.#controls) {
       const element = node as DomElement;
-      for (const { id: event, order, text } of control.open) {
+      for (const gesture of control.open) {
+        if (gesture.control !== control) continue;
+        const { id: event, order, text } = gesture;
         if (event !== id || order < control.edited || !text) continue;
         control.lost = hasFocus(element) && this.#text(element) === text;
       }

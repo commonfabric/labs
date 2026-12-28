@@ -3,12 +3,15 @@
 
 use super::*;
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
-use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
+use commonfabric_core_exec::{
+    outbox::SinkSpec,
+    space_instance::{Session, SpaceInstance},
+};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_kernel::IntegrityAtom;
+use commonfabric_core_kernel::{Atom, IntegrityAtom};
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::{
         Directory,
         system::{REQUESTS, REQUESTS_SOURCE},
@@ -22,6 +25,8 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+const SINK: [u8; 32] = [8; 32];
 
 fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
@@ -125,7 +130,6 @@ fn origin(readers: &[u8]) -> ExecutablePlan {
 fn install(dir: &Path, plan: &ExecutablePlan) -> ([u8; 32], [u8; 32]) {
     let root = installed::root(dir, 10, &key(1), plan);
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
-    install_grant(&mut store, true);
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), REQUESTS_SOURCE.as_bytes().to_vec())].into(),
@@ -257,12 +261,12 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
 }
 
-fn assert_policy(reply: Json) {
+fn assert_class(reply: Json, class: &str) {
     assert!(
         matches!(reply["status"].as_str(), Some("refused" | "rejected")),
         "{reply}"
     );
-    assert_eq!(reply["class"], ReasonClass::Policy.name(), "{reply}");
+    assert_eq!(reply["class"], class, "{reply}");
 }
 
 fn principal_value(n: u8) -> Stored {
@@ -411,33 +415,28 @@ async fn listen_as(dir: &Path, readers: &[u8], authority: Option<String>) -> Lis
         enforcer: None,
     };
     let spec = SinkSpec {
-        repeatable: false,
+        sink_id: SINK,
+        ceiling: vec![],
         integrity: vec![stamp.clone()],
         response_confidentiality: readers
             .iter()
             .map(|&n| vec![Atom::User(key(n).did().to_string())])
             .collect(),
-        ..spec()
+        repeatable: false,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+        recipient: Default::default(),
     };
     let mut registry = Registry::default();
+    let queue = Harness {
+        instance,
+        workers: [installed::id(2), installed::id(3)].into(),
+        max_lease_ms: 45_000,
+    };
+    let lifetime = std::time::Duration::from_secs(120);
     registry
-        .register_harness(
-            spec.clone(),
-            Harness {
-                instance,
-                workers: [installed::id(2), installed::id(3)].into(),
-                max_lease_ms: 45_000,
-            },
-            vec![SinkBinding {
-                plan: executable_hash(&plan).unwrap(),
-                effect: EffectId(1),
-                name: "harness".into(),
-                site: SITE,
-                grant: GRANT,
-                lifetime: std::time::Duration::from_secs(120),
-                demand_installer: None,
-            }],
-        )
+        .register_harness("harness", lifetime, spec.clone(), queue)
         .unwrap();
     let directory =
         Directory::with_effects(&dir.join("spaces"), Default::default(), Arc::new(registry))
@@ -532,19 +531,15 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let mut b = connect(dir, addr, 3, 1, readers).await;
     let claim = || json!({"requestId":id});
     let impostor = call(&mut owner, address(addr, instance, "claim"), claim(), 25).await;
-    assert_policy(impostor);
+    // Only a worker of the queue claims, and only for its requester.
+    assert_class(impostor, "unsupported");
     let mut wrong = connect(dir, addr, 2, 4, readers).await;
-    assert_policy(call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await);
+    let claimed = call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await;
+    assert_class(claimed, "not-found");
     for (n, lease) in [(34, 45_001_u64), (35, 9_007_199_254_740_991)] {
-        assert_policy(
-            call(
-                &mut a,
-                address(addr, instance, "claim"),
-                json!({"requestId":id,"leaseMs":lease}),
-                n,
-            )
-            .await,
-        );
+        let args = json!({"requestId":id,"leaseMs":lease});
+        let claimed = call(&mut a, address(addr, instance, "claim"), args, n).await;
+        assert_class(claimed, "invalid");
     }
     let (left, right) = tokio::join!(
         call(&mut a, address(addr, instance, "claim"), claim(), 21),
@@ -570,17 +565,12 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     if first != 2 {
         wrong = connect(dir, addr, first, 4, readers).await;
     }
-    assert_policy(call(&mut wrong, renew.clone(), claim(), 36).await);
-    assert_policy(call(&mut wrong, record.clone(), args.clone(), 37).await);
-    assert_policy(
-        call(
-            winner,
-            renew.clone(),
-            json!({"requestId":id,"leaseMs":1_000_000_000_000_u64}),
-            38,
-        )
-        .await,
-    );
+    let renewed = call(&mut wrong, renew.clone(), claim(), 36).await;
+    assert_class(renewed, "not-found");
+    let recorded = call(&mut wrong, record.clone(), args.clone(), 37).await;
+    assert_class(recorded, "not-found");
+    let long = json!({"requestId":id,"leaseMs":1_000_000_000_000_u64});
+    assert_class(call(winner, renew.clone(), long, 38).await, "invalid");
     assert_ne!(
         call(other, renew.clone(), claim(), 26).await["status"],
         "committed"
@@ -636,15 +626,9 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     // A stricter bound changes only the current claimant's write floor.
     let mut elevated = connect(dir, addr, successor, 1, stricter).await;
-    assert_policy(
-        call(
-            &mut elevated,
-            record.clone(),
-            json!({"requestId":id,"result":"private"}),
-            39,
-        )
-        .await,
-    );
+    let private = json!({"requestId":id,"result":"private"});
+    let recorded = call(&mut elevated, record.clone(), private, 39).await;
+    assert_class(recorded, "policy");
     let unfinished = owner
         .read(&address(addr, instance, "requests"), Read::default())
         .await
@@ -685,7 +669,7 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
         .read(|s| s.get(key, &id))
         .unwrap()
         .unwrap();
-    let labels = LabelStore::open(&store).unwrap();
+    let labels = commonfabric_core_store::labels::LabelStore::open(&store).unwrap();
     let columns = &REQUESTS.compiled.updated_lock.fields[&key.relation.0].active;
     assert_eq!(row.fields[&columns["requester"]], principal_value(1));
     assert_eq!(row.fields[&columns["claimant"]], principal_value(successor));
@@ -887,10 +871,13 @@ async fn cancellation(readers: &[u8]) {
 
     // Neither another writer nor any agent can end the request.
     for verb in ["cancel", "remove"] {
-        for client in [&mut other, &mut others, &mut worker] {
-            let event = queue.event();
-            let reply = call(client, address(addr, instance, verb), of(0), event).await;
-            assert_policy(reply);
+        for (client, class) in [
+            (&mut other, "not-found"),
+            (&mut others, "unsupported"),
+            (&mut worker, "unsupported"),
+        ] {
+            let reply = queue.send(client, verb, of(0)).await;
+            assert_class(reply, class);
         }
     }
 

@@ -687,6 +687,12 @@ impl FollowHandle {
         self.export.as_ref()
     }
 
+    /// The plan that the instance had when the view was opened. A delivery
+    /// under another plan is an error.
+    pub fn plan(&self) -> Option<Id> {
+        self.plan.map(|plan| plan.0)
+    }
+
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
         Ok(self.next_window().await?.0)
@@ -714,7 +720,7 @@ impl FollowHandle {
             self.packet_export(&packet)
                 .map_err(|_| Failure(json!({"status":"plan-changed"})))?
         };
-        Ok(delivery(&self.address, self.id, &packet, export)?.json)
+        Ok(delivery(&self.address, self.id, self.plan, &packet, export)?.json)
     }
 
     fn packet_export(&self, packet: &Packet) -> ClientResult<Option<&Export>> {
@@ -746,7 +752,7 @@ impl FollowHandle {
 
     async fn labeled(&mut self) -> Result<Delivery> {
         let packet = self.packet().await?;
-        delivery(&self.address, self.id, &packet, None)
+        delivery(&self.address, self.id, self.plan, &packet, None)
     }
 
     /// The next delivery. When the deployment ends the subscription as
@@ -888,6 +894,9 @@ fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
     Ok(terms)
 }
 
+/// A reason belongs to a page, and this client does not ask for one.
+pub(crate) const FAILED_LIST: &str = "A list of this view is not available";
+
 /// Keeps the order of placements, removals and partial field updates on the wire.
 fn edits(
     address: &Address,
@@ -900,6 +909,7 @@ fn edits(
         for change in changes {
             let (id, mut item) = match change {
                 Edit::Existence(_) => continue,
+                Edit::Reason(_) => return Err(FAILED_LIST.into()),
                 Edit::Remove(id) => (id, json!({"op":"remove"})),
                 Edit::Place { id, at } => (id, json!({"op":"place","at":at})),
                 Edit::Update {
@@ -961,6 +971,7 @@ fn edits(
 fn delivery(
     address: &Address,
     sub_id: u32,
+    resolved: Option<PlanHash>,
     packet: &Packet,
     export: Option<&Export>,
 ) -> Result<Delivery> {
@@ -990,6 +1001,11 @@ fn delivery(
     // whole view.
     if let Some(binding) = &packet.binding {
         json["more"] = binding.has_more.into();
+    }
+    // Field numbers are those of this plan alone. A window without a binding
+    // is of the plan that the address was resolved with.
+    if let Some(plan) = packet.binding.map(|binding| binding.plan_hash).or(resolved) {
+        json["plan_hash"] = hex::encode(plan.0).into();
     }
     Ok(Delivery { json, changes })
 }
@@ -1122,5 +1138,44 @@ mod tests {
             assert!(edit["address"].as_str().unwrap().ends_with(&row));
         }
         Ok(())
+    }
+
+    // VIEW-79. A list without a reason would look as if it had no rows.
+    #[test]
+    fn a_window_without_a_binding_names_the_plan_its_address_was_resolved_with() -> Result<()> {
+        let space = MlDsa65Did::from_digest([1; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{}", space.as_str()), None)?;
+        let packet = Packet {
+            binding: None,
+            rows: [0u32; 2].map(u32::to_le_bytes).concat(),
+            delta: false,
+            positions: Default::default(),
+            generation: None,
+            dictionaries: Default::default(),
+        };
+        let window = delivery(&base, 1, Some(PlanHash([7; 32])), &packet, None)?;
+        assert_eq!(window.json["plan_hash"], "07".repeat(32));
+        Ok(())
+    }
+
+    #[test]
+    fn a_list_that_failed_is_an_error_and_not_an_empty_list() {
+        let reason = Edit::Reason(Some(UnavailableReason::Error));
+        assert_eq!(sent(0, reason, None).unwrap_err().to_string(), FAILED_LIST);
+
+        // One view with one edit: its tag, that it has a reason, and the reason.
+        let [one, view, slot] = [1u32, VIEW, 0].map(u32::to_le_bytes);
+        let baseline = 0u32.to_le_bytes();
+        let edit = [5, 1, 3];
+        let packet = Packet {
+            binding: None,
+            rows: [&baseline[..], &one, &view, &slot, &one, &edit].concat(),
+            delta: false,
+            positions: Default::default(),
+            generation: None,
+            dictionaries: Default::default(),
+        };
+        let typed = crate::typed::TypedDelivery::decode(packet, None);
+        assert_eq!(typed.unwrap_err().to_string(), FAILED_LIST);
     }
 }

@@ -9,6 +9,7 @@ pub mod following;
 mod invitations;
 mod projection;
 mod published;
+mod recompile;
 pub use published::PublishedRoles;
 pub mod requests;
 mod sender;
@@ -31,6 +32,7 @@ pub use commonfabric_core_store::{
 };
 pub use evidence::*;
 pub use invitations::*;
+pub use recompile::*;
 pub use sender::*;
 pub use transaction::Call;
 pub use verbs::*;
@@ -38,6 +40,9 @@ pub use views::*;
 
 /// Reserved entity selected before any plan lookup (SPACE-16, SPACE-21).
 pub const SPACE_INSTANCE: &str = "~space";
+
+/// Owner statements visible to every reader of the space (LIFE-91).
+pub const RUNTIME_UPDATE_STATEMENTS: (u32, &str) = (19, "runtimeUpdateStatements");
 
 /// Fixed views exposed by the reserved entity.
 pub const SPACE_VIEWS: [&str; 14] = [
@@ -235,6 +240,19 @@ impl SpaceInstance {
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
         self.role(principal).ok_or(ReasonClass::NotFound)
+    }
+
+    /// The role of `principal`, if it is `needed` or a higher one.
+    fn require(
+        &self,
+        principal: PrincipalId,
+        needed: Role,
+    ) -> std::result::Result<Role, ReasonClass> {
+        let role = self.require_role(principal)?;
+        if role < needed {
+            return Err(ReasonClass::missing_role(Some(role), needed));
+        }
+        Ok(role)
     }
 }
 

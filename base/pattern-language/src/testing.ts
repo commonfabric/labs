@@ -124,7 +124,10 @@ interface Send<R> extends Step {
       | "guard"
       | "evidence"
       | "budget"
-      | "unavailable",
+      | "unavailable"
+      | "role"
+      | "session"
+      | "unsupported",
   ): Step;
 }
 
@@ -171,7 +174,12 @@ interface Actor extends Principal {
   /** Activates a visible control through its binding. */
   presses(target: Selector): Step;
 
-  /** Requires the control to be absent for this principal. */
+  /**
+   * Requires the control to be absent for this principal. It fails if a pattern
+   * that the page applies can show a control with this fixed name, because a test
+   * does not draw it. A name that such a pattern computes is not noticed, and
+   * neither is a control in a pattern that the page selects from a value.
+   */
   lacks(target: Selector): Step;
 }
 

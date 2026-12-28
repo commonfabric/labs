@@ -418,6 +418,7 @@ impl Module {
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: fields(args),
             dependencies: vec![],
         }

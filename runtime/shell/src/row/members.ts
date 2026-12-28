@@ -31,6 +31,17 @@ import { membershipSubject, singleton } from "./membership.ts";
 
 const roles = ["sender", "reader", "writer", "owner"];
 
+type Fields = Extract<RowEdit, { kind: "update" }>["fields"];
+
+/** Compares two members by role, with owners first. */
+function byRole(a: Fields, b: Fields) {
+  const rank = (fields: Fields) => {
+    const role = fields.get(2)?.value;
+    return role?.kind === "enum" ? role.value : -1;
+  };
+  return rank(b) - rank(a);
+}
+
 /** Decodes an optional UTF-8 claim exactly as the issuer supplied it. */
 function invitationName(value?: ResultValue) {
   if (value === undefined) return;
@@ -265,7 +276,11 @@ export async function membersPanel(
     panel.append(element("p", "Only owners can manage membership."));
     return;
   }
-  async function listing(view: number) {
+  /** Reads one page. Sorts it only if it is the whole list. */
+  async function listing(
+    view: number,
+    order?: (a: Fields, b: Fields) => number,
+  ) {
     const rows = await driver.read(view, {
       instance,
       window: { count: 1024, cursor: new Uint8Array() },
@@ -273,13 +288,15 @@ export async function membersPanel(
     if (rows.hasMore) {
       panel.append(element("p", "Showing the first 1,024 entries."));
     }
-    return rows.edits.filter((r) => r.kind === "update").map((r) => r.fields);
+    const fields = rows.edits.filter((r) => r.kind === "update")
+      .map((r) => r.fields);
+    return order && !rows.hasMore ? fields.toSorted(order) : fields;
   }
 
   const membershipReview = (name: string, next?: string) =>
     reviewMembership(driver, description, instance, name, next);
 
-  for (const fields of await listing(3)) {
+  for (const fields of await listing(3, byRole)) {
     const subject = fields.get(1)?.value, role = fields.get(2)?.value;
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid member");
