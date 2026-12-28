@@ -213,6 +213,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 

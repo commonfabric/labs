@@ -49,11 +49,18 @@ pub mod other_compiler {
         ExecutablePlan, SubPlanTarget, decode_plan, encode_executable, encode_plan, executable_hash,
     };
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Target {
+        Entry,
+        Linked,
+        Both,
+    }
+
     #[derive(Clone)]
     struct Build {
         version: String,
         edit: Arc<dyn Fn(&mut ExecutablePlan) + Send + Sync>,
-        edits_links: bool,
+        target: Target,
     }
 
     static BUILDS: Mutex<BTreeMap<String, Build>> = Mutex::new(BTreeMap::new());
@@ -61,13 +68,13 @@ pub mod other_compiler {
     fn insert(
         lineage: &str,
         version: &str,
-        edits_links: bool,
+        target: Target,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) {
         let build = Build {
             version: version.into(),
             edit: Arc::new(edit),
-            edits_links,
+            target,
         };
         BUILDS.lock().unwrap().insert(lineage.into(), build);
     }
@@ -79,7 +86,7 @@ pub mod other_compiler {
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) {
-        insert(lineage, version, false, edit);
+        insert(lineage, version, Target::Entry, edit);
     }
 
     /// Selects a build that changes the linked plans too.
@@ -88,7 +95,16 @@ pub mod other_compiler {
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) {
-        insert(lineage, version, true, edit);
+        insert(lineage, version, Target::Both, edit);
+    }
+
+    /// Selects a build that changes only the plans that the entry links.
+    pub fn select_linked(
+        lineage: &str,
+        version: &str,
+        edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) {
+        insert(lineage, version, Target::Linked, edit);
     }
 
     /// Returns `lineage` to the compiler of this build.
@@ -124,14 +140,14 @@ pub mod other_compiler {
                 link.plan_hash,
                 &mut link.plan_bytes,
                 &mut link.debug_frame,
-                build.edits_links,
+                build.target != Target::Entry,
             );
         }
         compiled.plan_hash = rebuild(
             compiled.plan_hash,
             &mut compiled.plan_bytes,
             &mut compiled.debug_frame,
-            true,
+            build.target != Target::Linked,
         );
         compiled
     }

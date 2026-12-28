@@ -1288,15 +1288,49 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
-            return false;
+        self.visibility(actor, store, labels, instance)
+            .unwrap_or(false)
+    }
+
+    /// An unreadable existence label leaves visibility unknown. A page deciding
+    /// whether it may open a part needs to distinguish that from a denial.
+    pub(super) fn visibility(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> Option<bool> {
+        self.admits_instance(actor, labels, store.instance_label(instance).ok()?)
+    }
+
+    /// Checks the same instance visibility against the snapshot of a writer turn.
+    pub(super) fn sees_in(
+        &self,
+        actor: ActingSession,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        snapshot
+            .instance_label(instance)
+            .ok()
+            .and_then(|class| self.admits_instance(actor, labels, class))
+            .unwrap_or(false)
+    }
+
+    fn admits_instance(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        class: Option<commonfabric_core_store::LabelClassId>,
+    ) -> Option<bool> {
+        let Some(class) = class else {
+            return Some(true);
         };
-        class.is_none_or(|class| {
-            labels
-                .label(class)
-                .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
-        })
+        let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+        let admits = self.admits(actor, labels, crate::lifecycle::now() / 1000);
+        Some(admits(label))
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
@@ -1433,6 +1467,24 @@ impl Roots {
     ) -> WishInputs {
         Self::clear_wish_parameters(plan, world);
         self.designate(actor, plan, world)
+    }
+
+    /// What the Homes that a page of this session can read offer now.
+    pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
+        let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
+        [Some(actor.principal), person].map(|id| self.homes.get(id?.0))
+    }
+
+    /// Whether a Home published another snapshot while a page was loading.
+    pub(super) fn offers_changed(
+        &self,
+        actor: ActingSession,
+        before: &[Option<Arc<Snapshot>>; 2],
+    ) -> bool {
+        before
+            .iter()
+            .zip(self.home_offers(actor))
+            .any(|(old, now)| old.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr))
     }
 
     /// Attaches the roots that a part reads. Parameters that the page has bound
@@ -1613,7 +1665,7 @@ impl BrowserBindings {
 
     /// Reads the space's root, unless this build refuses its plan. Such a root
     /// publishes nothing.
-    fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
+    pub(super) fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
         let root = store.read(|s| s.root_instance())?;
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
     }
@@ -1991,7 +2043,11 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
         supplied
     };
     assert_eq!(cache.mark_projection(), Some(false));
+    let offers = roots.home_offers(actor);
+    assert!(!roots.offers_changed(actor, &offers));
     roots.homes.park(actor.principal.0, snapshot(2));
+    assert!(roots.offers_changed(actor, &offers));
+    drop(offers);
     assert!(old.upgrade().is_none());
     assert!(supplied.upgrade().is_none());
     Ok(())
