@@ -38,7 +38,15 @@ async function build(dir: string) {
     Deno.env.get("CARGO_TARGET_DIR") ?? join(core, "target"),
   );
   const lib = join(target, "debug");
-  const crates = ["compiler", "exec", "ir", "kernel", "store", "verify"];
+  const crates = [
+    "compiler",
+    "exec",
+    "identity",
+    "ir",
+    "kernel",
+    "store",
+    "verify",
+  ];
   async function run(cmd: string, args: string[]) {
     const result = await new Deno.Command(cmd, { cwd: core, args }).output();
     if (!result.success) {
@@ -448,8 +456,10 @@ fn session(principal: PrincipalId) -> Session {
 // Deterministic test signatures bind the review to the exact terms.
 struct Reviews;
 impl SessionCrypto for Reviews {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
-        signature == content_hash(&[key.as_slice(), bytes].concat())
+    fn verify_principal(
+        &self, key: &[u8; 32], public_key: &[u8], bytes: &[u8], signature: &[u8],
+    ) -> bool {
+        public_key == key && signature == content_hash(&[public_key, bytes].concat())
     }
     fn decode(&self, _: &str) -> Option<Evidence> {
         unreachable!()
@@ -471,15 +481,16 @@ fn reviewed(space: &mut SpaceInstance, actor: PrincipalId, event: &[u8], verb: S
         gesture_time_ms: 2,
         surface: ReviewSurface::Terminal,
     };
-    let signature =
-        content_hash(&[actor.0.to_vec(), space_review_signing_bytes(&review)].concat()).to_vec();
+    let key = actor.0.to_vec();
+    let bytes = commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review));
+    let signature = content_hash(&[key.as_slice(), &bytes].concat()).to_vec();
     let outcome = space
         .invoke(
             &Reviews,
             session(actor),
             event,
             verb,
-            Some(&ReviewEvidence { review, signature }),
+            Some(&ReviewEvidence { review, key, signature }),
             10,
         )
         .unwrap();
