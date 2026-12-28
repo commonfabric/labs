@@ -1089,15 +1089,23 @@ export const Work=pattern((s:PatternState<State>)=>{
         .await
         .unwrap_or_else(|_| panic!("Missing {expected}"));
         if scenario == Scenario::Private {
-            let denied = outsider.read(&run, Read::default()).await.unwrap_err();
-            assert_eq!(
-                denied
-                    .downcast_ref::<commonfabric_core_client::Failure>()
-                    .unwrap()
-                    .0["class"],
-                "not-found",
-                "{denied:?}"
-            );
+            // The run is one expression. Its progress and result stay hidden
+            // together, including on a fresh read after the agent finishes.
+            let shown = outsider.read_typed(&run, Read::default()).await.unwrap();
+            let mut fields = shown
+                .changes
+                .values()
+                .flatten()
+                .filter_map(|edit| match edit {
+                    TypedEdit::Update(row) => Some(&row.fields),
+                    _ => None,
+                })
+                .flatten();
+            let field = fields.next().expect("Missing run");
+            assert_eq!(field.value, None);
+            assert!(field.reason.is_some());
+            assert!(field.references.is_empty());
+            assert!(fields.next().is_none());
         }
         if expected != "done" {
             if index == 0 {
