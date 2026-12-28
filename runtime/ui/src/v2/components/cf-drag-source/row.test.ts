@@ -55,7 +55,12 @@ function press(
   boundHandler<
     Pick<
       PointerEvent,
-      "target" | "clientX" | "clientY" | "pointerId" | "pointerType"
+      | "target"
+      | "clientX"
+      | "clientY"
+      | "pointerId"
+      | "pointerType"
+      | "isPrimary"
     >
   >(source.render(), "@pointerdown", source)({
     target: source.firstElementChild!,
@@ -63,6 +68,7 @@ function press(
     clientY: 10,
     pointerId,
     pointerType,
+    isPrimary: pointerId === 1,
   });
 }
 
@@ -125,6 +131,34 @@ describe("cf-drag-source", () => {
 
     expect(dropped).toEqual([]);
     expect(getCurrentDrag()).toBe(null);
+  });
+
+  it("uses the release position when the last move was inside the zone", async () => {
+    const { source, dropped } = await mountRoom();
+    press(source);
+    pointer("pointermove", 150, 150);
+    pointer("pointerup", 230, 150);
+    await landed();
+    expect(dropped).toEqual([]);
+  });
+
+  it("keeps the first drag when another finger presses another source", async () => {
+    const { source, dropped } = await mountRoom();
+    const other = await mountRoom("<span>Chair</span>");
+    other.source.cell = { row: "chair" };
+    {
+      using time = new FakeTime();
+      press(source, "touch");
+      press(other.source, "touch", 2);
+      time.tick(300);
+    }
+    expect(getCurrentDrag()?.cell).toBe(LAMP);
+    pointer("pointermove", 150, 150);
+    pointer("pointerup", 150, 150);
+    pointer("pointerup", 150, 150, 2);
+    await landed();
+    expect(other.events).not.toContain("cf-drag-start");
+    expect(dropped).toEqual([LAMP]);
   });
 
   it("follows only the pointer that pressed it", async () => {

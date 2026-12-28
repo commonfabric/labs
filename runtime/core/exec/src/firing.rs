@@ -491,6 +491,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_firings_leave_the_public_allowance_available() {
+        use crate::{Row, RowKey};
+        use commonfabric_core_ir::identity::Id;
+
+        let mut labels = LabelDictionary::new();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("ada".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut world = World::default();
+        let budget = RuleBudget {
+            fuel: 1000,
+            effects: 2,
+            interval_seconds: 1,
+        };
+        for (n, (relation, time, existence)) in [
+            (1, 999, labels.public()),
+            (1, 1000, private.clone()),
+            (1, 1001, private.clone()),
+            (1, 1002, labels.public()),
+            (2, 1003, labels.public()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = RowKey {
+                relation: RelationId(relation),
+                id: Id::from_bytes([n as u8; 32]),
+            };
+            let at = Datum::new(Value::Int(time), labels.public());
+            world.rows.insert(
+                key,
+                Row {
+                    existence,
+                    fields: [(FieldId(6), at)].into(),
+                },
+            );
+        }
+        let allowance = Allowance::at(&budget, 1003);
+        let usage = allowance.usage(RuleId(1), &world, &labels).unwrap();
+        assert!(!allowance.permits(usage[labels.resolve(&private).unwrap()]));
+        assert_eq!(usage[labels.resolve(&labels.public()).unwrap()], 1);
+        assert!(allowance.permits(usage[labels.resolve(&labels.public()).unwrap()]));
+        let renewed = Allowance::at(&budget, 2000);
+        assert!(
+            renewed
+                .usage(RuleId(1), &world, &labels)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn an_allowance_renews_at_the_next_interval() {
         let budget = RuleBudget {
             fuel: 1,

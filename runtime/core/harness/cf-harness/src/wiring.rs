@@ -31,7 +31,8 @@ pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &[
     "skills",
 ];
 
-/// Install pinned skills before any sandbox opens their mount sources.
+/// Install pinned skills, and make the stores of acquired skills, before any
+/// sandbox opens their mount sources.
 /// Apply the same order to named and inline profiles before snapshotting.
 pub(crate) fn order_providers(profile: &mut Profile) {
     if profile.providers.iter().any(|entry| {
@@ -39,7 +40,7 @@ pub(crate) fn order_providers(profile: &mut Profile) {
         ProviderSource::BuiltIn { provider, .. } if provider == "sandbox")
     }) {
         profile.providers.sort_by_key(|entry| !matches!(&entry.source,
-            ProviderSource::BuiltIn { provider, settings } if provider == "skills" && settings.contains_key("pins")));
+            ProviderSource::BuiltIn { provider, settings } if provider == "skills" && (settings.contains_key("pins") || settings.contains_key("acquired"))));
     }
 }
 
@@ -113,9 +114,9 @@ impl Providers for ConfiguredProviders {
             ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
                 Ok(Arc::new(harness_web::Web::new(entry)?))
             }
-            ProviderSource::BuiltIn { provider, .. } if provider == "skills" => Ok(Arc::new(
-                harness_skills::Skills::new(entry, &self.home, &self.work, self.scripts.clone())?,
-            )),
+            ProviderSource::BuiltIn { provider, .. } if provider == "skills" => {
+                harness_skills::provider(entry, &self.home, &self.work, self.scripts.clone())
+            }
             ProviderSource::BuiltIn { provider, .. } => {
                 let shown: String = provider.chars().take(80).collect();
                 Err(Fault {

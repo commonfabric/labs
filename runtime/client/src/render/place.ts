@@ -124,11 +124,6 @@ function pointOf(event: Event) {
   return typeof x === "number" && typeof y === "number" ? { x, y } : undefined;
 }
 
-/** The place of the event that was read last, for each of its fields. */
-let read:
-  | { element: unknown; event: Event; place: EventPlace | undefined }
-  | undefined;
-
 /** Where in `element` the person pointed. A DOM adapter has no layout. */
 export function eventPlace(
   element: unknown,
@@ -137,10 +132,6 @@ export function eventPlace(
   if (
     typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
   ) return undefined;
-  if (read?.event !== event || read.element !== element) {
-    const point = pointOf(event);
-    const place = point && placeAt(element, point.x, point.y);
-    read = { element, event, place };
-  }
-  return read.place;
+  const point = pointOf(event);
+  return point && placeAt(element, point.x, point.y);
 }

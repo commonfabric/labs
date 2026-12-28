@@ -145,8 +145,9 @@ export class RowCFDragSource extends BaseElement {
   }
 
   private _handlePointerDown(e: PointerEvent) {
-    // Skip if disabled
-    if (this.disabled || !this.cell) {
+    if (
+      this.disabled || !this.cell || (e.pointerType === "touch" && !e.isPrimary)
+    ) {
       return;
     }
 
@@ -220,7 +221,9 @@ export class RowCFDragSource extends BaseElement {
       return;
     }
 
-    this.#stopTracking(e.type === "pointerup" && this.#moved);
+    const drop = e.type === "pointerup" && this.#moved;
+    if (drop && this.#draggedCell) updateDragPointer(e.clientX, e.clientY);
+    this.#stopTracking(drop);
   }
 
   #beginDrag(e: PointerEvent): void {

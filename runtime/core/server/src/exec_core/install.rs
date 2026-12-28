@@ -44,6 +44,24 @@ impl Selection {
         self.directory.is_some() || !self.excluded.is_empty()
     }
 
+    /// The sole owner whose rows the selection can include. A configured
+    /// collection can contain shared rows from many owners.
+    pub(super) fn owner(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> Option<[u8; 32]> {
+        if let Some(inputs) = &self.directory {
+            let instance = inputs.collection_instance(relation);
+            Some(crate::directory::application::owner(
+                instance, actor.0, scope,
+            ))
+        } else {
+            (scope == Scope::PerUser).then_some(actor.0)
+        }
+    }
+
     pub fn visible(
         &self,
         relation: RelationId,
@@ -52,8 +70,7 @@ impl Selection {
         owner: [u8; 32],
         actor: PrincipalId,
     ) -> bool {
-        if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
+        if self.directory.is_some() {
             scope != Scope::PerSession
                 && part
                     == if scope == Scope::PerSpace {
@@ -61,7 +78,7 @@ impl Selection {
                     } else {
                         partition(actor)
                     }
-                && owner == crate::directory::application::owner(instance, actor.0, scope)
+                && Some(owner) == self.owner(relation, scope, actor)
         } else {
             !self.excluded.contains(&owner) && visible_to(scope, part, owner, actor)
         }
@@ -75,9 +92,30 @@ pub(super) struct DirectoryInputs {
     bindings: Option<BTreeMap<InputId, Binding>>,
     pub(super) plan: PlanHash,
     references: Option<inputs::References>,
+
+    /// What the stored rows now say about the people of its roles.
+    present: inputs::Present,
+
+    /// The instances of the same pattern that lend this one a collection.
+    lenders: BTreeSet<Id>,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
+}
+
+/// Reads a plan for its declarations, from the loaded plans if it is one of them.
+fn declared_plan(
+    assets: &PlanAssets,
+    snapshot: &binding::Snapshot<'_>,
+    hash: PlanHash,
+) -> binding::Result<Option<Declared>> {
+    Ok(match assets.installed_plan(hash) {
+        Some(asset) => Some(Declared::Verified(asset.clone())),
+        None => {
+            commonfabric_core_exec::space_instance::following::executable_bytes(snapshot, hash)?
+                .and_then(|bytes| declared(hash, &bytes))
+        }
+    })
 }
 
 impl DirectoryInputs {
@@ -91,8 +129,22 @@ impl DirectoryInputs {
             borrowed: Default::default(),
             lock: None,
             references: Some(Default::default()),
+            present: Default::default(),
+            lenders: Default::default(),
             roles: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_inputs(&mut self) {
+        self.references = None;
+    }
+
+    /// Whether a singleton can be reconstructed from stored values and
+    /// plan defaults alone. A supplied or linked input needs the server.
+    pub(super) fn unbound_fields(&self) -> bool {
+        self.bindings.as_ref().is_some_and(BTreeMap::is_empty)
+            && self.references.as_ref().is_some_and(|refs| refs.is_empty())
     }
 
     /// A borrowed collection belongs to the supplying instance.
@@ -146,28 +198,82 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether a session may read the inputs. `person` is the one it reads for
-    /// (IDENT-24), whose access also counts for a linked value.
+    /// Whether the reader can use these inputs. A wish checks each linked
+    /// field later, with the session that reads the export.
     pub fn readable(
         &self,
-        principal: PrincipalId,
-        person: Option<PrincipalId>,
+        reader: &str,
+        admits: impl Fn(&FactoredLabel) -> bool,
         labels: &LabelStore,
         time: u64,
+        root_read: bool,
     ) -> bool {
-        let clearance = crate::describe::clearance_at(principal, labels, time);
-        let granted = person.map(|p| crate::describe::clearance_at(p, labels, time));
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
-        let reader = subject(principal);
         bindings.iter().all(|(id, b)| match &b.source {
-            Source::Reference(_) => references.get(id).is_some_and(|r| {
-                let mut access = std::iter::once(&clearance).chain(&granted);
-                access.any(|c| r.readable(&reader, c, time))
-            }),
-            _ => inputs::readable(b, labels, &clearance).is_some(),
+            Source::Reference(_) => references
+                .get(id)
+                .is_some_and(|r| root_read || r.readable(reader, &admits, time)),
+            _ => inputs::readable(b, labels, &admits).is_some(),
         })
+    }
+
+    /// A wish reads one export. Keep the other exports when a linked value
+    /// is withheld. An expired role cannot authorize any read through it.
+    pub(super) fn for_wishes(
+        &self,
+        plan: &ExecutablePlan,
+        reader: PrincipalId,
+        time: u64,
+        admits: impl Fn(&FactoredLabel) -> bool,
+    ) -> HostResult<std::borrow::Cow<'_, Self>> {
+        let references = self
+            .references
+            .as_ref()
+            .ok_or("Instance input unavailable")?;
+        if references.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
+        let policies = plan.policies.values().collect::<Vec<_>>();
+        if !inputs::current(&policies, references, time) {
+            return Err("Expired role input".into());
+        }
+        let reader = subject(reader);
+        let mut selected = std::borrow::Cow::Borrowed(self);
+        for (input, reference) in references {
+            if !reference.readable(&reader, &admits, time) {
+                let link = selected
+                    .to_mut()
+                    .references
+                    .as_mut()
+                    .and_then(|links| links.get_mut(input))
+                    .ok_or("Missing reference input")?;
+                link.withhold().ok_or("Invalid reference label")?;
+                // The replacement carries no readable value and remains withheld.
+                link.expiry = None;
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn reference_expiry(&self, time: u64) -> ProviderExpiry {
+        self.references
+            .as_ref()
+            .map_or_else(ProviderExpiry::default, |links| {
+                inputs::reference_expiry(links, time)
+            })
+    }
+
+    /// The last second at which a linked value became unavailable.
+    pub(super) fn reference_clock(&self, time: u64) -> u64 {
+        self.references
+            .iter()
+            .flat_map(|links| links.values())
+            .filter_map(|link| u64::try_from(link.expiry?).ok())
+            .filter(|end| *end < time)
+            .max()
+            .map_or(0, |end| end + 1)
     }
 
     fn resolve(
@@ -177,14 +283,7 @@ impl DirectoryInputs {
         assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
-        let plan = |hash| {
-            Ok(match assets.installed_plan(hash) {
-                Some(asset) => Some(Declared::Verified(asset.clone())),
-                None => snapshot
-                    .plan_bytes(hash)?
-                    .and_then(|bytes| declared(hash, &bytes)),
-            })
-        };
+        let plan = |hash| declared_plan(assets, snapshot, hash);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
             let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
@@ -193,6 +292,87 @@ impl DirectoryInputs {
             references.insert(input, reference);
         }
         Ok(Some(references))
+    }
+
+    /// Reads who has the roles of the instance now.
+    fn people(
+        &self,
+        snapshot: &binding::Snapshot<'_>,
+        plan: &ExecutablePlan,
+    ) -> binding::Result<inputs::Present> {
+        let Some(bindings) = &self.bindings else {
+            return Ok(Default::default());
+        };
+        let instance = Id::from_bytes(self.instance);
+        let lock = inputs::role_lock(plan, self.lock.as_deref());
+        inputs::Present::stored(
+            snapshot,
+            plan,
+            lock.as_ref(),
+            instance,
+            bindings,
+            &self.lenders,
+        )
+    }
+
+    /// The addresses of the rows that hold the linked values.
+    fn linked_rows(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.external().filter_map(|(_, b)| match &b.source {
+            Source::Reference(edge) => Some(edge.row),
+            _ => None,
+        })
+    }
+
+    /// The addresses of the rows that this instance has to be bound again for: the
+    /// linked ones, and the ones that say who has a role here, in an instance that
+    /// lends a collection, or in one that a linked value comes from.
+    fn consumed_rows(&self, plan: &ExecutablePlan, identity: &SpaceIdentity) -> BTreeSet<[u8; 32]> {
+        let mut consumed: BTreeSet<_> = self.linked_rows().collect();
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        consumed.extend(references.flat_map(|r| r.role_rows.iter().copied()));
+        if let Some(bindings) = &self.bindings {
+            let lock = inputs::role_lock(plan, self.lock.as_deref());
+            for (instance, bindings) in self.present.sources(self.instance, bindings) {
+                let rows = inputs::role_rows(plan, lock.as_ref(), bindings, instance, identity);
+                consumed.extend(rows.into_iter().map(|(_, id)| id));
+            }
+        }
+        consumed
+    }
+
+    /// The fields that say who has a role in this instance.
+    fn role_fields(&self, plan: &ExecutablePlan) -> Vec<([u8; 32], FieldUse)> {
+        let Some(bindings) = &self.bindings else {
+            return vec![];
+        };
+        let lock = inputs::role_lock(plan, self.lock.as_deref());
+        self.present
+            .sources(self.instance, bindings)
+            .flat_map(|(id, bindings)| inputs::role_fields(plan, lock.as_ref(), bindings, id))
+            .collect()
+    }
+
+    /// Whether the roles would have the same people with these references and
+    /// stored rows.
+    fn same_people(
+        &self,
+        plan: &ExecutablePlan,
+        present: &inputs::Present,
+        references: Option<&inputs::References>,
+        labels: &LabelStore,
+    ) -> bool {
+        let (Some(bindings), Some(before), Some(now)) =
+            (&self.bindings, &self.references, references)
+        else {
+            return false;
+        };
+        let roles = |references: &inputs::References| {
+            let roles = references.values().map(|r| r.roles.clone());
+            roles.collect::<Vec<_>>()
+        };
+        roles(before) == roles(now)
+            && self.roles
+                == inputs::roles_with_references(plan, bindings, present, now, Some(labels))
     }
 
     /// Validates a complete snapshot before exposing its roles and input addresses.
@@ -206,7 +386,6 @@ impl DirectoryInputs {
             ..Default::default()
         };
         if let (Some(bindings), Some(references)) = (&self.bindings, &self.references)
-            && let Some(roles) = inputs::roles_with_references(plan, bindings, references, labels)
             && crate::directory::application::bind_resolved_inputs(
                 plan,
                 self.lock.as_deref(),
@@ -218,7 +397,8 @@ impl DirectoryInputs {
             )
             .is_some()
         {
-            self.roles = roles;
+            self.roles =
+                inputs::roles_with_references(plan, bindings, &self.present, references, labels);
             policy.inputs
         } else {
             self.references = None;
@@ -276,6 +456,8 @@ impl DirectoryInputs {
 
 pub(super) struct State {
     pub lineage: LineageId,
+    /// Who made the instance, if the space lists it.
+    pub creator: Option<PrincipalId>,
     pub selection: Arc<Selection>,
     pub members: BTreeMap<u32, MemberInput>,
     pub owner: [u8; 32],
@@ -435,9 +617,72 @@ fn holds_rows(
     })?)
 }
 
-/// Finds the inputs that a root binds to a private member collection. The
-/// relation that declares the input identifies the collection, so a relation
-/// has one. Of several, only one that is `known` is bound.
+/// Why a root cannot have a collection of instances.
+enum Unsupported {
+    /// The space does not share the field.
+    Scope,
+
+    /// The state that declares the field declares another collection too.
+    Several,
+}
+
+/// Checks the collection of instances that an input names. The relation that
+/// declares the input identifies the collection, so a relation has one.
+/// Returns `None` for an input of another type.
+fn unsupported_collection(
+    plan: &ExecutablePlan,
+    inputs: &BTreeMap<InputId, FieldUse>,
+    id: InputId,
+) -> Option<Unsupported> {
+    member_interface(plan, id)?;
+    let relation = inputs[&id].relation;
+    if plan.relations[&relation].scope != Scope::PerSpace {
+        return Some(Unsupported::Scope);
+    }
+    inputs
+        .iter()
+        .any(|(&other, field)| {
+            other != id && field.relation == relation && member_interface(plan, other).is_some()
+        })
+        .then_some(Unsupported::Several)
+}
+
+/// The interface of the instances that an input collects.
+fn member_interface(plan: &ExecutablePlan, id: InputId) -> Option<InterfaceId> {
+    match plan.types[plan.inputs[&id].ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
+/// Says why the root of a new home cannot have one of the collections of
+/// instances in `plan`, and names the field. Returns `None` if it can have
+/// them all. `cf home setup` asks before it makes the home, because the server
+/// answers with a reason class alone. A root with a directory collection does
+/// not come here (`Inputs::directory_members`).
+pub fn collection_refusal(plan: &ExecutablePlan, lock: &PlanLock) -> Option<String> {
+    let inputs = crate::directory::application::input_columns(plan, lock, &Default::default())?;
+    inputs.keys().find_map(|&id| {
+        let reason = match unsupported_collection(plan, &inputs, id)? {
+            Unsupported::Scope => "the space does not share it, and a root's collection is shared",
+            Unsupported::Several => {
+                "the same state has another collection of instances, and a root can have one"
+            }
+        };
+        let name =
+            lock.exports.active.iter().find_map(|(path, &number)| {
+                path.strip_prefix("input:").filter(|_| number == id.0)
+            })?;
+        Some(format!(
+            "The root cannot have the collection of instances {name}: {reason}."
+        ))
+    })
+}
+
+/// Finds the inputs that a root binds to a private member collection. Of
+/// several in one relation, only one that is `known` is bound.
 fn member_collections(
     plan: &ExecutablePlan,
     inputs: &BTreeMap<InputId, FieldUse>,
@@ -445,24 +690,15 @@ fn member_collections(
     owner: Id,
     known: &BTreeMap<u32, MemberInput>,
 ) -> HostResult<BTreeMap<u32, MemberInput>> {
-    let interface = |id: InputId| match plan.types[plan.inputs[&id].ty.0 as usize] {
-        TypeDef::Reference {
-            kind: RefKind::Members { interface },
-        } => Some(interface),
-        _ => None,
-    };
     let mut members = BTreeMap::new();
     for (&id, field) in inputs {
-        let Some(required) = interface(id) else {
+        let Some(required) = member_interface(plan, id) else {
             continue;
         };
-        let sole = !inputs.iter().any(|(&other, f)| {
-            other != id && f.relation == field.relation && interface(other).is_some()
-        });
-        if plan.relations[&field.relation].scope != Scope::PerSpace
-            || !sole && !known.contains_key(&id.0)
-        {
-            continue;
+        match unsupported_collection(plan, inputs, id) {
+            None => {}
+            Some(Unsupported::Several) if known.contains_key(&id.0) => {}
+            Some(_) => continue,
         }
         let contract = plan
             .interface
@@ -578,10 +814,13 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.creator = space.instance_creator(owner);
             state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
+        let mut role_fields = BTreeSet::new();
         self.programs.clear();
+        let identity = store.space_identity()?;
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
             let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
@@ -611,26 +850,34 @@ impl BrowserBindings {
             }
             let resolved = store.read(|snapshot| {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
+                let lenders = inputs::lenders(&plan, &bindings);
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) = inputs::collection_owner(
+                    if let Some(lender) = inputs::collection_owner(
                         snapshot,
-                        &plan,
+                        (instance.id, instance.plan, &plan, &lenders),
                         relation,
                         &mut bindings,
                         labels.as_ref(),
+                        |hash| {
+                            // Only the directory applies OwnerReaders to an unreadable
+                            // declaration. The engine would load the supplier's rows.
+                            let plan = declared_plan(&self.assets, snapshot, hash)?;
+                            plan.map(Some)
+                                .ok_or(binding::Error::Format("the list owner cannot run"))
+                        },
                         |id| space.live_instance(id),
                     )? {
-                        borrowed.insert(relation, id);
+                        borrowed.insert(relation, lender.instance);
                     }
                 }
-                Ok((bindings, borrowed))
+                Ok((bindings, borrowed, lenders))
             });
             // Keep the owner registered even if a provider disappeared. Dropping
             // its state could make preflight treat the lineage as configured.
-            let (bindings, borrowed) = match resolved {
-                Ok((bindings, borrowed)) => (Some(bindings), borrowed),
-                Err(binding::Error::Format(_)) => (None, BTreeMap::new()),
+            let (bindings, borrowed, lenders) = match resolved {
+                Ok((bindings, borrowed, lenders)) => (Some(bindings), borrowed, lenders),
+                Err(binding::Error::Format(_)) => Default::default(),
                 Err(e) => return Err(e.into()),
             };
             let lock = match locks.entry(lineage) {
@@ -648,7 +895,10 @@ impl BrowserBindings {
                 lock: lock.clone(),
                 plan: instance.plan,
                 references: Some(Default::default()),
+                present: Default::default(),
+                lenders,
             };
+            directory.present = store.read(|s| directory.people(s, &plan))?;
             if directory.external().next().is_some() {
                 let labels = match &mut labels {
                     Some(labels) => labels,
@@ -657,20 +907,20 @@ impl BrowserBindings {
                 directory.references = store.read(|s| {
                     directory.resolve(s, labels, &self.assets, |id| space.live_instance(id))
                 })?;
-                for (_, binding) in directory.external() {
-                    if let Source::Reference(edge) = &binding.source {
-                        self.reference_consumers
-                            .entry(edge.row)
-                            .or_default()
-                            .insert(owner);
-                    }
-                }
             }
+            for row in directory.consumed_rows(&plan, &identity) {
+                self.reference_consumers
+                    .entry(row)
+                    .or_default()
+                    .insert(owner);
+            }
+            role_fields.extend(directory.role_fields(&plan));
             let inputs = directory.configure(&plan, labels.as_ref());
             self.installations.insert(
                 owner,
                 State {
                     lineage,
+                    creator: Some(view.created_by),
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
@@ -685,6 +935,7 @@ impl BrowserBindings {
                 },
             );
         }
+        *self.role_fields.write().map_err(|_| "Role lock poisoned")? = role_fields;
         let plans = self
             .installations
             .values()
@@ -711,16 +962,17 @@ impl BrowserBindings {
     }
 
     /// Rebind only consumers of changed rows. Published snapshots keep their
-    /// previous selection until the new head is ready for all readers.
+    /// previous selection until the new head is ready for all readers. Returns
+    /// the consumers whose roles have other people now.
     pub(super) fn refresh_references(
         &mut self,
         store: &Store,
         labels: &mut LabelStore,
         worlds: &mut Worlds,
         report: &BatchReport,
-    ) -> HostResult<()> {
+    ) -> HostResult<BTreeSet<[u8; 32]>> {
         if self.reference_consumers.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let owners = report
             .changed
@@ -729,16 +981,20 @@ impl BrowserBindings {
             .flatten()
             .copied()
             .collect::<BTreeSet<_>>();
+        if owners.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let identity = store.space_identity()?;
+        let rows: BTreeSet<_> = report.changed.iter().map(|(_, row)| *row).collect();
+        let mut changed = BTreeSet::new();
         for owner in owners {
             let state = self
                 .installations
                 .get_mut(&owner)
                 .ok_or("Missing reference consumer")?;
-            let directory = Arc::make_mut(&mut state.selection)
-                .directory
-                .as_mut()
-                .ok_or("Missing directory inputs")?;
-            directory.references = store.read(|s| {
+            let directory = state.selection.directory.as_ref();
+            let directory = directory.ok_or("Missing directory inputs")?;
+            let references = store.read(|s| {
                 directory.resolve(s, labels, &self.assets, |id| {
                     self.directory_instances
                         .as_ref()
@@ -751,7 +1007,31 @@ impl BrowserBindings {
                 .ok_or("Missing directory asset")?
                 .installed
                 .verified();
+            let present = store.read(|s| directory.people(s, &plan))?;
+            // A row that says who has a role can also hold other values.
+            if directory.linked_rows().all(|row| !rows.contains(&row))
+                && directory.same_people(&plan, &present, references.as_ref(), labels)
+            {
+                continue;
+            }
+            let directory = Arc::make_mut(&mut state.selection)
+                .directory
+                .as_mut()
+                .ok_or("Missing directory inputs")?;
+            directory.references = references;
+            directory.present = present;
+            for row in directory.consumed_rows(&plan, &identity) {
+                self.reference_consumers
+                    .entry(row)
+                    .or_default()
+                    .insert(owner);
+            }
+            let people = directory.roles.clone();
             let inputs = directory.configure(&plan, Some(labels));
+            if directory.roles != people {
+                worlds.roles_changed();
+                changed.insert(owner);
+            }
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
                     self.revisions.insert(
@@ -765,6 +1045,73 @@ impl BrowserBindings {
             }
             state.inputs = inputs;
             worlds.invalidate_instance(owner);
+        }
+        Ok(changed)
+    }
+
+    /// Registers the labels that open pages need after a role edit. The root
+    /// also publishes for people who have no page open.
+    pub(super) fn register_roles(
+        &mut self,
+        sequencer: &mut Sequencer<'_>,
+        labels: &mut LabelStore,
+        instances: &BTreeSet<[u8; 32]>,
+        batch: u64,
+    ) -> HostResult<()> {
+        if instances.is_empty() {
+            return Ok(());
+        }
+        let root = if self.root_required() {
+            self.published_root(sequencer.store())?
+                .map(|root| *root.id.as_bytes())
+        } else {
+            None
+        };
+        let open = self.peers.values().filter(|peer| !peer.demand.is_empty());
+        let viewers: BTreeSet<_> = open.map(|peer| peer.actor.principal).collect();
+        let mut missing = vec![];
+        for instance in instances {
+            let Some(directory) = &self.installations[instance].selection.directory else {
+                continue;
+            };
+            let asset = self.assets.root(directory.plan);
+            let plan = asset.ok_or("Missing directory asset")?.installed.verified();
+            let mut everyone;
+            let readers = if Some(*instance) == root {
+                // An export can depend on a role through its policy alone.
+                // Its value need not read the relation holding the people.
+                for output in plan.interface.outputs.values() {
+                    self.publication
+                        .export_revision(&output.name.current, batch)?;
+                }
+                everyone = viewers.clone();
+                everyone.extend(self.principals.iter().copied());
+                &everyone
+            } else {
+                &viewers
+            };
+            for def in plan.policies.values() {
+                // A policy that does not name the reader has one label for all.
+                let names_reader = inputs::names_reader(def);
+                let count = if names_reader { readers.len() } else { 1 };
+                for &principal in readers.iter().take(count) {
+                    // The step that binds the policies refuses one without readers.
+                    let Ok(label) = audience(def, &subject(principal), &directory.roles) else {
+                        continue;
+                    };
+                    let shape = FactoredLabel::new(label.clone(), vec![])?;
+                    if labels.find_class(&shape).is_none() {
+                        missing.push(label);
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            sequencer.write_labels(labels, |tx| {
+                missing
+                    .into_iter()
+                    .try_for_each(|label| tx.intern_class(label).map(drop))
+            })?;
         }
         Ok(())
     }
@@ -1038,6 +1385,7 @@ impl BrowserBindings {
                     owner,
                     State {
                         lineage,
+                        creator: None,
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,
@@ -1259,6 +1607,9 @@ pub(crate) fn initial_state(
         .verified()
         .executable();
     let lock = PlanLock::parse(std::str::from_utf8(lock)?).map_err(|_| "Invalid installed lock")?;
+    if let Some(reason) = collection_refusal(plan, &lock) {
+        return Err(reason.into());
+    }
     let policy = resolve_inputs(&lock, plan, instance, bindings)?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
@@ -1269,18 +1620,6 @@ pub(crate) fn initial_state(
         instance.id,
         &Default::default(),
     )?;
-    if policy.inputs.iter().any(|(id, field)| {
-        matches!(
-            plan.types[plan.inputs[id].ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Members { .. }
-            }
-        ) && (!seed.members.contains_key(&id.0)
-            || plan.relations[&field.relation].fields.len() != 1
-            || bindings.contains_key(id))
-    }) {
-        return Err("Expected a private member collection".into());
-    }
     seed.inputs = columns(&policy.inputs, &seed.members).collect();
     let name = subject(actor);
     let mut scalar_rows: BTreeMap<u32, (bool, BTreeMap<u32, serde_json::Value>)> = BTreeMap::new();
