@@ -1481,14 +1481,22 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
             (place.instance.to_vec(), place.path.to_vec(), place.row)
         };
         let page = batch.roots.changes.iter().find_map(|change| match change {
-            Change::Mount { instance, .. } => Some(*instance),
+            Change::Mount {
+                instance,
+                parent: commonfabric_core_exec::render::Parent::Root(1),
+                ..
+            } => Some(*instance),
             _ => None,
         });
         let (_, path, row) = located(page.unwrap());
         assert_eq!((path, row), (vec![], Some(Id::from_bytes([1; 32]))));
         let shown: Vec<_> = (batch.children.iter())
             .filter_map(|command| match command {
-                Command::MountSlot { instance, .. } => Some(located(*instance)),
+                Command::MountSlot { instance, step, .. } => {
+                    let place = located(*instance);
+                    assert_eq!(step.as_ref(), place.1.last());
+                    Some(place)
+                }
                 _ => None,
             })
             .collect();
@@ -1497,6 +1505,42 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
             [vec![step(1, 0)], inner, vec![step(1, 1)]].map(|path| (vec![4; 32], path, row));
         assert_eq!(shown, expected);
         assert_eq!(core.locate(&InstanceRef::Explicit(u32::MAX)), None);
+    }
+}
+
+#[test]
+fn a_new_owner_of_the_same_slot_replaces_the_path_of_the_control() {
+    let mut first = nested_delivery(Selection::Forwarded);
+    let mut core = BrowserCore::default();
+    core.first(first.clone()).unwrap();
+    let controls = |batch: Vec<Command>| {
+        batch
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::MountSlot { instance, .. } => Some(InstanceRef::Explicit(instance)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = controls(core.tick_composed(0.).unwrap().children);
+    first.sequence = 2;
+    first.request_id = 2;
+    first.space_position = 2;
+    first.rows[0].row.id = [6; 32];
+    for mount in first.policy.mounts.as_mut().unwrap() {
+        if mount.parent == 0 {
+            mount.row = Id::from_bytes([6; 32]);
+        }
+    }
+    core.first(first).unwrap();
+    let after = controls(core.tick_composed(1.).unwrap().children);
+    assert_eq!(after.len(), 3);
+    for target in before {
+        assert!(core.locate(&target).is_none());
+    }
+    for target in after {
+        let place = core.locate(&target).unwrap();
+        assert_eq!(place.path[0].row, Id::from_bytes([6; 32]));
     }
 }
 
