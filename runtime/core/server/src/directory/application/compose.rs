@@ -6636,6 +6636,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 

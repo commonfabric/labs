@@ -33,6 +33,8 @@ mod own_rows;
 mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/shown_tab_lists.rs"]
+mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
 
@@ -2829,6 +2831,7 @@ async fn reviewed_commit(case: Reception) {
                     session_values: if mounted { vec![0; 4] } else { vec![] },
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 };
                 let reply = exchange(ws, ClientMessage::Event(m).encode().unwrap()).await;
                 let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {
@@ -3454,6 +3457,7 @@ async fn exercise_generation(source: &str) {
                     sub_id: first.sub_id,
                     view: view.0,
                     hole: holes.keys().next().unwrap().0,
+                    at: None,
                 },
                 action: Action::Snapshot,
             };
@@ -3463,7 +3467,7 @@ async fn exercise_generation(source: &str) {
                 .unwrap();
             let bytes = browser.next().await.unwrap().unwrap().into_data();
             assert_eq!(
-                Delivery::decode(&bytes).unwrap().update,
+                *Delivery::decode(&bytes).unwrap()[0].update,
                 Update::Snapshot {
                     version: 0,
                     value: "abc".encode_utf16().collect(),
