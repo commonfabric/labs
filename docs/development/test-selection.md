@@ -439,7 +439,9 @@ workflow. A run's lanes come from two jobs.
   `apt-get` writes to the job's log directly, so that a stall shows how far it
   got, and each `apt-get` command is stopped after five minutes. The two
   commands that install WebKit write there too. Each is stopped after four
-  minutes and runs up to three times.
+  minutes and runs again. The download of WebKit itself runs up to three times.
+  The installation of its libraries keeps the packages that it has fetched, so
+  it runs until three tries in a row have fetched nothing new.
 - A capability that fails to open costs only the batches needing it. The lane
   says why it did not open, runs every other batch, and fails, with each batch
   it did not run named in its closing summary and raised as an error annotation
