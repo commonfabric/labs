@@ -3,7 +3,6 @@
 
 mod history;
 mod publication;
-pub mod succession;
 
 pub(crate) use history::Change;
 pub use history::{FollowHistory, ReleaseAdmission};
@@ -32,7 +31,6 @@ pub struct ReleaseInstall<'a> {
     pub digest: Hash,
     pub restored_position: Option<u64>,
     pub migration: Option<&'a crate::binding::ReleaseMigration>,
-    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
 }
 
 pub(crate) const SCHEMA: &str = include_str!("follow/schema.sql");
@@ -237,7 +235,6 @@ impl SpaceTransaction<'_, '_> {
             digest,
             restored_position,
             migration,
-            evidence,
         } = install;
         let invalid = Error::Format("Missing release admission");
         let hash = commonfabric_core_ir::plan::executable_hash(plan)?;
@@ -274,9 +271,6 @@ impl SpaceTransaction<'_, '_> {
                 }
             } else if self.writer.release.take() != Some(digest) {
                 return Err(invalid);
-            }
-            if let Some(edge) = evidence {
-                succession::record(self.writer, digest, u, edge)?;
             }
             let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
             let image = migration.map(|m| m.image(self.writer.db())).transpose()?;

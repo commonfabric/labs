@@ -580,7 +580,15 @@ impl<'a> Lower<'a, '_> {
             .sites
             .get(&(f.file.clone(), c.span.start))
             .cloned()
-            .ok_or_else(|| f.fail("enqueue fetch in a handler"))?;
+            .ok_or_else(|| {
+                self.graph.error(
+                    &f.file,
+                    c.span,
+                    "PLAN-61",
+                    "A function outside a handler cannot call `fetch`. Declare the function in \
+                     the handler.",
+                )
+            })?;
         let opts = request_options(f, c)?;
         if opts.contains_key("responseHeaders") {
             return Err(f.fail(

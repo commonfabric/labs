@@ -1658,6 +1658,7 @@ impl Store {
             self.readers.clone(),
             self.lock.is_none() && !self.projection,
         )?;
+        reader.db.let_reads_end();
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -2440,10 +2441,10 @@ impl Writer<'_> {
 pub struct Reader {
     reader_id: u64,
     pinned: Option<(u64, u64)>,
-    commits_can_end: bool,
     db: Database,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
+    commits_can_end: bool,
 }
 
 impl Drop for Reader {
@@ -2454,16 +2455,14 @@ impl Drop for Reader {
 
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
-        let db = if memory {
-            let db = Database::memory(path)?;
-            db.batch("PRAGMA query_only = ON")?;
-            db
-        } else {
-            Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        };
-        db.let_reads_end();
         Ok(Self {
-            db,
+            db: if memory {
+                let db = Database::memory(path)?;
+                db.batch("PRAGMA query_only = ON")?;
+                db
+            } else {
+                Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            },
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,

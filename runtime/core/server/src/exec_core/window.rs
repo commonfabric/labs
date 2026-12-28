@@ -201,6 +201,7 @@ impl Window {
         plan: &ExecutablePlan,
         names: Option<cursor::Named>,
         compute: impl Fn(Option<cursor::Named>) -> Evaluation,
+        comparable: impl Fn(&BTreeSet<[u8; 32]>) -> bool,
     ) -> Evaluation {
         let narrowed = names.is_some();
         let search = names.as_ref().is_some_and(|n| n.searching());
@@ -220,7 +221,8 @@ impl Window {
             && result
                 .1
                 .is_some_and(|(error, visible)| visible && error.bound.is_some());
-        if narrowed && (check_loads() || disclose) {
+        let compare = || check_loads() && comparable(&result.2);
+        if narrowed && (compare() || disclose) {
             let full = compute(None);
             if check_loads() {
                 // A full scan can exhaust the evaluator budget even
@@ -228,6 +230,7 @@ impl Window {
                 // index operations for comparison only. Disclosure
                 // depends on the visibility of the full scan.
                 let checked = if let Some(reference) = reference
+                    && compare()
                     && full.1.is_some_and(|(error, _)| {
                         matches!(
                             error.bound,
@@ -245,6 +248,9 @@ impl Window {
                 // both evaluations when the reader leaves.
                 if commonfabric_core_store::binding::is_unwanted() {
                     return result;
+                }
+                if !compare() {
+                    return if disclose { full } else { result };
                 }
                 let checked = checked.as_ref().unwrap_or(&full);
                 assert_eq!(
@@ -640,8 +646,8 @@ impl DeliveryKind {
         }
         // An entry template can bind several independent lists to the
         // viewer's controls. Keep session and provider state on its usual
-        // route, and require an index window for every collection it reads.
-        // An index window cannot resolve what a part looks up.
+        // route, and require a window or an equality range for every list
+        // it reads. An index cannot resolve what a part looks up.
         let single = plan.relations.len() == 1;
         if part_lookups.is_empty()
             && (single
@@ -666,10 +672,10 @@ impl DeliveryKind {
             && named.window_relations().next().is_some()
             && (single || !inputs.provider && named.independent_windows())
         {
-            // A configured root gets the public singleton rows used for
-            // prediction from its queue. Directory instances keep their
-            // windowed projection under the same delivery contract.
-            if !single && !inputs.predicted.is_empty() {
+            // The queue restores each viewer's fields and labels on a
+            // configured root and supplies singleton rows for prediction.
+            // Directory instances restore those fields after selection.
+            if !plan.interface.field_scopes.is_empty() || !single && !inputs.predicted.is_empty() {
                 return Self::Directory;
             }
             return Self::Indexed;

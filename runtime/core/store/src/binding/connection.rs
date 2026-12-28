@@ -79,7 +79,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Database {
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
-    pub(crate) grants: std::cell::RefCell<Option<crate::labels::GrantCache>>,
+    pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
     pub(super) memory: bool,
@@ -177,7 +177,7 @@ impl Database {
         Ok(Self {
             changed_groups: Default::default(),
             declarations: Default::default(),
-            grants: Default::default(),
+            labels: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
             can_end: Cell::new(false),
@@ -189,13 +189,6 @@ impl Database {
             }),
             authorizing_read,
         })
-    }
-
-    /// Makes the statements ask whether the read of their thread has to end,
-    /// before they start and while they run.
-    pub(super) fn let_reads_end(&self) {
-        self.can_end.set(true);
-        super::unwanted::watch(&self.db);
     }
 
     pub(super) fn configure(&self) -> Result<()> {
@@ -212,6 +205,13 @@ impl Database {
             }
             Ok(())
         })
+    }
+
+    /// Makes the statements ask whether the read of their thread has to end,
+    /// before they start and while they run.
+    pub(super) fn let_reads_end(&self) {
+        self.can_end.set(true);
+        super::unwanted::watch(&self.db);
     }
 
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
