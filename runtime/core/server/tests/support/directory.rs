@@ -388,6 +388,7 @@ fn event(
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     }
 }
 

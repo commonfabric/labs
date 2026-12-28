@@ -41,6 +41,9 @@ pub use views::*;
 /// Reserved entity selected before any plan lookup (SPACE-16, SPACE-21).
 pub const SPACE_INSTANCE: &str = "~space";
 
+/// Owner statements visible to every reader of the space (LIFE-91).
+pub const RUNTIME_UPDATE_STATEMENTS: (u32, &str) = (19, "runtimeUpdateStatements");
+
 /// Fixed views exposed by the reserved entity.
 pub const SPACE_VIEWS: [&str; 14] = [
     "me",

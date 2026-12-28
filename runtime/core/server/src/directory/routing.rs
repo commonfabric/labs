@@ -1198,6 +1198,7 @@ impl Shared {
             evidence: None,
             dependencies: vec![],
             session_values: vec![],
+            statement: vec![],
         };
         live.speculative_setter(peer, &message, &self.policy)?;
         let mut subscribers = std::mem::take(&mut live.subscribers);
@@ -1725,6 +1726,7 @@ impl Pending {
         let bytes = m.arguments.len()
             + peer.verified.paired_bytes(m).unwrap_or(0)
             + m.session_values.len()
+            + m.statement.len()
             + m.evidence.as_ref().map_or(0, Vec::len)
             + m.dependencies.iter().map(Vec::len).sum::<usize>()
             + m.client_event_id.len()
@@ -5140,6 +5142,21 @@ impl Shared {
             slot.update(|live| live.prepare_view(peer, instance, &self.policy))?;
         }
         let live = slot.live.as_mut().expect("live directory entry");
+        if let Request::View(ClientMessage::Event(m), _) = &request
+            && m.instance == live.instance
+            && let Err(reason) = crate::lifecycle::statement::read(&m.statement)
+        {
+            return live.publish(
+                peer,
+                Some(EventOutcome {
+                    client_event_id: m.client_event_id.clone(),
+                    kind: crate::protocol::Outcome::Rejected { reason },
+                }),
+                false,
+                branch,
+                Publication::Private,
+            );
+        }
         let response = match &request {
             Request::PatternReview(m, instance, action) if branch.is_none() => {
                 live.review_pattern(peer, m, *instance, *action, &self.policy)
@@ -6195,11 +6212,15 @@ impl Live {
         };
         // Only a plan of another compiler is worth decoding here.
         let current = commonfabric_core_compiler::VERSION.to_string();
-        let plan = if source.compiler_version == current {
-            None
+        let (plan, never_relax) = if source.compiler_version == current {
+            (None, false)
         } else {
-            match self.core.plan(plan) {
-                Ok(plan) => Some(plan),
+            let read = self.core.plan(plan).and_then(|plan| {
+                let never_relax = self.core.never_relaxes(&plan)?;
+                Ok((Some(plan), never_relax))
+            });
+            match read {
+                Ok(read) => read,
                 // The save itself answers that the plan is unavailable (LIFE-98).
                 Err(commonfabric_core_store::binding::Error::Plan(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
@@ -6209,6 +6230,7 @@ impl Live {
             lineage,
             plan,
             source,
+            never_relax,
         }))
     }
 
@@ -6389,6 +6411,19 @@ impl Live {
                 }
             }
         }
+        match &publication {
+            Publication::Application(instance, others, ..) if changed => {
+                let instances: Vec<_> = std::iter::once(*instance)
+                    .chain(others.iter().copied())
+                    .collect();
+                self.prepare_subscribers(Some(&instances), branch)?;
+            }
+            Publication::Rebind(instance) if changed => {
+                self.prepare_subscribers(Some(&[*instance]), None)?;
+            }
+            Publication::Merge if changed => self.prepare_subscribers(None, None)?,
+            _ => {}
+        }
         if changed {
             let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);
@@ -6438,19 +6473,22 @@ impl Live {
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
-                            if branch != demand.branch {
+                            // A branch keeps its rows but follows changes to the
+                            // live roles of the instance and its providers.
+                            let touched = affected(instance) || others.iter().any(affected);
+                            if branch != demand.branch && !touched {
                                 return true;
                             }
                             // A session can read the Home of the person it represents.
                             // An incomplete page may recover on any change.
-                            let complete = branch.is_none()
+                            let complete = demand.branch.is_none()
                                 && !read.deferred
                                 && read.limit.is_none()
                                 && read.overlay.is_none()
                                 && read.missing_requests.is_empty()
                                 && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64);
                             spared = complete && person.is_some_and(|p| !peer.uses_home(p.0));
-                            if !spared && !affected(instance) && !others.iter().any(affected) {
+                            if !spared && !touched {
                                 if branch.is_some() {
                                     return true;
                                 }
@@ -6487,9 +6525,7 @@ impl Live {
                             }
                         }
                         (Some(read), Publication::Rebind(instance)) => {
-                            if demand.branch.is_some()
-                                || read.instance() != *instance
-                                    && !read.dependencies.contains(instance)
+                            if read.instance() != *instance && !read.dependencies.contains(instance)
                             {
                                 return true;
                             }
@@ -11461,6 +11497,7 @@ export const Work = pattern((s: PatternState<State>) => {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         };
         let actor = commonfabric_core_exec::space_instance::PrincipalId([9; 32]);
         let lookup = || directory.predecessor_settled(&pool, actor, &event, &[3; 16]);
@@ -14867,6 +14904,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         peer.ids.lock().unwrap().sent(id, instance);
         let setter = live
@@ -15269,6 +15307,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
                 owning_row: None,
                 arguments: Default::default(),
                 dependencies: vec![],
+                provenance: Default::default(),
             };
             ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
         };
@@ -15401,6 +15440,7 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
             evidence: None,
             admitted_at_ms: crate::lifecycle::now() as i64,
             random_seed: [0; 32],
+            provenance: None,
         };
         let deadline = crate::lifecycle::now() / 1000 + 60;
         let receipt = call::Outcome {
@@ -16006,6 +16046,14 @@ export default pattern((s: PatternState<State>) => {{
         let base = live.core.store().read(|s| s.image_positions())?.batch;
         let now = crate::lifecycle::now() as i64;
         let branch = Some(live.core.fork(peer.session, base, image, now).unwrap());
+        let lock = space.1.to_json().unwrap();
+        let mut installed = live.replaced(Some(lock.as_bytes()), base)?.unwrap();
+        installed.source.compiler_version = "0.0.0".into();
+        installed.plan = Some(
+            live.core
+                .plan(commonfabric_core_ir::plan::PlanHash(space.2))?,
+        );
+        let original = installed.lineage;
         drop(turn);
 
         // The lock can stay as it is while each number stands for the same
@@ -16161,8 +16209,13 @@ export default pattern((s: PatternState<State>) => {{
             lock: Some(space.1.to_json().unwrap().into_bytes()),
             debug_hash: None,
         };
-        let merge = super::super::source::Work::Merge(1, vec![(bundle, None)]);
-        let mut replays = merge.finish(&pool, &peer).await.replays;
+        // A merge can skip the compile of an unchanged source, unless an
+        // owner states a restriction while the compiler has the branch.
+        let merge = super::super::source::Work::Merge(1, vec![(bundle, Some(installed))]);
+        let finished = merge.finish(&pool, &peer).await;
+        assert!(!finished.needs_retry(&Default::default()));
+        assert!(finished.needs_retry(&[original].into()));
+        let mut replays = finished.replays;
         let (_, replay) = replays.pop_first().unwrap();
         let Ok((_, compiler::CompileResponse::Analyzed { executable, .. })) = replay else {
             panic!("the source of a branch compiles")
@@ -16185,6 +16238,7 @@ export default pattern((s: PatternState<State>) => {{
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         }
     }
 
@@ -16456,9 +16510,28 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         };
         turn.slot
             .update(|live| single(live, &peer, &message(&peer, 1, "warm")))?;
+        // Two setters can commit as a group. A malformed third must stay out.
+        let sessions = (0..6).map(|_| connect(&host)).collect::<Vec<_>>();
+        let first = message(&sessions[0].1, 14, "first");
+        let second = message(&sessions[1].1, 15, "second");
+        let mut malformed = message(&peer, 16, "invalid");
+        malformed.statement = vec![1];
+        turn.slot.update(|live| {
+            let calls = [
+                (sessions[0].1.as_ref(), &first),
+                (sessions[1].1.as_ref(), &second),
+                (peer.as_ref(), &malformed),
+            ];
+            let (live, outcomes, _) = live.application_group(&calls, &shared.policy)?;
+            assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+            let effects = live.application.effects.clone();
+            let (live, outcome, _) =
+                live.application_event(&peer, &malformed, &shared.policy, &effects, None)?;
+            assert!(matches!(outcome, Some(Outcome::Rejected { reason }) if reason.class() == ReasonClass::Invalid));
+            Ok(live)
+        })?;
         // Six encoded values leave 1 KiB each for framing, less than one signature.
         let limit = commonfabric_core_store::sequencer::BatchLimits::default().max_bytes;
-        let sessions = (0..6).map(|_| connect(&host)).collect::<Vec<_>>();
         let committed = |outcome: &Outcome| matches!(outcome, Outcome::Receipt(r) if matches!(r.disposition, crate::protocol::Disposition::Committed { .. }));
         let value = "a".repeat(limit / 12 - 512);
         for (first_id, signed) in [(2, false), (8, true)] {
@@ -17167,6 +17240,7 @@ export const Form=pattern((s:PatternState<State>)=>({
                     session_values: vec![0; 4],
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 }),
                 &mut write,
             )?;
@@ -17382,6 +17456,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             };
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
@@ -19157,6 +19232,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             };
             let made = live.admin(peer, &message, None, &Default::default());
             let Value::Bytes(instance) = made.unwrap() else {
@@ -19266,6 +19342,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
+                statement: vec![],
             };
             let mut refusal = None;
             turn.slot.update(|live| {
@@ -22010,10 +22087,28 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// A test that evaluates a deeply nested query itself needs the stack of a
+    /// directory worker.
+    fn on_directory_stack(test: impl AsyncFnOnce() -> HostResult<()> + Send) {
+        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let run = || runtime.unwrap().block_on(test()).unwrap();
+            let run = thread.spawn_scoped(scope, run).unwrap();
+            run.join().unwrap();
+        });
+    }
+
     /// The model is asked about a card whose page has a later version by now. All
     /// lines are in one table, which has the fields of that version.
-    #[tokio::test]
-    async fn a_rule_asks_a_model_about_a_card_from_before_a_save() -> HostResult<()> {
+    #[test]
+    fn a_rule_asks_a_model_about_a_card_from_before_a_save() {
+        on_directory_stack(check_card_from_before_a_save);
+    }
+
+    async fn check_card_from_before_a_save() -> HostResult<()> {
         let page = |field: &str| {
             r#"
 import {pattern,handler,type PatternState,type Default,type InstanceRef,type JSX,UI} from "@commonfabric/pattern-language";
@@ -23189,9 +23284,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let test = async {
+        on_directory_stack(async || {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.
@@ -23205,14 +23298,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             check_agent_after_answers(&writers, false, true).await?;
             check_agent_after_answers(&[writer], true, false).await
-        };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
         });
     }
 
@@ -24629,6 +24714,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 evidence: None,
                 admitted_at_ms: 1,
                 random_seed: [0; 32],
+                provenance: None,
             };
             let mut row = empty([1; 32], source, 0, &[Index::Owner]);
             row.fields.insert(fixture::KEY.0, Value::Int(n));
@@ -24851,6 +24937,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
+                    provenance: Default::default(),
                     arguments: [(
                         fixture::KEY.0,
                         Datum::new(
