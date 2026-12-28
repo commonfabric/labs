@@ -946,9 +946,8 @@ export class Renderer {
     }
     const fileLocation = (hole: number) => {
       let owner = this.#instance(instance);
-      while (owner && !owner.item && owner.slot?.kind !== "slot") {
-        owner = owner.owner;
-      }
+      // An applied pattern inherits the nearest list row for file reads.
+      while (owner && !owner.item) owner = owner.owner;
       const row = owner?.item ? String(owner.item.key) : "0".repeat(64);
       return { view, row, column: definition.holes.get(hole)!.field };
     };

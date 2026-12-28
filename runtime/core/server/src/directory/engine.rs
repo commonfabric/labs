@@ -304,7 +304,8 @@ pub(super) struct Engine {
     upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
-    administrative_reply: Option<(SpaceId, FrameDelivery)>,
+    // Only a change of membership or root needs space for a pending reply.
+    administrative_reply: Option<(SpaceId, Box<FrameDelivery>)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -1928,7 +1929,7 @@ impl Live {
             && let Some((_, pending)) = engine.administrative_reply.take()
             && !pending.deltas.is_empty()
         {
-            frames.insert(author, pending);
+            frames.insert(author, *pending);
         }
     }
 
