@@ -1876,6 +1876,9 @@ impl BrowserCore {
         let mut policy = self.delivery_policy(id)?;
         policy.time = policy.time.max(time as u64);
         let (session, display) = policy.session(&browser, time, &self.labels)?;
+        // Clearance follows the latest policy even when the browser clock
+        // runs behind it. The prediction uses the time of the press.
+        let session = session.at_event_time(time);
         let mut world = if let Some(world) = child_world.take_if(|_| !forwarded) {
             policy.inputs = policy.children.get(&plan).cloned().unwrap_or_default();
             world
@@ -2045,6 +2048,7 @@ impl BrowserCore {
         let mut edits = vec![];
         let mut handler = None;
         let mut confirmed_mixed = None;
+        let mut capture_declared = remote.is_some();
         if let Some(id) = remote {
             if !projected {
                 let def = &verified.handlers[&id];
@@ -2058,16 +2062,6 @@ impl BrowserCore {
                     && writes_session(&verified, def, &world)
                 {
                     confirmed_mixed = Some(id);
-                }
-            }
-            for (row, field) in world.inputs.values() {
-                if session_fields.contains(&FieldUse {
-                    relation: row.relation,
-                    field: *field,
-                }) && let Some(value) =
-                    evaluator.public_session_input(row, *field, &mut self.labels)
-                {
-                    observed.fields.insert((row.clone(), *field), value);
                 }
             }
         } else if let Target::Handler(id, captures) = &target {
@@ -2103,6 +2097,7 @@ impl BrowserCore {
                     Ok(run) if !session_local && prediction::missing(&run, &world) => {
                         // A window can show a reference without its stored
                         // row. Absence here does not decide membership.
+                        capture_declared = true;
                         observed.extend_reads(run.observations);
                     }
                     Ok(run)
@@ -2110,8 +2105,12 @@ impl BrowserCore {
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         observed.allocations = observed.extend_reads(run.observations);
-                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
+                    }
+                    // The server clock can take the handler down another
+                    // branch. Send the event without showing a refusal.
+                    Ok(run) if decides && !session_local && run.observations.time => {
+                        observed.extend_reads(run.observations);
                     }
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
@@ -2126,22 +2125,23 @@ impl BrowserCore {
                         });
                     }
                     Err(error) if decides => return Err(error),
-                    // A failed confirmed-only run contributes no edits or
-                    // observations. Capture its declared inputs independently.
-                    _ => {
-                        for (row, field) in world.inputs.values() {
-                            let slot = FieldUse {
-                                relation: row.relation,
-                                field: *field,
-                            };
-                            if session_fields.contains(&slot)
-                                && let Some(value) =
-                                    evaluator.public_session_input(row, *field, &mut self.labels)
-                            {
-                                observed.fields.insert((row.clone(), *field), value);
-                            }
-                        }
-                    }
+                    _ => capture_declared = true,
+                }
+                prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
+            }
+        }
+        // A different clock can select a branch that reads another draft.
+        // Send the public inputs as they stood at the press (CLIENT-53).
+        if capture_declared || observed.time {
+            for (row, field) in world.inputs.values() {
+                if session_fields.contains(&FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                }) && let Some(value) =
+                    evaluator.public_session_input(row, *field, &mut self.labels)
+                    && (capture_declared || evaluator.may_name(&value, &mut self.labels))
+                {
+                    observed.fields.insert((row.clone(), *field), value);
                 }
             }
         }

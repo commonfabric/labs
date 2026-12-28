@@ -11,7 +11,7 @@ how they were made.
 - [x] Exact count from the compiled plans
 - [x] Step 1: send the rows of a short list for eligible views of shared data
 - [x] Step 2: draw choices, ticks, new rows and removed rows at once
-- [ ] Step 3: time in a new row
+- [x] Step 3: time in a new row
 - [ ] Step 4: handlers that read a whole list
 - [ ] Step 5: long lists, with a design of its own
 
@@ -54,7 +54,7 @@ need the embedded patterns to be decided one by one.
 ## Why the page waits
 
 A press waits if its handler needs information the page lacks, such as
-the time of a commit, the result of a search or rows outside a window.
+the result of a search or rows outside a window.
 The compiler checks what a handler reads and calls. The browser can run
 eligible handlers only where it has the rows that the handler needs.
 For example, a finished view can show two titles without supplying either
@@ -281,17 +281,16 @@ step removes again.
 
 ### 3. Time in a new row
 
-The server gives an event its time from its own clock (SERVER-16). The page uses
-its own clock for the prediction. The confirmed row replaces it. Two rules are
-needed:
+The page uses the browser clock at the press and keeps that time when it
+runs the handler again. The server gives the event its own time (SERVER-16).
+A handler reads whole seconds with `ctx.time` or the same time in milliseconds
+with `Date.now()`. When the confirmed row replaces the predicted one, its
+time can change and a sorted list can put it in another place (CLIENT-50).
 
-- If the handler ends with a `throw` in the browser after it read the time, the
-  event is sent all the same, because the server's time can decide otherwise.
-  CLIENT-48 says that nothing is sent, so it needs this exception.
-- A random number stays with the server. A dice roll must not show two results.
-
-The verifier refuses such a plan today (`Predict` with `Time`), and CLIENT-50
-says nothing about time. Both change in this step.
+If the handler reads the time and then throws, the page sends the event
+without showing the failure or any partial edits. The server's clock can
+decide otherwise (CLIENT-48). A throw before the read still ends the press
+on the page. A random draw waits for the server so it shows only one result.
 
 ### 4. Handlers that read a whole list
 
