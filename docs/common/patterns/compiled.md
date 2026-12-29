@@ -825,22 +825,23 @@ The instance can use any pattern that exports the declared fields. Its controls
 work as on its own page, with limits on `PerSession` fields and shared editors
 ([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, its pattern has no `[UI]`, the reader has no access
-to it, or its view fails, its place shows "This item is not available." and the
-rest of the page stays.
-The pattern cannot tell that this happened. An instance is never drawn inside
-itself, so two boards that show each other end in the same text.
+The page opens a card in this space or another space on this server when
+it comes within one screen of the visible area or gets focus. Tab can open
+a card further down. The next Tab goes into it. An open card stays open
+until the page removes it. To keep the drawing within its section, give the
+section the style `contain: paint`.
 
-A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other, in all spaces and on all servers together. The
-place of a deeper one shows that text too. The same limit applies to a value that
-one instance reads from another, which reads it from a third, and so on. Past the
-limit, the value is unavailable.
+If opening a card needs the person's permission or the session has reached
+its subscription limit, its place shows an "Open" link. If the server refuses
+the card or it was removed, its place says so. Opening
+a card on another server is not supported yet. The rest of the page works
+and the board cannot tell what happened. A card with no view shows a link.
+Two boards that show each other end with a link back to the first board.
 
-An instance of another space, on this server or on another one, shows that text
-too, because only instances of the page's own space are drawn. Its exported
-fields can still be read, as
-[Read another instance's rows](#read-another-instances-rows) describes.
+A page can show up to 16 instances and sub-patterns inside each other. A
+deeper one shows a link. The same limit applies to a value that one instance
+reads from another, which reads it from a third, and so on. Past the limit,
+the value is unavailable. See [Read another instance's rows](#read-another-instances-rows).
 
 ## Read another instance's query
 

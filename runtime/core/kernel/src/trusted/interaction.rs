@@ -238,3 +238,26 @@ impl Verifier {
             && verify_raw(payload, signature)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_has_one_snapshot_for_any_order_of_distinct_bindings() {
+        let binding = |name, label| Binding {
+            name,
+            value: b"order bread",
+            label,
+            provenance: b"author",
+            threshold: b"one",
+        };
+        let original = snapshot_bytes(&[binding(b"item", b"a"), binding(b"note", b"b")]).unwrap();
+        let swapped = snapshot_bytes(&[binding(b"note", b"b"), binding(b"item", b"a")]).unwrap();
+        assert_eq!(swapped, original);
+
+        let relabeled = snapshot_bytes(&[binding(b"item", b"b"), binding(b"note", b"b")]).unwrap();
+        assert_ne!(relabeled, original);
+        assert!(snapshot_bytes(&[binding(b"item", b"a"), binding(b"item", b"b")]).is_none());
+    }
+}

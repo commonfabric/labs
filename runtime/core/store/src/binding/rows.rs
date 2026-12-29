@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
 };
 
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
@@ -134,6 +134,47 @@ pub struct Window<'a> {
     pub prefix: &'a [Option<Value>],
     pub reverse: bool,
     pub limit: u32,
+}
+
+/// Readers of one store can share physical results within a stable writer
+/// epoch. Keep only one count and one short page, independent of fan-out.
+#[derive(Default)]
+pub(super) struct CollectionReads {
+    epoch: u64,
+    length: Option<(RelationKey, [u8; 32], usize)>,
+    page: Option<CollectionPage>,
+}
+
+impl Snapshot<'_> {
+    fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
+        let (shared, _, _) = self.combined?;
+        let mut reads = shared.collections.lock().expect("collection reads");
+        // A pinned reader can outlive a commit. Check after taking the lock
+        // so an old snapshot cannot replace a newer result.
+        let epoch = self.stable_epoch()?;
+        if reads.epoch != epoch {
+            *reads = CollectionReads {
+                epoch,
+                ..Default::default()
+            };
+        }
+        Some(reads)
+    }
+}
+
+#[derive(PartialEq)]
+struct PageKey {
+    relation: RelationKey,
+    owner: [u8; 32],
+    index: Index,
+    class: LabelClassId,
+    reverse: bool,
+    limit: u32,
+}
+
+struct CollectionPage {
+    key: PageKey,
+    ids: Vec<([u8; 32], u32)>,
 }
 
 /// Input for a second representation of a relation. Headers precede all
@@ -356,13 +397,36 @@ impl Snapshot<'_> {
         // Most scoped indexes omit expiry. An empty range on this same
         // snapshot lets SQLite answer from the index without fetching each
         // payload. Any expired row keeps the predicate ahead of LIMIT.
-        let query = if owner.is_some() {
+        let mut page = None;
+        let query = if let Some(owner) = owner {
             let table = schema.table(relation);
             let probe = format!(
                 "SELECT 1 FROM {table} INDEXED BY {table}_exp
                  WHERE expiry IS NOT NULL AND expiry < ? LIMIT 1"
             );
             if self.db.query(&probe, [now], |_| Ok(()))?.is_empty() {
+                // No row has expired, so the IDs are independent of the
+                // reader's time. Bound retention to one unfiltered page.
+                if window.prefix.is_empty()
+                    && window.limit <= 64
+                    && let Some(reads) = self.collection_reads()
+                {
+                    super::unwanted::check()?;
+                    let key = PageKey {
+                        relation,
+                        owner: *owner,
+                        index: window.index,
+                        class: window.class,
+                        reverse: window.reverse,
+                        limit: window.limit,
+                    };
+                    if let Some(saved) = &reads.page
+                        && saved.key == key
+                    {
+                        return Ok(saved.ids.clone());
+                    }
+                    page = Some((reads, key));
+                }
                 query
             } else {
                 query.live(now)
@@ -371,11 +435,18 @@ impl Snapshot<'_> {
             query.live(now)
         };
         let order = schema.order(access, window.reverse, window.prefix.len());
-        self.db.query(
+        let ids = self.db.query(
             &query.select("id, part", &order),
             query.params(window.limit as usize),
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?;
+        if let Some((mut reads, key)) = page {
+            reads.page = Some(CollectionPage {
+                key,
+                ids: ids.clone(),
+            });
+        }
+        Ok(ids)
     }
 
     /// Loads every row in an installed relation inside the snapshot.
@@ -474,11 +545,23 @@ impl Snapshot<'_> {
 
     /// An upper bound on the number of live rows for omitted scan work.
     pub fn collection_len(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<usize> {
+        let mut reads = self.collection_reads();
+        if let Some((key, instance, count)) = reads.as_ref().and_then(|r| r.length)
+            && key == relation
+            && instance == *owner
+        {
+            super::unwanted::check()?;
+            return Ok(count);
+        }
         let table = self.catalog.schema(relation)?.table(relation);
         let sql = format!(
             "SELECT count(*) FROM {table} INDEXED BY {table}_admit_exist WHERE part=0 AND owner=?"
         );
-        Ok(self.db.query(&sql, params![owner], |r| r.get(0))?[0])
+        let count = self.db.query(&sql, params![owner], |r| r.get(0))?[0];
+        if let Some(reads) = &mut reads {
+            reads.length = Some((relation, *owner, count));
+        }
+        Ok(count)
     }
 
     /// Register visible targets before decoding any reference fields.

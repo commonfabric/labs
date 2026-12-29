@@ -796,6 +796,14 @@ impl<'a> Lower<'a, '_> {
                 .or_else(|| row_column(frame?, value))
         };
         let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let members: Set<_> = root
+            .sites()
+            .into_iter()
+            .filter_map(|node| match node {
+                TemplateNode::MemberView { member, .. } => Some(*member),
+                _ => None,
+            })
+            .collect();
         let mut pending = vec![&mut root];
         while let Some(item) = pending.pop() {
             match item {
@@ -816,7 +824,7 @@ impl<'a> Lower<'a, '_> {
                             let (&id, hole) = p
                                 .holes
                                 .iter()
-                                .find(|(_, hole)| {
+                                .filter(|(_, hole)| {
                                     !matches!(
                                         hole.sink,
                                         SinkClass::InsideLink
@@ -824,6 +832,7 @@ impl<'a> Lower<'a, '_> {
                                             | SinkClass::Title
                                     ) && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
+                                .min_by_key(|(id, _)| members.contains(id))
                                 .ok_or_else(|| {
                                     Error::error(
                                         "",
@@ -831,6 +840,12 @@ impl<'a> Lower<'a, '_> {
                                         "a disclosed value must fill a hole in the same template",
                                     )
                                 })?;
+                            // The part's address cannot attest a reference. A direct
+                            // row argument keeps its typed column and the verifier
+                            // checks its origin independently.
+                            if members.contains(&id) {
+                                continue;
+                            }
                             discloses.insert(id);
                             for arg in event.arguments.values_mut() {
                                 if let EventArgument::Column { field } = arg
