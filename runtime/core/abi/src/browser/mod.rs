@@ -117,9 +117,14 @@ impl Core {
                     Refusal::Refused | Refusal::Missing => {
                         let mut output = Writer::success();
                         let mut batch = commonfabric_core_exec::render::RenderBatch::default();
-                        batch
-                            .changes
-                            .push(commonfabric_core_exec::render::Change::Refused { event: None });
+                        batch.changes.push(Change::Refused {
+                            event: None,
+                            reason: outcome::Reason::new(if error == Refusal::Missing {
+                                outcome::ReasonClass::NotFound
+                            } else {
+                                outcome::ReasonClass::Policy
+                            }),
+                        });
                         render::plain(&mut output, &batch)?;
                         output.byte(0)?;
                         Ok(output)
@@ -450,7 +455,7 @@ impl Core {
                         Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
-                        Response::Rejected { .. } => Outcome::Refused,
+                        Response::Rejected { reason } => Outcome::Refused(reason),
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -463,7 +468,7 @@ impl Core {
                                     .collect();
                                 Outcome::Committed
                             }
-                            Disposition::Refused { .. } => Outcome::Refused,
+                            Disposition::Refused { reason } => Outcome::Refused(reason),
                             Disposition::Fault => Outcome::Fault,
                             Disposition::PlanChanged => Outcome::PlanChanged,
                             Disposition::Undisclosed => Outcome::Undisclosed,
@@ -494,10 +499,17 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    0 | 5..=7 => {}
+                    1 => {
+                        read.u32()?;
+                    }
+                    4 => {
+                        read.byte()?;
+                        read.u64()?;
+                    }
+                    code if code == 2 + u8::from(sub != 0) => {}
+                    _ => return Err(Error::Encoding),
                 }
                 read.finish_message()?;
                 self.browser
@@ -1779,11 +1791,11 @@ mod tests {
 
     /// Returns a page that has just refused more plans than it can hold.
     fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
+        let plan = |i: u16| PlanBytes {
+            hash: PlanHash(i.to_le_bytes().repeat(16).try_into().unwrap()),
             bytes: vec![],
         };
-        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        let (core, refused) = opened(PlanHash([0; 32]), (0..257).map(plan).collect());
         assert_eq!(refused, Some(Refusal::Limit));
         core
     }
@@ -1819,7 +1831,7 @@ mod tests {
         let mut core = overfull();
         assert_eq!(
             core.page_reply(Err(Error::Limit)),
-            Writer::error("limit_exceeded", "plans 32")
+            Writer::error("limit_exceeded", "plans 256")
         );
         assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
     }
@@ -2119,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_row_client_refusal_and_releases_once() {
+    fn a_refused_subscription_ends_once_with_its_id() {
         let mut core = Core::default();
         let request = [
             0x43, 0x52, 0x41, 0x42, 1, 6, 21, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0,
@@ -2132,7 +2144,7 @@ mod tests {
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
         assert_eq!(
             core.tick(tick),
-            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x11\x07\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
         );
         assert_eq!(core.deliver(&request)[5], 1);
         assert_eq!(

@@ -6,7 +6,7 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
 use super::composition::SpaceAccess;
-use crate::lifecycle::chain::Verified;
+use crate::{directory::application::Askers, lifecycle::chain::Verified};
 use std::{
     sync::{Mutex, RwLock},
     time::Instant,
@@ -61,8 +61,9 @@ pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
     pub(crate) closed: ClosedSpaces,
-    /// The wishes for another type than the one on offer. The log names each
-    /// once, because a page finds the same one at every refresh.
+    /// The wishes for another type than the one on offer, and those with a field
+    /// whose required integrity nothing checks. The log names each once, because
+    /// a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
 }
 
@@ -78,7 +79,7 @@ impl Homes {
                 known.clear();
             }
             if known.insert(found) {
-                diagnostics::misfit(found.plan, found.input);
+                diagnostics::misfit(found.plan, found.input, found.unchecked);
             }
         }));
     }
@@ -1361,6 +1362,18 @@ impl Roots {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
+    }
+
+    /// The people whose access the requests of a page can have.
+    pub(super) fn askers(&self, actor: ActingSession) -> Askers {
+        let session = self.sessions.get(&actor.id);
+        Askers::of(
+            actor.principal,
+            session,
+            self.space,
+            self.roles.clone(),
+            None,
+        )
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {

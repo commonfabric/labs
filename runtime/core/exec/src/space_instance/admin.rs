@@ -345,6 +345,10 @@ struct Pending {
 }
 
 impl Administration {
+    pub(super) fn removed_instance(&self, id: Id) -> bool {
+        self.removed.contains_key(&id)
+    }
+
     // Once the first managed update replaces the configured head, neither
     // source history nor the active plan identifies the old head reliably.
     // Keep its exact prefix with that update, including plan-only installs.
@@ -393,12 +397,16 @@ impl Administration {
     /// Whether an editor who read `revision` knows the source that runs. What
     /// the host has installed since then has the same source (LIFE-90).
     fn holds_revision(&self, lineage: LineageId, revision: u64) -> bool {
-        let versions = self.versions.get(&lineage).into_iter().flatten();
-        // An entry without a version is a removal, which ends the search.
-        let mut newest_first = versions.rev().map_while(|(_, saved)| *saved);
-        newest_first
+        self.newest_first(lineage)
             .find(|saved| saved.actor != HOST || saved.revision <= revision)
             .is_some_and(|saved| saved.revision == revision)
+    }
+
+    /// The versions of `lineage` since it was last installed, newest first.
+    pub(super) fn newest_first(&self, lineage: LineageId) -> impl Iterator<Item = Saved> + '_ {
+        let versions = self.versions.get(&lineage).into_iter().flatten();
+        // An entry without a version is a removal.
+        versions.rev().map_while(|(_, saved)| *saved)
     }
 
     pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
@@ -898,7 +906,7 @@ impl SpaceInstance {
     /// Whether an event removed this top-level instance. An instance that is
     /// neither live nor removed has a record that this space could not adopt.
     pub fn removed_instance(&self, id: Id) -> bool {
-        self.admin.removed.contains_key(&id)
+        self.admin.removed_instance(id)
     }
 
     /// Enumerates the top-level instances that events have removed.
@@ -1697,7 +1705,8 @@ impl SpaceInstance {
         };
         let broken_binding = |plan: &VerifiedPlan<'_>| {
             if branch.is_none() {
-                return crate::upgrade::broken_binding(&self.store, verified, plan);
+                let gone = |id| self.removed_instance(id);
+                return crate::upgrade::broken_binding(&self.store, &gone, verified, plan);
             }
             crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
                 peers
@@ -3356,7 +3365,6 @@ impl SpaceInstance {
             ingress: self.admission(actor)?.ingress(),
             now_ms,
             plan_hash: [0; 32],
-            author: None,
         })
     }
 
@@ -3461,8 +3469,14 @@ pub fn undo_result(report: &UndoReport) -> Value {
             .iter()
             .map(|(l, reason)| {
                 let mut fields = BTreeMap::from([(1, location(l))]);
-                if let history::SkipReason::ModifiedSince { by_batch } = reason {
-                    fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                match reason {
+                    history::SkipReason::ModifiedSince { by_batch } => {
+                        fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                    }
+                    history::SkipReason::Policy => {
+                        fields.insert(3, Value::Bool(true));
+                    }
+                    history::SkipReason::LiveMismatch => {}
                 }
                 Some(Value::Record(fields))
             })
@@ -3478,7 +3492,7 @@ pub fn undo_result(report: &UndoReport) -> Value {
     )
 }
 
-/// Encodes the recovery counts and expired locations from the executor.
+/// The receipt records the requested point alongside the batch that restored it.
 pub fn recovery_result(report: &RecoveryReport) -> Value {
     Value::Record(
         [
@@ -3489,6 +3503,7 @@ pub fn recovery_result(report: &RecoveryReport) -> Value {
                 4,
                 Value::Array(report.expired.iter().map(|l| Some(location(l))).collect()),
             ),
+            (5, Value::Bytes(report.target.to_le_bytes().to_vec())),
         ]
         .into(),
     )

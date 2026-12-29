@@ -1073,9 +1073,9 @@ impl<'a> Lower<'a, '_> {
             return Err(self.plan_error(
                 file,
                 body.params.span,
-                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
-                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
-                 `PerSpace` field, and change `PerSession` state in another handler.",
+                "This handler calls htmlToMarkdown or parseMail, so only the server runs it, and \
+                 the server does not keep changes to `PerSession` state. Store the result in a \
+                 `PerUser` or `PerSpace` field, and change `PerSession` state in another handler.",
             ));
         }
         self.plan.handlers.insert(id, handler);
@@ -1200,20 +1200,8 @@ impl<'a> Lower<'a, '_> {
                         "unsupported handler context member",
                     ));
                 }
-                let ty = self.ty(TypeDef::Time);
-                let time = f.push(
-                    ty,
-                    Operation::Context {
-                        value: ContextValue::Time,
-                    },
-                    trace,
-                );
-                let number = self.ty(TypeDef::Number);
-                let seconds = f.push(
-                    number,
-                    Operation::ContextNumber { value: time.id },
-                    time.trace,
-                );
+                let seconds = self.event_seconds(f, trace);
+                let number = seconds.ty;
                 if name == "time" {
                     return Ok(seconds);
                 }
@@ -1361,9 +1349,6 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("unknown state field"))?;
         let rel = &self.plan.relations[&slot.relation];
         let Some(field) = slot.field else {
-            if self.plan.inputs[&slot.input].wish.is_some() && !f.ready.contains(&slot.input) {
-                return Err(f.fail("handle refusal before reading a wished collection"));
-            }
             let trace: Trace = [self.influence(
                 f,
                 name,
@@ -1384,7 +1369,6 @@ impl<'a> Lower<'a, '_> {
                     && !f.in_loop
                     && rel.policies.existence.is_some()
                     && matches!(rel.source, RelationSource::Stored)
-                    && self.plan.inputs[&slot.input].wish.is_none()
                     && let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize]
                 {
                     let ty = v.ty;
@@ -1410,6 +1394,10 @@ impl<'a> Lower<'a, '_> {
             let array = self.ty(TypeDef::Array { element });
             return Ok(f.push(array, Operation::RowScan { relation }, trace));
         };
+        // A handler without the list is refused as a whole (DATA-93).
+        if f.pure && self.is_wished_list(slot.input) && !f.ready.contains(&slot.input) {
+            return Err(f.fail("handle refusal before reading a wished collection"));
+        }
         let def = &rel.fields[&field];
         let mut read = self.influence(
             f,
@@ -1590,6 +1578,24 @@ impl<'a> Lower<'a, '_> {
             value: value.id,
         });
         Ok(())
+    }
+
+    /// Reads the event clock shared by all calls in one handler.
+    pub(super) fn event_seconds(&mut self, f: &mut Frame, trace: Trace) -> Value {
+        let ty = self.ty(TypeDef::Time);
+        let time = f.push(
+            ty,
+            Operation::Context {
+                value: ContextValue::Time,
+            },
+            trace,
+        );
+        let number = self.ty(TypeDef::Number);
+        f.push(
+            number,
+            Operation::ContextNumber { value: time.id },
+            time.trace,
+        )
     }
 
     pub(super) fn literal(&mut self, f: &mut Frame, t: TypeDef, v: Literal) -> Value {

@@ -172,6 +172,9 @@ pub struct EventOverlay {
     /// Asserts a client-observed pre-batch durable version or absence (`None`).
     /// A preceding mutation of the row in this batch invalidates the guard.
     pub version_guards: Vec<(RelationKey, RowId, Option<i64>)>,
+    /// Shared occurrences whose personal columns change, and the acting
+    /// person's partition. Only that partition advances.
+    pub personal_columns: Vec<(RowKey, u32)>,
     pub owned: Vec<OwnedWrite>,
     pub remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub outbox: Vec<OutboxEntry>,
@@ -194,6 +197,7 @@ impl EventOverlay {
             upserts: Vec::new(),
             deletes: Vec::new(),
             version_guards: Vec::new(),
+            personal_columns: Vec::new(),
             owned: Vec::new(),
             remove_owned: Vec::new(),
             outbox: Vec::new(),
@@ -918,6 +922,8 @@ impl<'a> Sequencer<'a> {
         let has_plane = options.write_plane.is_some();
         let mut wal_retried = false;
         loop {
+            // A retry can uncover copies that the last event overwrote.
+            prepared.prepare_counts(self.store, self.state.epoch, &self.state.durable)?;
             let plane = prepared.plane_application(mode, &mut options.write_plane)?;
             if let Some(image) = image.as_deref_mut() {
                 let changes = prepared
@@ -1234,6 +1240,17 @@ impl<'a> Sequencer<'a> {
                         .into_iter()
                         .map(|write| (event.principal, write)),
                 );
+                for (key, partition) in overlay.personal_columns {
+                    if partition == 0 {
+                        return Err(Error::Format("Missing personal column partition"));
+                    }
+                    pending
+                        .rows
+                        .touched
+                        .entry(partition)
+                        .or_insert(Some(event.principal));
+                    pending.rows.personal_columns.insert(key);
+                }
                 pending.rows.sender_origins.extend(overlay.sender_origins);
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(

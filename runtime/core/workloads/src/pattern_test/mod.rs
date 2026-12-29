@@ -253,6 +253,7 @@ struct Instance<'a> {
     creator: Text,
 
     sessions: Map<usize, Map<RowKey, SessionRow>>,
+    columns: Map<(usize, RowKey, FieldId), Datum>,
     rooms: Map<FieldUse, presence::Room>,
 }
 struct Runner<'a> {
@@ -370,7 +371,13 @@ impl Runner<'_> {
                         role: role.clone(),
                         name: name.clone(),
                     };
-                    self.activate(*actor, &control, &Activation::Press, review.as_ref())?
+                    let at = match (selector.get("x"), selector.get("y")) {
+                        (Some(Expr::Number(x)), Some(Expr::Number(y))) => {
+                            Some([x, y].map(|n| f64::from_bits(n.bits())))
+                        }
+                        _ => None,
+                    };
+                    self.activate(*actor, &control, &Activation::Press(at), review.as_ref())?
                         .ok_or("missing press outcome")?
                 } else {
                     let instance = &self.instances[target.instance];

@@ -14,7 +14,7 @@ export const scene =
     return [
       a.sends(p.start, undefined),
       b.sends(p.start, undefined),
-      r.sends(p.start, undefined).refused("role"),
+      r.sends(p.start, undefined),
       a.sends(
         p.edit,
         ({ read }) => ({

@@ -155,7 +155,8 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
-    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+    let refusal = send(caller, target, verb, n, arguments).await;
+    assert_eq!(refusal, None, "{verb}");
 }
 
 /// Sends an event with named arguments to an exported verb. Returns the class of
@@ -488,7 +489,7 @@ impl Tab {
 
     pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         self.received.extend(message);
-        paint(&mut self.browser, message)
+        socket::paint(&mut self.browser, message)
     }
 
     /// Waits until the open page has painted each text, and returns what it
@@ -510,16 +511,6 @@ impl Tab {
         }
         render
     }
-}
-
-/// Gives a message to a browser and returns what it paints.
-pub(super) fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
-    let reply = browser.deliver(message);
-    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-    let render = browser.tick(&clock);
-    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-    render
 }
 
 pub(super) fn paints(render: &[u8], text: &str) -> bool {
@@ -758,7 +749,11 @@ async fn a_page_names_a_created_instance_that_has_no_view() {
         call(&mut owner, app, name, n, vec![("name", title)]).await;
     }
     let (_, render) = Tab::open(&server, "the page", app, &lock).await;
-    let texts = ["plain", "drawn", "This item is not available."];
+    let texts = [
+        "plain",
+        "drawn",
+        "This page does not exist, or you cannot open it.",
+    ];
     assert_eq!(texts.map(|text| times(&render, text)), [1, 2, 1]);
 }
 

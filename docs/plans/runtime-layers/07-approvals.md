@@ -52,7 +52,6 @@ it is embedded. Plan 12, change 1 repairs this.
 | `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
-| `watchInlineSpaces` in `runtime/shell/src/row/panels.ts`; `reviewed_actions` and `endorsed_plans` in the server's settings | Home; configured patterns | a class name; hash | plan 12, change 4; plan 11, change 6 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
 
 ## Target
@@ -163,6 +162,7 @@ it cannot be reached. The other questions work.
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
 | 5. An approval in a dialog is evidence | nothing | +40, −5 | `exec/tests/dialogs_agents.rs` checks the signer, call, replay and limits. A field that asks for the person's own words refuses model text after approval. | nothing |
 | 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
+| 7. A name beside a text comes from the label | 1 | +200, −120 | The tests of the four patterns: Ben types "Ada" as a name, and everybody sees that Ben wrote the text; an identity that Ada typed in reads "entered by Ada" | "Ben", where a page now says what Ben typed |
 
 1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
    Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
@@ -194,6 +194,16 @@ it cannot be reached. The other questions work.
    constant or to "the creator" (`principal_input` in the lock marks inputs that
    hold a person). One function in the server creates the root, and
    `installHome`, `ensurePersonalRoot` and `cf` call it.
+
+7. **A name beside a text comes from the label.** Topics, Shared note and Lunch
+   Poll store the name that somebody typed and draw it as the author, with
+   nothing that says who really wrote the text. They use `cf-author`, and a
+   typed name remains as a nickname beside it. The page of a profile lists
+   "External identities" (`patterns/system/profile/main.tsx`). The label of each
+   says only who published it. Nothing records whether an outside service
+   confirmed it, although the records are called `VerifiedIdentityRecord`. So
+   the page says "entered by Ada" beside each. An identity that a service
+   confirmed needs evidence from that service, and is not part of this change.
 
 ## Stored data, running clients and cost
 

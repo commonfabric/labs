@@ -272,6 +272,35 @@ closes that connection without an `open`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  When `challenge` offers `held-plans`, an engine client that lists it in
+  `understands` may name in tag 17 of `open` the hashes of plans that it
+  keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct
+  32-byte hashes in increasing byte order, one after another. An `open`
+  with any other value there is refused with `authentication`. Where the
+  offers in `welcome` include `held-plans`, each `first` of the session
+  names such a plan in its table of plans with an empty byte string in
+  place of the plan. The field asks for fewer bytes and does nothing else.
+  It grants no authority, and enters neither the signature nor the session
+  anchor. The server applies it to a finished message, after every
+  decision about access and labels, so that it changes no decision and no
+  other message. It does not say whether the server knows a hash that a
+  `first` does not name. A client ends the connection when a `first` names
+  a plan that it does not keep.
+  The client names plans only after `challenge` states the identity that
+  it holds for the deployment. That statement is not a proof. The proof is
+  in `welcome` (CONN-9), and waiting for it would cost a round trip. A
+  false server that receives connections for the authority, which over TLS
+  needs a certificate for it, therefore learns the hashes. The same `open`
+  tells it the person's identifier and the address of the page, which names
+  the space. The hashes add which plans the person's pages of that space
+  used, up to the bound above. For a plan whose content the false server
+  knows, such as that of a published pattern, this tells it that the person
+  opened the pattern there. For any other plan, the hash tells it neither
+  the source text nor the name. A page's plans include those of the parts
+  that it embeds from other spaces, and they are kept under the space of
+  the page. So the hashes can also tell which known patterns such a part
+  uses. They do not name the other space, and the plans kept under another
+  space are not named.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
@@ -343,7 +372,8 @@ closes that connection without an `open`.
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
      positions. It asks for a change list if the session listed
-     `first-drawing`.
+     `first-drawing`. The plans that `open` names (CONN-8) are left out
+     of the response as out of any other `first`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -355,7 +385,7 @@ closes that connection without an `open`.
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold, or an operator blocked the client (CONN-23) | Does not retry by itself with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+  | `unavailable` | The server cannot open a session now | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -411,6 +441,7 @@ struct Open {
     core: Option<CoreSupport>, // plan formats and execution profiles
     client: Option<ClientInfo>, // name and build, for diagnosis
     first_view: Option<Address>, // first-view on an engine session
+    held_plans: Vec<Hash>, // held-plans on an engine session
 }
 
 struct Welcome {
@@ -579,7 +610,8 @@ struct Welcome {
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
-  [Client replica](30-client-replica.md) specifies.
+  [Client replica](30-client-replica.md) specifies. A browser with no
+  replica keeps plans under REPLICA-59.
 
 ## Failure modes this design rules out
 
@@ -598,6 +630,7 @@ struct Welcome {
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
+| A client names the hash of a plan that it was never sent, and learns from the response whether the server has it | CONN-8 | T-CONN-17 | |
 
 ## Tests
 
@@ -644,7 +677,9 @@ struct Welcome {
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions
   or the window again, each event settles once, and the server holds no
-  state of the earlier session, counted in its tables.
+  state of the earlier session, counted in its tables. A server that
+  answers `unavailable` a few times delays the first session of a page,
+  and a later one, and ends neither.
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,
@@ -756,6 +791,12 @@ struct Welcome {
   the second session and on the reconnected session, a `renew` keeps the
   first session's `session_anchor` and `session_slot` valid, and a `micro`
   frame authenticated with another session's `micro_mac_key` is refused.
+- **T-CONN-17. Held plans.** An `open` that names the plans of a view gets
+  its `first` with their hashes and no plan bytes, and with every other field
+  as a session that names none gets it. An `open` that names a hash the view
+  does not use gets the same bytes as one that names none. A person without
+  access gets the same refusal whether or not the hash is of a plan that the
+  server holds. A server that does not offer `held-plans` sends every plan.
 
 ## Interfaces to other modules
 

@@ -975,6 +975,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         key: &render::ChildKey,
         _: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<render::ChildSnapshot<'_>, Refusal> {
         let (target, instance) = match key {
             render::ChildKey::Member { instance, .. } => {
@@ -1008,6 +1009,7 @@ impl render::Snapshot for Snapshot<'_> {
             .find(|(p, _)| p.verified().hash() == *hash)
             .ok_or(Refusal::Missing)?;
         Ok(render::ChildSnapshot {
+            confirmed: None,
             installed,
             view: *view,
             world: match key {
@@ -1025,6 +1027,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         _: &commonfabric_core_exec::subs::Subscription,
         _: Option<&commonfabric_core_exec::eval::OutputRow>,
+        _: InputId,
         binding: &Binding,
     ) -> Result<Datum, Refusal> {
         let Binding::Collection { relation } = binding else {
@@ -1325,7 +1328,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         rendered(&page, number(7.));
         let failed = page.iter().filter(|c| {
             matches!(c, render::Command::Minimum { text: Some(shown), .. }
-                if *shown.value == text("This item is not available."))
+                if *shown.value == text("This page does not exist, or you cannot open it."))
         });
         assert_eq!(failed.count(), 1);
     };
@@ -4652,7 +4655,7 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             assert!(mounts.is_empty());
             // Both views show the text. The title is a value, and one that is
             // not available shows nothing.
-            let failed = text("This item is not available.");
+            let failed = text("This page does not exist, or you cannot open it.");
             let texts = batch.children.iter().filter_map(|c| match c {
                 Command::Minimum { text, .. } => text.as_ref(),
                 _ => None,

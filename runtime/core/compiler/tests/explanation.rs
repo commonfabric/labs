@@ -144,10 +144,11 @@ fn a_linked_write_keeps_the_parents_influences_on_the_reaching_path() {
     let mut req = request("");
     let source = r#"import {UI,pattern,handler,type PatternState,type Default,type Confidential} from '@commonfabric/pattern-language';
 type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
-type State={secret:Confidential<number,Team>;visible:Default<number,0>;gate:boolean};
-const copy=handler<void,State>((_,s)=>{if(s.gate){if(s.secret>0)return;}s.visible=1;});
+interface Item { n: number }
+type State={secret:Confidential<number,Team>;visible:Default<number,0>;items:Item[];gate:boolean};
+const copy=handler<void,State>((_,s)=>{if(s.gate){if(s.secret>0)return;}s.visible=s.items.length+1;});
 export const Button=pattern((s:PatternState<State>)=>({[UI]:<button onClick={copy(s)}>Save</button>}));
-export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} visible={s.visible} secret={s.secret}/>}));"#;
+export const App=pattern((s:PatternState<State>)=>({[UI]:<Button items={s.items} gate={s.gate} visible={s.visible} secret={s.secret}/>}));"#;
     req.modules.insert(req.entry.clone(), source.into());
     let CompileResponse::Analyzed {
         executable: Some(plan),
@@ -161,10 +162,9 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     let (of_page, diagnostics): (Vec<_>, Vec<_>) =
         diagnostics.into_iter().partition(|d| d.rule == "DATA-36");
     assert_eq!(of_page.len(), 1);
-    // The write can be refused, and the browser cannot predict the event.
-    let mut rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
-    rules.sort();
-    assert_eq!(rules, ["CLIENT-50", "D18"]);
+    // The guard can refuse the write.
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].rule, "D18");
     assert_eq!(plan.diagnostics, of_page);
     for notice in &diagnostics {
         assert_eq!(notice.severity, Severity::Notice);
@@ -173,7 +173,7 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     assert_eq!(plan.links[0].flows[0].decision, Decision::DecidedAtRunTime);
 
     let private = source.replace("export const App=pattern((s:PatternState<State>",
-        "type Parent={secret:Confidential<number,Team>;visible:Default<number,0>;gate:Confidential<boolean,Team>};
+        "type Parent={secret:Confidential<number,Team>;visible:Default<number,0>;items:Item[];gate:Confidential<boolean,Team>};
          export const App=pattern((s:PatternState<Parent>");
     req.modules.insert(req.entry.clone(), private);
     let CompileResponse::Rejected(errors) = compile_in_process(&req) else {

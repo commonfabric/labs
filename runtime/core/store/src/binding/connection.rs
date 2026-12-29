@@ -21,6 +21,17 @@ use rusqlite::{
 
 use super::{Result, probe};
 
+impl super::Snapshot<'_> {
+    /// Identifies a file-backed reader and its SQLite data version within
+    /// one open store. Pair this with the stable epoch to detect both
+    /// external commits and local transactions across read marks.
+    pub fn reader_version(&self) -> Option<(u64, i64)> {
+        let (_, _, reader) = self.combined?;
+        let (data, _) = self.db.label_version()?;
+        Some((reader, data))
+    }
+}
+
 /// Work independently observed on a binding connection since it was opened
 /// or its counters were taken.
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,7 +90,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Database {
     reader_version: Cell<Option<(i64, u64)>>,
-    pub(crate) instance: Cell<Option<crate::instances::Instance>>,
+    pub(crate) instance: std::cell::RefCell<Option<crate::instances::StoredInstance>>,
     pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,

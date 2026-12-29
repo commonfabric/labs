@@ -131,11 +131,11 @@ export default pattern((s: PatternState<State>) => {
 
 - The parameter has the fields that a handler bound directly to this event can
   read, and needs no type. An `input`, a `textarea` and a `select` send
-  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
-  text components send `e.value` when their text changes or is submitted.
-  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
-  `e.files` with `oncf-files`. The compiler lists the fields if you name another
-  one.
+  `e.value` with `onInput` and `onChange`, and a checkbox and a radio button send
+  `e.checked`. The text components send `e.value` when their text changes or is
+  submitted. `cf-message-input` sends `e.message` with `oncf-send`, and
+  `cf-file` sends `e.files` with `oncf-files`. The compiler lists the fields if
+  you name another one.
 - `cf-message-input` empties its field when it sends. If the message is refused,
   the field gets the text back. If the person has typed something else by then,
   the unsent text appears below the field with buttons that add or discard it.
@@ -152,8 +152,52 @@ export default pattern((s: PatternState<State>) => {
   pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
   without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
   `detail` with all four fields.
-- An event that sends nothing, such as a click, takes an arrow without a
-  parameter.
+- An event that sends nothing, such as the submission of a form, takes an arrow
+  without a parameter.
+
+**Learn where the person pressed.** `onClick`, `onPointerDown`, `onPointerUp`
+and `onPointerMove` on a native element send `e.fractionX` and `e.fractionY`:
+the place inside the element that has the handler, from 0 at the left and top
+edges to 1 at the right and bottom ones. They are right too when the person
+presses a child of the element, and when the element is turned or scaled.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  pins: Default<{ x: number; y: number }[], []>;
+}
+
+const add = handler<{ x?: number; y?: number }, State>((e, s) => {
+  s.pins.push({ x: e.x ?? 0.5, y: e.y ?? 0.5 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <button
+        aria-label="Map. Press where the pin belongs."
+        onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+      />
+    ),
+  };
+});
+```
+
+- A press with the keyboard or by a screen reader has no place, and sends
+  neither field. Take them in optional fields of the handler.
+- Offer a second way to choose the place, such as two number fields or arrow
+  buttons, to people who do not use a pointer.
+- In a test, `ada.presses(button("Map"), { at: [0.25, 0.8] })` presses at a
+  place. Without `at`, the press has none.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -350,8 +394,10 @@ instances. If you then add, change or remove a field in the created pattern, an
 event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. Two things can fail in
-them. They cannot add a row if a field that their version lacks has no default.
+enters there for a field that you removed is not kept. The page says so to that
+person above the instance's view, if they may read the value and its row. It
+names the field if they may also fetch the pattern's source. Two things can
+fail in them. They cannot add a row if a field that their version lacks has no default.
 A value that they show from a field that you removed is not available if that
 field had no default. Creation is also refused when its view starts to need
 another index, for example for the first five rows of a list in another order.
@@ -577,25 +623,31 @@ exported value and none for the fields inside it, so `--rename` cannot name
 such a field. `cf check` and `cf save` refuse such an update when a reader in
 the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
-field is gone, that reader gets none of the provider's fields and queries until
-the provider has the field again. What shows them stays empty, and the rest of
-the page stays. A list whose filter, order or number of rows needs one of them
-shows "This list is not available." Use `isUnavailable` to show something else
-in either place. A handler that reads one of them is refused, and the
-message names the field or query. When the reader declares the exported value as
-optional, it reads `undefined` instead.
+field is gone, it is unavailable to that reader until the provider has it
+again. What shows it stays empty, and the rest of the page stays, with the
+other fields and queries of the provider and the provider's own view. A list
+whose filter, order or number of rows needs the field shows "This list is not
+available." Use `isUnavailable` to show something else in either place. A
+handler that reads the field is refused, and the message names it. A query that
+is gone acts in the same way. If the reader declares the field as optional and
+the provider has none of that name, it reads `undefined` instead.
 Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish also matches whole
-records. Keep the order and the tags of a union's members when you change it: a
-reader tells the members apart by their order. No check finds a new tag, or a
+to one member stops its readers in the same way. A wish for a single record also
+matches it whole, and a wish for a list matches its records by name. The records
+of a wished list cannot have a field that requires integrity. Keep the order and
+the tags of a union's members when you change it. A reader tells the members
+apart by their order. No check finds a new tag, or a
 swap of members whose fields have the same types. When a field of an exported
 record cannot be computed, a reader on the same server still gets the other
 fields. A reader on another server gets no part of the record.
 
-To publish records from a stored collection, select their
-fields, for example with `state.items.map(item => ({ title: item.title }))`.
-A raw stored row reference and a record containing its title have different
-types. Recompile the provider to publish names and keyed result shapes.
+To publish records from a stored collection, select their fields, for example
+with `items: state.items.map(item => ({ title: item.title }))`. Do not publish
+the collection itself with `items: state.items`: its rows are references and no
+records, so neither a wish nor an `InstanceRef` for `{ title: string }[]`
+matches it. The reader then shows nothing in its place, or what it gives for
+`isUnavailable`. A wish has no provider in `cf test`, so a test cannot find
+this. Recompile the provider to publish names and keyed result shapes.
 
 A list, an argument or a result of a query in such an interface has one record
 type. For notes with a text or an image, declare
@@ -775,22 +827,23 @@ The instance can use any pattern that exports the declared fields. Its controls
 work as on its own page, with limits on `PerSession` fields and shared editors
 ([when a page shows another instance](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, its pattern has no `[UI]`, the reader has no access
-to it, or its view fails, its place shows "This item is not available." and the
-rest of the page stays.
-The pattern cannot tell that this happened. An instance is never drawn inside
-itself, so two boards that show each other end in the same text.
+The page opens a card in this space or another space on this server when
+it comes within one screen of the visible area or gets focus. Tab can open
+a card further down. The next Tab goes into it. An open card stays open
+until the page removes it. To keep the drawing within its section, give the
+section the style `contain: paint`.
 
-A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other, in all spaces and on all servers together. The
-place of a deeper one shows that text too. The same limit applies to a value that
-one instance reads from another, which reads it from a third, and so on. Past the
-limit, the value is unavailable.
+If opening a card needs the person's permission or the session has reached
+its subscription limit, its place shows an "Open" link. If the server refuses
+the card or it was removed, its place says so. Opening
+a card on another server is not supported yet. The rest of the page works
+and the board cannot tell what happened. A card with no view shows a link.
+Two boards that show each other end with a link back to the first board.
 
-An instance of another space, on this server or on another one, shows that text
-too, because only instances of the page's own space are drawn. Its exported
-fields can still be read, as
-[Read another instance's rows](#read-another-instances-rows) describes.
+A page can show up to 16 instances and sub-patterns inside each other. A
+deeper one shows a link. The same limit applies to a value that one instance
+reads from another, which reads it from a third, and so on. Past the limit,
+the value is unavailable. See [Read another instance's rows](#read-another-instances-rows).
 
 ## Read another instance's query
 
@@ -1107,6 +1160,67 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Read a mail message
+
+`parseMail` splits a message into its headers, addresses, text, HTML and
+attachments. Mail services give the whole message as base64:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  htmlToMarkdown,
+  parseMail,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Letter {
+  from: string;
+  subject: string;
+  text: string;
+  sent?: Temporal.Instant;
+}
+
+type State = { letters: Default<Letter[], []> };
+
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(Uint8Array.fromBase64(raw, { alphabet: "base64url" }));
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.html ? htmlToMarkdown(mail.html) : mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+  });
+});
+
+export default pattern((s: PatternState<State>) => ({
+  letters: s.letters,
+  receive: receive(s),
+}));
+```
+
+Call it in a handler and store what the view shows. The browser does not have
+the function, so the result appears when the server has run the handler.
+
+Many messages have their text only as HTML. `mail.text` can then be missing, or
+hold no more than the footer of a mailing list.
+
+A malformed message does not refuse the event. `mail.problems` lists what could
+not be read. Send one message per event as bytes. If the handler decodes the
+message from base64, allow about 500,000 bytes for a message with a file or
+300,000 bytes for one whose text you store. The exact limit depends on the
+message and the other work the handler does. Ask the mail service for large
+files on their own.
+
+The sender decides what a message says. `from` does not prove who wrote it, and
+a file name can hold a path.
+
+LANG-148 lists the fields and limits.
+
 ## Work with local arrays and records
 
 A function and a handler can change an array that they made. An array from the
@@ -1133,12 +1247,14 @@ const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
   if (next !== undefined) state.next = next;
   state.waiting = queue;
 
-  const counts = new Map<string, number>();
+  const groups = new Map<string, string[]>();
   for (const line of lines) {
     const [name = "none", ...items] = line.split(",");
-    counts.set(name, (counts.get(name) ?? 0) + items.length);
+    const group = groups.get(name) ?? [];
+    group.push(...items);
+    groups.set(name, group);
   }
-  state.totals = [...counts].map(([name, count]) => `${name}: ${count}`);
+  state.totals = [...groups].map(([name, items]) => `${name}: ${items.length}`);
 });
 
 export default pattern((state: PatternState<State>) => ({
@@ -1155,8 +1271,16 @@ does not ask for it. `list[i]!` is refused, because nothing checks it.
 
 As in JavaScript, two names can hold the same array, and a change through one
 shows in the other. A function can change an array that its caller made and
-passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
-stores what the array holds at that moment.
+passed. A `Map`, a record and an array hold an array without a copy, so a loop
+can sort entries into groups. Appending to a group takes constant time on
+average. When the array runs out of room, growing it costs as much as copying
+its entries. `[...list]` and `list.slice()` make a copy. An assignment to the
+state stores what the array holds at that moment.
+
+An array holds at most 4,096 elements, and so does a group. One more ends the
+event with the limit `elements`, and the event stores nothing. If a group can
+grow larger, as the mails of one sender can, insert each entry as a row and form
+the groups in the view, with `mails.filter((mail) => mail.sender === sender)`.
 
 `pop` takes one element and leaves the rest where it is. `shift` moves the rest
 by one place, which costs a sixty-fourth of its length: taking all of 4,096
@@ -1284,9 +1408,15 @@ A request goes to a _service_ that the operator of the server
 requests use the name `http`, and model calls use the name `model`. Choose
 another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
 same name works in every space of the server. If the server has no service with
-this name, or if a value in the request has declared readers, nothing is sent
-and `error` is set. A service whose answers or requests everybody can read, such
-as a public web API, takes requests only from a space that everybody may read.
+this name, nothing is sent and `error` is set.
+
+A request of a page is sent for the person who opened the page, and one of a
+handler for the person of the event. It may contain what this person may read,
+such as their private note, and only the people who may read the whole request
+read its answer. This holds for a service that keeps its requests to itself,
+such as most models. A service whose answers or requests everybody can read,
+such as a public web API, takes only values without declared readers, and only
+from a space that everybody may read.
 
 Each server offers its own models, and it chooses one for a call that names
 none. State `model` only if the pattern needs that model.
@@ -1297,10 +1427,10 @@ none. State `model` only if the pattern needs that model.
 | --- | --- |
 | `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
-| `Denied` | A value in the request has declared readers |
+| `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
-| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
-| `Budget` | The call site has used its requests of this second. The request is sent later |
+| `Canceled` | Before the request of a handler was sent, its person lost the right to write in the space, or the server lost the service |
+| `Budget` | The person has used the requests that this call or this service allows them in a second. A page sends the request later. An event from a press is refused, and an event of `once` is tried again later. If the space has used its paid requests of the day, a sentence follows the name. It states the number and when more are possible |
 | `Unsent` | The rule could not store the request. A request of 1,000,000 bytes or more uses more than the rule’s fuel and always gets this error if no answer is stored. The server remembers up to 256 other failures per instance for one hour. Beyond that limit, a request can stay pending. The page tries again when its inputs change |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
@@ -1425,6 +1555,11 @@ confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+An output can show a `Confidential` value and needs no declaration for this. It
+keeps the readers of the value, and nobody else gets it. If the type of the
+output declares readers with `Confidential`, the compiler refuses a value that
+some of them may not read.
 
 An optional wish reads as `undefined` if the home or the space offers nothing
 under that name. A required wish refuses the whole page then. In a view or
@@ -1595,10 +1730,11 @@ export default pattern((s: PatternState<State>) => {
   if the server did not send the request in time, for example because many others
   waited in front of it, or if an update of the pattern replaced the request
   before its answer was stored.
-- Each call site sends at most 64 requests per second for rows with the same
-  readers, or `maxRequests` if you set it. The rest follow in the next
-  seconds. Nothing limits the number of requests per day, so importing 5,000
-  reviews sends 5,000 requests.
+- Each call site sends at most 64 requests per second for one person, or
+  `maxRequests` if you set it. The rest follow in the next seconds. The server
+  can also have a limit for all requests of a person to a service. Visitors who
+  are not in the member list of the space share one limit. Nothing limits the
+  number of requests per day, so importing 5,000 reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
   of processor time, 250 took 12, and 1,000 took 105. Other events of the space
@@ -1701,7 +1837,7 @@ part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
-the part shows "This item is not available." and the rest of the page works.
+the part shows "This page does not exist, or you cannot open it." and the rest of the page works.
 The same applies when a handler of the part reads or writes a field that the page
 passed, as in `<Rating stars={state.stars} />`. A part that fails for another
 reason shows the same text.
@@ -1729,7 +1865,7 @@ compose it, the browser does. The browser cannot resolve a wish, so each wish th
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
 A part with an unbound `PerUser` or shared field that has no default shows
-"This item is not available."
+"This page does not exist, or you cannot open it."
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.
@@ -1797,54 +1933,25 @@ creation. A role that a handler can edit contains the people who have it in
 both instances. A branch shows its rows to the current members of the role in
 the live space.
 
-When a pattern has one editing tier, editors hold `writer` or `owner` and
-read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
-named person edits or runs the board. The handler already refuses `reader`.
-Adding `RequiresOwner<Event>` would also refuse `writer` callers. Checking only
-`myRole() === "owner"` would hide their editing controls.
+Use an ordinary `handler<Event, State>` for filters, selections and shared
+edits. A reader can run it, read a stored list, change the tab's `PerSession`
+values and write their own `PerUser` values. In each instance, a person below
+`writer` has 1 MiB of personal storage. Personal rows, saved rule results and
+`PerUser` fields on shared rows count toward that limit. A reader's act starts
+no paid request. Test the control with a second person and a second tab.
 
-Reserve both for a second editing tier where regular writers make ordinary edits
-and owners alone can take privileged actions such as locking, finalizing, or
-canceling.
+By default, writing shared state or creating an instance needs a writer. If a reader
+presses "Save" and the handler attempts a shared write, the whole event is
+refused, even if the new value equals the old one. A path that makes no such
+write can succeed. A called instance checks the person's role in its own space,
+so a reader can add to a [board in another space](#call-an-instance-in-another-space)
+where they are a writer.
 
-`AdmitsSender<Event>` sets the minimum role to `sender`. All four roles
-(`sender`, `reader`, `writer` and `owner`) qualify, subject to deployment
-configuration and policy. If only one designated principal may send the verb,
-take `context` as the handler's third argument and check `context.issuer`
-against that principal before writing.
-
-In `cf test`, ordinary handlers require `writer` even for view-only actions. For
-a `reader` to filter, search, or select an item to inspect, wrap the event in
-`AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
-may make that change, as in a guest book or a poll.
-
-A reader can press a button in the browser in three cases:
-
-- The handler writes only `PerSession` state and stays local to the tab. For
-  example, pass the recipe name from a dinner button and store it in a
-  `PerSession` field. Look up the selected recipe in the view among the recipes
-  the reader can see. Show no details if the recipe is no longer available.
-- The pattern returns the handler as a verb, and its event type is wrapped in
-  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
-  For example, a reader can sign a guest book or vote in a poll. Bind the same
-  application to the button and to the export: `const vote = add(s)`, then
-  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
-- The handler can only call verbs of other instances and change fields of the
-  pattern's own `PerSession` state, and does not require the owner. The called
-  instance checks whether the person may send its verb, in its own space. For
-  example, a reader of your page can add to a
-  [board in another space](#call-an-instance-in-another-space) where they are a
-  writer. A handler that writes anything else on some path needs a writer on
-  every path. `cf test` still requires a writer for these handlers.
-
-Reading a shared collection inside the handler can send the bound action
-to the server, even if the handler writes only a selection. The server
-requires at least `writer` for any other handler that the pattern does not
-return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
-exported verb must reject unknown recipes, keep its validation and use a
-separate handler for the button. Test the button in a browser as a reader and
-check that a second tab keeps its own selection.
+`RequiresOwner<Event>` reserves the whole handler for owners. Use it for
+actions such as locking a board. `AdmitsSender<Event>` allows all four roles to
+make the handler's writes, subject to deployment settings and policy. Use it
+for a guest book or a poll where readers may add shared rows. A sender needs
+an exported verb and cannot open a page.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
@@ -2139,32 +2246,36 @@ It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
 
-No server can run an agent for a pattern yet. On a server, an `agent` call gets
-the `error` `unsupported` at once. In `cf test`, a mock answers it.
-
 An `agent` call works for the person whose change made it due, with that
-person's access, and storing its result needs somebody who may write. If the
-person may only send events, the call therefore waits. The next change by
-somebody who may write starts it, and it works for whoever made that change.
+person's access. A reader's change starts no request. The call gets the error
+`budget`, and the reader's own change stays saved. If the person may only send
+events, the call waits for the next change by a writer and runs for that
+writer. A deployment without an agent queue returns `unsupported` for a run.
+With a queue, the run stays pending until a harness with the requester's chain
+takes it. In `cf test`, a mock answers it.
 
-Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
-themselves, such as filling in a page that they open for the first time. It is
-sent the first time that the person opens a page that reads the call, or changes
-something themselves, while `event` has a value. It runs as that person, and the
-event may read fields in `PerUser`. Nothing is sent for a person who may only
-read the space. Opening a page sends the calls of the page's own pattern. The
-calls of an instance that is embedded in the page are sent when the person opens
-that instance's own page or changes something in it.
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes
+for themselves. The call runs as that person when their own change commits
+and `event` has a value for them. For example, a reader can select an item
+and have the call save a note in their own `PerUser` list. Each write needs
+the role for its scope or the role the handler declares. An ordinary handler
+needs a writer to change the shared list.
 
-A creator who can no longer write to the space, or read the instance, stops, for
-everyone, the calls that run as the creator. An event that becomes due then is
-not sent. If it is still due at the next change by somebody who may write, its
-call gets the `error` `creator-lost-access`. It keeps the error, because an
-event that was refused is not tried again. Other events are sent once the
-creator has access. A creator who can no longer write to the space also stops
-the `agent` calls of the instance and the calls in the scope of a person, with
-the error `role`. To go on without the creator, another person makes a new
-instance.
+Opening a page can also send the call if the person may write to the space
+and the page reads the call. Opening it as a reader leaves the call pending.
+A page sends the calls of its own pattern. For an embedded instance, open
+that instance's own page or change something in it.
+
+A call that runs as the creator stays pending if the creator belongs to the
+space and can read the instance but lacks the role for a write. A grant of
+a higher role makes the server try again. For example, a creator promoted
+from sender to reader can save a personal copy. A shared edit by an ordinary
+handler waits until the creator becomes a writer.
+
+If the creator loses membership or access to the instance, the next person
+who can read the instance and makes a change can see a due call fail with
+`creator-lost-access`. That key keeps the error. Other keys can run once
+the creator has access again.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
@@ -2193,6 +2304,12 @@ Write the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+One change can make the calls of many orders due. The server sends up to 64 of
+them right after a person's change and the others in groups, so that people can
+use the space in between. After a change in another space, it sends all of them
+in groups. An order whose event is `undefined` again when its turn comes sends
+nothing, so let the condition last as long as the calls need.
 
 ## Read a long text in several events
 
@@ -2428,11 +2545,10 @@ template. Bind reviewed clicks to the control itself. A click on a `<label>`
 can also activate its associated control, so the verifier rejects reviewed
 clicks on labels.
 
-Patterns choose their own names. By default, a trusted click or keyboard
+Patterns choose their own names. A trusted click or keyboard
 activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
-press. A deployment can require independent
-[endorsement](../../development/cf.md#reviewed-pattern-actions).
+press. See [reviewed pattern actions](../../development/cf.md#reviewed-pattern-actions).
 
 A press counts only if the person could see the text of the control and every
 value in `discloses`. The page ignores a press on something covered,
@@ -2527,10 +2643,10 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The person who presses needs their own access to the board. They need only to
-read your view's space if the handler can write nothing there except
-`PerSession` state. The board's space checks the access as for a call made
-there. If it refuses, the person sees the kind of refusal. The text of an error
+The person who presses needs their own access to the board. A reader of
+your view's space can call the board from an ordinary handler. Keep the call
+separate from local stored writes. The board's space checks access as for a
+call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
 
 Data keeps its label when a call takes it to the board. If the handler uses
@@ -2569,10 +2685,29 @@ can be used as soon as the server has answered.
 
 ## Show a pending action
 
-The browser shows the result of some events before the server answers. For each
-event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
-notice, and the page shows the result only when the answer arrives. The notice
-is for information. It remains when the control shows a pending action.
+A press can change an item and its counts together before the server
+answers. The page needs the rows that the handler reads and those that
+the affected views need. With those rows, a handler can check
+`items.includes(item)`, change a field, add a row or remove one. The page
+uses the same filter and order as it does for confirmed rows. A refusal
+undoes the prediction. Trusted displays and evidence of who authored a
+new value wait for confirmation.
+
+A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
+times 1,000). The page uses the time of the press on its clock. The server
+uses its own clock, so the confirmed time may move a row in a sorted list.
+A handler that uses `ctx.random()` waits for the server.
+
+Counting a shared list, finding an item by a field and removing completed
+items can show at once when the page holds the complete list. A complete
+empty list counts as zero. With only a finished view, even an empty one,
+the page waits for the server. It also waits for personal lists and for
+writes to shared rows that depend on a list of this tab.
+
+`cf check` and `cf save` give a `CLIENT-50` notice for a binding that cannot
+run on the page. A binding that can run may still wait for a missing row or
+list. The notice is for information. It remains when the control shows a
+pending action.
 
 A pressed control that still waits for the server's answer after 150 ms, and
 whose result the page does not show yet, pulses slowly between 90 and 70 percent
@@ -2675,13 +2810,10 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
-destination to the zone's `oncf-drop` handler. The handler receives the source
-row in `detail.sourceCell`. Check permission to move that row to the destination
-inside the handler, even when the source is disabled in the view.
-
-The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
-uses `board-card` for both `type` and `accept`.
+with `type`. A `cf-drop-zone` accepts that kind with `accept` and calls its
+`oncf-drop` handler. The event does not say which row was dropped, so the
+compiler refuses a handler that asks for it. Until it does, move a row with a
+button in that row, which passes the row to its handler.
 
 ## Describe a view to a screen reader
 
@@ -2912,12 +3044,8 @@ Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
 
-An entry with `interface:` in its name is what the pattern declares of another
-one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. If an update changes one such entry, it keeps its ID and there is
-nothing to confirm. If it changes several at once, confirm which new entry
-continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
-one type too, because the entry of a type also changes with each such type inside
-it. The entries of the type's verbs and policies follow by their names, so a verb
-with a new name gets a new ID. An existing connection has the ID of the type, so
-after `--retire` the save is refused while an instance is connected.
+You can change what the source asks of the instances that its rows refer to, as
+the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
+these fields, the field is unavailable to the source, as described in
+[Read another instance's rows](#read-another-instances-rows). An instance that is
+bound to an input still has to give all fields, or the save is refused.

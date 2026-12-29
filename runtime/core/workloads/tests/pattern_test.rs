@@ -994,12 +994,13 @@ fn private_values_refuse_the_first_rows() {
 }
 
 #[test]
-fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
+fn a_handler_takes_an_instance_that_gives_less_than_it_declares() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };
 type State = {count:Default<number,0>};
 const append = handler<{items:{piece:InstanceRef<Card>}[]}, State>((_,s)=>{s.count++;});
-export const Book = pattern((s:PatternState<State>)=>({append:append(s),count:s.count}));"#;
+const read = handler<{piece:InstanceRef<Card>}, State>(({piece},s)=>{if(piece.title==="A")s.count+=10;});
+export const Book = pattern((s:PatternState<State>)=>({append:append(s),read:read(s),count:s.count}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {Book} from "./book.tsx";
 import {Note} from "./note.tsx";
@@ -1008,9 +1009,12 @@ export const nested = test("nested providers", t=>{
     const note = Note({title:"A"});
     const book = Book({});
     return [
-        ada.sends(book.append, {items:[{piece:note},{piece:book}]}).refused("not-found"),
-        ada.sends(book.append, {items:[{piece:note}]}),
-        ada.sees(book.count, 1)
+        ada.sends(book.append, {items:[{piece:note},{piece:book}]}),
+        ada.sees(book.count, 1),
+        ada.sends(book.read, {piece:note}),
+        ada.sees(book.count, 11),
+        ada.sends(book.read, {piece:book}).refused("handler"),
+        ada.sees(book.count, 11)
     ];
 });"#;
     let plan = compile_test_bundle(&CompileRequest {
@@ -1180,6 +1184,47 @@ export const loops = test("loops", t => {
     ada.sees(app.out, "nothing"),
     ada.sends(app.go, { text: "ab" }),
     ada.sees(app.out, "b..-b,v,x,y,zyyy"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_handler_reads_a_mail_message_and_stores_its_parts() {
+    let main = r##"import {decode, type Default, handler, parseMail, pattern, type PatternState} from "@commonfabric/pattern-language";
+interface Letter { from: string; subject: string; text: string; sent?: Temporal.Instant; file?: Uint8Array; name: string }
+type State = { letters: Default<Letter[], []>; problems: Default<string, ""> };
+const receive = handler<{ raw: string }, State>(({ raw }, s) => {
+  const mail = parseMail(new TextEncoder().encode(raw));
+  const file = mail.attachments[0];
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
+  s.letters.push({
+    from: mail.from[0]?.address ?? "",
+    subject: mail.subject ?? "",
+    text: mail.text ?? "",
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
+    file: file?.content,
+    name: file?.filename ?? "",
+  });
+  s.problems = mail.problems.join(" ");
+});
+export const App = pattern((s: PatternState<State>) => ({
+  shown: s.letters.map((l) => `${l.from}|${l.subject}|${l.text}|${l.sent?.epochMilliseconds ?? 0}|${l.name}|${l.file?.length ?? 0}`).join(";"),
+  problems: s.problems,
+  receive: receive(s),
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const reads = test("reads", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.receive, { raw: "From: Ann <ann@example.com>\nSubject: =?utf-8?Q?Gr=C3=BC=C3=9Fe?=\nDate: 1 Jan 1970 00:00:01 +0000\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nHello\n--b\nContent-Type: application/pdf; name=a.pdf\nContent-Transfer-Encoding: base64\n\nJVBERg==\n--b--\n" }),
+    ada.sees(app.shown, "ann@example.com|Gr\u00fc\u00dfe|Hello|1000|a.pdf|4"),
+    ada.sees(app.problems, ""),
+    ada.sends(app.receive, { raw: "Subject\n\n" }),
+    ada.sees(app.problems, "A line among the headers is not a header."),
   ];
 });"##;
     let report = list_test(main, tests);
@@ -1472,6 +1517,100 @@ export const joined = test("joined", t => {
 });"#;
     let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_press_at_a_place_differs_from_one_with_the_keyboard() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI} from "@commonfabric/pattern-language";
+type State = {
+  log: Default<string, "">; pins: Default<number, 0>; folds: Default<number, 0>;
+  kept: TrustedActionWrite<Default<string, "">, typeof keep, "Keep", "Map">;
+};
+const pin = handler<{ x?: number; y?: number }, Pick<State, "log">>((e, s) => {
+  s.log = e.x === undefined ? "no place" : `${e.x} ${e.y ?? 0}`;
+});
+const down = handler<{ fractionX?: number }, Pick<State, "pins">>((e, s) => { s.pins = e.fractionX ?? 0; });
+const fold = handler<void, Pick<State, "folds">>((_, s) => { s.folds = s.folds + 1; });
+const keep = handler<{ fractionX?: number; fractionY?: number }, Pick<State, "kept" | "log">>((e, s) => {
+  s.kept = e.fractionX === undefined ? "no place" : `${e.fractionX} ${e.fractionY ?? 0}`;
+});
+export default pattern((s: PatternState<State>) => {
+  const put = pin(s);
+  const save = keep(s);
+  return {
+    log: s.log,
+    pins: s.pins,
+    folds: s.folds,
+    kept: s.kept,
+    [UI]: <main>
+      <button aria-label="Map" onPointerDown={down(s)}
+        onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      <cf-collapsible oncf-toggle={fold(s)}>
+        <button slot="trigger" aria-label="Fold" onPointerDown={down(s)}
+          onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      </cf-collapsible>
+      <section data-ui-pattern="Map" data-ui-event-integrity="Map">
+        <button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={save}>Keep</button>
+        <p>{s.log}</p>
+      </section>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const places = test("places", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Map"), { at: [0.25, 0.75] }),
+    ada.sees(page.log, "0.25 0.75"),
+    ada.sees(page.pins, 0.25),
+    ada.presses(button("Map")),
+    ada.sees(page.log, "no place"),
+    ada.sees(page.pins, 0.25),
+  ];
+});
+export const trigger = test("a trigger", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Fold"), { at: [0.5, 0.125] }),
+    ada.sees(page.log, "0.5 0.125"),
+    ada.sees(page.pins, 0.5),
+    ada.sees(page.folds, 1),
+  ];
+});
+export const reviewed = test("a reviewed button", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Keep"), { at: [0.5, 0.25] }),
+    ada.sees(page.kept, "0.5 0.25"),
+    ada.sees(page.pins, 0.5),
+    ada.presses(button("Keep")),
+    ada.sees(page.kept, "no place"),
+    ada.sees(page.pins, 0.5),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // A component sends no place, so the step does not pass without one.
+    let native = r#"<button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={save}>Keep</button>"#;
+    let component = r#"<cf-button data-ui-action="Keep" discloses={[s.log]}
+          onClick={() => save({})}>Keep</cf-button>"#;
+    // A chip draws its remove button itself.
+    let chip = r#"<cf-chip label="Keep" removable oncf-remove={fold(s)} />"#;
+    let chip = format!("{native}{chip}");
+    let removed = tests.replace(r#"button("Keep")"#, r#"button("Remove Keep")"#);
+    assert!(main.contains(native));
+    for (element, tests) in [(component, tests), (chip.as_str(), removed.as_str())] {
+        let report = list_test(&main.replace(native, element), tests);
+        let message = "`at` needs a native element";
+        assert!(report.to_string().contains(message), "{report}");
+    }
 }
 
 #[test]
@@ -3440,6 +3579,36 @@ fn removing_a_row_cancels_its_request() {
     mock("model", { ok: "taste" }),
     wait(1),
     ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Removing a review as a reader releases its demand without replacing the
+/// writer who requested the other review.
+#[test]
+fn a_reader_can_release_a_rules_demand() {
+    let source = REVIEW_TOPICS
+        .replace("type Default,", "type AdmitsSender, type Default,")
+        .replace(
+            "handler<{ text: string },",
+            "handler<AdmitsSender<{ text: string }>,",
+        );
+    let report = list_test(
+        &source,
+        r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const topics = test("topics", t => {
+  const ada = t.owner("Ada");
+  const lin = t.reader("Lin");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    lin.sends(app.remove, { text: "cheap" }),
+    mock("model", { ok: "taste" }),
+    wait(1),
+    ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }]),
+  ];
+});"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

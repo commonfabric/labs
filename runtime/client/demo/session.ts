@@ -13,7 +13,9 @@ import {
 import {
   authenticateSocket,
   bindBootstrapKey,
+  type SessionOptions,
   sessionSocket,
+  socketWelcome,
 } from "../src/host/transport.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 
@@ -41,6 +43,7 @@ export async function connectDirectory(
   origin: string,
   viewer: number,
   signers: SessionSigners,
+  understands?: SessionOptions["understands"],
 ) {
   const { identity, keys } = signers;
   if (!keys[viewer]) throw new Error("Unknown viewer");
@@ -50,6 +53,7 @@ export async function connectDirectory(
       identity,
       key: keys[viewer],
       core: browserSupport,
+      understands,
     });
     const response = await fetch(origin + "/api/bootstrap", {
       headers: { authorization: "Bearer " + welcome.token.toHex() },
@@ -79,11 +83,13 @@ export async function openSession(
     root?: { hash: string; rootViewId?: number };
   },
   signers: SessionSigners,
+  understands?: SessionOptions["understands"],
 ) {
   const { socket, metadata, token } = await connectDirectory(
     origin,
     viewer,
     signers,
+    understands,
   );
   const viewers = metadata.viewers;
   try {
@@ -96,6 +102,7 @@ export async function openSession(
       throw new Error("Unknown instance or development signer");
     }
     const root = "hash" in target ? target : target.root;
+    const offers = socketWelcome(socket)?.offers;
     const sub: SubscribeMessage = {
       kind: "subscribe",
       requestId: 1,
@@ -108,7 +115,7 @@ export async function openSession(
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 65536 },
       heldPlanHashes: [],
-      includeChanges: false,
+      includeChanges: offers?.includes("first-drawing") ?? false,
     };
     const next = () =>
       new Promise<MessageEvent>((resolve, reject) => {

@@ -788,9 +788,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   user-scope call ([EFFECT-61](10-effects-and-agents.md)) has the principal of
   the user it fires for: the one whose commit caused it, or the one whose
   session's read caused it, in which case the firing is recorded with that
-  session's principal as an event of that session is. No such event is due for
-  a user whose session may not write to the space, so none is refused or
-  recorded when they read. An event of an `agent` call (LANG-137) has the
+  session's principal as an event of that session is. A reader's commit also
+  evaluates these calls. Opening a page alone sends none of them for a reader.
+  Each write needs the role for its scope or the handler's declared role.
+  A creator who still belongs to the space but lacks the role for a write
+  leaves the call pending. A higher role evaluates it again.
+  An event of an `agent` call (LANG-137) has the
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while
@@ -803,17 +806,18 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   who may write. The answer to a request that only a view reads begins a chain
   of its own, for the principal of the request. A harness takes a run, and
   records its result, in a session of the person whom the run works for and with
-  verbs that need the role `writer`. A chain that was begun by someone who may
-  not write to the space therefore sends no event of an `agent` call in it. The
-  next evaluation that a person who may write causes sends it for that person.
+  verbs that need the role `writer`. A reader's act has no request allowance.
+  An `agent` call due for the reader records a `budget` refusal and starts no
+  run. A sender's act leaves the call for the next evaluation by a writer.
   The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose
   access ended between the write and the firing causes a refusal, which is
   recorded. An event of an `agent` call that the budget held back (VIEW-69) then
-  reads as an error: `role` where the person may no longer write to the space,
-  `policy` where they may no longer read the instance, and `session` where they
+  reads as an error. The error is `budget` for a reader whose run comes due,
+  `role` where the person has lost their role, `policy` where they may no longer
+  read the instance, and `session` where they
   still have access and only the session that lent its authority has ended
   (XSPACE-70). The error has the label of the event, so it tells this to those
   who may see the event. That also happens when the session of the person's own
@@ -822,9 +826,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   or read of the same person sends it, but not while an open session whose read
   caused it waits to send it. A page that reads the call meanwhile evaluates it
   again when the budget renews, so it sends the event if the other session has
-  ended by then. Where the instance's creator may no longer write to the space
-  or read the instance, an event that would run as the creator is refused at the
-  next evaluation that a person who may write causes and in which the trigger
+  ended by then. Where the instance's creator has lost membership in the space
+  or access to the instance, an event that would run as the creator is refused at
+  the next evaluation that a person who may read causes and in which the trigger
   has the event for that person. The call then reads as the error
   `creator-lost-access`, labeled with the trigger. The error tells whoever reads
   the call that its creator has lost access. It needs no label for that, because
@@ -856,6 +860,26 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   too, and waits for the budget in the same way. An evaluation charges the
   firings that are due before the refusals. A held firing is recorded and is
   visible to whoever installed the rule.
+- **VIEW-112.** The events of issues (VIEW-90) are sent in rounds, so that a
+  long list does not keep the other users of its space waiting. A round has the
+  turn of its space and can take other turns that its rules need (SERVER-62).
+  A rule sends at most one allowance (VIEW-69) for each
+  label class in a round, also where the round lasts longer than the interval.
+  A round that a commit or a read asks for sends all of that. Nobody waits for a
+  round that a change in another space causes, or that sends held events. Such a
+  round checks between events how long it has spent sending them. Its budget
+  is four times the time of its other work, such as trigger queries, with a
+  minimum of 50 milliseconds and a maximum of 500 milliseconds. A rule in an
+  instance that the round reaches can send one event even after that budget.
+  The next round starts with the first instance that the last one skipped.
+  The spaces are free between rounds for at least as long as the evaluation.
+  After a change in another space, an event that runs as a person does not wait
+  for another round, because a later change would refuse it (VIEW-95). An event
+  that an earlier change left can make one due that runs as a person. That one
+  runs as the person who made the last change.
+  If the server stops between two rounds, it sends the rest after its start, and
+  no event twice. The rest of the events that a read asked for is sent when the
+  person reads again.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -877,9 +901,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   once that space is free. If the changed space has a later change that asks for
   the same evaluation by the time the rule runs, the earlier one no longer sends
   an event that has the principal of a person. It is as if the later change had
-  come before the evaluation began: the next evaluation that somebody who may
-  write causes sends what is due, for that person (VIEW-90). So where the later
-  change is by somebody who may not write in the space of the rule, the event
+  come before the evaluation began. The next evaluation that somebody who may
+  read causes sends what is due for that person (VIEW-90). Where the later
+  change is by somebody who may not read the space of the rule, the event
   waits for the next change by a person who may. An event of a person that the
   budget still holds back (VIEW-69) is not sent any more. It is refused as the
   budget allows, and its call then reads as the error `unavailable`. A rule that
@@ -906,11 +930,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   page leaves out such a row (LABEL-40). Every other row sends its event all the
   same, in a first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget, and all rows together have the
-  fuel of eight, so that one evaluation takes less than the second after which
-  held events are tried again. The rows of a collection with more than eight
-  rows divide this equally. The common rows, whose existence everyone who may
-  read the collection may know, divide it among themselves and are evaluated
-  first. For any other row, the share counts the common rows and those with the
+  fuel of eight, so that the time of one evaluation has a limit. The rows of a
+  collection with more than eight rows divide this equally. The common rows,
+  whose existence everyone who may read the collection may know, divide it among
+  themselves and are evaluated first. For any other row, the share counts the common rows and those with the
   same readers. So neither the number nor the cost of rows with fewer readers
   decides whether a common row sends its event. Rows with different readers can
   together ask for more than the common rows have left. The last of them then
@@ -1006,6 +1029,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
+| A change in another space makes a long list send its events, and neither space answers anybody until the last one is sent | VIEW-112 | T-VIEW-32 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
@@ -1292,6 +1316,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
   index, the array or another list, sends all of its events or none, each with
   the label of the whole list.
+- **T-VIEW-32. Rounds of events.** A change in another space makes two instances
+  send an event for each of their rows, and a round sends only one. After every
+  round both spaces answer, and neither instance waits for the other one to
+  finish. The server stops between two rounds. After its next start every row has
+  sent its event once. A commit whose events take longer than the interval sends
+  one allowance, and the events that it leaves are sent in rounds too.
 
 ## Interfaces to other modules
 

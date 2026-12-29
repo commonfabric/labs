@@ -96,7 +96,7 @@ fn part_notice(child: &PendingUse, target: &ExecutablePlan) -> Option<String> {
     let part = child.target.rsplit(['#', '/']).next()?;
     let names = (!names.is_empty()).then(|| names.join(", "))?;
     Some(format!(
-        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This item is not available.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
+        "A page that draws `{part}` cannot run a handler that uses {names} yet. Its control does nothing, or the page shows \"This page does not exist, or you cannot open it.\" in place of `{part}`. Keep the field and its control in the page, or pass a handler of the page to `{part}` as a `Verb` and give that to the control.",
     ))
 }
 
@@ -167,6 +167,9 @@ struct Lower<'a, 'b> {
     partial_reads: Set<flow::ReadPlace>,
     /// The inputs that a pattern around this one binds.
     bound: Set<InputId>,
+    /// Parents are lowered first. A press on a verb input can be local
+    /// only when every mount passes a predictable handler directly.
+    local_verbs: Map<InputId, bool>,
     /// Reads that are dynamic only because some paths do not make them.
     path_reads: Set<flow::ReadPlace>,
     /// Reads of a row's field that can lead to another row. The label of that
@@ -472,15 +475,8 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
-                    edit_names(&missing),
-                    edit_names(&added),
-                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
-                        ". An `interface:` name stands for the fields that this pattern expects of \
-                         another one. A type has several of them if it contains another such type"
-                    } else {
-                        ""
-                    }
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
@@ -521,6 +517,7 @@ pub(crate) fn build(
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut passed = Map::<InputId, Trace>::new();
+    let mut local_verbs = Map::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     let mut style_work = view::STYLE_WORK;
@@ -580,6 +577,7 @@ pub(crate) fn build(
             public_properties: vec![],
             partial_reads: Set::new(),
             bound: inputs.keys().copied().collect(),
+            local_verbs,
             path_reads: Set::new(),
             reference_reads: Set::new(),
             passed: Map::new(),
@@ -811,6 +809,7 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        local_verbs = l.local_verbs;
         style_work = l.style_work;
         share_work = l.share_work;
         l.notices.sort();

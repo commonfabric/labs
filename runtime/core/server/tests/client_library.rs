@@ -3,7 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-use commonfabric_core_abi::describe::Describe;
+use commonfabric_core_abi::{Core, describe::Describe};
 use commonfabric_core_client::{
     Address, Client, ClientConfig, ClientError, Condition, Credentials, Described, Entity, Journal,
     Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
@@ -192,7 +192,7 @@ async fn nested_message_body_shares_one_blob_with_the_application_log() {
     );
     let db = rusqlite::Connection::open(path.join("space.sqlite")).unwrap();
     let blobs = db
-        .prepare("SELECT hash, length(bytes), refs FROM blobs WHERE length(bytes) >= ?")
+        .prepare("SELECT hash, length(bytes), refs % (1 << 60) FROM blobs WHERE length(bytes) >= ?")
         .unwrap()
         .query_map([body.len()], |row| {
             Ok((
@@ -618,19 +618,23 @@ async fn an_open_view_receives_a_call_after_commits_outside_the_row_queue() {
     let (tab, _) = socket::open_engine(url, 1).await;
     let instance = counter.instance().to_vec();
     let space = space(&counter.app).unwrap().to_vec();
-    let (mut view, _) = socket::subscription(tab, space, instance, false, entry as u32).await;
+    let (mut view, first) = socket::subscription(tab, space, instance, false, entry as u32).await;
+    let mut core = Core::default();
+    let first = ServerMessage::First(first).encode().unwrap();
+    socket::paint(&mut core, &first);
     for (index, commit) in OUTSIDE.into_iter().enumerate() {
         counter.commit(commit).await;
         counter.touch(&mut engine).await;
         let text = format!("Items: {}", index + 1);
         let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let shows = |delta: &[u8]| delta.windows(text.len()).any(|bytes| bytes == text);
         loop {
-            let message = ServerMessage::decode(&receive(&mut view).await);
-            let Ok(ServerMessage::Frame(frame)) = &message else {
+            let bytes = receive(&mut view).await;
+            let message = ServerMessage::decode(&bytes);
+            if !matches!(message, Ok(ServerMessage::Frame(_))) {
                 panic!("{commit:?} ended the view: {message:?}")
-            };
-            if frame.deltas.iter().any(|change| shows(&change.delta)) {
+            }
+            let painted = socket::paint(&mut core, &bytes);
+            if painted.windows(text.len()).any(|bytes| bytes == text) {
                 break;
             }
         }

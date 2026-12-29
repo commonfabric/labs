@@ -285,6 +285,19 @@ clock, which the server takes in place of `now()`. Delete `execution.rs`,
 `presence.rs`. *An author notices:* a test can press a control that calls
 another instance.
 
+**12. A reader can upload to their own draft.** (+200/-60) After change 1 a
+person who may only read stores text in a `PerUser` field, and still no file:
+`upload` in `directory/files.rs` asks for the role `writer`. The bytes alone
+show nothing to anybody. The commit that stores the reference decides, with
+`needed_role`. The upload needs the role of a reader, and counts for the person.
+*To decide:* the limit for each person, because the 1 MiB of change 1 is less
+than one photo, and what removes a file that no row names. A disk that fails
+says "Upload is not permitted" today. It ends as a fault of the server, with the
+cause in the server's log. *Tests,* `files.rs`: a reader adds a photo to a draft
+and not to a shared list; a person without a role uploads nothing; the limit; a
+full disk. T-EFFECT-20 asks for today's refusal and changes. *A person notices:*
+a photo in a private draft. Depends on 1.
+
 ## Stored data and running clients
 
 - Only 10 changes stored data: one record for each front page, which includes
