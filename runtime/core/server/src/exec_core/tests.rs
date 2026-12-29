@@ -1189,6 +1189,92 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
     Ok(())
 }
 
+/// Two people have a page open on a list so long that each has a large kept copy.
+/// A change to one row then changes both copies and loads neither again.
+#[test]
+fn a_change_updates_the_large_copy_of_each_reader() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let other = ActingSession {
+        id: SessionId(2),
+        principal: PrincipalId(SigningKey::from_seed(&[2; 32]).did().digest()),
+    };
+    store.set_member(
+        commonfabric_core_store::members::Subject::Principal(other.principal),
+        Some(Role::Writer),
+    )?;
+    core.open(&mut store)?;
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let installed = store.read(|s| s.instance(Id::from_bytes(instance)))?;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        installed.unwrap().plan,
+    ));
+    let relation = key(&fixture(), REL);
+    let indexes = store.indexes(relation)?;
+    let row = |n: u32, value| {
+        let mut id = [1; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        let mut row = empty(id, instance, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(value));
+        row
+    };
+    for start in (0..25_000).step_by(1_000) {
+        let mut rows = (start..start + 1_000).map(|n| row(n, 1));
+        store.write(|w| rows.try_for_each(|row| w.upsert(relation, &row)))?;
+    }
+    let mut worlds = Worlds::default();
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    for reader in [actor, other] {
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let reply = core.subscribe(read, reader, request.clone())?;
+        assert!(matches!(reply, ViewReply::Delivery(_)));
+        assert!(worlds.keeps_large(reader.id));
+        assert!(!core.bindings.peers[&reader.id].demand[&1].remote.is_empty());
+    }
+    drop(sequencer);
+
+    let mut changed = row(7, 424_242);
+    changed.version = 2;
+    store.write(|w| w.upsert(relation, &changed))?;
+    let keys = vec![(relation, changed.id)];
+    worlds.mark_changed(keys.iter().copied());
+    worlds.settle();
+    core.bindings.revisions.insert(relation, 1);
+    let mut sequencer = Sequencer::open(&mut store, Default::default())?;
+    let report = commonfabric_core_store::sequencer::BatchReport {
+        durable: sequencer.durable().clone(),
+        changed: keys,
+        ..Default::default()
+    };
+    world::LOADS.set(0);
+    let resources = SpaceResources {
+        sequencer: &mut sequencer,
+        labels: &mut labels,
+        worlds: &mut worlds,
+        admission_work: Default::default(),
+    };
+    let delivery = core.bindings.release_batch(resources, &[], report, false)?;
+    assert!(delivery.disconnect.is_empty());
+    assert_eq!(delivery.frames.len(), 2);
+    let copies = worlds.copies();
+    assert_eq!(copies.len(), 2);
+    for copy in copies {
+        assert!(copy.iter().any(|row| row.contains("424242")));
+    }
+    if !cursor::check_loads() {
+        assert_eq!(world::LOADS.get(), 0);
+    }
+    Ok(())
+}
+
 /// A personal value takes the place of the field in the shared row, and its label
 /// takes the place of the field's label. A label that only the shared row still
 /// has leaves the kept copy.

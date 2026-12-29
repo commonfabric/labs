@@ -1320,6 +1320,15 @@ impl Worlds {
             .any(|(&(id, _), &key)| key == viewer && session.is_none_or(|current| current == id))
     }
 
+    /// Whether this state keeps a large projection that the session reads.
+    pub(super) fn keeps_large(&self, session: SessionId) -> bool {
+        self.active
+            .range((session, 0)..=(session, u32::MAX))
+            .flat_map(|(_, &viewer)| [(viewer, Some(session)), (viewer, None)])
+            .filter_map(|key| self.entries.get(&key))
+            .any(|entry| entry.reservation.is_some())
+    }
+
     pub(super) fn set_subscription(&mut self, sub: (SessionId, u32), viewer: Option<Viewer>) {
         let previous = match viewer {
             Some(key) => self.active.insert(sub, key),
