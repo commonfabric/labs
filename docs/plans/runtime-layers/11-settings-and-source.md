@@ -34,7 +34,6 @@ Paths are in `runtime/core/` unless they start with another directory.
 | `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
 | `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
 | No setting for delegate authorship | `application/event.rs` | An authored field names the principal and delegate in `AuthoredFor` | Use the same evidence for shared text | 3 |
-| `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
 | `invitation_by_secret` | `directory/create.rs` | The server logs and ignores the key. An owner can issue a link | Remove the key after rollout | 5 |
 | `sender_role` | `directory/create.rs` | The server logs and ignores the key. An owner can grant the role | Remove the key after rollout | 5, until plan 10 removes the role |
 
@@ -54,9 +53,10 @@ limit on what it reads (`Live::source_request` in `directory/source.rs`). A
 member's agent gets none. A stored revision has no label, so a session with such
 a limit may not save either (`Peer::permits_save`, `save_recorded`).
 
-**Recovery.** `Policy::prepare` (`store/src/history/policy.rs`) drops who wrote
-a restored value. `Policy::check` then refuses every table or field that asks
-for its author or its writers, and one refusal ends the whole recovery or undo.
+**Recovery.** Undo and recovery preserve the evidence of values from the
+space's own history. A field added later gets its original default without
+an author. An undo reports rows it cannot change. A recovery by an owner
+applies as a whole (CFC §8.12.10).
 
 **Markers.** 234 `RULING-PENDING` comments name 69 requirements. By module 08, a
 proposal that allows more waits behind a setting that is off.
@@ -159,10 +159,11 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    wrote it for Ada. The agent's write cannot satisfy a field that requires a
    direct write from Ada's session. Bea's agent cannot write as Ada's.
    _A person notices:_ "Ada's agent wrote this". +40 −60.
-4. **`skip` decides.** Remove the flag, then `CompositionPolicy` and
-   `/api/composition-policy` with plan 3. _Tests:_ `composition/members.rs`,
-   `workloads/chat-extensions`: with `skip` the other entries appear; without
-   it, or without it at the provider, the list says why it fails. _A person
+4. **`skip` decides.** The listing and provider both authorize omission.
+   Remove `CompositionPolicy` and `/api/composition-policy` with plan 3.
+   _Tests:_ `composition/members.rs`, `workloads/chat-extensions`. With `skip`
+   the other entries appear. Without it at either end, the list says why it
+   fails. _A person
    notices:_ one incomplete entry no longer hides the chat. +60 −150.
 5. **Links and senders without a switch.** Three steps, 11.5a to 11.5c in the
    overview. (a) The code acts as with `true`, ignores both keys, and logs one
@@ -245,18 +246,7 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
     reader is not installed. When change 5 of plan 16 has landed, the same with
     Ben in a group. _A person notices:_ one more line when they invite. +450
     −100.
-11. **A restored value keeps its author.** `Action::Restore` keeps the recorded
-    evidence, joins today's limits as now, and tests that evidence against
-    today's requirements. A row that does not meet them, or a statement that
-    only its issuer may write (DATA-57), stays as it is and is listed in
-    `RecoveryReport` and `UndoReport`; the rest is restored. `Input::author`
-    goes. _Tests:_ `store/tests/history.rs`, `exec/tests/space_admin.rs`: Ada
-    restores a chat, and Ben's messages are Ben's; one entry that fails is
-    named; a person who may not restore changes nothing; a value that never had
-    an author gets none. _A person notices:_ restoring works for a chat. +250
-    −150.
-
-**Order.** 1 to 5, 7, 11 and the first part of 6 need nothing and can run at the
+**Order.** 1 to 5, 7 and the first part of 6 need nothing and can run at the
 same time; 7 follows labs#11075. The second part of 6 needs plan 7, change 3. 8
 needs 7, `Space(S)` of plan 2, change 1 of plan 3, changes 1 and 2 of plan 8,
 and the CFC text. 9 needs 8 and plan 8, change 9. 10 needs 9 and plan 10, change
@@ -293,8 +283,6 @@ load a room with 200 lineages, and to save in a space with 1,000 members.
 
 - CFC §18.6.2 and a new section "Stored program text", before change 8. It
   states the clause that names a revision, and when it counts as satisfied.
-  LIFE-19 and LIFE-24 change with 11; ask there whether kept evidence needs a
-  ruling.
 - Withdrawn: LABEL-97, CLIENT-70, FOLLOW-37, SHARE-16, D41, and the trust
   statements in PLAN-59. FOLLOW-36, 38, 56 to 58 and D42 keep what data can
   name: the handlers of a field and the verbs of a delegation.

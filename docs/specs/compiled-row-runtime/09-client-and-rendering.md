@@ -643,7 +643,8 @@ enum Change {
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
     ListReason { list: ListRef, reason: Option<UnavailableReason> },
-    Refused { event: ClientEventId, reason: Reason },
+    Refused { event: Option<ClientEventId>, reason: Reason },
+    Ended { subscription: u32 },
     ViewRefused { subscription: u32 },
 }
 ```
@@ -655,7 +656,10 @@ enum Change {
   reason that it can be computed again. The host shows a text for a failed
   list and nothing for one that is pending or syncing. `ViewRefused` (browser
   tag 16) withholds one subscription's drawing. Its place shows the refusal
-  until the server gives it a fresh drawing.
+  until the server gives it a fresh drawing. `Ended` (tag 17) names a
+  subscription the server refused. The host shows the reason in the reply.
+  A refused window keeps the confirmed rows. Neither emits `Refused` (tag 8),
+  which carries the reason for an action and its identifier if it was sent.
 
 ### Lists and windows
 
@@ -712,7 +716,7 @@ instance of the sub-pattern's template per item.
   share its session fields.
 
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer says "This item is not available." at its own place. A page cannot
+  viewer says "This page does not exist, or you cannot open it." at its own place. A page cannot
   draw a sub-pattern with a stored field of its own yet (DATA-36). A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
@@ -733,7 +737,7 @@ instance of the sub-pattern's template per item.
   and a mark that says whether to open it or ask first. The address carries
   the labels of the reference. A person who may read it gets it even when
   the instance is deleted or they may not read the instance. A place with
-  no readable address shows "This item is not available." An absent optional
+  no readable address shows "This page does not exist, or you cannot open it." An absent optional
   reference leaves its place empty. Sessions without `parts` receive
   same-space mounts in the enclosing view.
   If the instance's pattern shows who is present, opening it tells the readers
@@ -875,6 +879,15 @@ the only source of confirmed state.
   predicted. Its event is sent, and its outcome arrives in a frame. The
   compiler reports whether a handler can run from the rows on the page.
   A verb input also needs a binding to such a handler in the parent.
+  A scan or lookup by field also needs the complete list. The client
+  can use the rows that replace a finished view (CLIENT-49), including
+  a complete empty list. A window or support rows alone do not suffice.
+  If any list is missing, the client shows none of the handler's writes.
+  When a part repeated in a list receives values from its row and a verb
+  that scans or looks up rows in that list, the server sends the mounted
+  window. It can then reuse the unchanged parts in the next frame. A
+  separate button that receives a verb can still predict the press when
+  the page holds the rows it needs.
   A prediction uses the browser time at the press in whole seconds,
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a

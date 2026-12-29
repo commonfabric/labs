@@ -287,6 +287,34 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A press that scans the list supplying a card's values needs the
+/// server's window. A button that only receives a verb can stay local.
+#[test]
+fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
+    for (source, mounted) in [
+        (
+            include_str!("../../../../shell/test/reused-parts.fixture.tsx"),
+            true,
+        ),
+        (
+            include_str!("../../../../shell/test/child-verb.fixture.tsx"),
+            false,
+        ),
+    ] {
+        let compiled = compile(source);
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let [part] = compiled.links.as_slice() else {
+            panic!("Expected one embedded pattern");
+        };
+        let child = decode_executable(&part.plan_bytes).unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&child).unwrap();
+        assert_eq!(
+            demand::needs_mounted_window(&PlanAssets::default(), &page, &verified),
+            mounted
+        );
+    }
+}
+
 /// A handler can make instances of a pattern that keeps fields. The page shows
 /// them through references, and they are no parts of it. So they do not decide
 /// whether the server composes the page, and it still follows what they look up.

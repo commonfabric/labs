@@ -220,7 +220,7 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 - **T-VERIFY-5. Chat extensions.** Every scenario of
   [the chat extensions workload](16-chat-extensions-workload.md) passes
   every condition it lists, in each run that module's "Where it runs"
-  names, once with both settings off and once with both on. The chat's
+  names, with `release_by_gesture` off and on. The chat's
   plan identity is the same before the first scenario and after the last.
   The recorded counts of the W scenarios are equal at 1,000 and at 10,000
   messages wherever a condition says so, and Cy's observations are equal

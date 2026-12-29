@@ -30,6 +30,7 @@ import {
   interfaceExport,
   type ResolvedMessage,
   viewRefusalMessage,
+  withheldViewMessage,
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
@@ -368,8 +369,13 @@ export async function mountPattern(
         components: componentBindings,
         guests,
 
-        // Reconciled events carry only a rollback marker in the render
-        // stream. Their caller-visible reason arrives in the receipt.
+        onWithheld() {
+          if (!closed && root.isConnected) {
+            report(new Error(withheldViewMessage));
+          }
+        },
+
+        // The receipt reports the reason for a reconciled event once.
         onRefused: ({ event, reason }) => {
           // The message about a limit says more than the uniform one.
           if (event === undefined && !limit.shown) refused(reason);
@@ -426,7 +432,10 @@ export async function mountPattern(
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
-        notice.settle(outcome);
+        notice.settle(
+          outcome,
+          root.isConnected && !session.discarded(outcome.clientEventId),
+        );
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
@@ -450,14 +459,14 @@ export async function mountPattern(
         console.warn("Pattern rendering issues", issues),
       onRedrawn: () =>
         console.warn("The server's first screen differed and was drawn again"),
-      onSubscriptionRefused(_, request, bound) {
+      onSubscriptionRefused(_, request, bound, code) {
         const ended = request === "subscribe" && !closed;
         if (ended && bound) {
           // The host draws the view again once it is within the limit.
           limit.show(bound);
           return;
         }
-        report(new Error(viewRefusalMessage(bound)));
+        report(new Error(viewRefusalMessage(bound, code)));
         if (ended) withdraw();
       },
       onLoadingChange(id, loading) {
@@ -926,7 +935,7 @@ export async function mountAddress(
           }
           if (result.kind === "notFound") {
             connection.forgetPlans(spaceDigest(space));
-            throw new Error("Address not found");
+            throw new Error(viewRefusalMessage());
           }
           const sub = interfaceView(
             result,

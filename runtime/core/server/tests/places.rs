@@ -61,7 +61,7 @@ export const Board = pattern<State, Output>((s: PatternState<State>) => ({
 "#;
 
 /// What a page shows in place of a page that it cannot draw.
-const NOT_DRAWN: &str = "This item is not available.";
+const NOT_DRAWN: &str = "This page does not exist, or you cannot open it.";
 
 /// What `TwoServers` answers to every call until a call reaches another server.
 fn far_call(step: Step) -> Step {
