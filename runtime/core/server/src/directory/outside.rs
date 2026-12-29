@@ -327,8 +327,13 @@ impl Outside {
         }
         match std::mem::take(&mut self.stage) {
             Stage::Begin => {
+                // A share of zero can end the read before its first statement.
+                // Check whether the session still waits before taking a place.
+                if binding::is_unwanted() {
+                    return Step::Left;
+                }
                 let share = Share::new(policy.view_share());
-                let found = share.during(|| Left::during(left, evaluate));
+                let found = share.during(evaluate);
                 if left.is_some_and(Left::is_set) {
                     return Step::Left;
                 }
@@ -386,7 +391,7 @@ impl Outside {
 
     /// Evaluates the view in the turn, however long that takes.
     pub(super) fn to_the_end(left: Option<&Left>, evaluate: impl FnOnce() -> Found) -> Step {
-        let found = Left::during(left, evaluate);
+        let found = evaluate();
         if left.is_some_and(Left::is_set) {
             return Step::Left;
         }
@@ -830,7 +835,8 @@ fn same(copy: &Found, space: &Found, time: u64) {
             &found.dictionaries,
         )
     }
-    if crate::lifecycle::now() / 1000 == time {
+    // An interrupted evaluation can be missing rows.
+    if !binding::is_unwanted() && crate::lifecycle::now() / 1000 == time {
         assert!(
             shown(copy) == shown(space),
             "A copy of the space shows something else"
