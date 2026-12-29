@@ -1486,9 +1486,12 @@ describe("Compiled-row shell", () => {
         detach();
         expect(asked).toEqual(["e1", "e2"]);
         expect(late).toEqual([]);
-        if (close) original.close();
-        ready = true;
-        subscribed.resolve();
+        if (close) {
+          original.close();
+        } else {
+          ready = true;
+          subscribed.resolve();
+        }
         await joined;
         expect(asked).toEqual(close ? ["e1", "e2"] : ["e1", "e2", "e3"]);
         expect(early).toEqual(asked);
@@ -1501,6 +1504,36 @@ describe("Compiled-row shell", () => {
       }
     });
   }
+
+  it("can flush after a failed reload interrupts the last subscription", async () => {
+    const { original, peer, events, commits } = run(disk(), true);
+    const waiting = Promise.withResolvers<void>();
+    const joining = Promise.withResolvers<void>();
+    peer.queryOutcome = ({ clientEventId }) => {
+      original.reconnected(() => {}, waiting.promise);
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      const detach = original.watch(() => {
+        if (!original.pending.length) joining.resolve();
+      });
+      const moved = original.reconnected();
+      await joining.promise;
+      detach();
+      await expect(original.reload()).rejects.toThrow("digest mismatch");
+      await moved;
+      original.submit(events[2], "Edit", ["e1"]);
+      expect(commits).toEqual(["e1", "e3"]);
+    } finally {
+      waiting.resolve();
+      original.close();
+    }
+  });
 
   it("keeps one waiter per action and releases it when the session closes", async () => {
     const { original, events } = run(disk());

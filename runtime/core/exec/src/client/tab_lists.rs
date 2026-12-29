@@ -332,19 +332,19 @@ pub fn leaves_row(plan: &ExecutablePlan, run: &Run) -> bool {
 
 /// The browser can keep the result of its run when the server's answer was
 /// lost (CLIENT-144) only if it knew the inputs. The server uses its own clock
-/// and draws random numbers with the identity of the space.
+/// and the identity of the space for random draws and new instances.
 pub(super) fn knows_result(
     plan: &ExecutablePlan,
     handler: HandlerId,
     run: &Run,
     world: &World,
 ) -> bool {
+    let effects = &plan.handlers[&handler].effects;
     run.result.is_ok()
         && !run.observations.time
-        && !plan.handlers[&handler]
-            .effects
-            .context
-            .contains(&ContextValue::Random)
+        && effects.creates_instances.is_empty()
+        && !effects.context.contains(&ContextValue::Random)
+        && !effects.context.contains(&ContextValue::SessionKey)
         && !reads_space(plan, run, world)
 }
 

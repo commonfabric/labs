@@ -227,6 +227,7 @@ export class RowSession {
   /** One promise for each view that has to subscribe on the new connection. */
   readonly #subscribing = new Set<Promise<void>>();
   #joining?: Promise<void>;
+  #interrupted?: PromiseWithResolvers<void>;
   /** Receipts that also belong to views joining during the check. */
   #answers?: Parameters<Recovered>[];
 
@@ -388,6 +389,8 @@ export class RowSession {
     // A retry from the last connection must not ask while the views open.
     this.#store.stopRecovery();
     this.#connecting = true;
+    this.#interrupted = Promise.withResolvers<void>();
+    if (this.#paused) this.#interrupted.resolve();
     const answers: Parameters<Recovered>[] = [];
     this.#answers = answers;
     try {
@@ -405,6 +408,7 @@ export class RowSession {
         }
       } finally {
         this.#answers = undefined;
+        this.#interrupted = undefined;
         this.#joining = undefined;
         this.#connecting = false;
       }
@@ -413,9 +417,20 @@ export class RowSession {
   }
 
   #waitForViews() {
-    const views = [...this.#subscribing];
+    const views = Promise.all(this.#subscribing);
     this.#subscribing.clear();
-    return Promise.all(views);
+    // A paused connection may never finish subscribing. A failed reload
+    // needs to be able to flush the same session again.
+    return this.#interrupted
+      ? Promise.race([views, this.#interrupted.promise])
+      : views;
+  }
+
+  #pause() {
+    this.#paused = true;
+    this.#store.stopRecovery();
+    this.#interrupted?.resolve();
+    clearTimeout(this.#retry);
   }
 
   /** Stops forwarding recovered results to a view that has closed. */
@@ -434,9 +449,7 @@ export class RowSession {
     } catch (error) {
       this.#report(error);
     }
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+    this.#pause();
     for (const receipt of this.#receipts.values()) {
       receipt.reject(new Error("Session closed"));
     }
@@ -659,9 +672,7 @@ export class RowSession {
    */
   async reload() {
     if (this.#paused) return false;
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+    this.#pause();
     try {
       const build = await verifiedBuild(
         this.#deployment,

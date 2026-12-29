@@ -4553,6 +4553,34 @@ mod tests {
     }
 
     #[test]
+    fn only_the_server_knows_which_instance_a_lost_press_created() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        let public = LabelDictionary::new().public();
+        let run = crate::runtime::Run {
+            result: Ok(Datum::new(Value::Undefined, public.clone())),
+            changes: vec![],
+            observations: Default::default(),
+            branch_label: public.clone(),
+            fuel_used: 0,
+            fuel_label: public,
+            bound: None,
+        };
+        let world = World::default();
+        let known =
+            |plan: &ExecutablePlan| tab_lists::knows_result(plan, fixture::HANDLER, &run, &world);
+        assert!(known(&plan));
+        let handler = plan.handlers.get_mut(&fixture::HANDLER).unwrap();
+        handler.effects.creates_instances.insert(SubPlanUseId(0));
+        assert!(!known(&plan));
+        let handler = plan.handlers.get_mut(&fixture::HANDLER).unwrap();
+        handler.effects.creates_instances.clear();
+        handler.effects.context.insert(ContextValue::SessionKey);
+        assert!(!known(&plan));
+    }
+
+    #[test]
     fn confirmed_submission_reuses_only_a_current_paint() {
         use crate::browser_fixture as fixture;
 
