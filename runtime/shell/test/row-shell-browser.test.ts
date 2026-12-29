@@ -30,7 +30,10 @@ import {
   instantiate,
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
-import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import {
+  browserFrame,
+  commitGesture,
+} from "../../client/scripts/browser-transfers.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import {
   decodeDelegation,
@@ -162,7 +165,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               page.on("websocket", (socket) => {
                 socket.on("framereceived", ({ payload }) => {
                   if (typeof payload === "string") return;
-                  const msg = decodeServerMessage(new Uint8Array(payload));
+                  const msg = decodeServerMessage(browserFrame(payload));
                   if (msg.kind !== "first") return;
                   const ids = new FrameReader(msg.identifiers, "payload");
                   ids.identifier(); // Session ID changes across reload.
@@ -405,7 +408,7 @@ async function exerciseInstance(
         page.on("websocket", (socket) => {
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
-            const message = decodeServerMessage(new Uint8Array(payload));
+            const message = decodeServerMessage(browserFrame(payload));
             if (message.kind !== "editors") return;
             for (const { update, editors } of message.updates) {
               if (update.kind === "presence" && update.admitted) {
@@ -448,7 +451,7 @@ type Cut =
 /** Removes the server's drawing of the first screen from a message. */
 function withoutDrawing(bytes: string | Buffer) {
   if (typeof bytes === "string") return bytes;
-  const message = decodeServerMessage(new Uint8Array(bytes));
+  const message = decodeServerMessage(browserFrame(bytes));
   return message.kind === "first" && message.changes
     ? Buffer.from(encodeMessage({ ...message, changes: undefined }))
     : bytes;
@@ -1428,7 +1431,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           sockets.push(route);
           server.onMessage((data) => {
             if (typeof data !== "string") {
-              const message = decodeServerMessage(new Uint8Array(data));
+              const message = decodeServerMessage(browserFrame(data));
               // The page also gets frames that only answer its own requests.
               if (message.kind === "frame") {
                 reused = Math.max(reused, reusedParts(message));

@@ -1,13 +1,16 @@
 /** Measures the page and dedicated worker together during Chrome verification. */
 
+import { inflateSync } from "@node/zlib";
 import { expect } from "@std/expect";
 
 import type { Page, WebSocket } from "playwright-core";
 
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import {
+  type Bytes,
   decodeClientMessage,
   decodeServerMessage,
+  MAX_FRAME_BYTES,
 } from "../src/protocol/mod.ts";
 
 /** Runs in both Chrome performance timelines. The worker fetches the core. */
@@ -41,6 +44,23 @@ export async function transfers(page: Page) {
   return { resources, total };
 }
 
+/** Reads a server delivery synchronously so socket probes retain wire order. */
+export function browserFrame(payload: Uint8Array): Bytes {
+  if (payload[0] !== 0) return new Uint8Array(payload);
+  const size = new DataView(
+    payload.buffer,
+    payload.byteOffset,
+    payload.byteLength,
+  )
+    .getUint32(1, true);
+  if (size > MAX_FRAME_BYTES || size <= payload.length) {
+    throw new RangeError("Invalid delivery size");
+  }
+  const frame = inflateSync(payload.subarray(5), { maxOutputLength: size });
+  if (frame.length !== size) throw new TypeError("Invalid compressed delivery");
+  return new Uint8Array(frame);
+}
+
 /** Waits for the receipt of the event sent by one gesture. */
 export async function commitGesture(
   socket: WebSocket,
@@ -60,7 +80,7 @@ export async function commitGesture(
   });
   const committed = socket.waitForEvent("framereceived", ({ payload }) => {
     if (!id || typeof payload === "string") return false;
-    const message = decodeServerMessage(new Uint8Array(payload));
+    const message = decodeServerMessage(browserFrame(payload));
     if (message.kind !== "frame") return false;
     const outcome = message.outcomes.find((item) => item.clientEventId === id);
     if (!outcome) return false;

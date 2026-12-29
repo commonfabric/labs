@@ -20,6 +20,7 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { browserFrame } from "../../client/scripts/browser-transfers.ts";
 import {
   chrome,
   type Page,
@@ -1164,7 +1165,7 @@ async function exerciseLinks(
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload !== "string") {
-        deliveries.push(new TextDecoder().decode(payload));
+        deliveries.push(new TextDecoder().decode(browserFrame(payload)));
       }
     });
   });

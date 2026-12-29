@@ -18,6 +18,7 @@ import {
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { browserFrame } from "../../client/scripts/browser-transfers.ts";
 import {
   chrome,
   packagedAssets,
@@ -1325,8 +1326,8 @@ function spaceReceipt(
       }
     });
     socket.on("framereceived", ({ payload }) => {
-      if (!target || typeof payload === "string" || payload[5] !== 5) return;
-      const reply = decodeServerMessage(new Uint8Array(payload));
+      if (!target || typeof payload === "string") return;
+      const reply = decodeServerMessage(browserFrame(payload));
       if (reply.kind !== "frame") return;
       const outcome = reply.outcomes.find((o) =>
         o.clientEventId === target?.id
@@ -1900,7 +1901,8 @@ it("starts the worker before the first screen and waits to run the pattern", () 
       socket.connectToServer().onMessage((payload) => {
         if (
           !released &&
-          (queued.length || typeof payload !== "string" && payload[5] === 4)
+          (queued.length ||
+            typeof payload !== "string" && browserFrame(payload)[5] === 4)
         ) {
           queued.push(() => socket.send(payload));
           held.resolve();
@@ -1982,7 +1984,9 @@ describe("row-assets", () => {
             peer.send(bytes);
           });
           peer.onMessage((bytes) => {
-            if (typeof bytes !== "string") messages.push("<" + bytes[5]);
+            if (typeof bytes !== "string") {
+              messages.push("<" + browserFrame(bytes)[5]);
+            }
             socket.send(bytes);
           });
           recovered.resolve();
@@ -2074,7 +2078,10 @@ describe("row-assets", () => {
         let pending = true;
         const tags: number[] = [];
         socket.on("framereceived", ({ payload }) => {
-          if (pending && typeof payload !== "string" && payload[5] === 4) {
+          if (
+            pending && typeof payload !== "string" &&
+            browserFrame(payload)[5] === 4
+          ) {
             beforeFirst.push(tags);
             pending = false;
           }
@@ -2222,10 +2229,9 @@ describe("row-assets", () => {
         });
         server.onMessage((payload) => {
           if (
-            record && submissions === 1 && typeof payload !== "string" &&
-            payload[5] === 5
+            record && submissions === 1 && typeof payload !== "string"
           ) {
-            const frame = decodeServerMessage(new Uint8Array(payload));
+            const frame = decodeServerMessage(browserFrame(payload));
             if (
               frame.kind === "frame" &&
               frame.outcomes.some((reply) =>
@@ -2628,7 +2634,7 @@ describe("row-assets", () => {
             const server = socket.connectToServer();
             server.onMessage(async (bytes) => {
               if (hold && typeof bytes !== "string") {
-                const message = decodeServerMessage(new Uint8Array(bytes));
+                const message = decodeServerMessage(browserFrame(bytes));
                 if (message.kind === "frame" && message.outcomes.length) {
                   receipt.resolve();
                   await release.promise;
@@ -2777,8 +2783,8 @@ it("shares one session with two counters and retires only the removed part", () 
       server.onMessage((payload) => {
         if (holdLeft) queued.push(() => socket.send(payload));
         else socket.send(payload);
-        if (typeof payload === "string" || payload[5] !== 5) return;
-        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (typeof payload === "string") return;
+        const frame = decodeServerMessage(browserFrame(payload));
         if (frame.kind !== "frame") return;
         for (const reply of frame.outcomes) {
           const space = events.get(reply.clientEventId);
