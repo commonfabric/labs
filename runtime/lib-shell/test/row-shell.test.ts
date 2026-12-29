@@ -4,7 +4,11 @@ import {
   PendingEventsStore,
 } from "../../client/src/host/pending-events.ts";
 import { changedReview, type UnseenReview } from "@commonfabric/client";
-import { holderLocation, refusalMessage } from "../src/row/mount.ts";
+import {
+  filesForView,
+  holderLocation,
+  refusalMessage,
+} from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { spy, stub } from "@std/testing/mock";
@@ -368,6 +372,63 @@ function first(generation: bigint, subId = 1): FirstMessage {
 const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
   ({ class: "evidence", unseen, value }) satisfies UnseenReview;
 
+describe("filesForView()", () => {
+  it("reads from each instance with the token of the current connection", async () => {
+    const base = new URL("https://shell.invalid/page");
+    let token = "first";
+    const current = () => token;
+    const page = filesForView(base, current, {
+      space: "page",
+      instance: "one",
+    });
+    const part = filesForView(base, current, {
+      space: "other",
+      instance: "two",
+    });
+    const requests: unknown[] = [];
+    using _fetch = stub(globalThis, "fetch", (url, init) => {
+      const headers = new Headers(init?.headers);
+      requests.push([
+        String(url),
+        headers.get("Authorization"),
+        headers.get("X-CF-Space"),
+        JSON.parse(String(init?.body)),
+      ]);
+      return Promise.resolve(new Response("picture"));
+    });
+    const location = { view: 3, row: "row", column: 4 };
+    const { signal } = new AbortController();
+    await page!.read(location, signal);
+    token = "renewed";
+    await part!.read(location, signal);
+    expect(requests).toEqual([
+      ["https://shell.invalid/api/fetch", "Bearer first", "page", {
+        space: "page",
+        instance: "one",
+        ...location,
+      }],
+      ["https://shell.invalid/api/fetch", "Bearer renewed", "other", {
+        space: "other",
+        instance: "two",
+        ...location,
+      }],
+    ]);
+  });
+
+  it("offers no file session for a branch or a view without an instance", () => {
+    const base = new URL("https://shell.invalid/");
+    const current = () => "token";
+    expect(
+      filesForView(base, current, {
+        space: "page",
+        instance: "one",
+        branch: 0n,
+      }),
+    ).toBeUndefined();
+    expect(filesForView(base, current, { space: "page" })).toBeUndefined();
+  });
+});
+
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
@@ -391,14 +452,45 @@ describe("Compiled-row shell", () => {
       "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
-      "Choose a room",
+      "The pattern says: Choose a room",
     );
-    expect(refusalMessage({ class: "evidence" })).toBe(
-      "The page changed before this action arrived. Check the page and try again.",
+    expect(refusalMessage({ class: "handler" })).toBe(
+      "The pattern refused this action.",
     );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
     );
+  });
+
+  it("keeps the details of earlier or invalid actions out of the notice", () => {
+    expect(refusalMessage({ class: "dependency", detail: "private" })).toBe(
+      "An earlier action did not succeed, so this one was not done.",
+    );
+    expect(refusalMessage({ class: "invalid", detail: 123 })).toBe(
+      "This action does not accept what the page sent.",
+    );
+  });
+
+  it("suggests a retry for a late action or a temporary outage", () => {
+    expect(refusalMessage({ class: "expired", detail: 123n })).toBe(
+      "This action arrived too late. Try it again.",
+    );
+    expect(refusalMessage({ class: "unavailable" })).toBe(
+      "Something that this action needs cannot be reached now. Try it again later.",
+    );
+    expect(refusalMessage({ class: "not-found" })).toBe(
+      "What this action needs does not exist, or you cannot open it.",
+    );
+  });
+
+  it("names a server limit only when the reason supplies one", () => {
+    expect(refusalMessage({ class: "budget" })).toBe(
+      "This action reached a limit of the server.",
+    );
+    expect(refusalMessage({
+      class: "budget",
+      detail: { limit: "rows", value: 65_536n },
+    })).toBe("This action reached the limit “rows” (65536).");
   });
 
   it("says who may act, and tells a missing sign-in from a missing right", () => {
@@ -1673,6 +1765,9 @@ describe("Compiled-row shell", () => {
         test.submit();
         await test.original.end(update);
         expect(test.snapshots).toEqual([]);
+        // Nothing is stored, so the page may not go without a question yet.
+        expect(test.original.paused).toBe(true);
+        expect(test.original.leaving).toBe(false);
         expect(test.prompts[0].actions).toEqual(
           test.events.map(({ clientEventId, space, instance }, i) => ({
             clientEventId,
@@ -1682,11 +1777,31 @@ describe("Compiled-row shell", () => {
           })),
         );
         test.prompts[0].proceed();
+        expect(test.original.leaving).toBe(true);
         test.prompts[0].proceed();
         expect(test.snapshots).toHaveLength(1);
       },
     );
   }
+
+  it("stores the actions of a session that ended without an update, and loads the page once", async () => {
+    const test = run(disk());
+    await test.original.boot();
+    test.submit();
+    expect(await test.original.end({ kind: "closing", reason: "authority" }))
+      .toBe(false);
+    expect(test.snapshots).toEqual([]);
+    expect(test.original.leaving).toBe(false);
+    expect(await test.original.reload()).toBe(true);
+    expect(test.original.leaving).toBe(true);
+    expect(test.snapshots).toHaveLength(1);
+    expect(test.snapshots[0][0].map((r) => r.bytes)).toEqual(
+      test.events.map(encodeMessage),
+    );
+    // The session takes no more actions, so that nothing is left to store.
+    expect(await test.original.reload()).toBe(false);
+    expect(test.snapshots).toHaveLength(1);
+  });
 
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
     const test = run(disk(), true);

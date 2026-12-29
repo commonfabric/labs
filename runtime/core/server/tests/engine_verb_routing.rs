@@ -939,8 +939,11 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         let space = installed::id(7).to_vec();
         let (tab, first) =
             socket::subscription(reader, space, instance.to_vec(), false, view).await;
-        assert!(contains(&first.rows, &format!("{rows} rows")));
-        tabs.push(tab);
+        let mut core = Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let painted = socket::paint(&mut core, &first);
+        assert!(contains(&painted, &format!("{rows} rows")));
+        tabs.push((tab, core));
     }
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
@@ -949,13 +952,15 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         (11, "add", more.as_str()),
         (12, "change", "Row changed changed"),
     ] {
-        let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+        let mut press = socket::browser_event(&tabs[0].0, 7, hash, &[id; 32]);
         press.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         press.arguments.clear();
-        send(&mut tabs[0], &press).await;
-        for (page, tab) in tabs.iter_mut().enumerate() {
+        send(&mut tabs[0].0, &press).await;
+        for (page, (tab, core)) in tabs.iter_mut().enumerate() {
             let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
-            assert!(contains(&frame.deltas[0].delta, shown), "{name}: {frame:?}");
+            let message = ServerMessage::Frame(frame).encode().unwrap();
+            let painted = socket::paint(core, &message);
+            assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
     drop(tabs);
@@ -1882,6 +1887,36 @@ async fn an_instance_whose_list_got_another_index_is_refused() {
     expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
 }
 
+/// The creator's plan declares the index too, so the save builds it.
+#[tokio::test]
+async fn an_instance_can_order_the_list_of_its_creator_in_another_way() {
+    let shares = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"interface Mark { name: string; rank: number }
+type NoteInput = { title: Default<string, "Note">; marks: Mark[] };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.marks.map(mark => <i>{mark.name}</i>)}</p>\n",
+        )
+        .replace("marks: Default<{ name: string }[], []>", "marks: Mark[]")
+        .replace(
+            r#"const make = handler<void, Pick<Board, "topics">>"#,
+            r#"const make = handler<void, Pick<Board, "topics" | "marks">>"#,
+        )
+        .replace(
+            r#"Note({ title: "New" })"#,
+            r#"Note({ title: "New", marks: s.marks })"#,
+        );
+    let sorted = shares.replace(
+        "{s.title}{s.marks.map(",
+        "{s.title}{s.marks.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
+    );
+    let second = create_after_an_edit(&shares, &sorted).await;
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+}
+
 #[tokio::test]
 async fn an_instance_can_bring_another_table() {
     let edited = NOTES
@@ -2503,6 +2538,132 @@ export const Note = pattern((s: PatternState<Shared>) => ({
             "{stored:?}"
         );
     }
+}
+
+// PLAN-101 and STORE-73. The page and its cards keep their rows in one table.
+// Each finds rows by a field of its own and shows the list in its own order.
+// The list is long, so a view whose index lacked a row would not show it.
+#[tokio::test]
+async fn patterns_that_read_a_shared_list_in_different_ways_both_write_it() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"interface Shown { total: number }
+interface Entry { text: string; kind: string; rank: number }
+type Shared = { title: Default<string, "Note">; entries: Entry[] };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => {
+  if (s.entries.some(entry => entry.rank === 2)) return;
+  s.entries.push({ text: "child", kind: "all", rank: 2 });
+});
+export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s),
+  total: s.entries.length,
+  texts: s.entries.filter(entry => entry.kind === "all").toSorted((a, b) => a.rank - b.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+  [UI]: <p>{s.title}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
+  s.topics.push({ name: "shares", piece });
+"#,
+    )
+    .replace("interface Shown {}\n", "")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
+    .replace(
+        r#""title">>((_, s) => { s.title = "Closed"; });"#,
+        r#""topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own", kind: "all", rank: 9 }] });
+  s.topics.push({ name: "keeps", piece });
+});"#,
+    )
+    .replace(
+        r#""count" | "topics">>((_, s) => {"#,
+        r#""count" | "shared">>((_, s) => {
+  for (let i = 0; i < 500; i++) {
+    const rank = s.count * 500 + i;
+    s.shared.push({ text: `entry ${rank}.`, kind: "all", rank });
+  }"#,
+    )
+    .replace(
+        r#""count">>((_, s) => { s.count = s.count + 10; });"#,
+        r#""shared">>((_, s) => {
+  for (const entry of s.shared.filter(entry => entry.text === "entry 700.")) entry.rank = 5000;
+});"#,
+    )
+    .replace(
+        "  count: s.count,\n",
+        r#"  last: s.shared.filter(entry => entry.kind === "all").toSorted((a, b) => b.rank - a.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let child = PlanHash(compile_board(&source).links[0].plan_hash);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let presses = ["add", "make", "close", "add", "add", "add", "bump"];
+    for (id, handler) in (1..).zip(presses) {
+        let event = click(&author, hash, &lock, handler, id);
+        let outcome = settle(&mut author, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{handler}: {outcome:?}"
+        );
+    }
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (columns, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (name, piece) = (columns["name"], columns["piece"]);
+    let card = |kind: &str| {
+        let topic = topics
+            .iter()
+            .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
+            .unwrap();
+        let Value::Ref(instance) = topic.fields[&piece] else {
+            panic!("{topic:?}")
+        };
+        instance
+    };
+
+    // Each view is read again after a restart, from the stored indexes.
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let texts = lock.views.active["entry#Note.texts"];
+    let last = lock.views.active["entry#Topics.last"];
+    let space = installed::id(7);
+    let shown = async |instance: [u8; 32], view: u32| {
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        socket::subscription(page, space.to_vec(), instance.to_vec(), false, view).await
+    };
+    let expect = |first: &FirstMessage, expected: &[&str]| {
+        for text in expected {
+            assert!(contains(&first.rows, text), "{text}: {first:?}");
+        }
+        let entry: Vec<_> = "entry ".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let entries = first
+            .rows
+            .windows(entry.len())
+            .filter(|part| *part == entry);
+        let all = expected.iter().filter(|text| text.starts_with("entry "));
+        assert_eq!(entries.count(), all.count(), "{first:?}");
+    };
+    let (_, first) = shown(card("shares"), texts).await;
+    expect(&first, &["entry 0.", "entry 1.", "entry 2."]);
+    let (_, first) = socket::connect_view(addr, 7, hash, 1, false, last).await;
+    expect(&first, &["entry 700.", "entry 1999.", "entry 1998."]);
+    let (mut page, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["own"]);
+    let mut append = click(&page, child, &lock, "append", 20);
+    append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
+    // The second press finds the row that the first one wrote.
+    for id in [20, 21] {
+        append.id = vec![id; 32];
+        let outcome = settle(&mut page, &append).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    let (_, first) = shown(card("keeps"), texts).await;
+    expect(&first, &["child", "own"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "rank").len(), 2002);
 }
 
 #[tokio::test]

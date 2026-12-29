@@ -30,7 +30,7 @@ is class 0, in memory `LabelDictionary::public()`.
 | --- | --- |
 | `cfc::resolve` (`exec/src/cfc/mod.rs`): `None => public` for a relation, field or existence without a declaration | constants of the plan, the clock |
 | `World::my_role`, local case (`exec/src/runtime/membership.rs`) | a declared empty list, such as `MaxConfidentiality<T, readonly []>` |
-| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
+| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests to an `everyone` service. `Request::of_page` and `Request::of_handler` (`exec/src/outbox/native.rs`) encode the payload. `LabelDictionary::may_send` (`kernel/src/denied.rs`) checks the request label for the person and the service |
 | `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::may_follow` (`kernel/src/links.rs`), which refuses every composed web address; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
 
 **A value that leaves its space gets a list of people.** `members_label`
@@ -130,9 +130,10 @@ limit until change 3 of plan 14.
 role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
-becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
-lands second removes the condition of plan 6, change 1, that an `everyone`
-service takes requests only from a space that everybody may read.
+becomes Ana or one of the list. This change also removes the condition of
+EFFECT-2 that an `everyone` service takes requests only from a space that
+everybody may read (`SinkSpec::serves`). `may_send` still compares the label of
+the value with everyone.
 
 _Exported policies:_ `resolve` takes the space of the instance as an argument
 that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported
@@ -206,7 +207,7 @@ copy; Dana leaves and does not. A page in Dana's Home that shows a note of
 Family which only Dana may read, and stores a copy of it without a call, still
 has the copy after that, and no longer the note. Copied back, the value is
 ordinary. The same with Ana's agent, and with a Family that everyone may read
-until that role is removed (`Request::public`). _Person:_ the first sentence of
+until that role is removed (`SinkSpec::serves` and `LabelDictionary::may_send`). _Person:_ the first sentence of
 this plan. +250 −350. Depends on 3a.
 
 **5a. The store takes a copy of any size.** `commit_batch`

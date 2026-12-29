@@ -60,6 +60,13 @@ pub struct Limits {
     pub retry_after_ms: u32,
 }
 
+#[test]
+fn a_session_has_room_for_256_subscriptions() {
+    let limits = Limits::default();
+    limits.validate().unwrap();
+    assert_eq!(limits.max_subscriptions_per_session, 256);
+}
+
 impl Limits {
     pub(crate) fn batch_bytes(&self) -> usize {
         self.max_batch_bytes.min(self.max_sequencer_bytes)
@@ -76,7 +83,7 @@ impl Default for Limits {
             max_queued_requests: 1_024,
             max_queue_bytes: 4 * MAX_FRAME_BYTES,
             max_sessions: 64,
-            max_subscriptions_per_session: 64,
+            max_subscriptions_per_session: 256,
             max_outbound_messages: 256,
             max_outbound_bytes: 2 * MAX_FRAME_BYTES,
             events_per_principal_instance_per_second: 100,

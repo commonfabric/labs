@@ -598,6 +598,10 @@ pub enum Refusal {
     /// The instance exists, and the server cannot run its plan.
     #[cfg(not(target_arch = "wasm32"))]
     Unavailable,
+    /// A page subscription needs a connection to another server.
+    NotSupported,
+    /// The visible instance exports no presentation.
+    NoView,
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -608,6 +612,10 @@ pub struct StreamMessage {
     pub hole: Vec<u8>,
     pub text: Text,
 }
+
+/// Message kinds that let a session track a read without decoding its rows.
+pub const SUBSCRIBE: u8 = 0;
+pub const UNSUBSCRIBE: u8 = 2;
 
 /// The client-to-server CRAB messages.
 #[derive(Clone, Debug, PartialEq)]
@@ -735,7 +743,7 @@ impl ClientMessage {
                 w.optional(instance.as_deref(), Writer::identifier)?;
             }
             Self::Subscribe(m) => {
-                w.kind(0)?;
+                w.kind(SUBSCRIBE)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
                 w.identifier(&m.space)?;
@@ -761,7 +769,7 @@ impl ClientMessage {
                 write_window(&mut w, &m.window)?;
             }
             Self::Unsubscribe(m) => {
-                w.kind(2)?;
+                w.kind(UNSUBSCRIBE)?;
                 w.u32(m.sub_id)?;
             }
             Self::Event(m) => {
@@ -1013,6 +1021,8 @@ impl ServerMessage {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     Refusal::Unavailable => w.u8(5)?,
+                    Refusal::NotSupported => w.u8(6)?,
+                    Refusal::NoView => w.u8(7)?,
                 }
             }
             Self::Stream(m) => {
@@ -1136,7 +1146,7 @@ fn read_client_scoped(
             space: r.identifier()?,
             instance: r.optional(Reader::identifier)?,
         },
-        0 => ClientMessage::Subscribe(SubscribeMessage {
+        SUBSCRIBE => ClientMessage::Subscribe(SubscribeMessage {
             sub_id: r.u32()?,
             request_id: positive(r.u32()?)?,
             space: r.identifier()?,
@@ -1154,7 +1164,7 @@ fn read_client_scoped(
             request_id: positive(r.u32()?)?,
             window: read_window(r)?,
         }),
-        2 => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
+        UNSUBSCRIBE => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
         3 => {
             let mut event = EventMessage {
                 plan: None,
@@ -1197,18 +1207,72 @@ fn read_client_scoped(
     })
 }
 
+fn read_first_prefix(r: &mut Reader<'_>) -> Result<(u64, u32, u32, Positions)> {
+    Ok((
+        positive(r.u64()?)?,
+        r.u32()?,
+        positive(r.u32()?)?,
+        read_positions(r)?,
+    ))
+}
+
+/// Leaves out the bytes of plans the session holds in a locally encoded
+/// first delivery. The remaining dictionaries, rows and extensions pass
+/// through unchanged. Returns nothing when no plan bytes can be omitted.
+pub fn omit_held_plans(bytes: &[u8], held: &[[u8; 32]]) -> Option<Vec<u8>> {
+    if held.is_empty() {
+        return None;
+    }
+    let mut r = Reader::new(bytes).ok()?;
+    if r.u8().ok()? != 4 || r.u32().ok()? as usize != bytes.len() - BODY_START {
+        return None;
+    }
+    read_first_prefix(&mut r).ok()?;
+    let prefix = &bytes[BODY_START..bytes.len() - r.remaining().len()];
+    let table = r.borrowed_blob().ok()?;
+    let mut plans = Reader::payload(table);
+    let entries = plans
+        .list(|r| Ok((r.fixed::<32>()?, r.borrowed_blob()?)))
+        .ok()?;
+    plans.end().ok()?;
+    let mut smaller = Writer::payload();
+    smaller
+        .list(&entries, |w, (hash, plan)| {
+            w.bytes(hash)?;
+            w.blob(if held.binary_search(hash).is_ok() {
+                &[]
+            } else {
+                plan
+            })
+        })
+        .ok()?;
+    let smaller = smaller.finish();
+    if smaller.len() == table.len() {
+        return None;
+    }
+    let mut message = Writer::new();
+    message.kind(4).ok()?;
+    message.bytes(prefix).ok()?;
+    message.blob(&smaller).ok()?;
+    message.bytes(r.remaining()).ok()?;
+    message.finish_fields().ok()
+}
+
 fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
     Ok(match tag {
-        4 => ServerMessage::First(FirstMessage {
-            seq: positive(r.u64()?)?,
-            sub_id: r.u32()?,
-            request_id: positive(r.u32()?)?,
-            positions: read_positions(r)?,
-            dictionaries: read_dictionaries(r)?,
-            rows: r.blob()?,
-            support_rows: r.blob()?,
-            changes: r.optional(Reader::blob)?,
-        }),
+        4 => {
+            let (seq, sub_id, request_id, positions) = read_first_prefix(r)?;
+            ServerMessage::First(FirstMessage {
+                seq,
+                sub_id,
+                request_id,
+                positions,
+                dictionaries: read_dictionaries(r)?,
+                rows: r.blob()?,
+                support_rows: r.blob()?,
+                changes: r.optional(Reader::blob)?,
+            })
+        }
         5 => {
             let frame = FrameMessage {
                 seq: positive(r.u64()?)?,
@@ -1264,6 +1328,8 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                 5 => Refusal::Refused,
                 #[cfg(not(target_arch = "wasm32"))]
                 5 => Refusal::Unavailable,
+                6 => Refusal::NotSupported,
+                7 => Refusal::NoView,
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {
@@ -1509,6 +1575,101 @@ mod tests {
     use super::*;
     use commonfabric_core_kernel::Stated;
 
+    fn plan_table(plans: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut table = (plans.len() as u32).to_le_bytes().to_vec();
+        for (hash, bytes) in plans {
+            table.extend([*hash; 32]);
+            table.extend((bytes.len() as u32).to_le_bytes());
+            table.extend(*bytes);
+        }
+        table
+    }
+
+    fn first_with_plans(plans: &[(u8, &[u8])], user: Option<u64>) -> Vec<u8> {
+        let message = ServerMessage::First(FirstMessage {
+            seq: 7,
+            sub_id: 3,
+            request_id: 9,
+            positions: Positions { space: 5, user },
+            dictionaries: Dictionaries {
+                plans: plan_table(plans),
+                identifiers: vec![1; 40],
+                labels: vec![2; 5],
+            },
+            rows: vec![3; 6],
+            support_rows: vec![4; 7],
+            changes: Some(vec![5; 8]),
+        });
+        with_restore(message.encode().unwrap(), 11, 10).unwrap()
+    }
+
+    #[test]
+    fn leaves_out_only_the_bytes_of_held_plans_that_the_message_carries() {
+        for user in [None, Some(6)] {
+            let whole = first_with_plans(&[(2, b"two"), (1, b"one"), (4, b"four")], user);
+            // The page does not use the plans 3 and 9.
+            let shorter = omit_held_plans(&whole, &[[1; 32], [2; 32], [3; 32], [9; 32]]).unwrap();
+            assert_eq!(
+                shorter,
+                first_with_plans(&[(2, b""), (1, b""), (4, b"four")], user)
+            );
+            assert_eq!(
+                ServerMessage::decode_restore(&shorter).unwrap().1,
+                ServerMessage::decode_restore(&whole).unwrap().1
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_that_the_message_does_not_carry_changes_nothing() {
+        let whole = first_with_plans(&[(1, b"one")], None);
+        assert_eq!(omit_held_plans(&whole, &[[3; 32]]), None);
+        assert_eq!(omit_held_plans(&whole, &[]), None);
+        assert_eq!(
+            omit_held_plans(&first_with_plans(&[], None), &[[1; 32]]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_message_of_another_kind_stays_as_it_is() {
+        let frame = ServerMessage::Frame(FrameMessage {
+            seq: 7,
+            dictionaries: Dictionaries {
+                plans: plan_table(&[(1, b"one")]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(omit_held_plans(&frame.encode().unwrap(), &[[1; 32]]), None);
+    }
+
+    #[test]
+    fn the_first_delivery_keeps_the_public_session_and_the_remaining_identifiers() {
+        use crate::session::bind_first_session;
+
+        let mut identifiers = 32u32.to_le_bytes().to_vec();
+        identifiers.extend([3; 32]);
+        identifiers.extend([4; 8]);
+        for end in 0..36 {
+            assert_eq!(bind_first_session(&mut identifiers[..end], &[9; 32]), None);
+        }
+        bind_first_session(&mut identifiers, &[9; 32]).unwrap();
+        assert_eq!(&identifiers[4..36], &[9; 32]);
+        assert_eq!(&identifiers[36..], &[4; 8]);
+        identifiers[0] = 31;
+        assert_eq!(bind_first_session(&mut identifiers, &[7; 32]), None);
+        assert_eq!(&identifiers[4..36], &[9; 32]);
+    }
+
+    #[test]
+    fn a_partial_first_delivery_is_never_shortened() {
+        let whole = first_with_plans(&[(1, b"one")], Some(6));
+        for end in 0..whole.len() {
+            assert_eq!(omit_held_plans(&whole[..end], &[[1; 32]]), None);
+        }
+    }
+
     #[test]
     fn a_refusal_keeps_its_reason() {
         for (sub_id, reason) in [
@@ -1517,6 +1678,8 @@ mod tests {
             (7, Refusal::NotFound),
             (0, Refusal::Unavailable),
             (7, Refusal::Unavailable),
+            (7, Refusal::NotSupported),
+            (7, Refusal::NoView),
         ] {
             let sent = ServerMessage::Refusal(RefusalMessage {
                 seq: 1,

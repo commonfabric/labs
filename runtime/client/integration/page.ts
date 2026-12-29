@@ -15,11 +15,12 @@ import {
   RowClientHost,
   WebSocketRowTransport,
 } from "../src/mod.ts";
+import { pageFeatures } from "../src/trusted/interaction.ts";
 
 const viewer = Number(new URL(location.href).searchParams.get("viewer"));
 const { origin, signers } = browserFixture(viewer);
 const [{ metadata, socket }, wasm] = await Promise.all([
-  connectDirectory(origin, viewer, signers),
+  connectDirectory(origin, viewer, signers, pageFeatures),
   WebAssembly.instantiateStreaming(fetch("/commonfabric_core_wasm.wasm"), {}),
 ]);
 const [instance] = metadata.instances;

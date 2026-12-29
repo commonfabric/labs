@@ -27,7 +27,7 @@ engine in the browser's worker.
 | --- | --- | --- | --- | --- | --- |
 | 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 16, counted with the instances around it in all spaces and on all servers. The place of a part that fails or is too deep says "This item is not available." A limit the parts reach together in the browser refuses the page |
 | 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure affects only its place, as in way 1 |
-| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 16, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
+| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the instance | A subscription for each place on the page's session | The page's core and renderer, in a `cf-part` | A place on another server says "not supported yet". Cycles and excessive depth end in links |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
 Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
@@ -40,21 +40,18 @@ Facts that decide the design:
   space in `BrowserCore` (`exec/src/client/mod.rs`).
 - **What one commit changes arrives in one frame** (`batch.deltas` in
   `server/src/directory/routing.rs`), except views evaluated in the background.
-- **A trusted control works only in the page's own template.** Three tests in
-  `client/src/host/row-client-host.ts` (lines 525, 572, 1013) expect one
-  subscription. In way 3 the evidence names the outer instance. In ways 1 and 2
-  the instance is right, but `review_action`
-  (`server/src/directory/application/windows.rs`) looks for the control in the
-  outer plan only, and `review_path` skips `Application`. It works in way 4,
-  where each part has a host of its own.
+- **A press names the subscription that drew the control.** In ways 1 and 2
+  the evidence includes the path of applications. The server checks each
+  template, row and slot in the instance of the subscription. Way 3 needs
+  a subscription for the referenced instance. Way 4 has a host of its own.
 - **The outer pattern cannot read what a person types in a part.** `#dispatch`
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.
 - **The server can send the address of a part** in place of its view
   (`release_parts` in `exec/src/client/views.rs`), if the session has the
   feature `parts` (CONN-7). A `subscribe` can ask for the page of an instance,
-  without a view number (`Choice` in `protocol/src/protocol.rs`). No client uses
-  either yet.
+  without a view number (`Choice` in `protocol/src/protocol.rs`). The browser uses
+  both for each place it opens.
 - Reading exports (`s.recipe.title`) across spaces works by another path
   (`compose_projection`), which this plan does not change.
 
@@ -257,12 +254,12 @@ Counted from the code. V parts are near the screen.
 
 | | 1 part | 20 parts |
 | --- | --- | --- |
-| Today, way 3 | 1 subscription. A change evaluates the page and the part | A change in any part evaluates 21 views |
-| Afterwards, opening | 2 subscriptions | 1 + V, at most 21 |
-| Afterwards, a change in a part | 1 view, and the page's if it reads an export of the part | the same |
+| Inline delivery without `parts` | 1 subscription. A change evaluates the page and the part | A change in any part evaluates 21 views |
+| Opening with `parts` | 2 subscriptions | 1 + V, at most 21 |
+| Changing a part with `parts` | 1 view, and the page's if it reads an export of the part | the same |
 | Round trips until the part is there | 2, today 1 | 2, today 1. Opening other spaces runs in parallel |
 
-Today's costs, measured once each by another session at a6f2a32092, in a debug
+Costs of inline delivery, measured once each by another session at a6f2a32092, in a debug
 build on a busy computer, with all parts in one space. Only the first part
 changes. "Root" is the page at the root of the space.
 

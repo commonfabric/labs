@@ -289,6 +289,136 @@ fn window(index: Index) -> Window<'static> {
     }
 }
 
+#[test]
+fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("pages"))?;
+    store.install_plan(&plan())?;
+    store.write(|writer| {
+        for n in 1..=100 {
+            writer.upsert(RELATION, &row(n, GRANTED))?;
+        }
+        writer.upsert(RELATION, &row(101, WITHHELD))?;
+        writer.upsert(
+            RELATION,
+            &Row {
+                owner: id(98),
+                ..row(102, GRANTED)
+            },
+        )
+    })?;
+
+    let owner = id(99);
+    let read = |s: &binding::Snapshot<'_>| {
+        Ok((
+            s.collection_len(RELATION, &owner)?,
+            s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&owner))?,
+        ))
+    };
+    let expected = (101, (1..=50).map(|n| (id(n), 0)).collect::<Vec<_>>());
+    let mut readers = (0..10)
+        .map(|_| store.reader())
+        .collect::<binding::Result<Vec<_>>>()?;
+    for reader in &mut readers {
+        reader.read(|_| Ok(()))?;
+        reader.take_work();
+    }
+    thread::scope(|scope| {
+        for reader in &mut readers {
+            scope.spawn(|| assert_eq!(reader.read(read).unwrap(), expected));
+        }
+    });
+    let mut work = binding::Work::default();
+    for reader in &readers {
+        work += reader.take_work();
+    }
+    // Ten snapshot versions, one count and fifty IDs.
+    assert_eq!(work.rows_read, 61, "{work:?}");
+    assert!(work.read_steps < 1_300, "{work:?}");
+
+    let mut reader = readers.pop().unwrap();
+    readers[0].read(|pinned| {
+        assert_eq!(read(pinned)?, expected);
+        store.write(|writer| {
+            writer.delete(RELATION, &id(1))?;
+            writer.upsert(
+                RELATION,
+                &Row {
+                    expiry: Some(commonfabric_core_store::TimestampSecs(12)),
+                    ..row(2, GRANTED)
+                },
+            )
+        })?;
+        let (count, ids) = reader.read(read)?;
+        assert_eq!(count, 100);
+        assert_eq!(ids[0], (id(2), 0));
+        assert_eq!(read(pinned)?, expected);
+        Ok(())
+    })?;
+    let (count, ids) = reader.read(read)?;
+    assert_eq!(count, 100);
+    assert_eq!(ids[0], (id(2), 0));
+    reader.read(|s| {
+        let page =
+            |window: Window<'_>, now, who| s.scoped_window_ids(RELATION, window, now, Some(&who));
+        assert_eq!(page(window(ORDERED), 13, owner)?[0], (id(3), 0));
+        assert_eq!(page(window(ORDERED), 12, owner)?, ids);
+        let filtered = Window {
+            prefix: &[Some(Value::number(72.0))],
+            ..window(ORDERED)
+        };
+        assert_eq!(page(filtered, 12, owner)?, [(id(72), 0)]);
+        let one = Window {
+            limit: 1,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(one, 12, owner)?, [(id(2), 0)]);
+        let reverse = Window {
+            limit: 1,
+            reverse: true,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(reverse, 12, owner)?, [(id(100), 0)]);
+        let private = Window {
+            class: WITHHELD,
+            ..window(ORDERED)
+        };
+        assert_eq!(page(private, 12, owner)?, [(id(101), 0)]);
+        assert_eq!(page(window(ORDERED), 12, owner)?, ids);
+        assert_eq!(s.collection_len(RELATION, &id(98))?, 1);
+        assert_eq!(page(window(ORDERED), 12, id(98))?, [(id(102), 0)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_deferred_read_cannot_reuse_the_previous_writer_collection() -> binding::Result<()> {
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("deferred");
+    let mut store = Store::open(&path)?;
+    store.install_plan(&plan())?;
+    store.write(|writer| writer.upsert(RELATION, &row(1, GRANTED)))?;
+    let reader = RefCell::new(store.reader()?);
+    let read = || {
+        reader.borrow_mut().read(|s| {
+            Ok((
+                s.collection_len(RELATION, &id(99))?,
+                s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(&id(99)))?,
+            ))
+        })
+    };
+    assert_eq!(read()?, (1, vec![(id(1), 0)]));
+    Reader::with_snapshot(&reader, 12, || {
+        drop(store);
+        let mut next = Store::open(&path)?;
+        next.write(|writer| writer.delete(RELATION, &id(1)))?;
+        assert_eq!(read()?, (0, vec![]));
+        Ok(())
+    })?
+}
+
 fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
     for &index in indexes {
         // Each access path starts with its own cold SQLite pager.
@@ -316,6 +446,70 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
         assert!(work.read_steps < 4_000, "{work:?}");
         assert_eq!(work.read_sorts, 0, "{work:?}");
     }
+}
+
+#[test]
+fn a_group_read_can_end_between_index_lookups() -> binding::Result<()> {
+    use binding::groups::{Groups, Range};
+    use rusqlite::ErrorCode::OperationInterrupted;
+
+    let mut plan = plan();
+    let indexes = &mut plan.relations.get_mut(&RELATION.relation).unwrap().indexes;
+    let ascending = |column| OrderKey {
+        column,
+        direction: Direction::Ascending,
+    };
+    let mut keys = vec![
+        ascending(OrderColumn::Field { field: FieldId(2) }),
+        ascending(OrderColumn::InputOrder),
+        ascending(OrderColumn::RowIdentity),
+    ];
+    indexes.insert(SearchIndexId(17), IndexDef::Ordered { keys: keys.clone() });
+    keys.insert(0, ascending(OrderColumn::Field { field: FieldId(25) }));
+    indexes.insert(SearchIndexId(18), IndexDef::Ordered { keys });
+    let mut store = Store::open_in_memory()?;
+    store.install_plan(&plan)?;
+    let mut item = row(1, GRANTED);
+    let groups = Groups {
+        relation: RELATION,
+        grouped: Index::Declared(18),
+        ordered: ORDERED,
+        owner: &item.owner,
+        time: 0,
+    };
+    item.visibility.insert(groups.grouped, GRANTED);
+    store.write(|write| write.upsert(RELATION, &item))?;
+    let mut reader = store.reader()?;
+    reader.read(|snapshot| {
+        // Leave after finding the classes and before probing their ranks.
+        let left = Arc::new(AtomicBool::new(false));
+        let answer = left.clone();
+        let ranks = binding::read_unless(
+            move || answer.load(Ordering::Relaxed),
+            || {
+                groups.ordered_ranks(snapshot, |_| {
+                    left.store(true, Ordering::Relaxed);
+                    true
+                })
+            },
+        );
+        assert!(matches!(ranks, Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(OperationInterrupted)));
+        let entries = binding::read_unless(
+            || true,
+            || groups.entries(snapshot, GRANTED, Range::Row(&item.id), |_| panic!("delivered after departure")),
+        );
+        assert!(matches!(entries, Err(Error::Sqlite(e)) if e.sqlite_error_code() == Some(OperationInterrupted)));
+
+        // The same snapshot can still answer a different read.
+        assert!(groups.ordered_ranks(snapshot, |_| true)?);
+        let mut found = Vec::new();
+        groups.entries(snapshot, GRANTED, Range::Order, |entry| {
+            found.push(entry.position.2);
+            Ok(true)
+        })?;
+        assert_eq!(found, [item.id]);
+        Ok(())
+    })
 }
 
 #[test]
