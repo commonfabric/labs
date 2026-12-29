@@ -19,7 +19,7 @@ import {
   viewRefusalMessage,
 } from "../protocol/mod.ts";
 import { replaceField } from "../protocol/binary.ts";
-import type { Delivery } from "./connection.ts";
+import { type Delivery, RowDisconnected } from "./connection.ts";
 
 // A busy receipt waits for the worker just like a terminal one. Once the
 // worker acknowledges it, the journal owns the delay until the next send.
@@ -395,7 +395,7 @@ export class EngineView {
     if (
       this.#closed || this.#early || this.#socket.readyState !== WebSocket.OPEN
     ) {
-      throw new Error("Engine connection closed");
+      throw new RowDisconnected("Engine connection closed");
     }
     this.#initial = requestId;
     this.#early = [];
@@ -470,7 +470,7 @@ export class EngineView {
 
   /** Attaches the transport, retaining early messages until its first subscribe. */
   listen(listener: (bytes: Bytes) => void) {
-    if (this.#closed) throw new Error("Engine connection closed");
+    if (this.#closed) throw new RowDisconnected("Engine connection closed");
     this.#listener = listener;
   }
 
@@ -541,7 +541,9 @@ export class EngineView {
     for (const r of refusals ?? []) this.#requests.delete(r.requestId);
     for (const o of outcomes) this.#events.set(o.clientEventId, o);
     if (this.#opening && refusals?.length) {
-      this.#opening.reject(new Error(viewRefusalMessage()));
+      this.#opening.reject(
+        new Error(viewRefusalMessage(undefined, refusals[0].code)),
+      );
     }
     this.deliver(
       deltas.length === message.deltas.length &&
@@ -581,7 +583,9 @@ export class EngineView {
         const bound = message.reason === "refused" && message.code === "budget"
           ? message.bound
           : undefined;
-        this.#opening.reject(new Error(viewRefusalMessage(bound)));
+        this.#opening.reject(
+          new Error(viewRefusalMessage(bound, message.code)),
+        );
       } else if (message.kind === "first") {
         this.#opening.reject(new Error("Unexpected engine request"));
       }
@@ -615,7 +619,7 @@ export class EngineView {
     this.#events.clear();
     this.#early = undefined;
     this.#listener = undefined;
-    this.#opening?.reject(new Error("Engine connection closed"));
+    this.#opening?.reject(new RowDisconnected("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
       for (const subId of [this.#id, ...this.#parts.keys()]) {
         sendInOrder(

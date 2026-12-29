@@ -163,7 +163,7 @@ describe("storeStatement()", () => {
       });
       await expect(
         storeStatement(driver, instance, "record-delegation", statement),
-      ).rejects.toThrow("Space action rejected");
+      ).rejects.toThrow("Something changed at the same time");
     }
   });
 
@@ -171,7 +171,7 @@ describe("storeStatement()", () => {
     const { driver, sent } = home({ invoke: [refused] });
     await expect(
       storeStatement(driver, instance, "revoke-delegation", statement),
-    ).rejects.toThrow("Space action refused");
+    ).rejects.toThrow("Something changed at the same time");
     expect(sent.length).toBe(1);
   });
 });

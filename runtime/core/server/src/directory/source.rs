@@ -1057,6 +1057,24 @@ impl Live {
             .collect()
     }
 
+    /// Source revisions have no recorded label. A read bound needs a known
+    /// label. A member reads through a visible instance in their own session.
+    pub(super) fn source_revision(&self, peer: &Peer, hash: PlanHash) -> HostResult<Option<Saved>> {
+        if peer.session.acts_for || peer.verified.bounded() || peer.closed.is_cancelled() {
+            return Ok(None);
+        }
+        let Some(role) = peer.direct_read(self) else {
+            return Ok(None);
+        };
+        if !role.is_owner() && !peer.verified.unrestricted() {
+            return Ok(None);
+        }
+        Ok(self.core.readable_revision(role, hash, |id| {
+            self.visible_instance(peer, id, None)
+                .map(|(instance, _)| instance.plan)
+        })?)
+    }
+
     pub(super) fn source_request(
         &mut self,
         peer: &Peer,
@@ -1073,31 +1091,28 @@ impl Live {
             ..
         } = message
         {
-            if peer.verified.bounded() {
-                return Ok(denied);
-            }
             let hash = PlanHash(*plan_hash);
-            let Ok(lineages) = self.core.lineages(actor) else {
+            let Some(saved) = self.source_revision(peer, hash)? else {
                 return Ok(denied);
             };
-            let store = self.core.store();
-            let record = self.core.installed_source(hash)?;
-            let Some(v) = lineages.iter().find(|v| v.plan_hash == hash).or_else(|| {
-                let bundle = record.as_ref()?.bundle_hash;
-                lineages.iter().find(|v| v.bundle_id == Some(bundle))
-            }) else {
-                return Ok(denied);
-            };
-            let result = if let Some(record) = record {
-                if store.source_bundle(hash)?.is_some() {
-                    Fetched::read(store, hash).and_then(fetched)
+            let result = if let Some(bundle) = saved.bundle_id {
+                let store = self.core.store();
+                let exact = store.source_bundle_hash(hash)? == Some(bundle);
+                let source = if exact {
+                    Fetched::read(store, hash)
                 } else {
-                    fetched(Fetched {
+                    let record = self
+                        .core
+                        .saved_source(saved.plan_hash, bundle)?
+                        .ok_or("Missing source record")?;
+                    Ok(Fetched {
                         record,
                         history: vec![],
                     })
-                }
-                .map_err(|_| "Invalid source record")?
+                };
+                source
+                    .and_then(|source| fetched(source, exact || hash == saved.plan_hash))
+                    .map_err(|_| "Invalid source record")?
             } else {
                 wire::SourceResult::NoSource
             };
@@ -1109,7 +1124,7 @@ impl Live {
                     result,
                 }
                 .encode_with(&Options {
-                    revision: Some(v.revision),
+                    revision: Some(saved.revision),
                     ..Default::default()
                 }),
                 false,

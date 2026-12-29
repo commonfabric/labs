@@ -975,7 +975,8 @@ function findAnywhere(part: Drawn): Found {
  * Returns why a person could not see all that a press confirms, or
  * `undefined` if they could. The control has to be in view. A disclosed value
  * outside of the control can be scrolled away, because the person has seen it
- * on the way. If the page shows a value more than once, one place is enough.
+ * on the way. One occurrence of an ordinary value suffices. Every word
+ * of a membership act must be visible inside the pressed control.
  */
 export function unseen(confirmed: Confirmed): Unseen | undefined {
   const control = drawControl(confirmed);
@@ -985,7 +986,27 @@ export function unseen(confirmed: Confirmed): Unseen | undefined {
   ) => (
     { places: [findInView(part)] }
   ));
+  const acts = new Set<Element>();
   for (const [value, nodes] of confirmed.values.entries()) {
+    const act = nodes.find((node): node is Element =>
+      node instanceof Element && node.localName === "cf-access"
+    );
+    if (act) {
+      if (acts.has(act)) continue;
+      acts.add(act);
+      const display = act.shadowRoot?.querySelector("article[data-shown]");
+      if (!display || !holds(confirmed.control, act)) {
+        return { reason: "covered", value };
+      }
+      // The whole act is evidence. A visible edge or another occurrence of
+      // the same value elsewhere on the page cannot stand for a hidden word.
+      for (const text of texts(display)) {
+        const part = drawValue(text, text.data);
+        if (!part || !isLegible(part)) return { reason: "covered", value };
+        required.push({ value, places: [findInView(part)] });
+      }
+      continue;
+    }
     if (nodes.some(isBlank)) continue;
     const places = nodes.flatMap((node) => {
       const part = drawValue(node, confirmed.texts[value]);

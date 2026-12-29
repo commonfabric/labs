@@ -1127,7 +1127,7 @@ it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", ()
   }));
 
 it("T-SHARE-14 starts no run without a release or readable source", () =>
-  withPatterns(async ({ page, install, writer, open }) => {
+  withPatterns(async ({ page, cli, install, writer, open }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
     try {
       await Deno.writeTextFile(
@@ -1138,7 +1138,29 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
         export default pattern((s:PatternState<Room>)=>({[UI]:<div>{s.title}</div>}));
       `,
       );
-      const source = await install(file, "root");
+      // The reader can see the root. Its space installed only the executable
+      // from another space and has no publication of its own.
+      const { address: publisher } = await cli("create");
+      const { lineage } = await cli("save", publisher, file, "--first");
+      await cli("publish", publisher, lineage, "--audience", "everyone");
+      const { address } = await cli("create", "--root", lineage);
+      const { did } = await cli("identity");
+      await cli(
+        "follow",
+        address,
+        lineage,
+        "--source",
+        publisher,
+        "--publisher",
+        did,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+      );
+      await cli("apply", address, lineage, "1");
+      await cli("instantiate", address, lineage, "--root");
+      const source = address + "/~root";
       await Deno.writeTextFile(
         file,
         `
@@ -1478,7 +1500,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await approve(ada, peer.did);
         expect(await withStuckNet(revoked, "Room revocation")).toBe(space);
         await bea.reload();
-        await bea.getByText("Address not found", { exact: true }).waitFor();
+        await bea.getByText(
+          "This page does not exist, or you cannot open it.",
+          { exact: true },
+        ).waitFor();
         expect(await bea.locator("article").count()).toBe(0);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
@@ -1486,7 +1511,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await approve(ada, "Delete this space");
         expect(await withStuckNet(deleted, "Room deletion")).toBe(space);
         await ada.reload();
-        await ada.getByText("Address not found", { exact: true }).waitFor();
+        await ada.getByText(
+          "This page does not exist, or you cannot open it.",
+          { exact: true },
+        ).waitFor();
       } catch (error) {
         console.log("Ada", await ada.locator("body").innerText());
         console.log("Bea", await bea.locator("body").innerText());
@@ -1706,7 +1734,9 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
 
     await page.getByRole("link", { name: "History" }).click();
     const overlay = page.locator(".row-shell > header");
-    await overlay.getByText("History unavailable").waitFor();
+    await overlay.getByText(
+      "What this action needs does not exist, or you cannot open it.",
+    ).waitFor();
     expect(await overlay.getByRole("slider").count()).toBe(0);
     const clearance = await overlay.evaluate((header) => {
       globalThis.scrollTo(0, document.documentElement.scrollHeight);
@@ -3355,6 +3385,49 @@ it("draws a checklist row, its editor and the counts before the reply", () =>
     );
     expect(await title.count()).toBe(0);
     expect(await status.innerText()).toBe("0 left, 0 done");
+    for (const name of ["Milk", "Rice"]) {
+      await input.fill(name);
+      await input.blur();
+      await settled(page);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      await settled(page);
+    }
+    await page.getByLabel("Toggle 1: Milk", { exact: true }).click();
+    await settled(page);
+    const clear = page.getByRole("button", { name: "Clear completed" });
+    await hold(() => clear.click(), async () => {
+      await title.waitFor({ state: "detached" });
+      expect(await page.getByLabel("Title of Rice").count()).toBe(1);
+      expect(await status.innerText()).toBe("1 left, 0 done");
+      expect(await clear.count()).toBe(0);
+    });
+    expect(await status.innerText()).toBe("1 left, 0 done");
+  }));
+
+it("waits for a list with a hidden review before deciding it is empty", () =>
+  withPatterns(async ({ page, install, writer, open, secondDevice }) => {
+    const address = await install(
+      "runtime/shell/test/private-reviews.fixture.tsx",
+      "root",
+    );
+    const owner = await secondDevice(address);
+    await owner.getByRole("button", { name: "Write", exact: true }).click();
+    await settled(owner);
+    await owner.getByText("Hidden comment", { exact: true }).waitFor();
+    await owner.close();
+    const hold = await holdGestures(page);
+    await writer(address);
+    await open(address);
+    const check = page.getByRole("button", { name: "Check", exact: true });
+    await check.waitFor();
+    expect(await page.getByText("Hidden comment").count()).toBe(0);
+    // Treating the view as an empty list would throw locally without
+    // sending the signed press that hold waits for.
+    await hold(() => check.click(), async () => {
+      expect(await page.getByText("Empty list").count()).toBe(0);
+      expect(await page.getByText("Hidden comment").count()).toBe(0);
+    });
+    expect(await page.getByText("Hidden comment").count()).toBe(0);
   }));
 
 it("draws a parent handler passed into an embedded button before the reply", () =>

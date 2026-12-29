@@ -1470,7 +1470,9 @@ describe("host", () => {
         reason: "refused",
       });
       f.scheduler.paint();
-      await expect(settled).rejects.toThrow("Row subscription refused");
+      await expect(settled).rejects.toThrow(
+        "This page does not exist, or you cannot open it.",
+      );
       await f.host.close();
     });
 
@@ -1829,6 +1831,31 @@ describe("host", () => {
       expect(f.root.textContent).toBe(shown.replace("row", ""));
       expect(f.redrawn).toBe(0);
       expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("starts the worker tick when the page and each group of parts arrive", async () => {
+      const f = fixture(undefined, { paired: true });
+      f.open();
+      f.stage([mountScreen, setHole(1, 0, "page")]);
+      f.transport.receive(first(f.transport.subscriptions()[0]!));
+      expect(f.text()).toBe("page");
+      f.open(2, "other", true);
+      f.open(3, "third", true);
+      const [, left, right] = f.transport.subscriptions();
+      f.transport.receive(first(left!, 2n));
+      expect(f.entries).toEqual(["deliver", "tick", "deliver"]);
+      f.transport.receive(first(right!, 3n));
+      expect(f.entries).toEqual([
+        "deliver",
+        "tick",
+        "deliver",
+        "deliver",
+        "tick",
+      ]);
+      f.scheduler.paint();
+      expect(f.entries).toHaveLength(5);
       expect(f.errors).toEqual([]);
       await f.host.close();
     });
@@ -3355,6 +3382,29 @@ describe("host", () => {
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
     });
 
+    it("keeps the confirmed window without reporting a failed action", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.show();
+      f.host.window(1, { cursor: Uint8Array.of(7), count: 5 });
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "window") throw new Error("Expected a window");
+      f.transport.receive({
+        kind: "refusal",
+        seq: 2n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+        code: "not-found",
+      });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      expect(f.notices).toEqual([]);
+      expect(refusals).toEqual([[1, "window", undefined, "not-found"]]);
+    });
+
     it("gives the embedder the limit that a refused view reached", () => {
       const refusals: unknown[][] = [];
       const f = fixture(undefined, {
@@ -3376,7 +3426,138 @@ describe("host", () => {
       } as const;
       f.transport.receive(refusal);
       f.scheduler.paint();
-      expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
+      expect(refusals).toEqual([[1, "subscribe", refusal.bound, "budget"]]);
+    });
+
+    it("draws a view refused at a limit again when the server asks for it", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.show();
+      const values = Uint8Array.of(1, 2, 3);
+      f.resumed.set(1, values);
+      const busy = {
+        kind: "refusal",
+        subId: 1,
+        reason: "busy",
+        retryAfterMs: 1_000,
+      } as const;
+      const opened = f.transport.subscriptions()[0]!.requestId;
+      f.transport.receive({ ...busy, seq: 2n, requestId: opened });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.advance(1_000);
+      const refused = f.transport.subscriptions()[1]!;
+      f.stage([{ kind: "Unmount", instance: 1 }]);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: refused.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.scheduler.paint();
+      f.resumed.clear();
+      expect(refusals).toHaveLength(1);
+      expect(f.root.childNodes).toHaveLength(0);
+
+      // Only a message for the refused request asks for the view again.
+      f.transport.receive({ ...busy, seq: 4n, requestId: opened });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.transport.receive({ ...busy, seq: 5n, requestId: refused.requestId });
+      f.scheduler.advance(999);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.positions).toBeUndefined();
+      expect(again.sessionValues).toEqual(values);
+      expect(again.provenance).toEqual(new Uint8Array(16).fill(1));
+      f.stage([mountScreen, setHole(1, 0, "smaller")]);
+      f.transport.receive(first(again, 6n));
+      f.scheduler.paint();
+      expect(f.text()).toBe("smaller");
+      f.transport.receive({ ...busy, seq: 7n, requestId: again.requestId });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()[3]!.sessionValues).toBeUndefined();
+      expect(refusals).toHaveLength(1);
+    });
+
+    it("keeps a part subscribed when its replacement reaches a limit", () => {
+      const refusals: number[] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (id) => refusals.push(id),
+      });
+      f.show(true);
+      const busy = (seq: bigint, requestId: number) => {
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId: 1,
+          requestId,
+          reason: "busy",
+          retryAfterMs: 10,
+        });
+        f.scheduler.advance(10);
+      };
+      busy(2n, f.transport.subscriptions()[0]!.requestId);
+      const replacement = f.transport.subscriptions()[1]!;
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: replacement.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.scheduler.paint();
+      expect(f.root.childNodes).toHaveLength(0);
+      expect(f.targets).toEqual([{ kind: "subscription", subId: 1 }]);
+      expect(f.transport.sent.some((m) => m.kind === "unsubscribe")).toBe(
+        false,
+      );
+      busy(4n, replacement.requestId);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.positions).toBeUndefined();
+      f.stage([mountScreen, setHole(1, 0, "smaller")]);
+      f.transport.receive(first(again, 5n));
+      f.scheduler.paint();
+      expect(f.text()).toBe("smaller");
+      expect(refusals).toEqual([]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("asks for no refused view that the embedder unmounted", () => {
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (subId) => f.host.unmount(subId),
+      });
+      f.open();
+      const request = f.transport.subscriptions()[0]!;
+      const reply = {
+        kind: "refusal",
+        subId: 1,
+        requestId: request.requestId,
+      } as const;
+      f.transport.receive({
+        ...reply,
+        seq: 1n,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.transport.receive({
+        ...reply,
+        seq: 2n,
+        reason: "busy",
+        retryAfterMs: 1_000,
+      });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      expect(f.transport.sent.at(-1)!.kind).toBe("unsubscribe");
     });
 
     it("opens a view whose window was busy again as soon as it reconnects", () => {
@@ -4438,6 +4619,7 @@ describe("host", () => {
         subId: 1,
         requestId: request.requestId,
         reason: "refused",
+        code: "not-found",
       });
       transport.receive({
         ...delta,
@@ -4451,6 +4633,7 @@ describe("host", () => {
       });
       scheduler.paint();
       expect(counts()).toEqual(["2", "1"]);
+      expect(notices).toEqual([]);
       host.submit({
         instance: 999,
         subId: 1,
@@ -4469,10 +4652,15 @@ describe("host", () => {
           clientEventId: event.clientEventId,
           kind: "refused",
           generation: 1n,
-          reason: { class: "policy" },
+          reason: { class: "session", case: "ended" },
         }]),
       );
       scheduler.paint();
+      expect(notices.at(-1)).toEqual({
+        kind: "Refused",
+        event: event.clientEventId,
+        reason: { class: "session", case: "ended" },
+      });
       expect(counts()).toEqual(["2", "1"]);
       expect(errors).toEqual([]);
       await host.close();

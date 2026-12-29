@@ -51,7 +51,7 @@ export default Page;
 const NONE: [&str; 4] = ["no card", "no empty", "no part", "first"];
 
 /// What stands in the place of an instance that the page cannot draw.
-const UNDRAWN: &str = "This item is not available.";
+const UNDRAWN: &str = "This page does not exist, or you cannot open it.";
 
 /// Opens the page until it shows each title in its number of places, `none` in
 /// each place without a card, and the text of the last step.

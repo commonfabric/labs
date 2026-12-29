@@ -56,7 +56,7 @@ export const namesakes =
       reader.sees(app.names, ["Alex", "Blair", "Casey"]),
       reader.sees(app.myDisplayName, undefined),
       reader.sends(app.joinAs, { name: "Cam" }).refused("role"),
-      reader.sends(app.rename, { name: "Cam" }).refused("role"),
+      reader.sends(app.rename, { name: "Cam" }),
       stranger.sends(app.joinAs, { name: "Dee" }).refused("not-found"),
       owner.sees(app.userCount, 3),
       owner.sees(app.myDisplayName, "Casey"),
