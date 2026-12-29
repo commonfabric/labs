@@ -168,6 +168,7 @@ export interface RowClientHostOptions {
     subId: number,
     request: "subscribe" | "window",
     bound?: Bound,
+    code?: Extract<RefusalMessage, { reason: "refused" }>["code"],
   ) => void;
 
   /**
@@ -305,6 +306,7 @@ interface Subscription {
 
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
+  refusal?: string;
   positions?: Positions;
 
   /**
@@ -2148,7 +2150,12 @@ export class RowClientHost {
         this.#journalUnsent();
         if (!this.#parts.refused(end.subId, end.code)) {
           this.unmount(end.subId);
-          this.#options.onSubscriptionRefused?.(end.subId, "subscribe");
+          this.#options.onSubscriptionRefused?.(
+            end.subId,
+            "subscribe",
+            undefined,
+            end.code,
+          );
         }
       }
       for (const delta of message.deltas) {
@@ -2178,7 +2185,7 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
-        // The core would report an unaddressed refusal to the whole page.
+        // An embedded page owns its notice and teardown.
         if (response?.kind === "refusal" && response.reason === "refused") {
           const sub = this.#subscriptions.get(response.subId);
           if (sub?.view.page !== undefined) {
@@ -2716,10 +2723,11 @@ export class RowClientHost {
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
           if (this.#pressed?.id === reply.clientEventId) {
-            // A committed press did what the person asked for. A refusal has a
-            // message of its own.
+            // A committed press did what the person asked for. A refusal
+            // or a server fault has a message of its own.
             this.#pressed.told = reply.kind === "committed" ||
-              reply.kind === "refused" || reply.kind === "rejected";
+              reply.kind === "refused" || reply.kind === "rejected" ||
+              reply.kind === "fault";
           }
           const origin = this.#activations.get(reply.clientEventId);
           this.#activations.delete(reply.clientEventId);
@@ -2917,7 +2925,10 @@ export class RowClientHost {
       ? sub.retryAt
       : undefined);
     this.#cancelRequest(sub);
-    if (kind === "subscribe") sub.opened = undefined;
+    if (kind === "subscribe") {
+      sub.opened = undefined;
+      sub.refusal = undefined;
+    }
     if (!this.#connected) {
       this.#setLoading(sub, true);
       return;
@@ -3000,7 +3011,10 @@ export class RowClientHost {
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
       this.#cancelRequest(sub);
+      const bound = message.code === "budget" ? message.bound : undefined;
+      const text = viewRefusalMessage(bound, message.code);
       if (request.kind === "subscribe") {
+        sub.refusal = text;
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
@@ -3009,19 +3023,17 @@ export class RowClientHost {
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
-      const bound = message.code === "budget" ? message.bound : undefined;
       if (
         request.kind !== "window" || !this.#parts.windowNotice(
           message.subId,
-          bound
-            ? viewRefusalMessage(bound)
-            : "Could not show the requested rows.",
+          message.code ? text : "Could not show the requested rows.",
         )
       ) {
         this.#options.onSubscriptionRefused?.(
           message.subId,
           request.kind,
           bound,
+          message.code,
         );
       }
       if (request.kind === "window" && request.window !== sub.window) {
@@ -3359,7 +3371,7 @@ export class RowClientHost {
       if (!this.#connected || sub.loading) return;
       if (!sub.confirmedWindow) {
         this.#settlement = undefined;
-        wait.reject(new Error("Row subscription refused"));
+        wait.reject(new Error(sub.refusal ?? viewRefusalMessage()));
         return;
       }
     }

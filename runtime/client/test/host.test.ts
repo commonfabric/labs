@@ -1470,7 +1470,9 @@ describe("host", () => {
         reason: "refused",
       });
       f.scheduler.paint();
-      await expect(settled).rejects.toThrow("Row subscription refused");
+      await expect(settled).rejects.toThrow(
+        "This page does not exist, or you cannot open it.",
+      );
       await f.host.close();
     });
 
@@ -3380,6 +3382,29 @@ describe("host", () => {
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
     });
 
+    it("keeps the confirmed window without reporting a failed action", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.show();
+      f.host.window(1, { cursor: Uint8Array.of(7), count: 5 });
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "window") throw new Error("Expected a window");
+      f.transport.receive({
+        kind: "refusal",
+        seq: 2n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+        code: "not-found",
+      });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      expect(f.notices).toEqual([]);
+      expect(refusals).toEqual([[1, "window", undefined, "not-found"]]);
+    });
+
     it("gives the embedder the limit that a refused view reached", () => {
       const refusals: unknown[][] = [];
       const f = fixture(undefined, {
@@ -3401,7 +3426,7 @@ describe("host", () => {
       } as const;
       f.transport.receive(refusal);
       f.scheduler.paint();
-      expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
+      expect(refusals).toEqual([[1, "subscribe", refusal.bound, "budget"]]);
     });
 
     it("opens a view whose window was busy again as soon as it reconnects", () => {
@@ -4463,6 +4488,7 @@ describe("host", () => {
         subId: 1,
         requestId: request.requestId,
         reason: "refused",
+        code: "not-found",
       });
       transport.receive({
         ...delta,
@@ -4476,6 +4502,7 @@ describe("host", () => {
       });
       scheduler.paint();
       expect(counts()).toEqual(["2", "1"]);
+      expect(notices).toEqual([]);
       host.submit({
         instance: 999,
         subId: 1,
@@ -4494,10 +4521,15 @@ describe("host", () => {
           clientEventId: event.clientEventId,
           kind: "refused",
           generation: 1n,
-          reason: { class: "policy" },
+          reason: { class: "session", case: "ended" },
         }]),
       );
       scheduler.paint();
+      expect(notices.at(-1)).toEqual({
+        kind: "Refused",
+        event: event.clientEventId,
+        reason: { class: "session", case: "ended" },
+      });
       expect(counts()).toEqual(["2", "1"]);
       expect(errors).toEqual([]);
       await host.close();

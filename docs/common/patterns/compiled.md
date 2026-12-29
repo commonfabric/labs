@@ -1771,7 +1771,7 @@ part has a `PerSession` field of its own. Pass the part the value, and pass a
 handler of the page as a `Verb` for its control.
 A part cannot store other data yet. If the page omits a `PerUser` or shared field, the part
 reads its declared default without storing it. Without a default, the place of
-the part shows "This item is not available." and the rest of the page works.
+the part shows "This page does not exist, or you cannot open it." and the rest of the page works.
 The same applies when a handler of the part reads or writes a field that the page
 passed, as in `<Rating stars={state.stars} />`. A part that fails for another
 reason shows the same text.
@@ -1799,7 +1799,7 @@ compose it, the browser does. The browser cannot resolve a wish, so each wish th
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
 A part with an unbound `PerUser` or shared field that has no default shows
-"This item is not available."
+"This page does not exist, or you cannot open it."
 If the browser composes a page that also has a text editor, the place of an
 optional instance from a stored reference stays empty. Where the server composes
 the page, a text editor makes no difference.

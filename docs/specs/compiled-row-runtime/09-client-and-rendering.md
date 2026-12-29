@@ -615,7 +615,8 @@ enum Change {
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
     ListReason { list: ListRef, reason: Option<UnavailableReason> },
-    Refused { event: ClientEventId, reason: Reason },
+    Refused { event: Option<ClientEventId>, reason: Reason },
+    Ended { subscription: u32 },
     ViewRefused { subscription: u32 },
 }
 ```
@@ -627,7 +628,10 @@ enum Change {
   reason that it can be computed again. The host shows a text for a failed
   list and nothing for one that is pending or syncing. `ViewRefused` (browser
   tag 16) withholds one subscription's drawing. Its place shows the refusal
-  until the server gives it a fresh drawing.
+  until the server gives it a fresh drawing. `Ended` (tag 17) names a
+  subscription the server refused. The host shows the reason in the reply.
+  A refused window keeps the confirmed rows. Neither emits `Refused` (tag 8),
+  which carries the reason for an action and its identifier if it was sent.
 
 ### Lists and windows
 
@@ -684,7 +688,7 @@ instance of the sub-pattern's template per item.
   share its session fields.
 
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer says "This item is not available." at its own place. A page cannot
+  viewer says "This page does not exist, or you cannot open it." at its own place. A page cannot
   draw a sub-pattern with a stored field of its own yet (DATA-36). A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
@@ -705,7 +709,7 @@ instance of the sub-pattern's template per item.
   and a mark that says whether to open it or ask first. The address carries
   the labels of the reference. A person who may read it gets it even when
   the instance is deleted or they may not read the instance. A place with
-  no readable address shows "This item is not available." An absent optional
+  no readable address shows "This page does not exist, or you cannot open it." An absent optional
   reference leaves its place empty. Sessions without `parts` receive
   same-space mounts in the enclosing view.
   If the instance's pattern shows who is present, opening it tells the readers
