@@ -864,7 +864,6 @@ fn t_share_8_recovery_and_pre_issue_backup_keep_the_whole_redemption() {
         ingress,
         now_ms: 20,
         plan_hash: [0; 32],
-        author: None,
     };
     let mut store = dir.create(SPACE, true).into_store().unwrap();
     recover(&mut store, 0, input(100)).unwrap();

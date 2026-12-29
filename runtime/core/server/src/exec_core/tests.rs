@@ -287,6 +287,34 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A press that scans the list supplying a card's values needs the
+/// server's window. A button that only receives a verb can stay local.
+#[test]
+fn a_card_scanning_its_own_list_keeps_the_mounted_window() {
+    for (source, mounted) in [
+        (
+            include_str!("../../../../shell/test/reused-parts.fixture.tsx"),
+            true,
+        ),
+        (
+            include_str!("../../../../shell/test/child-verb.fixture.tsx"),
+            false,
+        ),
+    ] {
+        let compiled = compile(source);
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let [part] = compiled.links.as_slice() else {
+            panic!("Expected one embedded pattern");
+        };
+        let child = decode_executable(&part.plan_bytes).unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&child).unwrap();
+        assert_eq!(
+            demand::needs_mounted_window(&PlanAssets::default(), &page, &verified),
+            mounted
+        );
+    }
+}
+
 /// A handler can make instances of a pattern that keeps fields. The page shows
 /// them through references, and they are no parts of it. So they do not decide
 /// whether the server composes the page, and it still follows what they look up.
@@ -1037,7 +1065,9 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
         assert_eq!((counts, copied), ((0, 0), (1, 0)));
     }
 
-    let policy = core.bindings.policy(instance, &plan, &labels, actor, now)?;
+    let policy = core
+        .bindings
+        .policy(instance, &plan, &labels, actor, now, None)?;
     let mut other = Worlds::default();
     let mut rows = |optional: &BTreeSet<_>| -> HostResult<_> {
         let projection = other.project_without(
@@ -2016,7 +2046,12 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
             not_kept: vec![lost(98, [6; 32]), lost(99, row), lost(99, row)],
             observation: None,
         };
-        Receipts::detached(&store, core)?.deliver_to(&store, receiver, target, &mut receipt)?;
+        Receipts::detached(&store, core)?.deliver_to(
+            &store,
+            (receiver, None),
+            target,
+            &mut receipt,
+        )?;
         Ok(receipt)
     };
     // The first row is not there. The two others are one place.

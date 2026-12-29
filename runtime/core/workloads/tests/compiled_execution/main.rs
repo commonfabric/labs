@@ -1331,7 +1331,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         rendered(&page, number(7.));
         let failed = page.iter().filter(|c| {
             matches!(c, render::Command::Minimum { text: Some(shown), .. }
-                if *shown.value == text("This item is not available."))
+                if *shown.value == text("This page does not exist, or you cannot open it."))
         });
         assert_eq!(failed.count(), 1);
     };
@@ -4659,7 +4659,7 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             assert!(mounts.is_empty());
             // Both views show the text. The title is a value, and one that is
             // not available shows nothing.
-            let failed = text("This item is not available.");
+            let failed = text("This page does not exist, or you cannot open it.");
             let texts = batch.children.iter().filter_map(|c| match c {
                 Command::Minimum { text, .. } => text.as_ref(),
                 _ => None,

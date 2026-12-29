@@ -1128,8 +1128,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
         clearance: &clearance,
         has_read_grant: false,
         grant: None,
-        admits: &|_| true,
-        delegated: &|_| false,
     };
     let indexes = store.indexes(key).unwrap();
     let owner = [1; 32];

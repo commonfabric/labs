@@ -662,7 +662,7 @@ fn only_matching_creations_keep_their_elements() {
         (1, Outcome::Committed, vec![(8, 6)], false),
         (1, Outcome::Committed, vec![(8, 6), (9, 7)], false),
         (2, Outcome::Committed, vec![(8, 7), (9, 7)], false),
-        (1, Outcome::Refused, vec![], false),
+        (1, refusal_outcome(), vec![], false),
     ] {
         let plan = copy_cards(count);
         let (mut core, button) = page(&plan, &[(1, 7)]);
@@ -760,14 +760,12 @@ fn only_matching_creations_keep_their_elements() {
                     .count(),
                 2
             );
-            core.frame(settled(3, id.clone(), Outcome::Refused))
+            core.frame(settled(3, id.clone(), refusal_outcome()))
                 .unwrap();
             assert!(
-                core.tick(2.)
-                    .unwrap()
-                    .changes
-                    .iter()
-                    .any(|c| matches!(c, Change::Refused { event: Some(event) } if *event == id))
+                core.tick(2.).unwrap().changes.iter().any(
+                    |c| matches!(c, Change::Refused { event: Some(event), .. } if *event == id)
+                )
             );
         }
     }

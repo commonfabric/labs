@@ -3,6 +3,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
 import { parseAddressStrict } from "../address/mod.ts";
+import { viewRefusalMessage, withheldViewMessage } from "../protocol/limits.ts";
 import type { RefusalMessage } from "../protocol/messages.ts";
 import type { DomNode } from "../render/dom.ts";
 import { bindLinkPress, insideAddress } from "../render/links.ts";
@@ -154,7 +155,7 @@ export class Parts {
   withheld(id: number) {
     const element = this.destination(id);
     if (!element) return false;
-    element.textContent = "This item is not available.";
+    element.textContent = withheldViewMessage;
     return true;
   }
 
@@ -193,11 +194,7 @@ export class Parts {
     } else if (reason === "no-view") {
       this.#link(place, place.title ?? "Open");
     } else {
-      place.element.textContent = reason === "not-supported"
-        ? "Opening a page on another server is not supported yet."
-        : reason === "unavailable"
-        ? "This page is unavailable."
-        : "This page does not exist, or you cannot open it.";
+      place.element.textContent = viewRefusalMessage(undefined, reason);
     }
     return true;
   }

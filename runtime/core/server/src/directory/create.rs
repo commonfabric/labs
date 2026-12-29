@@ -41,11 +41,10 @@ use crate::{
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
 
-/// Deployment choices for reviewed transfers and integrity-sensitive listings.
+/// Deployment setting for reviewed transfers.
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct CompositionPolicy {
     pub release_by_gesture: bool,
-    pub skip_for_integrity: bool,
 }
 
 fn ignore_sender_role<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {

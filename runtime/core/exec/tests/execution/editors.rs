@@ -323,7 +323,10 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
                         (Err(Refusal::Refused), Some(Cause::Clearance))
                     );
                     assert!(matches!(delivery.deltas.as_slice(), [Delta::Refused]));
-                    assert_eq!(delivery.render.changes, [Change::Refused { event: None }]);
+                    assert_eq!(
+                        delivery.render.changes,
+                        [Change::ViewRefused { subscription: 0 }]
+                    );
                 }
             }
         }

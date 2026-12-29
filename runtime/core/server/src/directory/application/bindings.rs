@@ -2772,8 +2772,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             for (name, &view) in &lock.views.active {
                 let root = ViewId(view);
