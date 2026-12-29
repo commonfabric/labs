@@ -3,6 +3,10 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
+use commonfabric_core_ir::{
+    identity::{Id, SiteId},
+    plan::LineageId,
+};
 use rusqlite::params;
 
 use super::{Database, Error, Result, Row, Schema, Snapshot};
@@ -59,6 +63,112 @@ fn encoded_bytes(schema: &Schema, row: &Row) -> Result<u64> {
         bytes += field_bytes(&field.kind.store(value)?);
     }
     Ok(bytes)
+}
+
+/// Logical bytes of one person's values in one instance (SPACE-10).
+pub const PERSONAL_BYTES: u64 = 1024 * 1024;
+
+impl Snapshot<'_> {
+    /// Counts the proposed rows in place of the rows they replace. The
+    /// owner includes the full principal, even on a partition collision.
+    pub fn personal_bytes(
+        &self,
+        relations: impl Iterator<Item = (RelationKey, bool)>,
+        account: ([u8; 32], PrincipalId, u32),
+        owner: &[u8; 32],
+        upserts: &[(RelationKey, Row)],
+        deletes: &[RowKey],
+    ) -> Result<u64> {
+        let mut total = 0;
+        let (instance, person, partition) = account;
+        for (relation, marker) in relations {
+            if total > PERSONAL_BYTES {
+                break;
+            }
+            // A marker may belong to a list row. Its fields identify the
+            // instance and acting person, even on a partition collision.
+            let belongs = |row: &Row| {
+                use crate::schema::Value;
+                if marker {
+                    matches!(row.fields.get(&0), Some(Value::Bytes(id)) if id == &instance)
+                        && matches!(row.fields.get(&7), Some(Value::Bytes(id)) if id == &person.0)
+                } else {
+                    row.owner == *owner
+                }
+            };
+            let schema = self.catalog.schema(relation)?;
+            let table = schema.table(relation);
+            let mut changed = std::collections::BTreeSet::new();
+            for (key, row) in upserts {
+                if *key == relation && belongs(row) {
+                    changed.insert(row.id);
+                    total += encoded_bytes(schema, row)?;
+                }
+            }
+            changed.extend(
+                deletes
+                    .iter()
+                    .filter(|(key, _)| *key == relation)
+                    .map(|(_, id)| *id),
+            );
+            let sql = format!("SELECT id FROM {table} WHERE part=? AND (? OR owner=?)");
+            self.db
+                .scan(&sql, params![partition, marker, owner], |raw| {
+                    let id: [u8; 32] = raw.get(0)?;
+                    if !changed.contains(&id) {
+                        let row = self
+                            .get(relation, &id)?
+                            .ok_or(Error::Format("Missing personal row"))?;
+                        if belongs(&row) {
+                            total += encoded_bytes(schema, &row)?;
+                        }
+                    }
+                    Ok(total <= PERSONAL_BYTES)
+                })?;
+        }
+        Ok(total)
+    }
+
+    /// Counts personal fields stored separately from the shared rows they
+    /// belong to. A configured collection includes author-owned rows but
+    /// excludes the rows of sibling instances in the same lineage.
+    pub fn personal_column_bytes(
+        &self,
+        relation: RelationKey,
+        site: SiteId,
+        (instance, configured): ([u8; 32], bool),
+        person: PrincipalId,
+        writes: &[(LineageId, SiteId, Id, crate::instances::Labeled)],
+    ) -> Result<u64> {
+        let mut changed = BTreeMap::new();
+        for (lineage, column, row, value) in writes {
+            if *lineage == relation.lineage && *column == site {
+                changed.insert(
+                    *row.as_bytes(),
+                    crate::instances::encode(value)?.len() as u64,
+                );
+            }
+        }
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!(
+            "SELECT s.owner, length(s.payload) FROM owner_state s
+            JOIN {table} r ON r.id=s.owner
+            WHERE s.lineage=? AND s.site=? AND s.partition=?
+              AND (r.owner=? OR (? AND NOT EXISTS (
+                  SELECT 1 FROM instances i
+                  WHERE i.lineage=s.lineage AND i.owner IS NULL AND i.id=r.owner
+              )))"
+        );
+        self.db.scan(
+            &sql,
+            params![relation.lineage.0, site.0, person.0, instance, configured],
+            |raw| {
+                changed.entry(raw.get(0)?).or_insert(raw.get(1)?);
+                Ok(true)
+            },
+        )?;
+        Ok(changed.values().map(|bytes| bytes + 32).sum())
+    }
 }
 
 pub(crate) type Origins = BTreeMap<RowKey, Option<PrincipalId>>;

@@ -381,6 +381,9 @@ impl Runner<'_> {
         let plan = self.instances[index].plan.verified();
         let now = self.time as u64;
         let asked = projected.asked.take();
+        if cause.is_some_and(|person| self.role(person) == Some(space::Role::Reader)) {
+            return Ok(asked.into_keys().map(|key| (key, "Budget")).collect());
+        }
         let mut asked = Vec::from_iter(asked.iter().filter(|(_, request)| request.unsettled));
         // Replies are given in this order.
         let order = row_order(&snap.world);

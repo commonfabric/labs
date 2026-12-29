@@ -318,7 +318,7 @@ mail.
   ([SPACE-10](21-spaces-and-membership.md#members-and-roles)). An event from
   a principal whose role is `sender` is admitted only to a verb whose
   declared requirements ([PLAN-51](03-compiler-and-plan.md)) name the
-  `sender` role. A verb that declares no role requires `writer`, and
+  `sender` role. A verb that declares no role admits a `reader`, and
   SHARE-22 is how a pattern declares one.
 - **SHARE-15.** A principal whose role is `sender` is sent its own
   outcomes ([CALL-15](20-invocation-and-outcomes.md#what-the-sender-is-shown)),
@@ -361,14 +361,14 @@ mail.
   ([LANG-30](02-pattern-language.md)). The server
   reads a handler's requirement from the interface and evaluates nothing of
   the pattern to decide admission, and no name among a pattern's exports
-  changes who may call a verb. A person who can read a page can send the verb
-  from the page if the page binds the handler application that the pattern
-  exports. That person can also press a control whose handler can only call
-  verbs of other instances and change session state, unless the handler requires
-  the owner. Each called instance checks the role of the person in its own space
-  (XSPACE-67). Any other handler that is bound in a page and not exported needs
-  a `writer` when its event reaches the server, whatever its event type
-  declares. A `sender` still sees no page.
+  changes who may call a verb. A page admits a reader to a bound
+  handler unless it requires the owner. A branch requires the owner.
+  Without a declaration, each shared write and instance creation requires
+  a writer. A personal write requires a reader and the person's own row.
+  Tab state needs no write role. An assignment counts even if the value
+  stays the same. Each called instance checks its own writes (XSPACE-67).
+  A person below writer may store up to 1 MiB of personal rows per instance.
+  A `sender` still sees no page.
 
   ```text
   const leaveNote = handler<

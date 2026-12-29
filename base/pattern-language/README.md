@@ -66,11 +66,10 @@ A handler body finishes synchronously and returns `void`, `undefined`, plain
 data, or `open(...)`. `Verb<Event>` is callable only when the event type passes
 the stored data check.
 
-When a pattern has one editing tier (alongside any read-only viewers), use
-`handler<Event, State>` even when only one person edits. It admits `writer` and
-`owner` and refuses `reader`. Reserve `handler<RequiresOwner<Event>, State>` for
-a second editing tier with owner-only actions that must also exclude writers,
-such as finalizing a board.
+An ordinary `handler<Event, State>` lets a reader filter a list, change
+`PerSession` state and write their own `PerUser` values. A shared write or
+instance creation needs a writer. Use `handler<RequiresOwner<Event>, State>` for
+actions that only owners may take, such as finalizing a board.
 
 `handler<AdmitsSender<Event>, State>` sets the minimum role to `sender`. It
 admits `sender`, `reader`, `writer`, and `owner`, subject to deployment

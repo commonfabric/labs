@@ -4396,6 +4396,11 @@ use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::instances::StateKey;
 
 impl Effects {
+    /// Personal columns to count against the caller's storage allowance.
+    pub(super) fn personal_columns(&self) -> &[(LineageId, SiteId, Id, Labeled)] {
+        &self.flags
+    }
+
     pub(super) fn flag(
         &mut self,
         plan: &ExecutablePlan,

@@ -1854,54 +1854,24 @@ creation. A role that a handler can edit contains the people who have it in
 both instances. A branch shows its rows to the current members of the role in
 the live space.
 
-When a pattern has one editing tier, editors hold `writer` or `owner` and
-read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
-named person edits or runs the board. The handler already refuses `reader`.
-Adding `RequiresOwner<Event>` would also refuse `writer` callers. Checking only
-`myRole() === "owner"` would hide their editing controls.
+Use an ordinary `handler<Event, State>` for filters, selections and shared
+edits. A reader can run it, read a stored list, change the tab's `PerSession`
+values and write their own `PerUser` values. The server allows up to 1 MiB of
+personal rows per reader in each instance. A reader's act starts no paid
+request. Test the control with a second person and a second tab.
 
-Reserve both for a second editing tier where regular writers make ordinary edits
-and owners alone can take privileged actions such as locking, finalizing, or
-canceling.
+Writing shared state or creating an instance needs a writer. If a reader
+presses "Save" and the handler attempts a shared write, the whole event is
+refused, even if the new value equals the old one. A path that makes no such
+write can succeed. A called instance checks the person's role in its own space,
+so a reader can add to a [board in another space](#call-an-instance-in-another-space)
+where they are a writer.
 
-`AdmitsSender<Event>` sets the minimum role to `sender`. All four roles
-(`sender`, `reader`, `writer` and `owner`) qualify, subject to deployment
-configuration and policy. If only one designated principal may send the verb,
-take `context` as the handler's third argument and check `context.issuer`
-against that principal before writing.
-
-In `cf test`, ordinary handlers require `writer` even for view-only actions. For
-a `reader` to filter, search, or select an item to inspect, wrap the event in
-`AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
-may make that change, as in a guest book or a poll.
-
-A reader can press a button in the browser in three cases:
-
-- The handler writes only `PerSession` state and stays local to the tab. For
-  example, pass the recipe name from a dinner button and store it in a
-  `PerSession` field. Look up the selected recipe in the view among the recipes
-  the reader can see. Show no details if the recipe is no longer available.
-- The pattern returns the handler as a verb, and its event type is wrapped in
-  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
-  For example, a reader can sign a guest book or vote in a poll. Bind the same
-  application to the button and to the export: `const vote = add(s)`, then
-  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
-- The handler can only call verbs of other instances and change fields of the
-  pattern's own `PerSession` state, and does not require the owner. The called
-  instance checks whether the person may send its verb, in its own space. For
-  example, a reader of your page can add to a
-  [board in another space](#call-an-instance-in-another-space) where they are a
-  writer. A handler that writes anything else on some path needs a writer on
-  every path. `cf test` still requires a writer for these handlers.
-
-Reading a shared collection inside the handler can send the bound action
-to the server, even if the handler writes only a selection. The server
-requires at least `writer` for any other handler that the pattern does not
-return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
-exported verb must reject unknown recipes, keep its validation and use a
-separate handler for the button. Test the button in a browser as a reader and
-check that a second tab keeps its own selection.
+`RequiresOwner<Event>` reserves the whole handler for owners. Use it for
+actions such as locking a board. `AdmitsSender<Event>` allows all four roles to
+make the handler's writes, subject to deployment settings and policy. Use it
+for a guest book or a poll where readers may add shared rows. A sender needs
+an exported verb and cannot open a page.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from

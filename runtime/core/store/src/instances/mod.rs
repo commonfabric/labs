@@ -171,7 +171,7 @@ pub enum Mark {
     Last,
 }
 
-fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     rmp_serde::to_vec(value).map_err(|_| Error::Format("Cannot encode composition record"))
 }
 

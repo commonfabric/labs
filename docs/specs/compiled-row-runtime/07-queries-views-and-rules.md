@@ -788,9 +788,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   user-scope call ([EFFECT-61](10-effects-and-agents.md)) has the principal of
   the user it fires for: the one whose commit caused it, or the one whose
   session's read caused it, in which case the firing is recorded with that
-  session's principal as an event of that session is. No such event is due for
-  a user whose session may not write to the space, so none is refused or
-  recorded when they read. An event of an `agent` call (LANG-137) has the
+  session's principal as an event of that session is. A reader's act also evaluates these
+  calls. Each write needs the role for its scope or the handler's declared role.
+  A creator who still belongs to the space but lacks the role for a write
+  leaves the call pending for a later evaluation. An event of an `agent` call (LANG-137) has the
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while

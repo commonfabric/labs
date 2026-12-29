@@ -2758,15 +2758,17 @@ async fn a_call_into_another_space_finds_its_arguments_by_name() {
         }
         let value = Value::text(&shown.into());
         spaces.board_shows("shown", value).await;
-        // Somebody who may not call the verb does not learn that it changed.
-        for (role, class) in [
-            (Some(Role::Reader), ReasonClass::Role(Role::Writer)),
-            (None, ReasonClass::NotFound),
-        ] {
-            spaces.role(role).await;
-            let hidden = spaces.verb("send", []).await;
-            assert_eq!(refused(&hidden), Some(class), "{hidden:?}");
+        // A reader can call the verb but cannot make the shared write.
+        spaces.role(Some(Role::Reader)).await;
+        let called = spaces.verb("send", []).await;
+        if shown == "none" {
+            assert!(plan_changed(&called), "{called:?}");
+        } else {
+            assert_eq!(refused(&called), Some(ReasonClass::Role(Role::Writer)));
         }
+        spaces.role(None).await;
+        let hidden = spaces.verb("send", []).await;
+        assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
         spaces.stop().await;
     }
 }
@@ -3107,5 +3109,21 @@ async fn a_waiting_call_needs_access_when_it_runs() {
     let called = reply(&mut spaces.tab, event).await;
     assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
     spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_delegation_limited_to_sender_calls_only_verbs_that_admit_senders() {
+    let mut spaces = sending(serde_json::json!({})).await;
+    spaces.role(Some(Role::Writer)).await;
+    let mut limited = agent(&spaces, scope(&[10, 11], Covered::All, Ceiling::Sender)).await;
+    let add = spaces.call(true, "add", vec![Argument::Number(Number::new(1.0))]);
+    let sent = reply(&mut limited, add).await;
+    assert_eq!(refused(&sent), None, "{sent:?}");
+    let ordinary = spaces.exported("addOne", []);
+    assert!(refused(&reply(&mut limited, ordinary).await).is_some());
+    let owner = spaces.call(true, "reset", vec![]);
+    assert!(refused(&reply(&mut limited, owner).await).is_some());
+    spaces.count(1.0).await;
     spaces.stop().await;
 }

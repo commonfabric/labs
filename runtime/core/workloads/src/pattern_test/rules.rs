@@ -40,6 +40,8 @@ const FIRINGS_PER_STEP: usize = 10_000;
 
 #[derive(Default)]
 pub(super) struct Rules {
+    /// Whether the last step made a durable change or sent a request.
+    pub(super) caused: bool,
     /// Events over their rule's allowance, by instance and marker.
     held: Map<(usize, Id), Held>,
     /// When a cause whose rules have a request over the rate runs them again.
@@ -330,6 +332,9 @@ impl Runner<'_> {
     /// `view` reads when `actor` reads it.
     pub(super) fn fire(&mut self, actor: usize, index: usize, view: Option<ViewId>) -> Result<()> {
         let plan = self.instances[index].plan.verified();
+        if view.is_some() && !self.role(actor).is_some_and(space::Role::can_write) {
+            return Ok(());
+        }
         self.run_rules((actor, index, view), &caused(&plan, view), None)
     }
 
@@ -427,8 +432,9 @@ impl Runner<'_> {
             Text::from(principal.as_str()) == *creator
         };
         let mut sessions = 0..self.session_principals.len();
-        let writes = |&session: &usize| self.role(session).is_some_and(space::Role::can_write);
-        sessions.find(is_creator).filter(writes)
+        sessions
+            .find(is_creator)
+            .filter(|&session| self.role(session).is_some())
     }
 
     /// Evaluates the query of `rule` and sends the requests that it reads, as
@@ -489,13 +495,11 @@ impl Runner<'_> {
     ) -> Result<()> {
         let principal = &self.instances[index].plan.verified().rules[&rule].principal;
         let personal = firing::personal(principal);
-        // A person who may not write can cause this. It starts no event of theirs
-        // and refuses none of the creator.
-        let writes = self.role(cause).is_some_and(space::Role::can_write);
+        let reads = self.role(cause).is_some_and(space::Role::can_read);
         let runner = self.runner(cause, index, principal);
         let Some(actor) = runner
-            .filter(|_| writes || !personal)
-            .or_else(|| writes.then_some(cause))
+            .filter(|_| reads || !personal)
+            .or_else(|| reads.then_some(cause))
         else {
             return Ok(());
         };
@@ -620,18 +624,39 @@ impl Runner<'_> {
                 )
                 .map_err(|e| format!("the event of {name}: {e}"))?
             };
-            // A refusal counts, because the event of another call can depend
-            // on the error.
-            passes.fired();
             let reason = match &result {
-                Disposition::Refused { reason } => reason.class(),
+                Disposition::Refused { reason } => {
+                    use commonfabric_core_store::schema::outcome::{Detail, Limit};
+                    if matches!(
+                        reason.detail(),
+                        Some(Detail::Limit {
+                            limit: Limit::ValueBytes,
+                            ..
+                        })
+                    ) {
+                        continue;
+                    }
+                    if !personal
+                        && let ReasonClass::Role(required) = reason.class()
+                        && self.role(actor).is_some_and(|role| role < required)
+                    {
+                        continue;
+                    }
+                    reason.class()
+                }
                 Disposition::Fault => ReasonClass::Policy,
-                _ => continue,
+                _ => {
+                    passes.fired();
+                    continue;
+                }
             };
             self.rules
                 .note(format!("the event of {name} was refused {}", reason.name()));
             let outcome = |label| Outcome::Failed(reason, label);
-            self.record_refusal(actor, index, &firing, outcome)?;
+            // A later call can depend on the error only if the refusal fits.
+            if self.record_refusal(actor, index, &firing, outcome)? {
+                passes.fired();
+            }
         }
         Ok(())
     }
@@ -643,7 +668,7 @@ impl Runner<'_> {
         index: usize,
         firing: &Firing,
         outcome: impl FnOnce(u32) -> Outcome,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
         let principal = self.actors[self.session_principals[actor]]
@@ -675,10 +700,31 @@ impl Runner<'_> {
             handler: plan.rules[&firing.rule].handler.0,
             owning_row: Some(firing.marker()),
         };
-        let event = effects::event(&mut self.store, self.time, principal, plan.hash().0, target)?;
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         overlay.upserts.push((relation, row));
-        commit(&mut self.store, event, overlay)
+        if firing.personal(&plan)
+            && !self.role(actor).is_some_and(space::Role::can_write)
+            && !self
+                .store
+                .reader()
+                .map_err(debug)?
+                .read(|s| {
+                    commonfabric_core_server::directory::fits_personal(
+                        s,
+                        &plan,
+                        (instance.id, false, principal),
+                        &overlay.upserts,
+                        &[],
+                        &[],
+                    )
+                })
+                .map_err(debug)?
+        {
+            return Ok(false);
+        }
+        let event = effects::event(&mut self.store, self.time, principal, plan.hash().0, target)?;
+        commit(&mut self.store, event, overlay)?;
+        Ok(true)
     }
 }
 

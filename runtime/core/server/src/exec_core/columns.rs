@@ -101,7 +101,8 @@ impl Sessions {
     }
 }
 
-pub(crate) fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
+/// Identifies a personal field independently of its row and owner.
+pub fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
     let mut bytes = b"CF/directory/user-column/1".to_vec();
     bytes.extend(column.relation.0.to_le_bytes());
     bytes.extend(column.field.0.to_le_bytes());
@@ -153,7 +154,7 @@ pub(crate) fn defaults(
 /// or by its declared default. Only the full principal selects a value.
 /// A session override must never turn into an ordinary field of a shared
 /// occurrence.
-pub(crate) fn flags(
+pub fn flags(
     snapshot: &binding::Snapshot,
     plan: &ExecutablePlan,
     principal: &[u8; 32],
@@ -185,6 +186,56 @@ pub(crate) fn flags(
         }
     }
     Ok(())
+}
+
+/// Accounts for all the person's rows, including rule results and fields
+/// held apart from shared occurrences. The test driver uses the same cut.
+pub fn fits_personal(
+    snapshot: &binding::Snapshot,
+    plan: &ExecutablePlan,
+    (instance, configured, actor): ([u8; 32], bool, PrincipalId),
+    upserts: &[(commonfabric_core_store::schema::RelationKey, binding::Row)],
+    deletes: &[(commonfabric_core_store::schema::RelationKey, [u8; 32])],
+    flags: &[(commonfabric_core_ir::plan::LineageId, SiteId, Id, Labeled)],
+) -> binding::Result<bool> {
+    use commonfabric_core_ir::plan::{RuleId, RulePrincipal};
+    let key = |relation| commonfabric_core_store::schema::RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let installed = snapshot.relations();
+    let relations = plan.relations.iter().filter_map(|(&id, def)| {
+        let relation = key(id);
+        let marker = plan
+            .rules
+            .get(&RuleId(id.0))
+            .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
+        (def.scope == Scope::PerUser && installed.contains(&relation)).then_some((relation, marker))
+    });
+    let owner = if configured {
+        actor.0
+    } else {
+        commonfabric_core_ir::bundle::content_hash(&[instance, actor.0].concat())
+    };
+    let mut bytes = snapshot.personal_bytes(
+        relations,
+        (instance, actor, super::partition(actor)),
+        &owner,
+        upserts,
+        deletes,
+    )?;
+    for (column, scope) in &plan.interface.field_scopes {
+        if *scope == Scope::PerUser && plan.relations[&column.relation].scope == Scope::PerSpace {
+            bytes += snapshot.personal_column_bytes(
+                key(column.relation),
+                flag_key(plan, column),
+                (instance, configured),
+                actor,
+                flags,
+            )?;
+        }
+    }
+    Ok(bytes <= binding::PERSONAL_BYTES)
 }
 
 /// User singletons with private floors need checked projections. Session

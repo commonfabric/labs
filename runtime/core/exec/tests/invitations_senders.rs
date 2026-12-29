@@ -1006,8 +1006,19 @@ fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
         );
     }
     assert!(s.admits_verb(A, None));
-    assert!(!admit_sender_verb(Reader, None, true));
+    assert!(admit_sender_verb(Reader, None, true));
     assert!(admit_sender_verb(Writer, None, true));
+}
+
+#[test]
+fn a_write_needs_the_role_for_its_scope_or_the_declared_role() {
+    use commonfabric_core_exec::space_instance::needed_role;
+    use commonfabric_core_ir::plan::Scope::{PerSession, PerSpace, PerUser};
+    for declared in [None, Some(Owner), Some(Sender)] {
+        assert_eq!(needed_role(PerSession, declared), None);
+        assert_eq!(needed_role(PerUser, declared), declared.or(Some(Reader)));
+        assert_eq!(needed_role(PerSpace, declared), declared.or(Some(Writer)));
+    }
 }
 
 #[test]
@@ -1103,4 +1114,18 @@ fn t_share_8_conflicting_restore_history_is_rejected() {
     dir.restore("space", &backup);
     let mut store = dir.store();
     assert!(store.restore_authority(&[]).is_err());
+}
+
+#[test]
+fn the_write_scope_sets_the_default_role_and_the_declaration_overrides_it() {
+    use commonfabric_core_exec::space_instance::needed_role;
+    use commonfabric_core_ir::plan::Scope::*;
+    assert_eq!(needed_role(PerSession, None), None);
+    assert_eq!(needed_role(PerUser, None), Some(Reader));
+    assert_eq!(needed_role(PerSpace, None), Some(Writer));
+    for role in [Sender, Owner] {
+        assert_eq!(needed_role(PerSession, Some(role)), None);
+        assert_eq!(needed_role(PerUser, Some(role)), Some(role));
+        assert_eq!(needed_role(PerSpace, Some(role)), Some(role));
+    }
 }
