@@ -155,6 +155,83 @@ async fn a_control_in_a_new_row_works_before_the_answer() {
     }
 }
 
+/// A handler that creates an instance runs in the directory writer. The press
+/// names the new row in its arguments, or in a session value.
+#[tokio::test]
+async fn a_new_row_can_make_an_instance_before_the_answer() {
+    let make = r#"
+const Card = pattern((s: PatternState<{ title: string }>): Shown => ({ [UI]: <b>{s.title}</b> }));
+const make = handler<{ line: Line }, Pick<State, "lines" | "cards">>(({ line }, s) => {
+  line.struck = "made";
+  const card: InstanceRef<Shown> = Card({ title: line.text });
+  s.cards.push({ card });
+});
+const take = handler<void, Pick<State, "lines" | "cards" | "chosen">>((_, s) => {
+  const line = s.chosen;
+  if (line === undefined) return;
+  line.struck = "made";
+  const card: InstanceRef<Shown> = Card({ title: line.text });
+  s.cards.push({ card });
+});
+export default pattern((s: PatternState<State>) => {
+  const made = make(s);"#;
+    let source = |choose: &str| {
+        lines(
+            "PerSpace",
+            &format!(r#"if (s.open) {{ put("mine"); {choose} }} else put("late");"#),
+        )
+        .replace(
+            "  chosen?:",
+            "  cards: Default<{ card: InstanceRef<Shown> }[], []>;\n  chosen?:",
+        )
+        .replace("import { ", "import { type InstanceRef, type JSX, ")
+        .replace(
+            "interface State",
+            "interface Shown { [UI]: JSX.Element }\ninterface State",
+        )
+        .replace("export default pattern((s: PatternState<State>) => {", make)
+        .replace(
+            "<i>{s.open",
+            "<button onClick={take(s)}>Take</button><em>{s.cards.length}</em><i>{s.open",
+        )
+        .replace(
+            "Mark</button>",
+            "Mark</button><button onClick={() => made({ line })}>Make</button>",
+        )
+    };
+    for (button, choose) in [("Make", ""), ("Take", "s.chosen = s.lines.at(-1);")] {
+        let source = source(choose);
+        for list in [List::Kept, List::Closed] {
+            let name = format!("{button} {list:?}");
+            let plan = compile(&source);
+            let lock = plan.updated_lock.clone();
+            let app = Harness::install(plan, &[1, 2]).await;
+            // The server creates instances from the saved source.
+            crate::socket::save_pattern(app.addr, crate::installed::id(7), &lock, 1, &source).await;
+            let mut app = app.restart(compile(&source), &[1, 2]).await;
+            let added = app.submit(1, click("Add"));
+            let pressed = app.submit(1, click(button));
+            assert_eq!(pressed.event.as_ref().unwrap().dependencies.len(), 1);
+            if list == List::Closed {
+                app.fire(0, click("Close")).await;
+            }
+            app.settle(added).await;
+            let answer = app.settle(pressed).await;
+            if list == List::Kept {
+                let done = matches!(answer.outcome, Some(Outcome::Committed { .. }));
+                assert!(done, "{name}: {:?}", answer.outcome);
+                assert_eq!(texts(app.view(1), "p"), ["mine:made"], "{name}");
+                assert_eq!(texts(app.view(1), "em"), ["1"], "{name}");
+            } else {
+                refused(&app, &answer, ReasonClass::Evidence, &name);
+                assert_eq!(texts(app.view(1), "p"), ["late:"], "{name}");
+                assert_eq!(texts(app.view(1), "em"), ["0"], "{name}");
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
 /// The name of a new row does not count the rows before it.
 #[tokio::test]
 async fn a_press_finds_its_row_after_a_skipped_one() {
@@ -867,6 +944,73 @@ async fn a_name_does_not_tell_which_branch_ran() {
     }
     // The other person's presses are not admitted, so they create no row.
     assert_eq!(texts(app.view(0), "p"), ["new:", "new:struck"]);
+    app.shutdown().await;
+}
+
+/// Each person may read only the lines that they added.
+const OWN_LINES: &str = r#"
+import { type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, handler, type InstanceRef, type JSX, listWithSkip, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Line { text: string }
+interface Shown { [UI]: JSX.Element }
+interface State {
+  lines: AllowListingSkip<Confidential<Default<Line[], []>, Own>>;
+  cards: Default<{ card: InstanceRef<Shown> }[], []>;
+}
+const Card = pattern((s: PatternState<{ title: string }>): Shown => ({ [UI]: <b>{s.title}</b> }));
+const add = handler<{ text: Confidential<string, Own> }, Pick<State, "lines">>(({ text }, s) => { s.lines.push({ text }); });
+const make = handler<{ line: Line }, Pick<State, "cards">>((_, s) => {
+  const card: InstanceRef<Shown> = Card({ title: "made" });
+  s.cards.push({ card });
+});
+export default pattern((s: PatternState<State>) => {
+  const made = make(s), send = add(s);
+  return { [UI]: <main>
+    <button onClick={() => send({ text: "own" })}>Add</button><em>{s.cards.length}</em>
+    {listWithSkip(s.lines).map((line) => <div>
+      <p>{line.text}</p><button onClick={() => made({ line })}>Make</button>
+    </div>)}
+  </main> };
+});"#;
+
+/// The outcome of an event names a row that its person may not read. The
+/// directory writer answers a press on that row as it answers a press on a row
+/// that does not exist.
+#[tokio::test]
+async fn a_name_does_not_tell_whether_a_hidden_row_exists() {
+    let plan = compile(OWN_LINES);
+    let lock = plan.updated_lock.clone();
+    let app = Harness::everyone_writes(plan, &[1]).await;
+    crate::socket::save_pattern(app.addr, crate::installed::id(7), &lock, 1, OWN_LINES).await;
+    let mut app = app.restart(compile(OWN_LINES), &[1, 2]).await;
+    let hidden = created(&app.fire(0, click("Add")).await.outcome);
+    let mut answers = vec![];
+    for id in [None, Some(hidden), Some([9; 32])] {
+        let added = app.fire(1, click("Add")).await;
+        let row = created(&added.outcome);
+        let mut name = vec![];
+        app.edit_receipt(&added.submission, |rows| {
+            let number = Place::join(rows[0].place, rows[0].ordinal).to_le_bytes();
+            name = [rows[0].site.as_slice(), &number].concat();
+            if let Some(id) = id {
+                rows[0].id = id;
+            }
+        });
+        let event = added.submission.event.unwrap().client_event_id;
+        let length = (event.len() as u32).to_le_bytes();
+        let name = [length.as_slice(), &event, &name].concat();
+        let mut pressed = app.submit(1, click("Make").nth(answers.len()));
+        on_new_row(pressed.event.as_mut().unwrap(), &row, &event, &name);
+        answers.push(app.settle(pressed).await.outcome.unwrap());
+    }
+    let refused = Outcome::Refused {
+        reason: Reason::new(ReasonClass::Evidence),
+    };
+    assert!(
+        matches!(answers[0], Outcome::Committed { .. }),
+        "{answers:?}"
+    );
+    assert_eq!(answers[1..], [refused.clone(), refused]);
     app.shutdown().await;
 }
 

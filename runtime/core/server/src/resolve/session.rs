@@ -333,25 +333,38 @@ impl SessionIds {
 
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
+    /// An event can name a row that an earlier event creates. Its arguments are
+    /// checked in `checked_arguments`, when that row has an identifier.
     pub fn permits(&self, event: &EventMessage) -> bool {
-        self.permits_arguments(event, false)
+        if event.dependencies.is_empty() {
+            self.permits_arguments(event, false)
+        } else {
+            self.permits_target(event, false)
+        }
     }
 
-    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
+    fn permits_target(&self, event: &EventMessage, installed: bool) -> bool {
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
         let table = self.table();
         let known =
             |bytes: &[u8]| Identifier::try_from(bytes).is_ok_and(|id| table.contains(space, id));
-        if (!installed && !known(&event.instance))
-            || event
+        (installed || known(&event.instance))
+            && event
                 .owning_row
                 .as_deref()
-                .is_some_and(|id| id.len() == 32 && !known(id))
-        {
+                .is_none_or(|id| id.len() != 32 || known(id))
+    }
+
+    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
+        if !self.permits_target(event, installed) {
             return false;
         }
+        let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
+            return false;
+        };
+        let table = self.table();
         let label = LabelDictionary::new().public();
         let Some(tab) = Core::tab_values(&event.session_values, &label, &Default::default()) else {
             return false;

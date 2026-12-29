@@ -127,15 +127,13 @@ impl OverlayView<'_> {
                 && event.target.starts_with(instance)
                 && retry.as_deref() == Some(id)
         });
-        let durable = self.base.snapshot.db().query(
-            "SELECT outcome FROM events WHERE principal = ?1 AND retry_key = ?2
-                AND substr(target,1,32) = ?3 LIMIT 2",
-            rusqlite::params![principal, id, instance],
-            |r| r.get::<_, Vec<u8>>(0),
-        )?;
+        let durable = self
+            .base
+            .snapshot
+            .client_outcomes(principal, instance, id)?;
         match (pending.next(), pending.next(), durable.as_slice()) {
             (Some((event, _)), None, []) => Ok(Some(event.outcome.clone())),
-            (None, None, [bytes]) => Ok(Some(crate::log::EventOutcome::decode(bytes)?)),
+            (None, None, [outcome]) => Ok(Some(outcome.clone())),
             _ => Ok(None),
         }
     }

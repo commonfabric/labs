@@ -15,6 +15,26 @@ const EVENT_BATCH: &str = "SELECT batch FROM events
      WHERE ingress = ? AND principal = ? AND outcome IS NOT NULL";
 
 impl Snapshot<'_> {
+    /// The outcomes of the principal's client events with this identifier in an
+    /// instance. Two of them make the identifier ambiguous, so more are not read.
+    pub fn client_outcomes(
+        &self,
+        principal: &[u8; 32],
+        instance: &[u8; 32],
+        id: &[u8],
+    ) -> Result<Vec<crate::log::EventOutcome>> {
+        self.db()
+            .query(
+                "SELECT outcome FROM events WHERE principal = ?1 AND retry_key = ?2
+                    AND substr(target,1,32) = ?3 AND outcome IS NOT NULL LIMIT 2",
+                params![principal, id, instance],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .iter()
+            .map(|bytes| Ok(crate::log::EventOutcome::decode(bytes)?))
+            .collect()
+    }
+
     /// Both accepted and refused events satisfy ordering at this invocation site.
     pub fn predecessor_settled(
         &self,

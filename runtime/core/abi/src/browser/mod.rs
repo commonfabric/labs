@@ -1576,6 +1576,24 @@ impl Core {
         Self::decode_arguments(bytes, label, created, false)
     }
 
+    /// Encodes the arguments and the session values of an event again, with the
+    /// identifier that the server gave to each row of an earlier event.
+    pub fn with_new_rows(
+        arguments: &[u8],
+        session_values: &[u8],
+        created: &NewRows,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let arguments = Self::decode_arguments(arguments, &label, created, true)?;
+        let Value::Record(fields) = &*arguments.value else {
+            return None;
+        };
+        let mut write = Writer::payload();
+        output_record(&mut write, fields, &Causes::new()).ok()?;
+        let values = Self::tab_values(session_values, &label, created)?;
+        Some((write.finish(), tab_values(&values, &Causes::new()).ok()?))
+    }
+
     /// Preserves untrusted receipts for a host that provides upload admission.
     pub fn pending_arguments(
         bytes: &[u8],

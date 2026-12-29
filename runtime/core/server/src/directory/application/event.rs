@@ -856,7 +856,7 @@ impl Live {
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())
             || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
-            || !message.dependencies.is_empty()
+            || branch.is_some() && !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
@@ -1873,11 +1873,14 @@ impl Live {
         if m.arguments.is_empty() {
             return Err(ReasonClass::Invalid);
         }
+        if !m.dependencies.is_empty() {
+            self.resolve_new_rows(peer, &mut message)?;
+        }
         if p.branch.is_some() {
             crate::resolve::checked_event_arguments(&m.arguments)?;
             return Ok(message);
         }
-        self.admit_images(peer, m, p, handler)?;
+        self.admit_images(peer, &message, p, handler)?;
         let store = self.core.store();
         let roles = SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
@@ -1911,6 +1914,50 @@ impl Live {
         message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
+    }
+
+    /// Replaces the name of each row that an earlier event of the person created
+    /// by the row's identifier (CLIENT-46). The person learns no more rows than
+    /// from the outcomes of those events.
+    fn resolve_new_rows(&self, peer: &Peer, message: &mut EventMessage) -> Result<(), ReasonClass> {
+        let actor = peer.session.principal;
+        let instance = message.instance.as_slice().try_into();
+        let instance: [u8; 32] = instance.map_err(|_| ReasonClass::Invalid)?;
+        let store = self.core.store();
+        let mut created = commonfabric_core_abi::NewRows::default();
+        for id in std::mem::take(&mut message.dependencies) {
+            let outcomes = store
+                .read(|s| s.client_outcomes(&actor.0, &instance, &id))
+                .map_err(|_| ReasonClass::Unavailable)?;
+            let Ok([EventOutcome::Invocation { mut receipt, .. }]) =
+                <[EventOutcome; 1]>::try_from(outcomes)
+            else {
+                return Err(ReasonClass::Dependency);
+            };
+            self.application
+                .receipts
+                .deliver_in(store, &peer.verified, instance, &mut receipt, None)
+                .map_err(|_| ReasonClass::Unavailable)?;
+            let Disposition::Committed { minted, .. } = receipt.disposition else {
+                return Err(ReasonClass::Dependency);
+            };
+            let mut ids = peer.ids.lock().map_err(|_| ReasonClass::Unavailable)?;
+            for row in &minted {
+                ids.sent(self.core.space_id(), row.id);
+            }
+            created.insert(&id, minted);
+        }
+        (message.arguments, message.session_values) = commonfabric_core_abi::Core::with_new_rows(
+            &message.arguments,
+            &message.session_values,
+            &created,
+        )
+        .ok_or(if created.missed() {
+            ReasonClass::Evidence
+        } else {
+            ReasonClass::Invalid
+        })?;
+        Ok(())
     }
 
     /// Whether an earlier attempt of the event has an outcome, which every
