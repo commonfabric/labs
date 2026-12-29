@@ -2,7 +2,7 @@
 
 use crate::{Label, ModelView, PartPlace, Span, StatedOrigin, ToolOutcome};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One part, after inheriting the limits around it. Parents precede children.
 pub struct ResolvedPart<'a> {
@@ -40,6 +40,12 @@ impl ToolOutcome {
             return Ok(Vec::new());
         }
         let view = self.view.as_ref().ok_or("Missing view for a tool part.")?;
+        let mut pointers = BTreeSet::new();
+        for reference in &view.field_referents {
+            if !pointers.insert(&reference.pointer) {
+                return Err("Duplicate reference position in a tool part.");
+            }
+        }
         if view
             .text
             .iter()
@@ -118,15 +124,26 @@ impl ToolOutcome {
 }
 
 impl ModelView {
-    /// Whether substitution needs a token for this referent after withholding.
-    pub fn names(&self, index: usize) -> bool {
-        self.text
-            .iter()
-            .any(|s| matches!(s, Span::Referent(id) if *id as usize == index))
-            || self
-                .field_referents
+    /// References whose last typed mention disappeared with a withheld
+    /// part. A referent with no typed position belongs to the outer view.
+    pub fn withheld_referents(&self, shown: &Self) -> BTreeSet<usize> {
+        fn names(view: &ModelView) -> impl Iterator<Item = usize> + '_ {
+            view.text
                 .iter()
-                .any(|r| r.referent as usize == index)
+                .filter_map(|s| match s {
+                    Span::Referent(id) => Some(*id as usize),
+                    Span::Text(_) => None,
+                })
+                .chain(view.field_referents.iter().map(|r| r.referent as usize))
+        }
+        let mut hidden = BTreeSet::new();
+        if !std::ptr::eq(self, shown) {
+            hidden.extend(names(self));
+            for id in names(shown) {
+                hidden.remove(&id);
+            }
+        }
+        hidden
     }
 }
 

@@ -5705,7 +5705,7 @@
               "type": "null"
             }
           ],
-          "description": "The label of the outcome that showed it. Absent where the outcome had none."
+          "description": "The label of what the harness showed, including the visible parts. Absent when neither the view nor any visible part has a label."
         },
         "whole": {
           "description": "Whether the view shows all of it.",

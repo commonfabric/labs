@@ -5551,7 +5551,7 @@ fn check_delivery(
         receipt.withhold();
         return Ok(now..=through.get());
     }
-    let decision = observation.as_ref().and_then(|o| o.disposition.as_ref());
+    let decision = observation.as_ref().and_then(|o| o.disposition_label());
     let label = observation
         .as_ref()
         .map(|o| o.label.clone())
@@ -5563,8 +5563,8 @@ fn check_delivery(
         FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
             allows(&shape)
                 || authority.is_some_and(|authority| {
-                    authority.admits_label(&label)
-                        && authority.admits_read_label(&label)
+                    authority.admits_label(label)
+                        && authority.admits_read_label(label)
                         && authority.read_home().is_some_and(|person| {
                             crate::describe::clearance(person, &labels).allows(&shape)
                         })
@@ -5572,7 +5572,7 @@ fn check_delivery(
         })
     };
     // Even the class can disclose the result of a private comparison.
-    if !readable(decision.unwrap_or(&label)) {
+    if !readable(decision.as_ref().unwrap_or(&label)) {
         receipt.withhold();
         return Ok(now..=through.get());
     }
@@ -5667,17 +5667,12 @@ fn check_delivery(
         _ => {}
     }
     if let Some(authority) = authority {
-        let withheld = matches!(
-            receipt.disposition,
+        let shown = match receipt.disposition {
             Disposition::Committed {
-                result: Shown::Withheld,
+                result: Shown::Value(_),
                 ..
-            }
-        );
-        let shown = if withheld {
-            decision.cloned().unwrap_or(label)
-        } else {
-            label
+            } => label,
+            _ => decision.unwrap_or(label),
         };
         authority.bind_observation(receipt, shown);
     }

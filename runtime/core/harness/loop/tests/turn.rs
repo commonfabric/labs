@@ -6032,6 +6032,44 @@ async fn a_read_holds_only_the_private_row_or_field_and_cuts_after_withholding()
 }
 
 #[tokio::test]
+async fn a_visible_part_still_raises_the_conversation_when_the_outer_label_is_missing() {
+    use harness_records::{OutcomePart, PartPlace};
+    let mut profile = profile();
+    profile.enforcement = EnforcementMode::Observe;
+    profile.ceiling = secret("alice");
+    let world = World::new(
+        profile,
+        vec![tool_with(descriptor("notes", ToolEffect::Read), |_| {
+            let mut out = outcome("visible", None);
+            out.labels = vec![secret("alice")];
+            out.parts = vec![OutcomePart {
+                at: PartPlace::Text(0),
+                label: 0,
+                origin: None,
+            }];
+            Ok(out)
+        })],
+    );
+    world.script.support.lock().unwrap().service = secret("alice");
+    world
+        .script
+        .push([calls(&[("notes", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "notes")])
+        .await;
+    assert!(
+        world.outcomes(&session)[0]
+            .raw
+            .as_ref()
+            .unwrap()
+            .label
+            .is_none()
+    );
+    assert_eq!(world.harness.conversation(&session), Some(secret("alice")));
+}
+
+#[tokio::test]
 async fn a_visible_span_raises_the_conversation_and_a_hidden_subtree_keeps_all_its_limits() {
     use harness_records::{OutcomePart, PartPlace};
     let mut profile = profile();

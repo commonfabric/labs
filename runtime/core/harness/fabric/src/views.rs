@@ -361,7 +361,7 @@ fn projection(
                     };
                     let mut shown = row(data);
                     let mut parts = Vec::new();
-                    for (key, _) in fields {
+                    for key in fields.keys() {
                         let name = match (delegate, key) {
                             (None, _) => key.to_string(),
                             (Some(_), 2) => "lineage".into(),
@@ -462,12 +462,8 @@ fn projection(
             raw.push(page);
         }
     }
-    // Without a delivered existence label a nonempty baseline still
-    // establishes which rows may be listed. An empty legacy response
-    // supplies no such information.
-    if labels.is_empty() && !rows.is_empty() {
-        labels.push(Label::default());
-    }
+    // A row's own label does not certify that membership is public.
+    // With no existence evidence the caller's ceiling still bounds the list.
     out.label = Some(
         labels
             .into_iter()
@@ -1304,6 +1300,23 @@ mod tests {
         assert_eq!(fields["rows"].as_array().unwrap().len(), 3);
         assert_eq!(fields["rows"][1]["fields"]["7"], note);
         assert!(fields.get("more").is_none());
+    }
+
+    #[test]
+    fn a_nonempty_page_without_membership_evidence_keeps_the_ceiling() {
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let ceiling = private(1);
+        let out = projection(
+            &space,
+            vec![labeled(&[Label::default()])],
+            None,
+            None,
+            &ceiling,
+            Reading::default(),
+        )
+        .unwrap();
+        assert_eq!(out.label, Some(ceiling));
     }
 
     #[test]

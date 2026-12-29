@@ -16254,7 +16254,6 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
             not_kept: vec![],
             observation: matches!(change, BranchChange::Timed).then(|| {
                 Box::new(call::ObservationLabel {
-                    disposition: None,
                     id: 0,
                     label: commonfabric_core_kernel::Label {
                         confidentiality: vec![vec![commonfabric_core_kernel::Atom::Expires(

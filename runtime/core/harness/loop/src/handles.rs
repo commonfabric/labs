@@ -146,8 +146,10 @@ pub(crate) struct Substituted {
 }
 
 /// Puts the handle `handles[i]` in place of each mention of `referents[i]`
-/// in `view`, and removes each of `removed` and each referent's identity and
-/// space wherever else the view holds one. `echoed` are the identities the
+/// in `view`, and removes each of `removed` and each visible referent's
+/// identity and space wherever else the view holds one. A withheld
+/// referent keeps its index but has no handle. Matching its identity
+/// against visible text would disclose the match. `echoed` are the identities the
 /// loop put into the call's input in place of a handle, each with what is
 /// written in its place: a provider that repeats its input shows the model
 /// none of them. Other text that has the form of an address is text
@@ -156,7 +158,7 @@ pub(crate) struct Substituted {
 pub(crate) fn substitute(
     view: &ModelView,
     referents: &[Referent],
-    handles: &[&str],
+    handles: &[Option<&str>],
     removed: &[&str],
     echoed: &[(&str, &str)],
 ) -> Result<Substituted, String> {
@@ -167,6 +169,8 @@ pub(crate) fn substitute(
             Span::Referent(index) => text.push_str(
                 handles
                     .get(*index as usize)
+                    .copied()
+                    .flatten()
                     .ok_or_else(|| format!("a span names the referent {index}"))?,
             ),
         }
@@ -175,18 +179,21 @@ pub(crate) fn substitute(
     for position in &view.field_referents {
         let handle = handles
             .get(position.referent as usize)
+            .copied()
+            .flatten()
             .ok_or_else(|| format!("a field names the referent {}", position.referent))?;
         let place = fields
             .as_mut()
             .and_then(|fields| fields.pointer_mut(&position.pointer))
             .ok_or_else(|| format!("no field is at `{}`", position.pointer))?;
-        *place = Value::String((*handle).into());
+        *place = Value::String(handle.into());
     }
 
     // The longest identifier is replaced first, so that one that is part of
     // another is not replaced inside it.
     let mut replacements: Vec<(&str, &str)> = Vec::new();
     for (referent, handle) in referents.iter().zip(handles) {
+        let Some(handle) = handle else { continue };
         replacements.push((&referent.identity, handle));
         if let Some(space) = &referent.space {
             replacements.push((space, REMOVED));
@@ -222,7 +229,7 @@ pub fn without_addresses(
     view: &ModelView,
     referents: &[Referent],
 ) -> Result<(String, Option<Value>), String> {
-    let marks = vec![REFERENCE; referents.len()];
+    let marks = vec![Some(REFERENCE); referents.len()];
     let Substituted { text, fields } = substitute(view, referents, &marks, &[], &[])?;
     Ok((text, fields))
 }
@@ -360,7 +367,7 @@ mod tests {
         let substituted = substitute(
             &view,
             &[referent("of:abc123", Some("did:key:space"))],
-            &["h_1"],
+            &[Some("h_1")],
             &["/work/out.bin"],
             &[],
         )
@@ -391,7 +398,7 @@ mod tests {
         let substituted = substitute(
             &plain("of:abc1234 and xof:abc123 and of:abc123"),
             &[referent("of:abc123", None)],
-            &["h_1"],
+            &[Some("h_1")],
             &[],
             &[],
         )
@@ -415,7 +422,7 @@ mod tests {
             let substituted = substitute(
                 &plain(&text),
                 &[referent("of:abc123", Some("did:key:space"))],
-                &["h_1"],
+                &[Some("h_1")],
                 &["/work/out/"],
                 &[],
             )
@@ -467,7 +474,7 @@ mod tests {
             attachments: Vec::new(),
         };
 
-        let failed = substitute(&view, &[referent("a", None)], &["h_1"], &[], &[]);
+        let failed = substitute(&view, &[referent("a", None)], &[Some("h_1")], &[], &[]);
 
         assert_eq!(failed, Err("a span names the referent 1".into()));
     }

@@ -99,9 +99,9 @@ A [tool outcome](examples/ToolOutcome.parts.json) can name a field by JSON
 Pointer relative to `view.fields` or a span by its index in `view.text`. Each
 entry in `parts` names one place and an index in `labels`. It can also give an
 origin. The outer `label` covers membership, order, count and the rest of the
-view. The loop checks enclosing parts first. It holds each withheld part by its
-own handle, including the references inside that part. A raw event can carry the
-original view in `part_view` when its size requires a file.
+view. The loop checks enclosing parts first. It gives one handle to each
+withheld subtree, including all nested parts and their references. A raw event
+can carry the original view in `part_view` when its size requires a file.
 
 For a tool with a sink, the [call request](examples/CallRequest.note.json)
 carries the known label in `ifc`. A complete label includes the verified prompt

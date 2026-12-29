@@ -277,7 +277,7 @@ impl Records {
         let shown = &record.outcome;
         if let Some(denied) = decisions
             .iter()
-            .find(|d| d.verdict == Verdict::Refused && !matches!(d.subject, Subject::Handle(_)))
+            .find(|d| d.verdict == Verdict::Refused && matches!(d.subject, Subject::Call(_)))
         {
             require(
                 matches!(&shown.disposition, Disposition::Refused {class} if Some(class) == denied.class.as_ref())
@@ -290,6 +290,13 @@ impl Records {
             )?;
         }
         let Some(returned) = &raw.outcome else {
+            require(
+                raw.part_view.is_none()
+                    && !decisions
+                        .iter()
+                        .any(|d| matches!(d.subject, Subject::OutcomePart { .. })),
+                "AGENT-27: part without a result",
+            )?;
             return require(
                 raw.label.is_none() && event_label.is_none(),
                 "AGENT-28: synthetic result label",
@@ -501,11 +508,13 @@ impl Records {
                     .as_mut()
                     .ok_or("AGENT-27: missing view")?;
                 part.at.withhold(view, handle.handle.as_str());
-            } else if let Some(label) = &mut observed {
-                *label = label.join(&part.label);
+            } else {
+                observed =
+                    Some(observed.map_or_else(|| part.label.clone(), |l| l.join(&part.label)));
             }
         }
         require(checks.next().is_none(), "AGENT-27: extra part decision")?;
+        let original = returned.view.as_ref();
         let returned = masked.as_ref();
         require(
             !assumed || event.labels.as_ref().is_some_and(|l| l.label_assumed),
@@ -518,7 +527,11 @@ impl Records {
             "AGENT-31: outcome projection",
         )?;
         if let Some(view) = &shown.view {
-            crate::references::redacted(view, returned, &passed)?;
+            let visible = returned.view.as_ref().ok_or("AUD-5: missing view")?;
+            let withheld = original
+                .ok_or("AUD-5: missing view")?
+                .withheld_referents(visible);
+            crate::references::redacted(view, returned, &passed, &withheld)?;
             for image in &view.attachments {
                 self.file(&image.digest, image.bytes)?;
                 require(
@@ -537,9 +550,8 @@ impl Records {
                     "AUD-20: omission",
                 )?;
             }
-            let visible = returned.view.as_ref().ok_or("AUD-5: missing view")?;
             for (i, referent) in returned.referents.iter().enumerate() {
-                if !parts.is_empty() && !visible.names(i) {
+                if withheld.contains(&i) {
                     continue;
                 }
                 let entry = self
@@ -573,14 +585,14 @@ impl Records {
                     {
                         require(
                             returned.referents.iter().enumerate().any(|(i, r)| {
-                                r.identity == entry.referent.identity && visible.names(i)
+                                r.identity == entry.referent.identity && !withheld.contains(&i)
                             }),
                             "AUD-5: hidden referent",
                         )?;
                     }
                 }
             }
-            crate::references::complete(view, returned, &self.handles.entries, &passed)?;
+            crate::references::complete(view, returned, &self.handles.entries, &passed, &withheld)?;
         }
         Ok(())
     }

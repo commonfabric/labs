@@ -104,7 +104,6 @@ fn a_refusal_without_detail_carries_only_the_disposition_label() {
     let label = ObservationLabel {
         id: 7,
         label: Default::default(),
-        disposition: None,
     };
     let size = encode_label(&label).unwrap().len();
     let mut receipt = Outcome {

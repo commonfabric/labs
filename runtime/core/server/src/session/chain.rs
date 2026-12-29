@@ -605,11 +605,7 @@ impl Verified {
             entries.insert(label.clone(), id);
             id
         };
-        Some(commonfabric_core_store::schema::outcome::ObservationLabel {
-            disposition: None,
-            id,
-            label,
-        })
+        Some(commonfabric_core_store::schema::outcome::ObservationLabel { id, label })
     }
 
     // RULING-PENDING(IDENT-26) The verified scope already intersects every

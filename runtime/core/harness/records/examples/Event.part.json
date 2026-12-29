@@ -14,7 +14,7 @@
     "check": "ceiling",
     "subject": {
       "outcome_part": {
-        "call": "call_1",
+        "call": "run_1:resp_1:0",
         "index": 0
       }
     },

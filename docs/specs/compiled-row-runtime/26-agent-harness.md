@@ -430,8 +430,10 @@ word _provider_ alone always means a tool provider.
   the same check as a result's text (AGENT-27).
 - **AGENT-32.** The loop substitutes handles and removes identifiers in every
   model view, of a result and of a failure alike (AH-TOOL-10, AH-REF-4). It
-  removes each identity an outcome lists as a referent, and each identity the
-  loop itself put into the call's input in place of a handle, so a tool that
+  removes each identity the visible view lists as a referent. A reference
+  named only inside a withheld part cannot affect visible text. A referent
+  with no typed position belongs to the outer view. The loop also removes each
+  identity it put into the call's input in place of a handle, so a tool that
   repeats its input shows the model no address. Other text of the form of an
   address is text: it mints no handle (AGENT-35), a reference position refuses
   it (AGENT-36), and it carries the outcome's label. No path carries a

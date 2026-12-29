@@ -1711,15 +1711,17 @@ impl Run {
                     Some(held),
                 )?;
                 part.at.withhold(masked.to_mut(), handle.as_str());
-            } else if let Some(label) = &mut observed {
-                *label = labels::join(label, &part.label);
+            } else {
+                observed =
+                    Some(observed.map_or_else(|| part.label.clone(), |l| l.join(&part.label)));
             }
         }
+        let withheld = view.withheld_referents(masked.as_ref());
         let view = masked.as_ref();
         // Never disclose even a token for a reference inside a withheld part.
         let mut minted = Vec::with_capacity(outcome.referents.len());
         for (i, referent) in outcome.referents.iter().enumerate() {
-            if !parts.is_empty() && !view.names(i) {
+            if withheld.contains(&i) {
                 minted.push(None);
                 continue;
             }
@@ -1762,9 +1764,9 @@ impl Run {
                 echoed.push((space, handles::REMOVED));
             }
         }
-        let shown: Vec<&str> = minted
+        let shown: Vec<Option<&str>> = minted
             .iter()
-            .map(|h| h.as_ref().map_or(handles::REMOVED, |v| v.as_str()))
+            .map(|h| h.as_ref().map(|v| v.as_str()))
             .collect();
         let substituted = handles::substitute(view, &outcome.referents, &shown, &locators, &echoed)
             .map_err(|what| {
@@ -1816,8 +1818,7 @@ impl Run {
                     cut,
                 }),
             },
-            // An outcome shown with no label, as observing and disabled
-            // modes show one, is recorded with none: it is not public.
+            // A gap in the outer label does not erase a visible part's limits.
             raise: observed,
             label: assigned,
             kept: Some(kept),

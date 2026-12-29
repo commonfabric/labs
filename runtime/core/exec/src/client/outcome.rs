@@ -50,6 +50,7 @@ impl Evaluator<'_> {
                         }
                     }
                     known = labels.join_ids(&known, &run.branch_label).ok()?;
+                    known = labels.join_ids(&known, &run.fuel_label).ok()?;
                     if let Err(fault) = &run.result {
                         known = labels.join_ids(&known, &fault.label).ok()?;
                     }
@@ -64,35 +65,27 @@ impl Evaluator<'_> {
         if matches!(disposition, Disposition::Undisclosed) {
             return (outcome, None);
         }
-        let Some((decision, label)) = decision.and_then(|id| {
+        let Some(label) = decision.and_then(|id| {
             if labels.can_access_id(viewer, &id) != Ok(true) {
                 return None;
             }
-            Some((id.clone(), super::views::portable(labels, &id).ok()?))
+            super::views::portable(labels, &id).ok()
         }) else {
             *disposition = Disposition::Undisclosed;
             return (outcome, None);
         };
-        let mut observed = ObservationLabel {
-            id: 0,
-            label,
-            disposition: None,
-        };
+        let mut observed = ObservationLabel { id: 0, label };
         if let Disposition::Committed {
             result: shown @ Shown::Value(_),
             ..
         } = disposition
         {
-            let combined = result
+            let value = result
                 .and_then(|v| value_label(v, labels))
-                .and_then(|value| labels.join_ids(&decision, &value).ok())
                 .and_then(|id| super::views::portable(labels, &id).ok());
-            match combined {
+            match value {
                 None => *shown = Shown::Withheld,
-                Some(label) if label != observed.label => {
-                    observed.disposition = Some(std::mem::replace(&mut observed.label, label));
-                }
-                Some(_) => {}
+                Some(value) => observed.with_result(&value),
             }
         }
         (outcome, Some(observed))

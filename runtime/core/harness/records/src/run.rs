@@ -645,8 +645,8 @@ pub struct ReportedSource {
     /// The source, and whether one of the calls showed the model all of it.
     #[serde(flatten)]
     pub read: SourceRead,
-    /// The label of the outcome that showed it. Absent where the outcome had
-    /// none.
+    /// The label of what the harness showed, including the visible parts.
+    /// Absent when neither the view nor any visible part has a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
     /// The calls, in the order of their outcomes.

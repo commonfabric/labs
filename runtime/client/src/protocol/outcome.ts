@@ -632,6 +632,7 @@ export function readResponse(frame: FrameReader): Response {
         throw new TypeError("Invalid event outcome tag");
     }
   }
+  const hadDetail = pendingDetail;
   r.endMessage((tag, bytes) => {
     if (
       tag === 1 && reply.kind === "committed" &&
@@ -668,7 +669,7 @@ export function readResponse(frame: FrameReader): Response {
       reply = { ...reply, notKept: readNotKept(bytes) };
     } else if (tag === 5) {
       if (
-        !hasDispositionOnly(reply) || reply.dispositionLabel || pendingDetail
+        !hasDispositionOnly(reply) || reply.dispositionLabel || hadDetail
       ) {
         throw new TypeError("Unexpected disposition label");
       }

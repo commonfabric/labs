@@ -669,7 +669,6 @@ mod tests {
         assert!(description(&d).is_err());
         let label = people(&["did:ada"]);
         d.existence = Some(ObservationLabel {
-            disposition: None,
             id: 1,
             label: label.0.clone(),
         });

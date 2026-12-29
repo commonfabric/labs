@@ -11,12 +11,7 @@ fn t_client_23_redactions_compare_by_commitment_and_never_supply_clearance() {
             confidentiality: vec![vec![Atom::Redacted { digest }]],
             ..Default::default()
         };
-        let encoded = encode_label(&ObservationLabel {
-            disposition: None,
-            id,
-            label,
-        })
-        .unwrap();
+        let encoded = encode_label(&ObservationLabel { id, label }).unwrap();
         assert!(decode_label(&encoded[..encoded.len() - 1]).is_none());
         decode_label(&encoded).unwrap().label
     };
