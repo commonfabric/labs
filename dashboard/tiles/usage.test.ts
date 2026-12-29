@@ -131,6 +131,10 @@ describe("usage tile", () => {
         () => new Response("", { status: 404 }),
         () => queryResult([]),
         () => queryResult([ceilingLine("memory-router-y-b", 0, 0)]),
+        () =>
+          queryResult([
+            report("memory-router-y-b", HOUR - 80 * HOUR_MS, "space", "requests"),
+          ]),
       ]
     ) {
       answers.y_usage = answer;

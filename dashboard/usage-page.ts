@@ -23,6 +23,7 @@ import type { LivePageContent } from "./live-page.ts";
 import {
   type AllUsage,
   type Blocks,
+  type DeploymentHeld,
   type Finding,
   FINDING_KINDS,
   FINDING_STATUS,
@@ -263,19 +264,29 @@ function blocksText(blocks: Blocks | undefined): string {
 
 /** The blocks that hold: one row for routers that agree, or one for each. */
 function blocks({ history }: AllUsage, now: number): string {
-  const rows = settingsHeld(history, now).flatMap(({ deployment, held }) => {
-    const row = (name: string, text: string) =>
-      `<tr>${cells(name, text)}</tr>`;
-    if (held.length === 0) return row(deployment, "no router is known to run");
+  const row = (name: string, text: string) => `<tr>${cells(name, text)}</tr>`;
+  const rowsOf = ({ deployment, held }: DeploymentHeld): string[] => {
+    if (held.length === 0) {
+      return [row(deployment, "no router is known to run")];
+    }
     const settings = new Set(
       held.map(({ file, blocks }) => JSON.stringify([file, blocks])),
     );
-    if (settings.size === 1) return row(deployment, blocksText(held[0].blocks));
+    if (settings.size === 1) return [row(deployment, blocksText(held[0].blocks))];
     return [
       row(deployment, "its routers hold different settings"),
       ...held.map(({ router, blocks }) => row(router, blocksText(blocks))),
     ];
-  });
+  };
+  const rows = settingsHeld(history, now).flatMap((one) => [
+    ...rowsOf(one),
+    ...one.silent.map(({ router, last }) =>
+      row(
+        router,
+        `left out: silent since ${utc(last)} UTC, and probably replaced`,
+      )
+    ),
+  ]);
   if (rows.length === 0) return "";
   return `<div class="wide"><table class="blocks"><thead><tr><th>routers</th><th>blocks in force</th></tr></thead><tbody>${
     rows.join("")

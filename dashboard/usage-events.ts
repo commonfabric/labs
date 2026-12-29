@@ -127,13 +127,17 @@ const CONNECTIONS: Record<string, string> = {
  */
 function changes(before: SettingsRead | undefined, now: SettingsRead): string {
   if (!before) return "";
-  const said = Object.entries(CONNECTIONS).flatMap(([field, name]) => {
+  const limited = (read: SettingsRead) =>
+    Object.keys(read.connections).length > 0;
+  const said = !limited(now) ? [] : Object.entries(CONNECTIONS).flatMap(([field, name]) => {
     const [old, next] = [before.connections[field], now.connections[field]];
     if (old === next) return [];
     return `the limit on ${name} went from ${old ?? "none"} to ${next ?? "none"}`;
   });
   const enforce = now.connections.enforce === true;
-  if (enforce !== (before.connections.enforce === true)) {
+  if (!limited(now)) {
+    if (limited(before)) said.push("no limit on connections holds");
+  } else if (enforce !== (before.connections.enforce === true)) {
     said.push(`limits on connections now ${enforce ? "refuse" : "only report"}`);
   }
   const held = before.blocks && blocksAt(before.blocks, now.written).held;
@@ -142,6 +146,9 @@ function changes(before: SettingsRead | undefined, now: SettingsRead): string {
   }
   return said.length === 0 ? "" : ` ${capital(said.join("; "))}.`;
 }
+
+/** How many starts of one router in a day need a look. */
+const MANY_STARTS = 3;
 
 /**
  * What the lines on the settings file say: when the router started, and each
@@ -162,33 +169,45 @@ function settingsEvents(router: Router): UsageEvent[] {
     )[];
     const add = (level: EventLevel, text: string) =>
       events.push({ at: written, kind: "settings", level, text, where });
-    const again = before?.result === result && before.file === file;
-    const awaits = result === "missing" && next?.result === "applied" &&
-      soon(read, next.written);
-    if (written === started || again || awaits) starts.push(written);
-    if (again || awaits) return;
-    if (result === "missing") {
-      if (!soon(read, next?.written ?? lastLine(router))) {
-        add("look", "The settings file is missing.");
+    const missing = result === "missing";
+    const arrived = !missing && before?.result === "missing" &&
+      soon(before, written);
+    const held: SettingsRead | undefined = arrived
+      ? settingsRead[index - 2]
+      : before;
+    const same = held?.result === result && held.file === file;
+    const awaits = missing && next !== undefined &&
+      next.result !== "missing" && soon(read, next.written);
+    // A router that runs keeps its settings while the file is away.
+    if (
+      written === started || (same && !arrived) || (awaits && !read.inForce)
+    ) starts.push(written);
+    if (awaits) return;
+    const changed = changes(held, read);
+    if (missing) {
+      if (!same && !soon(read, next?.written ?? lastLine(router))) {
+        add("look", `The settings file is missing.${changed}`);
+      }
+      return;
+    }
+    const level = result === "applied" ? "notable" : "look";
+    if (same) {
+      if (changed) {
+        add(level, `The router started again with the same file.${changed}`);
       }
       return;
     }
     if (result !== "applied") {
       add(
-        "look",
-        result === "refused"
+        level,
+        (result === "refused"
           ? "The router refused its settings file, which has a fault."
-          : `The settings file is ${result}.`,
+          : `The settings file is ${result}.`) + changed,
       );
       return;
     }
-    if (written === started) return;
-    const arrived = before?.result === "missing" && soon(before, written);
-    const held: SettingsRead | undefined = arrived
-      ? settingsRead[index - 2]
-      : before;
-    if (arrived && (!held || held.file === file)) return;
-    add("notable", `The router took new settings.${changes(held, read)}`);
+    if (written === started || (arrived && !held)) return;
+    add(level, `The router took new settings.${changed}`);
   });
   const days = byDay(starts, (at) => at).map((times): UsageEvent => {
     const at = times[times.length - 1];
@@ -198,7 +217,7 @@ function settingsEvents(router: Router): UsageEvent[] {
     return {
       at,
       kind: "router",
-      level: "notable",
+      level: times.length < MANY_STARTS ? "notable" : "look",
       text: `The router started${often}. Its counts of the hour begin at zero.`,
       where,
     };

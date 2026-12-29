@@ -107,6 +107,9 @@ export interface SettingsRead {
   file: string;
   written: number;
 
+  /** Whether settings hold. A router that starts without a file has none. */
+  inForce: boolean;
+
   /** The limits on connections that hold, by the names in the file. */
   connections: Record<string, unknown>;
 
@@ -344,10 +347,12 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
       if (event.event === "memory-router-client-settings") {
         const result = textIn(event, "verdict");
         const blocks = blocksIn(event);
+        const inForce = event.in_force === true;
         // The first line of a router that starts says one of these. So may the
         // first line in days of a router that is idle.
         if (
-          !routers.has(host) && (result === "applied" || result === "missing")
+          !routers.has(host) &&
+          (result === "applied" || (result === "missing" && !inForce))
         ) {
           router.started = written;
         }
@@ -356,6 +361,7 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
           result,
           file: typeof event.sha256 === "string" ? event.sha256 : "",
           written,
+          inForce,
           connections: { ...event.connections ?? {} },
           blocks,
         });
@@ -734,17 +740,27 @@ export const lastLine = (
     ),
   ]);
 
-/**
- * Whether `router` no longer runs: the last thing it wrote is the report of a
- * router that stops, or it has been silent for two hours and another router of
- * its deployment started since.
- */
-function gone(router: Router, { routers }: Deployment, now: number): boolean {
-  const last = lastLine(router);
+/** Whether the last line of `router` is the report of a router that stops. */
+function stopped(router: Router): boolean {
   const report = router.hours.at(-1);
-  if (report && cutShort(report) && report.written === last) return true;
+  return report !== undefined && cutShort(report) &&
+    report.written === lastLine(router);
+}
+
+/**
+ * Whether `router` has been silent for two hours, and another router of its
+ * deployment took its place. The other one starts first, so its start may be up
+ * to an hour before the last line of `router`.
+ */
+function replaced(
+  router: Router,
+  { routers }: Deployment,
+  now: number,
+): boolean {
+  const last = lastLine(router);
+  const from = Math.max(last - HOUR_MS, router.started ?? 0);
   return now - last > COUNTS_MS &&
-    routers.some(({ started }) => (started ?? 0) > last);
+    routers.some(({ started }) => (started ?? 0) > from);
 }
 
 /** The settings that one router holds. */
@@ -758,6 +774,19 @@ export interface Held {
   blocks?: Blocks;
 }
 
+/** The routers of one deployment, by whether they still run. */
+export interface DeploymentHeld {
+  deployment: string;
+  held: Held[];
+
+  /**
+   * The routers that were silent and seem replaced, and when each last wrote.
+   * One that runs but serves nobody looks the same. They are listed for as long
+   * as a router's word on its settings counts.
+   */
+  silent: { router: string; last: number }[];
+}
+
 /**
  * What each router that runs at `now` last said of its settings, by deployment.
  * `usage` holds lines for as long as they are kept, because a router writes one
@@ -766,19 +795,28 @@ export interface Held {
 export const settingsHeld = (
   usage: RouterUsage,
   now: number,
-): { deployment: string; held: Held[] }[] =>
-  usage.deployments.map((deployment) => ({
-    deployment: deployment.name,
-    held: deployment.routers.filter((one) => !gone(one, deployment, now))
-      .map(({ name, settingsRead }) => {
-        const last = settingsRead.at(-1);
-        return {
-          router: name,
-          file: last?.file ?? "",
-          blocks: last?.blocks && blocksAt(last.blocks, now),
-        };
-      }),
-  }));
+): DeploymentHeld[] =>
+  usage.deployments.map((deployment) => {
+    const held: Held[] = [];
+    const silent: DeploymentHeld["silent"] = [];
+    for (const router of deployment.routers) {
+      if (stopped(router)) continue;
+      const last = lastLine(router);
+      if (replaced(router, deployment, now)) {
+        if (now - last <= SETTINGS_COUNT_MS) {
+          silent.push({ router: router.name, last });
+        }
+        continue;
+      }
+      const read = router.settingsRead.at(-1);
+      held.push({
+        router: router.name,
+        file: read?.file ?? "",
+        blocks: read?.blocks && blocksAt(read.blocks, now),
+      });
+    }
+    return { deployment: deployment.name, held, silent };
+  });
 
 /** Whether a router wrote an hourly report within two hours of `now`. */
 export const reportedLately = (usage: RouterUsage, now: number): boolean =>

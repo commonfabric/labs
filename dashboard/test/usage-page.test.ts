@@ -243,9 +243,60 @@ describe("usageEvents()", () => {
       settingsLine(A, "missing", HOUR + index * 60_000),
       settingsLine(A, "applied", HOUR + index * 60_000 + 900),
     ]).flat();
-    expect(texts(eventsOf(...rows, ...rows))).toEqual([
-      `The router started 60 times on this day, the last time at 05:59 UTC. ${NEW_COUNT}`,
-    ]);
+    expect(eventsOf(...rows, ...rows)).toMatchObject([{
+      level: "look",
+      text:
+        `The router started 60 times on this day, the last time at 05:59 UTC. ${NEW_COUNT}`,
+    }]);
+    const levels = (starts: number) =>
+      eventsOf(...rows.slice(0, 2 * starts)).map(({ level }) => level);
+    expect([levels(1), levels(2), levels(3)])
+      .toEqual([["notable"], ["notable"], ["look"]]);
+  });
+
+  it("says what a start changed although the file is the same", () => {
+    const read = (minutes: number, verdict: string, blocks_held: number) =>
+      settingsLine(A, verdict, HOUR + minutes * 60_000, {
+        sha256: verdict === "missing" ? null : "b",
+        connections: blocks_held
+          ? { per_second: 1, burst: 60, enforce: false }
+          : null,
+        blocks_held,
+        blocks_until: Array(blocks_held).fill(HOUR / 1000 + 86_400),
+      });
+    const running = report(A, HOUR - 5 * HOUR_MS, "space", "requests");
+    const change =
+      "The router started again with the same file. No limit on connections holds; the blocks in force went from 1 to 0.";
+    for (
+      const start of [[read(9, "refused", 0)], [
+        read(8, "missing", 0),
+        read(9, "refused", 0),
+      ]]
+    ) {
+      const events = eventsOf(running, read(0, "refused", 1), ...start);
+      expect(events.filter(({ kind }) => kind === "settings")).toMatchObject([
+        { level: "look", text: change },
+        { level: "look" },
+      ]);
+      expect(events.filter(({ kind }) => kind === "router")).toHaveLength(1);
+    }
+  });
+
+  it("tells a file that was away for a while from a start", () => {
+    const running = report(A, HOUR - 5 * HOUR_MS, "space", "requests");
+    const applied = (minutes: number) =>
+      settingsLine(A, "applied", HOUR + minutes * 60_000, { sha256: "a" });
+    const away = (in_force: boolean) =>
+      eventsOf(
+        running,
+        applied(0),
+        settingsLine(A, "missing", HOUR + 60_000, { in_force }),
+        applied(2),
+      ).map(({ kind }) => kind);
+    expect(away(true)).toEqual(["settings"]);
+    expect(away(false)).toEqual(["router", "settings"]);
+    expect(eventsOf(settingsLine(A, "missing", HOUR, { in_force: true })))
+      .toEqual([]);
   });
 
   it("tells new settings from faulty ones, and is silent on the same", () => {
@@ -478,8 +529,12 @@ describe("usagePage()", () => {
     });
 
     it("forgets it when the day ends", () => {
-      expect(now(reachedLine(TODAY - 60_000, 0, "loom", 600, 500)).status)
-        .toBe("good");
+      const yesterday = reachedLine(TODAY - 60_000, 0, "loom", 600, 500);
+      const start = startLine(TODAY + 60_000, 1);
+      const soFar = soFarLine(HOUR, 1, ENDS, "loom", 1, 500);
+      for (const rows of [[yesterday], [yesterday, start], [yesterday, start, soFar]]) {
+        expect(now(...rows).status).toBe("good");
+      }
     });
 
     it("leaves out the service that tries the alert, but for the history", () => {
@@ -642,11 +697,34 @@ describe("usagePage()", () => {
       });
       const stopped = [String(HOUR + 600_000), labels, text];
       expect(table(old, stopped)).toContain("no router is known to run");
+      expect(table(old, stopped, held(A, HOUR + 660_000, "a", 1)))
+        .toContain("<td>1, until T</td>");
       expect(table(old, held(B, HOUR - HOUR_MS, "b", 1)))
         .toContain("<td>memory-router-x</td><td>1, until T</td>");
       // Both may run while one replaces the other.
       expect(table(held(A, HOUR, "a", 2), held(B, HOUR + 1, "b", 1)))
         .toContain(A);
+    });
+
+    it("names a silent router that it leaves out", () => {
+      const at = HOUR - 9 * HOUR_MS;
+      const old = held(A, at - 24 * HOUR_MS, "a", 2);
+      const last = report(A, at - HOUR_MS, "space", "requests");
+      // The new router starts before the old one goes.
+      const both = table(old, last, held(B, at - 600_000, "b", 1));
+      expect(both).toContain("<td>memory-router-x</td><td>1, until T</td>");
+      expect(both).toContain(
+        `<td>${A}</td><td>left out: silent since 2026-12-21 20:01 UTC, and probably replaced</td>`,
+      );
+      // A start long before the last line replaces nothing.
+      expect(table(old, held(B, at - 2 * HOUR_MS, "b", 1), last))
+        .toContain("its routers hold different settings");
+      // Of two that started together and serve nobody, one is always kept.
+      expect(table(held(A, at, "a", 1), held(B, at + 240_000, "a", 1)))
+        .toContain("<td>memory-router-x</td><td>1, until T</td>");
+      const days = 3 * 24 * HOUR_MS;
+      expect(table(held(A, at - days, "a", 1), held(B, at - days + 1, "a", 1)))
+        .not.toContain("left out");
     });
   });
 
