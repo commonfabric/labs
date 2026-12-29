@@ -3158,9 +3158,8 @@ async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()>
 
 fn assert_review_snapshot(payload: &[u8], slice: &[u8]) {
     // These controls disclose a title and no space acts. The three digests
-    // precede the empty list of acts in the signed review.
-    let fields = payload.strip_suffix(&0u32.to_le_bytes()).unwrap();
-    let digests = fields.last_chunk::<96>().unwrap();
+    // end the signed review.
+    let digests = payload.last_chunk::<96>().unwrap();
     assert_eq!(sha256(slice), digests[..32]);
 }
 

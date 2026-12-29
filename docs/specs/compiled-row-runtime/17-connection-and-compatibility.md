@@ -123,7 +123,9 @@ named features.
   `d52-compact` in `welcome`. A client listing only `d52` for signed
   interactions receives `update-required` naming `d52-compact`. A server
   without the required feature refuses the open with `features` (CONN-7).
-  With `signed-acts`, a session signs the terms of a membership act
+  The server includes `signed-acts` in every signed session's `welcome`,
+  even with a custom offer list. With `signed-acts`, a session signs the
+  terms of a membership act
   ([SPACE-25](21-spaces-and-membership.md)). A review without acts ends
   at the input digest (tag 1). A review with acts uses tag 5 and appends
   the count and the acts to both the message and the signed bytes. A

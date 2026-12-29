@@ -14,7 +14,7 @@ use crate::interconnect::{
 use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
-    lifecycle::{D52_COMPACT, Lease, refuse},
+    lifecycle::{D52_COMPACT, Lease, SIGNED_ACTS, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
     resolve::RoutedSession,
 };
@@ -275,6 +275,9 @@ fn authenticate(
         }
         for (enabled, name) in [
             (lease.signed, "d52"),
+            // Every signed session needs the membership format, even with
+            // a custom deployment offer list.
+            (lease.signed, SIGNED_ACTS),
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
