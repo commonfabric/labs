@@ -836,6 +836,9 @@ export interface RowTransportListener {
 
 /** A reconnectable, binary, ordered connection owned by one host. */
 export interface RowTransport {
+  /** The transport needs the server's row ID to address a press on an item. */
+  readonly requiresStoredOwner?: boolean;
+
   /** Authenticated limits for this connection. */
   readonly welcome?: Welcome;
 
@@ -866,6 +869,8 @@ export interface RowTransport {
  * replacement on reconnect.
  */
 export class WebSocketRowTransport implements RowTransport {
+  readonly requiresStoredOwner = true;
+
   #listener: RowTransportListener | undefined;
   #socket: WebSocket | undefined;
   #removeSocketListeners: (() => void) | undefined;

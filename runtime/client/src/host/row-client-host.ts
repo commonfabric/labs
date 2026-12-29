@@ -470,6 +470,12 @@ export class RowClientHost {
     { subId: number; mounted: () => boolean }
   >();
 
+  /** How many items the renderer had inserted before each unanswered event. */
+  readonly #insertionsBeforeEvent = new Map<
+    string,
+    { before: number; space: string; instance: string | undefined }
+  >();
+
   /** Gestures from the first press on that waits for an answer. */
   readonly #line = new GestureLine();
 
@@ -1288,6 +1294,14 @@ export class RowClientHost {
           sub.positions?.generation ?? 0n,
           independentOf,
         );
+        if (this.#options.transport.requiresStoredOwner) {
+          const { space, instance } = sub.view;
+          this.#insertionsBeforeEvent.set(invocation.clientEventId, {
+            before: this.#renderer.insertions,
+            space,
+            instance,
+          });
+        }
         signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
           if (displays.start(event, invocation.clientEventId)) {
@@ -1368,9 +1382,29 @@ export class RowClientHost {
       }
       return reply;
     };
+    // A filter can first show a predicted row well after the press that
+    // created it. The signed target needs its stored ID (CLIENT-39). Wait
+    // only for events of this instance that preceded the item's appearance.
+    const inserted = this.#insertionsBeforeEvent.size
+      ? this.#renderer.insertedAt(event.instance)
+      : undefined;
+    const waitsForItem = () => {
+      if (inserted === undefined) return false;
+      const view = this.#subscriptions.get(event.subId)?.view;
+      if (!view) return false;
+      for (
+        const { before, space, instance } of this.#insertionsBeforeEvent
+          .values()
+      ) {
+        if (before >= inserted) break;
+        if (space === view.space && instance === view.instance) return true;
+      }
+      return false;
+    };
+    const predictedItem = waitsForItem();
     const gesture: Gesture = {
       waits: () =>
-        this.#drawing !== undefined ||
+        this.#drawing !== undefined || predictedItem && waitsForItem() ||
         press !== undefined && epoch === this.#recoveryEpoch &&
           (this.#awaits(repeated()) || press.waits()),
       run: () => {
@@ -1382,7 +1416,9 @@ export class RowClientHost {
         // The reply to a gesture also contains what the core has yet to
         // paint. Paint that first, so that it cannot pass for the gesture's
         // result. A press then also names a new row as the server does.
-        const painted = edits.open || press ? this.#tick() : undefined;
+        const painted = edits.open || press || predictedItem
+          ? this.#tick()
+          : undefined;
         const entered = painted ? painted.then(submit) : submit();
         // The sign of a gesture that made no event ends here.
         if (entered) return entered.finally(() => signs.finish(event));
@@ -3216,6 +3252,9 @@ export class RowClientHost {
     const waits = (id: string) => this.#pending.hasTransmission(id);
     this.#renderer.pendingDisplays.clear((id) => !waits(id));
     this.#renderer.pendingSigns.clear(waits);
+    for (const id of this.#insertionsBeforeEvent.keys()) {
+      if (!waits(id)) this.#insertionsBeforeEvent.delete(id);
+    }
   }
 
   #cancel(id: string): void {

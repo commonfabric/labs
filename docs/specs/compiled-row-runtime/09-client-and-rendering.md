@@ -650,6 +650,13 @@ instance of the sub-pattern's template per item.
   entering the window, and through a remount.
 - **CLIENT-39.** An event from an item names the verb and the owning row. Two
   items of one list that bind the same verb send events for different rows.
+  When the connection needs the stored row identifier, a gesture on an item
+  waits for unanswered events of the same instance that preceded the item's
+  appearance. One of them may have created the row, even if a filter first
+  showed it later. The browser applies their answers before entering the
+  gesture, and later gestures wait behind it. A connection that accepts the
+  creating event and allocation site can send the gesture with that
+  dependency (CLIENT-44).
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.

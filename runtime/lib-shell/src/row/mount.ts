@@ -383,6 +383,7 @@ export async function mountPattern(
         },
       },
       transport: {
+        requiresStoredOwner: live.requiresStoredOwner,
         listen: live.listen.bind(live),
         close: live.close.bind(live),
         deliverySequence: live.deliverySequence.bind(live),

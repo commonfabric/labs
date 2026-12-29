@@ -97,6 +97,8 @@ class TestScheduler implements Clock, FrameScheduler {
 }
 
 class MemoryTransport implements RowTransport {
+  constructor(readonly requiresStoredOwner = false) {}
+
   welcome?: RowTransport["welcome"];
   listener?: RowTransportListener;
   connected = true;
@@ -277,6 +279,7 @@ function fixture(
       | "renderer"
     >
     & {
+      requiresStoredOwner?: boolean;
       callerOwnedCore?: boolean;
       paired?: boolean;
       pendingDisplay?: boolean;
@@ -286,6 +289,7 @@ function fixture(
     },
 ) {
   const {
+    requiresStoredOwner,
     callerOwnedCore,
     releaseCore,
     onLoadingChange,
@@ -297,7 +301,7 @@ function fixture(
     ...limits
   } = options ?? {};
   const { document, root } = testDom();
-  const transport = new MemoryTransport();
+  const transport = new MemoryTransport(requiresStoredOwner);
   const scheduler = new TestScheduler();
   const entries: CoreEntry[] = [];
   const deliveries: KnownServerMessage[] = [];
@@ -630,6 +634,16 @@ function fixture(
     errors,
     open,
     show,
+    pressItem(instance: number, result: SubmitResult) {
+      gestures.push(result);
+      host.submit({
+        subId: 1,
+        instance,
+        bindingIndex: 0,
+        eventType: "click",
+        handles: {},
+      });
+    },
     submit,
     type,
     typed: () => root.elements("cf-input")[0]?.value,
@@ -3056,6 +3070,128 @@ describe("host", () => {
       expect(f.transport.events().slice(4)).toEqual([event("d")]);
     });
 
+    it("waits for the stored row of a predicted item before entering its press", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("plant"),
+        changes: item("provisional", 2, "Tulip"),
+      });
+      const flower = f.root.elements("li")[0];
+      const stored = Uint8Array.fromHex(newHash);
+      f.pressItem(2, {
+        subId: 1,
+        event: event("choose", [], "space", stored),
+        changes: [setHole(2, 0, "Chosen")],
+      });
+      f.submit({ event: event("water"), changes: [] });
+      expect(f.submissions).toEqual(["commit"]);
+      f.stage([{
+        kind: "Rekey",
+        list: rootList,
+        from: "provisional",
+        to: newHash,
+      }]);
+      f.entries.length = 0;
+      f.transport.receive(frame(2n, [committed("plant")]));
+      expect(f.entries).toEqual(["deliver", "tick", "submit", "submit"]);
+      expect(f.root.elements("li")[0]).toBe(flower);
+      expect(flower?.textContent).toBe("Chosen");
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["plant", "choose", "water"].map(id));
+      expect(f.transport.events()[1]?.owningRow).toEqual(stored);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps a press on a confirmed item independent of a predicted insertion", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({ changes: item("stored", 2, "Tulip") });
+      f.submit({ event: event("plant"), changes: item("pending", 3, "Rose") });
+      f.pressItem(2, { subId: 1, event: event("choose"), changes: [] });
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["plant", "choose"].map(id));
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("waits when a filter first shows a predicted row on a later tick", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({ event: event("create"), changes: [] });
+      f.stage(item("pending", 3, "Tulip"));
+      f.transport.receive(frame(2n));
+      f.scheduler.paint();
+      f.pressItem(3, { subId: 1, event: event("choose"), changes: [] });
+      expect(f.submissions).toHaveLength(1);
+      f.stage([{
+        kind: "Rekey",
+        list: rootList,
+        from: "pending",
+        to: "stored",
+      }]);
+      f.transport.receive(frame(3n, [committed("create")]));
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["create", "choose"].map(id));
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    for (const space of ["space", "other"]) {
+      const shares = space === "space";
+      it(
+        shares
+          ? "waits for a row that another view of the instance predicted"
+          : "does not wait for events of an instance in another space",
+        async () => {
+          const f = fixture(undefined, { requiresStoredOwner: true });
+          f.show();
+          f.open(2, space);
+          f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+          f.scheduler.paint();
+          f.submit({ event: event("create", [], space), changes: [] }, 2);
+          f.stage(item("flower", 3, "Tulip"));
+          f.transport.receive(frame(3n));
+          f.scheduler.paint();
+          f.pressItem(3, { subId: 1, event: event("choose"), changes: [] });
+          expect(f.submissions).toHaveLength(shares ? 1 : 2);
+          f.transport.receive(frame(4n, [committed("create")]));
+          expect(f.submissions).toHaveLength(2);
+          expect(f.errors).toEqual([]);
+          await f.host.close();
+        },
+      );
+    }
+
+    it("waits across a remount of the same predicted row", async () => {
+      const f = fixture(undefined, { requiresStoredOwner: true });
+      f.show();
+      f.submit({
+        event: event("create"),
+        changes: item("pending", 2, "Tulip"),
+      });
+      f.submit({
+        changes: [
+          { kind: "ListRemove", list: rootList, key: "pending" },
+          ...item("pending", 3, "Tulip"),
+        ],
+      });
+      f.pressItem(3, { subId: 1, event: event("choose"), changes: [] });
+      expect(f.submissions).toHaveLength(2);
+      f.stage([{
+        kind: "Rekey",
+        list: rootList,
+        from: "pending",
+        to: "stored",
+      }]);
+      f.transport.receive(frame(2n, [committed("create")]));
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual(["create", "choose"].map(id));
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("rekeys a committed prediction in one paint and retains its DOM node and dependent edit", () => {
       const f = fixture();
       f.show();
@@ -3065,7 +3201,8 @@ describe("host", () => {
         changes: item("provisional", 2, "new"),
       });
       const node = f.root.elements("li")[0];
-      f.submit({
+      f.pressItem(2, {
+        subId: 1,
         event: event("edit", ["create"], "space", cause),
         changes: [setHole(2, 0, "edited")],
       });
