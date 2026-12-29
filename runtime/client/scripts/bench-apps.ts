@@ -15,7 +15,7 @@ import {
   run,
   withServer,
 } from "../integration/browser.ts";
-import { parseAddressStrict } from "../src/address/mod.ts";
+import { parseAddressStrict, rowPath } from "../src/address/mod.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import { arm, calibrate, network, transport } from "./bench-chrome.ts";
 import { admit } from "./bench-pages-visitors.ts";
@@ -427,7 +427,7 @@ export interface Prepared {
 }
 
 const urlOf = (local: string, path: string) =>
-  `http://${local}/` + encodeURIComponent("cf://" + local + path);
+  `http://${local}` + rowPath(`cf://${local}${path}`, false, local);
 
 /** Runs `step`. When it fails, prints what each open page showed. */
 async function explained(browser: Browser, step: () => Promise<void>) {
@@ -583,14 +583,17 @@ export async function prepareApps(
   };
 }
 
-/** Times one round of an app: a first visit, a reload, and a change. */
+/**
+ * Times one round of an app: a first visit, a reload, and a change. `added` is
+ * what the change leaves on the page when it is not taken back.
+ */
 async function round(
   app: App,
   author: Tab,
   other: Tab,
   url: string,
   n: number,
-): Promise<Record<Step, Timed>> {
+): Promise<{ samples: Record<Step, Timed>; added?: Target }> {
   const open = await author.navigate(() => author.page.goto(url));
   await author.settled();
   const reload = await author.navigate(() => author.page.reload());
@@ -623,7 +626,10 @@ async function round(
     if (undone) await Promise.all([author.painted(), other.painted()]);
     await Promise.all([author.settled(), other.settled()]);
   }
-  return { open, reload, author: mine, other: theirs };
+  return {
+    samples: { open, reload, author: mine, other: theirs },
+    ...(!undo && { added: target }),
+  };
 }
 
 /** Times the apps on a copy of a prepared server. One round is discarded. */
@@ -665,16 +671,21 @@ export async function timeApps(
           for (const [name, app] of appList) {
             const { path, personal } = installed[name];
             const url = urlOf(local, path);
-            const other = await visit(
-              local,
-              files[personal ? 0 : 1],
-              app.shown(messages),
-            );
+            let shown = app.shown(messages);
+            const other = await visit(local, files[personal ? 0 : 1], shown);
             await other.navigate(() => other.page.goto(url));
             for (let n = 0; n <= iterations; n++) {
               // Each round is the first visit of a signed-in device to the app.
-              const author = await visit(local, files[0], app.shown(messages));
-              const samples = await round(app, author, other, url, n);
+              const author = await visit(local, files[0], shown);
+              const { samples, added } = await round(
+                app,
+                author,
+                other,
+                url,
+                n,
+              );
+              // The next visit is complete when it shows the newest data.
+              shown = added ?? shown;
               await author.page.context().close();
               if (!n) continue;
               for (const step of steps) times[name][step].push(samples[step]);
