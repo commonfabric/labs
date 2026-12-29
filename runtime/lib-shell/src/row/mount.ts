@@ -420,10 +420,13 @@ export async function mountPattern(
           return true;
         },
       },
-      recoverEvents(recovered) {
+      recoverEvents(recovered, newSession) {
         settleRecovered = recovered;
-        recovery = session.reconnected(forwardRecovered);
         const { socket } = current;
+        recovery = session.reconnected(
+          forwardRecovered,
+          newSession ? socket : undefined,
+        );
         return recovery.catch((error) => {
           // The next connection checks the actions again.
           if (socket.readyState === WebSocket.OPEN) throw error;

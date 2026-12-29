@@ -942,7 +942,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         : { before: "welcome", message };
     };
 
-    it(`stops after a \`${kind}\` with an unknown reason, and waits for the person (T-CONN-17)`, async () => {
+    it(`stops after a \`${kind}\` with an unknown reason, and waits for the person (T-CONN-18)`, async () => {
       await exerciseInstance(draft, async (page) => {
         await page.locator("cf-input input").waitFor();
         const { opened } = await cutConnections(
@@ -965,7 +965,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       });
     });
 
-    it(`connects again after a \`${kind}\` with an unknown reason that states a time (T-CONN-17)`, async () => {
+    it(`connects again after a \`${kind}\` with an unknown reason that states a time (T-CONN-18)`, async () => {
       await exerciseInstance(draft, async (page) => {
         await page.locator("cf-input input").waitFor();
         const { opened } = await cutConnections(page, [cut(2_000)]);

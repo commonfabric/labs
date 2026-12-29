@@ -950,7 +950,7 @@ describe("host", () => {
           kind: "undisclosed",
           generation: 1n,
         }],
-        ["answer the client does not know (T-CONN-18)", { kind: "unknown" }],
+        ["answer the client does not know (T-CONN-19)", { kind: "unknown" }],
       ] as const
     ) {
       it("returns no text whose " + answer, async () => {
@@ -3004,6 +3004,31 @@ describe("host", () => {
       expect(f.entries.filter((entry) => entry === "deliver")).toHaveLength(2);
       expect(f.errors).toEqual([]);
     });
+
+    for (const cause of ["sequence gap", "position reset"] as const) {
+      it(`sends an event with an unknown answer again only in the next session, and not after a ${cause} (T-CONN-19)`, async () => {
+        const f = fixture();
+        f.show();
+        const [unclear, later] = [event("unclear"), event("later")];
+        f.submit({ event: unclear, changes: [] });
+        f.submit({ event: later, changes: [] });
+        const { clientEventId } = unclear;
+        f.transport.receive(frame(2n, [{ kind: "unknown", clientEventId }]));
+        if (cause === "sequence gap") f.transport.receive(frame(4n));
+        else {
+          f.transport.listener!.connected(false);
+          f.transport.listener!.connected(true, "positionReset");
+        }
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!, 5n));
+        expect(f.transport.events()).toEqual([unclear, later, later]);
+
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        f.transport.receive(first(f.transport.subscriptions().at(-1)!));
+        expect(f.transport.events().slice(3)).toEqual([unclear, later]);
+        await f.host.close();
+      });
+    }
 
     it("correlates subscribe catch-up deltas on reconnect and gap recovery", () => {
       const f = fixture();

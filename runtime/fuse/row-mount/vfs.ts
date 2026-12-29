@@ -168,6 +168,12 @@ export class RowMountVfs {
   >();
   readonly #recovered = new Map<string, { did: string; result: unknown }>();
   readonly #unsettled = new Map<string, Pending>();
+
+  /**
+   * Unsettled events that this session answered in a way that this client does
+   * not know. It does not send them again in this session (CONN-28).
+   */
+  readonly #unclear = new Set<string>();
   readonly #outcomes = new Map<bigint, Map<string, EventOutcome>>();
   readonly #views = new Map<string, Promise<View>>();
   readonly #denied = new Set<string>();
@@ -211,8 +217,11 @@ export class RowMountVfs {
           await this.#settle(pending);
           continue;
         }
-        const state = await this.#session.outcome(event);
+        const state = this.#unclear.has(id)
+          ? { kind: "unknown" } as const
+          : await this.#session.outcome(event);
         this.#check(did);
+        if (state.kind === "unknown") this.#unclear.add(id);
         if (state.kind === "found") {
           const receipt = { ...state.outcome, clientEventId: id };
           this.#record(pending, receipt);
@@ -242,6 +251,7 @@ export class RowMountVfs {
     }
     this.#session.close();
     this.#denied.clear();
+    this.#unclear.clear();
     this.#bootstrap = peer.bootstrap;
     this.#session = new MountSession(peer, () => this.#reset());
   }
@@ -415,6 +425,7 @@ export class RowMountVfs {
     const did = pending.path.split("/")[1];
     await this.#ensureConnected();
     this.#check(did);
+    if (this.#unclear.has(id)) throw new MountError("EIO");
     if (event.kind === "save") return await this.#settle(pending);
     const found = await this.#session.resolve(
       this.#address(did, event.instance),
@@ -514,7 +525,8 @@ export class RowMountVfs {
 
   #record({ event, path, handle }: Pending, response: EventOutcome) {
     if (event.kind !== "event") throw new MountError("EIO");
-    if (response.kind !== "busy") this.#finish(event.clientEventId);
+    if (response.kind === "unknown") this.#unclear.add(event.clientEventId);
+    else if (response.kind !== "busy") this.#finish(event.clientEventId);
     const receipts = this.#outcomes.get(handle) ??
       new Map<string, EventOutcome>();
     receipts.set(event.instance + path, response);

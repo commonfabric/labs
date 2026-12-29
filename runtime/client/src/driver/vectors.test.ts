@@ -91,7 +91,7 @@ describe("T-CONN-1", () => {
     for (const vector of vectors.accepted) check(vector);
   });
 
-  it("reads a reason and an outcome that no version defines as unknown (T-CONN-17, T-CONN-18)", () => {
+  it("reads a reason and an outcome that no version defines as unknown (T-CONN-18, T-CONN-19)", () => {
     for (const vector of vectors.unknown) check(vector);
   });
 

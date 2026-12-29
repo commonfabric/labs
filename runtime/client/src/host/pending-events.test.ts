@@ -122,10 +122,10 @@ describe("pending-events", () => {
     expect(await sent(open())).toEqual([encodeMessage(again)]);
   });
 
-  it("keeps an event with an unknown answer until the next connection, and sends the later ones (T-CONN-18)", () => {
+  it("keeps an event with an unknown answer until the next session, and sends the later ones (T-CONN-19)", () => {
     const queue = new PendingEvents();
     const [first, ...later] = events();
-    queue.add(1, first);
+    queue.add(1, first, labels[0]);
     const wire: string[] = [];
     const flush = () =>
       queue.flush(1, new Map(), (bytes) => {
@@ -138,22 +138,33 @@ describe("pending-events", () => {
       kind: "unknown",
       clientEventId: first.clientEventId,
     } as const;
+    expect(queue.waiting).toHaveLength(1);
     queue.settle([unknown], 1);
     expect(queue.pending).toBe(false);
+    expect(queue.waiting).toEqual([]);
+    expect(queue.actions).toHaveLength(1);
     expect(queue.hasTransmission(first.clientEventId)).toBe(false);
 
     for (const event of later) queue.add(1, event);
     flush();
     expect(wire).toEqual(events().map((e) => e.clientEventId));
 
-    queue.disconnect([]);
-    queue.resend();
-    flush();
-    expect(wire.slice(events().length))
-      .toEqual(events().map((e) => e.clientEventId));
+    // A gap or a position reset sends events again in the same session.
+    const again = () => {
+      wire.length = 0;
+      queue.disconnect([]);
+      const { events } = queue.uncertain();
+      expect(events).toEqual([]);
+      queue.resend();
+      flush();
+      return wire;
+    };
+    expect(again()).toEqual(later.map((e) => e.clientEventId));
+    queue.nextSession();
+    expect(again()).toEqual(events().map((e) => e.clientEventId));
   });
 
-  it("keeps an event with an unknown answer in the journal (T-CONN-18)", async () => {
+  it("keeps an event with an unknown answer in the journal (T-CONN-19)", async () => {
     const disk = storage();
     const open = () => new PendingEventsStore("server", "actor", "tab", disk);
     const [event] = events();
@@ -558,7 +569,7 @@ describe("pending-events", () => {
       expect(await sent(open())).toEqual([encodeMessage(event)]);
     });
 
-    it("neither sends nor drops an event whose lookup has an unknown answer (T-CONN-18)", async () => {
+    it("neither sends nor drops an event whose lookup has an unknown answer (T-CONN-19)", async () => {
       const { queue, event, open } = await restart();
       const unknown = { kind: "unknown" } as const;
       expect(
