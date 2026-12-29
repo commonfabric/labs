@@ -42,6 +42,9 @@ fn binary() -> &'static Path {
 }
 
 fn build_server() -> PathBuf {
+    if let Some(bin) = std::env::var_os("CF_TEST_BIN_DIR") {
+        return PathBuf::from(bin).join("commonfabric-row-server");
+    }
     let dir = Path::new(env!("CARGO_BIN_EXE_cf")).parent().unwrap();
     let mut build = Command::new(env!("CARGO"));
     build.args([
@@ -3698,10 +3701,10 @@ fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
     session.close();
 }
 
-/// A server allows one session 64 subscriptions by default.
+/// A server allows one session 256 subscriptions by default.
 #[test]
 fn a_session_follows_more_views_than_one_server_session_allows() {
-    const FOLLOWS: u64 = 100;
+    const FOLLOWS: u64 = 257;
     let s = Server::start();
     let (space, saved) = release_fixture(&s);
     let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]

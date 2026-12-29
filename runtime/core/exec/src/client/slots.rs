@@ -217,6 +217,18 @@ impl Trees {
         self.trees.contains_key(&id)
     }
 
+    /// Child plans needed to interpret gestures on this paint.
+    pub(super) fn painted_plans(&self) -> impl Iterator<Item = PlanHash> + '_ {
+        self.trees.values().flat_map(|tree| {
+            let composed = tree.active.iter().map(|context| context.hash);
+            let projected = tree
+                .windows
+                .iter()
+                .flat_map(|windows| windows.parts().map(|part| part.root.plan));
+            composed.chain(projected)
+        })
+    }
+
     /// Resolves a committed gesture against its originating child mount.
     pub(super) fn session_world(&self, event: &Pending) -> Option<&World> {
         self.trees
@@ -434,6 +446,7 @@ impl Trees {
                     | Change::ListReason { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
+                    | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
                     | Change::Outdated

@@ -171,6 +171,7 @@ impl ReadGate {
 
     pub(super) fn close(&self) {
         self.state.lock().expect("read gate").closed = true;
+        self.combined.close();
         self.changed.notify_all();
     }
 

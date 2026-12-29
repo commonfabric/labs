@@ -79,7 +79,10 @@ pub struct BrowserPolicy {
 pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
 
 const BUDGET: u64 = 1_048_576;
-const MAX_PLANS: usize = 32;
+/// Maximum number of distinct plans installed in a browser core.
+pub const MAX_PLANS: usize = 256;
+/// Maximum total size of installed executables in a browser core.
+pub const MAX_INSTALLED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING: usize = 1024;
 const MAX_SUBSCRIPTIONS: usize = 256;
 const MAX_ROWS: usize = 65_536;
@@ -532,6 +535,7 @@ pub struct BrowserCore {
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, SharedPlan>,
+    plan_bytes: PlanMap<PlanHash, usize>,
     snapshots: PlanMap<u32, Snapshot>,
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
@@ -589,6 +593,22 @@ impl BrowserCore {
         plans: &mut PlanMap<PlanHash, SharedPlan>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
+        // Charge each executable once. A delivery can fail after verification,
+        // so the committed plan table decides which charges carry forward.
+        self.plan_bytes.retain(|hash, _| plans.contains_key(hash));
+        for entry in &incoming {
+            if !plans.contains_key(&entry.hash) {
+                self.plan_bytes.insert(entry.hash, entry.bytes.len());
+                if self.plan_bytes.len() > MAX_PLANS {
+                    self.limit = Some(("plans", MAX_PLANS as u64));
+                    return Err(Refusal::Limit);
+                }
+            }
+        }
+        if self.plan_bytes.values().sum::<usize>() > MAX_INSTALLED_BYTES {
+            self.limit = Some(("plan-bytes", MAX_INSTALLED_BYTES as u64));
+            return Err(Refusal::Limit);
+        }
         let result = install_plans(plans, incoming);
         match result {
             Err(Refusal::Limit) => self.limit = Some(("plans", MAX_PLANS as u64)),
@@ -2689,6 +2709,38 @@ impl BrowserCore {
             }
         });
         self.subscriptions.unsubscribe(id, &mut self.staged);
+        let mut pending = Vec::new();
+        // A gesture in flight can still name either of the last two paints,
+        // even after a replacement baseline installed a different plan.
+        pending.extend(self.trees.painted_plans());
+        for (&sub, earlier) in &self.earlier {
+            pending.extend(earlier.mounts.root(sub).map(|root| root.plan));
+            pending.extend(earlier.trees.painted_plans());
+        }
+        for (&sub, snapshot) in &self.snapshots {
+            pending.extend(self.subscriptions.root(sub).map(|root| root.plan));
+            let policy = &snapshot.policy;
+            pending.push(snapshot.request.plan);
+            pending.extend(policy.targets.keys().copied());
+            pending.extend(policy.children.keys().copied());
+            pending.extend(policy.members.values().copied());
+            pending.extend(policy.mounts.iter().flatten().map(|m| m.plan));
+        }
+        pending.extend(self.pending.iter().map(|event| event.plan));
+        let mut used = PlanSet::new();
+        while let Some(hash) = pending.pop() {
+            if used.insert(hash)
+                && let Some(plan) = self.plans.get(&hash)
+            {
+                for sub in plan.verified().executable().sub_plans.values() {
+                    if let SubPlanTarget::Plan { hash } = sub.target {
+                        pending.push(hash);
+                    }
+                }
+            }
+        }
+        self.plans.retain(|hash, _| used.contains(hash));
+        self.plan_bytes.retain(|hash, _| used.contains(hash));
     }
 
     /// Ends the authenticated session and unmounts every subscription.
@@ -4012,6 +4064,103 @@ mod tests {
         .unwrap();
         assert!(!read(&mut core, 0).rows.contains_key(&key(1)));
         assert!(core.snapshots[&1].classes.is_empty());
+    }
+
+    #[test]
+    fn removing_the_last_subscription_releases_its_plan() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let plan = fixture::fixture();
+        core.first(fixture::baseline(&plan)).unwrap();
+        let mut next = fixture::baseline(&plan);
+        next.sequence = 2;
+        next.subscription.id = 2;
+        next.plans.clear();
+        core.first(next).unwrap();
+        core.unsubscribe(1);
+        assert_eq!(core.held_plan_hashes(None).count(), 1);
+        core.unsubscribe(2);
+        assert_eq!(core.held_plan_hashes(None).count(), 0);
+    }
+
+    #[test]
+    fn removing_a_part_keeps_the_plan_of_a_gesture_in_flight() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let first = fixture::fixture();
+        core.first(fixture::baseline(&first)).unwrap();
+        let mut next = fixture::baseline(&first);
+        next.sequence = 2;
+        next.subscription.id = 2;
+        next.plans.clear();
+        core.first(next).unwrap();
+        core.tick(10_000.).unwrap();
+        // A new baseline of the same view keeps its previous drawing for
+        // gestures that the person made before that baseline was painted.
+        core.first(First {
+            sequence: 3,
+            request_id: 3,
+            ..fixture::baseline(&first)
+        })
+        .unwrap();
+        core.tick(10_000.).unwrap();
+        assert!(core.earlier[&1].mounts.root(1).is_some());
+        let mut second = first.clone();
+        second
+            .interface
+            .verbs
+            .get_mut(&VerbId(0))
+            .unwrap()
+            .name
+            .current = "put".into();
+        core.first(First {
+            sequence: 4,
+            request_id: 4,
+            ..fixture::baseline(&second)
+        })
+        .unwrap();
+        // The new plan is installed, but the browser has not painted it yet.
+        core.unsubscribe(2);
+        assert_eq!(core.held_plan_hashes(None).count(), 2);
+        core.unsubscribe(1);
+        assert_eq!(core.held_plan_hashes(None).count(), 0);
+    }
+
+    #[test]
+    fn a_page_limits_installed_bytes_across_its_subscriptions() {
+        use crate::browser_fixture as fixture;
+        let mut core = BrowserCore::default();
+        let plan = fixture::fixture();
+        let mut first = fixture::baseline(&plan);
+        first.plans.push(PlanBytes {
+            hash: PlanHash([0; 32]),
+            bytes: vec![0; MAX_INSTALLED_BYTES],
+        });
+        assert_eq!(core.first(first), Err(Refusal::Limit));
+        assert_eq!(
+            core.take_limit(),
+            Some(("plan-bytes", MAX_INSTALLED_BYTES as u64))
+        );
+        core.first(fixture::baseline(&plan)).unwrap();
+        assert_eq!(core.held_plan_hashes(None).count(), 1);
+    }
+
+    #[test]
+    fn a_page_holds_256_distinct_plans() {
+        let mut plans = PlanMap::new();
+        let bytes = |id: u16| {
+            let mut plan = crate::browser_fixture::fixture();
+            plan.header.lineage = LineageId(id.to_le_bytes().repeat(16).try_into().unwrap());
+            PlanBytes {
+                hash: executable_hash(&plan).unwrap(),
+                bytes: encode_executable(&plan).unwrap(),
+            }
+        };
+        install_plans(&mut plans, (1..=256).map(bytes).collect()).unwrap();
+        assert_eq!(
+            install_plans(&mut plans, vec![bytes(257)]),
+            Err(Refusal::Limit)
+        );
     }
 
     #[test]

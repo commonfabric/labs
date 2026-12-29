@@ -25,9 +25,11 @@ pub const PRIVATE: u32 = 2;
 pub const AUTHOR: u32 = 3;
 pub const MODEL: u32 = 4;
 
+/// The person who asks may read this class.
 pub fn team() -> Atom {
-    Atom::Service("team".into())
+    Atom::User(did(&USER.0))
 }
+/// The person who asks may not read this class.
 pub fn private() -> Atom {
     Atom::Service("private".into())
 }
@@ -47,14 +49,13 @@ pub fn sinks() -> BTreeMap<Id, SinkSpec> {
         SINK,
         SinkSpec {
             sink_id: SINK,
-            ceiling: model().confidentiality,
             integrity: model().integrity,
-            response_confidentiality: vec![],
             repeatable: true,
             idempotent: true,
             max_retries: 1,
+            max_requests: 64,
             max_response_bytes: LIMIT,
-            recipient: Default::default(),
+            recipient: commonfabric_core_kernel::Recipient::Service,
         },
     )]
     .into()
