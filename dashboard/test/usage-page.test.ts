@@ -249,6 +249,36 @@ describe("usagePage()", () => {
       .toContain("5 of 100");
   });
 
+  it("shows the router that used the most of each limit", () => {
+    const used = (host: string, max: number) =>
+      report(host, HOUR, "everything", "requests", { max, ceiling: 100 });
+    const B = "memory-router-x-bbbb";
+    for (const [a, b] of [[5, 30], [30, 5]]) {
+      const rows = rowsWith(
+        page([used(A, a), used(B, b)]).body,
+        "all clients together, requests",
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toContain("30 of 100");
+    }
+  });
+
+  it("lists no routers when none has reported", () => {
+    const { body } = page([]);
+    expect(body).toContain("No router reported use");
+    expect(body).not.toContain("blocks in force");
+  });
+
+  it("names a passed AI limit once, also after a restart", () => {
+    const { body } = page([quiet], [
+      reachedLine(HOUR, 0, "loom", 600, 500),
+      startLine(HOUR + 60_000, 1),
+      reachedLine(HOUR + 120_000, 1, "loom", 700, 500),
+    ]);
+    expect(body.match(/AI: loom passed the daily limit/g)).toHaveLength(1);
+    expect(body.match(/Loom reached the daily limit/g)).toHaveLength(2);
+  });
+
   it("is gray while a source cannot be read, and does not call that good", () => {
     const { body, status } = usagePage({
       routers: routersOf(quiet),

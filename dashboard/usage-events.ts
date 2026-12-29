@@ -90,8 +90,7 @@ const CONNECTIONS: Record<string, string> = {
 };
 
 /** What the lines say of the difference between two settings. */
-function changes(before: SettingsRead | undefined, now: SettingsRead): string {
-  if (!before) return "";
+function changes(before: SettingsRead, now: SettingsRead): string {
   const said = Object.entries(CONNECTIONS).flatMap(([field, name]) => {
     const [old, next] = [before.connections[field], now.connections[field]];
     if (old === next) return [];
