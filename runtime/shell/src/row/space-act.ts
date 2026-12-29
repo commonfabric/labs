@@ -43,7 +43,13 @@ import {
   resumeRun,
   stepId,
 } from "./leave.ts";
-import { committed, reviewMembership, reviewRows } from "./members.ts";
+import {
+  committed,
+  creationError,
+  installed as checkInstallation,
+  reviewMembership,
+  reviewRows,
+} from "./members.ts";
 import {
   type Connect,
   directoryFor,
@@ -617,9 +623,7 @@ async function install(
       condition: { kind: "first" },
       clientEventId: id("save"),
     });
-    if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
-      throw new Error("Room installation refused");
-    }
+    checkInstallation(result);
   }
   const address = rootAddress(did);
   const current = await driver.resolve(address);
@@ -735,10 +739,15 @@ async function driveRoom(
           requestId: connection.nextRequest(),
           genesis: room.genesis,
         });
-        if (
-          response.kind !== "created" || response.result.kind !== "created" ||
-          response.result.space !== room.genesis.space
-        ) throw new Error("Creation refused");
+        if (response.kind !== "created") {
+          throw new Error("Unexpected creation reply");
+        }
+        if (response.result.kind !== "created") {
+          throw creationError(response.result.kind);
+        }
+        if (response.result.space !== room.genesis.space) {
+          throw new Error("Unexpected space");
+        }
       },
       install: (id) => install(connect, room, did, id),
       async remaining() {

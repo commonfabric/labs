@@ -1712,7 +1712,9 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
 
     await page.getByRole("link", { name: "History" }).click();
     const overlay = page.locator(".row-shell > header");
-    await overlay.getByText("History unavailable").waitFor();
+    await overlay.getByText(
+      "What this action needs does not exist, or you cannot open it.",
+    ).waitFor();
     expect(await overlay.getByRole("slider").count()).toBe(0);
     const clearance = await overlay.evaluate((header) => {
       globalThis.scrollTo(0, document.documentElement.scrollHeight);

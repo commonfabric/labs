@@ -3,8 +3,15 @@
  * the address bar. Until the person acts, the tab's session storage holds it.
  */
 
+import {
+  DirectoryBusy,
+  refusalMessage,
+  RowUnavailable,
+} from "@commonfabric/lib-shell/row";
 import { parseAddressStrict } from "@commonfabric/client/address";
 import type { Bytes } from "@commonfabric/client/protocol";
+
+import { ActionRefused } from "../../../client/src/driver/mod.ts";
 
 type Invitation = {
   address: string;
@@ -116,7 +123,11 @@ function invitation(
         const terms = await client.preview({ view: "invitation", ...request });
         if (active) keep(Number(terms.expires));
         return terms;
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof ActionRefused || error instanceof DirectoryBusy ||
+          error instanceof RowUnavailable
+        ) throw error;
         throw new Error("Invitation unavailable");
       } finally {
         busy = false;
@@ -127,7 +138,11 @@ function invitation(
       try {
         await client.join(request);
         cancel();
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof ActionRefused || error instanceof DirectoryBusy ||
+          error instanceof RowUnavailable
+        ) throw error;
         throw new Error("Invitation unavailable");
       } finally {
         busy = false;
@@ -288,20 +303,21 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
     problem.textContent = "";
     preview.disabled = join.disabled = true;
   }
-  /**
-   * Says that a request failed, and lets the person repeat it. The server's
-   * refusal is the same for every cause, so only the time can end the link.
-   */
-  function fail() {
+  function fail(error: unknown) {
     // The person can dismiss the invitation during a preview.
     if (!join.isConnected) return;
     if (link!.ended()) {
       return finish("Invitation ended. Ask for a new one.");
     }
-    problem.textContent =
-      "Invitation unavailable. It may have ended, or your " +
-      "connection may have failed. If trying again does not help, ask for a " +
-      "new invitation.";
+    problem.textContent = error instanceof ActionRefused
+      ? refusalMessage(error.reason)
+      : error instanceof DirectoryBusy
+      ? refusalMessage({ class: "unavailable" })
+      : error instanceof RowUnavailable && error.code
+      ? error.message
+      : "Invitation unavailable. It may have ended, or your " +
+        "connection may have failed. If trying again does not help, ask for a " +
+        "new invitation.";
     preview.disabled = join.disabled = cancel.disabled = false;
   }
   cancel.onclick = () => finish("Invitation dismissed");
@@ -321,8 +337,8 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
         "Root " + terms.rootLineage,
       ].join("\n");
       join.disabled = false;
-    } catch {
-      fail();
+    } catch (error) {
+      fail(error);
     }
   };
   join.onclick = async (event) => {
@@ -332,8 +348,8 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
     try {
       await link.join();
       finish("Joined");
-    } catch {
-      fail();
+    } catch (error) {
+      fail(error);
     }
   };
   return true;

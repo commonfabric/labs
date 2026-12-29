@@ -2467,7 +2467,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2614,7 +2614,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2642,7 +2642,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 25 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
 
     // 4. Ignores unrelated replies, aborts retry backoff on socket close or
@@ -2711,7 +2711,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 0 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
     {
       // Already-closing socket aborts retry backoff immediately.
