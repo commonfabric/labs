@@ -550,7 +550,8 @@ function withoutDrawing(bytes: string | Buffer) {
 async function cutConnections(
   page: Page,
   cuts: Iterable<Cut> = [],
-  edit = (bytes: string | Buffer) => bytes,
+  edit: (bytes: string | Buffer) => string | Buffer | undefined = (bytes) =>
+    bytes,
 ) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
@@ -581,7 +582,9 @@ async function cutConnections(
         ? undefined
         : decodeControl(new Uint8Array(bytes));
       if (!cut || reply?.kind !== "welcome") {
-        return socket.send(edit(bytes));
+        const edited = edit(bytes);
+        if (edited !== undefined) socket.send(edited);
+        return;
       }
       ended = true;
       if ("after" in cut) socket.send(bytes);
@@ -1092,14 +1095,23 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const input = page.locator("cf-input input");
         await input.waitFor();
         let refusing = when === "opens";
-        const { opened, sockets } = await cutConnections(page, [], (bytes) => {
+        // What the server sent from the refusal on, until the next action.
+        let held: (string | Buffer)[] | undefined;
+        let asked = 0;
+        const withheld = Promise.withResolvers<void>();
+        const connection = await cutConnections(page, [], (bytes) => {
+          if (held) {
+            held.push(bytes);
+            return;
+          }
+          if (bytes[5] === 25) asked++;
           if (typeof bytes === "string" || bytes[5] !== 4 || !refusing) {
             return bytes;
           }
           const first = decodeServerMessage(new Uint8Array(bytes));
           if (first.kind !== "first") return bytes;
           const { seq, subId, requestId } = first;
-          return Buffer.from(encodeMessage({
+          const refusal = Buffer.from(encodeMessage({
             kind: "refusal",
             seq,
             subId,
@@ -1107,20 +1119,56 @@ describe("a page without its first content", { ignore: unavailable }, () => {
             reason: "refused",
             code: "unknown",
           }));
+          if (when === "opens" || opened.length > 2) return refusal;
+          held = [refusal];
+          withheld.resolve();
         });
+        const { actions, opened, sockets } = connection;
+        const push = actions.push.bind(actions);
+        actions.push = (action) => {
+          const release = held ?? [];
+          held = undefined;
+          for (const bytes of release) sockets[1].send(bytes);
+          return push(action);
+        };
+        await page.clock.install();
         await page.reload();
         const message = page.getByText(
           viewRefusalMessage(undefined, "unknown"),
         );
         if (when === "subscribes again") {
-          await input.waitFor();
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
           expect(await message.count()).toBe(0);
           refusing = true;
           await sockets[0].close();
+          await withheld.promise;
+          // The refusal arrives after this action was sent.
+          await page.getByRole("button", { name: "Save draft" }).click();
         }
         await message.waitFor();
+        asked = 0;
+        // Longer than the longest wait between two attempts.
+        for (let i = 0; i < 12; i++) {
+          await page.clock.runFor(5_000);
+          await page.evaluate(() => fetch("/.well-known/cf-server"));
+        }
         expect(await page.getByText("Session ended").count()).toBe(0);
-        expect(opened).toHaveLength(when === "opens" ? 1 : 2);
+        expect(await input.count()).toBe(0);
+        const sessions = when === "opens" ? 1 : 2;
+        expect(opened).toHaveLength(sessions);
+
+        // The next session opens the address again.
+        refusing = false;
+        await sockets[sessions - 1].close();
+        await input.waitFor();
+        expect(opened).toHaveLength(sessions + 1);
+        // The action got its answer on the session that the page kept.
+        const saved = when === "opens" ? "" : "Milk";
+        await page.locator(`section > p:text-is("${saved}")`).waitFor({
+          state: "attached",
+        });
+        expect(asked).toBe(0);
       });
     });
   }

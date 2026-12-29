@@ -925,7 +925,12 @@ async function browserRuntime(
                 ),
                 onSubmit: history.preserve,
                 onCommit: history.changed,
-                onWithdrawn() {
+                onWithdrawn(code) {
+                  if (code === "unknown") {
+                    // The next session opens the address again.
+                    closePattern()?.catch(report);
+                    return;
+                  }
                   // Open the address again, which says why it is refused.
                   release();
                   primary.socket.close();
