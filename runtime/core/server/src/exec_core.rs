@@ -5272,18 +5272,29 @@ impl Receipts {
         receipt: &mut call::Outcome,
         plans: Option<&SpacePlans>,
     ) -> HostResult<()> {
-        store
-            .read(|s| {
-                Ok(check_delivery(
-                    s,
-                    &self.roles,
-                    (authority.access_principal(), Some(authority)),
-                    instance,
-                    receipt,
-                    plans,
-                ))
-            })?
-            .map(|_| ())
+        self.deliver_all(store, authority, instance, [receipt], plans)
+    }
+
+    /// Filters the receipts of several events of one instance, and loads the
+    /// label table once.
+    pub(crate) fn deliver_all<'a>(
+        &self,
+        store: &Store,
+        authority: &crate::lifecycle::chain::Verified,
+        instance: [u8; 32],
+        receipts: impl IntoIterator<Item = &'a mut call::Outcome>,
+        plans: Option<&SpacePlans>,
+    ) -> HostResult<()> {
+        let actor = (authority.access_principal(), Some(authority));
+        store.read(|s| {
+            Ok((|| {
+                let mut labels = LabelStore::load(s)?;
+                for receipt in receipts {
+                    check_with(s, &self.roles, actor, instance, receipt, plans, &mut labels)?;
+                }
+                Ok(())
+            })())
+        })?
     }
 
     /// Filters a receipt for a person whose event ran without their session.
@@ -5484,18 +5495,38 @@ fn always_shown(store: &Store, event: &EventMessage) -> HostResult<bool> {
     Ok(event.outcome_target().is_some() && store.read(|s| s.instance_label(instance))?.is_none())
 }
 
+fn check_delivery(
+    snapshot: &binding::Snapshot<'_>,
+    roles: &SpaceRoles,
+    reader: (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
+    instance: [u8; 32],
+    receipt: &mut call::Outcome,
+    plans: Option<&SpacePlans>,
+) -> HostResult<std::ops::RangeInclusive<u64>> {
+    let mut labels = LabelStore::load(snapshot)?;
+    check_with(
+        snapshot,
+        roles,
+        reader,
+        instance,
+        receipt,
+        plans,
+        &mut labels,
+    )
+}
+
 /// Applies the current instance and row ceilings to the observations that
 /// survived execution. A removed reference cannot confer a name on a session.
-fn check_delivery(
+fn check_with(
     snapshot: &binding::Snapshot<'_>,
     roles: &SpaceRoles,
     (actor, authority): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
     instance: [u8; 32],
     receipt: &mut call::Outcome,
     plans: Option<&SpacePlans>,
+    labels: &mut LabelStore,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
     let observation = receipt.observation.take();
-    let mut labels = LabelStore::load(snapshot)?;
     let now = crate::lifecycle::now() / 1000;
     // A branch lookup can wait for the writer after this snapshot closes.
     // Carry the interval over which these time checks remain valid.
@@ -5567,7 +5598,7 @@ fn check_delivery(
                 authority.admits_label(&label)
                     && authority.admits_read_label(&label)
                     && authority.read_home().is_some_and(|person| {
-                        crate::describe::clearance(person, &labels).allows(&shape)
+                        crate::describe::clearance(person, labels).allows(&shape)
                     })
             })
     });
@@ -5598,7 +5629,7 @@ fn check_delivery(
                 authority,
             };
             return Ok(access
-                .effective(snapshot, &mut labels, key, &row, &plan, None)
+                .effective(snapshot, labels, key, &row, &plan, None)
                 .is_some_and(|label| {
                     observe(&label.confidentiality);
                     if let Some(expiry) = row.expiry {

@@ -856,7 +856,10 @@ impl Live {
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())
             || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
-            || branch.is_some() && !message.dependencies.is_empty()
+            || !message.dependencies.is_empty()
+                && (branch.is_some()
+                    || message.evidence.is_some()
+                    || crate::exec_core::is_refresh(message))
             || message.client_event_id.len() < 16
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
@@ -1210,6 +1213,16 @@ impl Live {
                 } else {
                     Ok(message.clone())
                 };
+                // The refusal of an event that names a row that no earlier event
+                // created is recorded, also when that row is created later.
+                let (resolved, unnamed) = match resolved {
+                    Err(class @ (ReasonClass::Dependency | ReasonClass::Evidence))
+                        if !message.dependencies.is_empty() =>
+                    {
+                        (Ok(message.clone()), Some(class))
+                    }
+                    resolved => (resolved, None),
+                };
                 let message = match &resolved {
                     Ok(message) => message,
                     Err(class) => {
@@ -1219,6 +1232,7 @@ impl Live {
                     }
                 };
                 if proposes
+                    && unnamed.is_none()
                     && commonfabric_core_abi::space::read_arguments(&message.arguments)
                         .and_then(|mut fields| fields.remove(&proposals?.delegate?))
                         != Some(call::Value::text(
@@ -1231,7 +1245,7 @@ impl Live {
                 }
                 let mut execution = self.execution();
                 execution.applied = application.map(|a| Box::new(std::cell::Cell::new(Some(*a))));
-                if queue.is_some() {
+                if queue.is_some() && unnamed.is_none() {
                     match registry.open_request(
                         self.core.store(),
                         actor,
@@ -1298,8 +1312,9 @@ impl Live {
                 );
                 let missing_evidence = message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
-                let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
-                {
+                let prepared = if let Some(class) = unnamed {
+                    Err(class)
+                } else if missing_evidence || branch.is_some() && message.evidence.is_some() {
                     Err(ReasonClass::Evidence)
                 } else if paired.is_some() {
                     binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
@@ -1924,29 +1939,46 @@ impl Live {
         let instance = message.instance.as_slice().try_into();
         let instance: [u8; 32] = instance.map_err(|_| ReasonClass::Invalid)?;
         let store = self.core.store();
-        let mut created = commonfabric_core_abi::NewRows::default();
-        for id in std::mem::take(&mut message.dependencies) {
+        let events = std::mem::take(&mut message.dependencies);
+        let names = commonfabric_core_abi::Core::new_rows(
+            &message.arguments,
+            &message.session_values,
+            &events,
+        )
+        .ok_or(ReasonClass::Invalid)?;
+        let mut receipts = vec![];
+        for id in &events {
             let outcomes = store
-                .read(|s| s.client_outcomes(&actor.0, &instance, &id))
+                .read(|s| s.client_outcomes(&actor.0, &instance, id))
                 .map_err(|_| ReasonClass::Unavailable)?;
             let Ok([EventOutcome::Invocation { mut receipt, .. }]) =
                 <[EventOutcome; 1]>::try_from(outcomes)
             else {
                 return Err(ReasonClass::Dependency);
             };
-            self.application
-                .receipts
-                .deliver_in(store, &peer.verified, instance, &mut receipt, None)
-                .map_err(|_| ReasonClass::Unavailable)?;
+            let Disposition::Committed { minted, result, .. } = &mut receipt.disposition else {
+                return Err(ReasonClass::Dependency);
+            };
+            minted.retain(|row| names.names(id, row));
+            *result = call::Shown::Withheld;
+            receipts.push(*receipt);
+        }
+        self.application
+            .receipts
+            .deliver_all(store, &peer.verified, instance, &mut receipts, None)
+            .map_err(|_| ReasonClass::Unavailable)?;
+        let mut created = commonfabric_core_abi::NewRows::default();
+        let mut ids = peer.ids.lock().map_err(|_| ReasonClass::Unavailable)?;
+        for (id, receipt) in events.iter().zip(receipts) {
             let Disposition::Committed { minted, .. } = receipt.disposition else {
                 return Err(ReasonClass::Dependency);
             };
-            let mut ids = peer.ids.lock().map_err(|_| ReasonClass::Unavailable)?;
             for row in &minted {
                 ids.sent(self.core.space_id(), row.id);
             }
-            created.insert(&id, minted);
+            created.insert(id, minted);
         }
+        drop(ids);
         (message.arguments, message.session_values) = commonfabric_core_abi::Core::with_new_rows(
             &message.arguments,
             &message.session_values,

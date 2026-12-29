@@ -947,6 +947,202 @@ async fn a_name_does_not_tell_which_branch_ran() {
     app.shutdown().await;
 }
 
+/// Every handler but `add`, `spare` and `choose` creates an instance or calls
+/// one, so the directory writer runs it. No page shows the rows in `spares`.
+const CARDS: &str = r#"
+import { type Default, handler, type InstanceRef, type JSX, pattern, type PatternState, type PerSession, UI, type Verb } from "@commonfabric/pattern-language";
+interface Line { text: string }
+interface Spare { name: string }
+interface Shown { [UI]: JSX.Element; touch: Verb<void> }
+interface State {
+  lines: Default<Line[], []>;
+  spares: Default<Spare[], []>;
+  cards: Default<{ card: InstanceRef<Shown> }[], []>;
+  chosen?: PerSession<Line>;
+}
+const touch = handler<void, { count: Default<number, 0> }>((_, s) => { s.count = s.count + 1; });
+const Card = pattern((s: PatternState<{ count: Default<number, 0> }>): Shown => ({ touch: touch(s), [UI]: <b>{s.count}</b> }));
+const add = handler<void, Pick<State, "lines">>((_, s) => { s.lines.push({ text: "line" }); });
+const spare = handler<void, Pick<State, "spares">>((_, s) => { s.spares.push({ name: "spare" }); });
+const choose = handler<{ line: Line }, Pick<State, "chosen">>(({ line }, s) => { s.chosen = line; });
+const make = handler<{ line: Line }, Pick<State, "cards">>((_, s) => {
+  const card: InstanceRef<Shown> = Card({});
+  s.cards.push({ card });
+});
+const take = handler<void, Pick<State, "cards" | "chosen">>((_, s) => {
+  if (s.chosen === undefined) return;
+  const card: InstanceRef<Shown> = Card({});
+  s.cards.push({ card });
+});
+const call = handler<{ line: Line }, Pick<State, "cards">>((_, s) => {
+  const first = s.cards.at(0);
+  if (first !== undefined) first.card.touch();
+});
+export default pattern((s: PatternState<State>) => {
+  const made = make(s), called = call(s), chose = choose(s);
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={spare(s)}>Spare</button>
+    <button onClick={take(s)}>Take</button><em>{s.cards.length}</em><p>{s.chosen?.text ?? "none"}</p>
+    {s.lines.map((line) => <div>
+      <button onClick={() => made({ line })}>Make</button>
+      <button onClick={() => called({ line })}>Call</button>
+      <button onClick={() => chose({ line })}>Choose</button>
+    </div>)}
+  </main> };
+});"#;
+
+async fn cards(source: &str) -> Harness {
+    let plan = compile(source);
+    let lock = plan.updated_lock.clone();
+    let app = Harness::everyone_writes(plan, &[1]).await;
+    crate::socket::save_pattern(app.addr, crate::installed::id(7), &lock, 1, source).await;
+    app.restart(compile(source), &[1, 2]).await
+}
+
+fn committed(answer: &Delivery) -> bool {
+    matches!(answer.outcome, Some(Outcome::Committed { .. }))
+}
+
+/// Sends `event` in the place of a press of the second person.
+async fn arrive(app: &mut Harness, event: &EventMessage) -> Delivery {
+    let mut pressed = app.submit(1, click("Add"));
+    pressed.event = Some(event.clone());
+    app.settle(pressed).await
+}
+
+/// An event names a row only after the server sent the row to the session. A
+/// stated dependency, real or not, changes nothing about that.
+#[tokio::test]
+async fn a_dependency_does_not_let_an_event_name_a_row_that_was_not_sent() {
+    // The directory also answers the refresh of a page that has a request.
+    let source = CARDS
+        .replace("handler, type", "generateText, handler, type")
+        .replace(
+            "    {s.lines",
+            "    <h2>{generateText({ prompt: \"\" }).result ?? \"idle\"}</h2>\n    {s.lines",
+        );
+    let mut app = cards(&source).await;
+    let spare = created(&app.fire(0, click("Spare")).await.outcome);
+    let added = app.fire(1, click("Add")).await;
+    let own = created(&added.outcome);
+    let earlier = added.submission.event.unwrap().client_event_id;
+    app.fire(1, click("Choose")).await;
+    assert_eq!(texts(app.view(1), "p"), ["line"]);
+    let make = app.submit(1, click("Make")).event.unwrap();
+    let take = app.submit(1, click("Take")).event.unwrap();
+    let refresh = EventMessage {
+        handler: commonfabric_core_exec::client::views::REFRESH.0,
+        arguments: vec![],
+        ..take.clone()
+    };
+    let mut next = 0;
+    let mut wrong = vec![];
+    for (kind, event) in [("make", make), ("take", take), ("refresh", refresh)] {
+        for (named, id) in [("own", own), ("spare", spare), ("missing", [9; 32])] {
+            for dependencies in [vec![], vec![vec![7; 32]], vec![earlier.clone()]] {
+                let stated = dependencies.first().map(|id| *id == earlier);
+                let name = format!("{kind} {named}, real dependency: {stated:?}");
+                // A refresh has no dependencies at all.
+                let allowed = named == "own"
+                    && (dependencies.is_empty() || kind != "refresh" && dependencies[0] == earlier);
+                next += 1;
+                let mut event = EventMessage {
+                    client_event_id: vec![next; 32],
+                    dependencies,
+                    ..event.clone()
+                };
+                let mut places = 0;
+                for bytes in [&mut event.arguments, &mut event.session_values] {
+                    while let Some(at) = bytes.windows(32).position(|part| part == own) {
+                        bytes[at..at + 32].fill(0xee);
+                        places += 1;
+                    }
+                    while let Some(at) = bytes.windows(32).position(|part| part == [0xee; 32]) {
+                        bytes[at..at + 32].copy_from_slice(&id);
+                    }
+                }
+                assert!(places > 0, "{name}");
+                let answer = arrive(&mut app, &event).await;
+                if committed(&answer) != allowed {
+                    wrong.push(name);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    app.shutdown().await;
+}
+
+/// The directory writer records that it refused an event for the row that the
+/// event names, so the event does not run when that row exists later.
+#[tokio::test]
+async fn a_press_refused_for_a_new_row_stays_refused() {
+    let mut app = cards(CARDS).await;
+    let added = app.submit(1, click("Add"));
+    let make = app.submit(1, click("Make")).event.unwrap();
+    let refused = Some(Outcome::Refused {
+        reason: Reason::new(ReasonClass::Dependency),
+    });
+    assert_eq!(arrive(&mut app, &make).await.outcome, refused);
+    assert!(committed(&app.settle(added).await));
+    assert_eq!(arrive(&mut app, &make).await.outcome, refused);
+    // The same press as a new event runs.
+    let press = EventMessage {
+        client_event_id: vec![8; 32],
+        ..make.clone()
+    };
+    assert!(committed(&arrive(&mut app, &press).await));
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "em"), ["1"]);
+
+    // The name of a row that the earlier event did not create.
+    let mut wrong = EventMessage {
+        client_event_id: vec![6; 32],
+        ..make
+    };
+    let named = name(&wrong.arguments, &wrong.dependencies[0]);
+    wrong.arguments[named.end - 1] ^= 1;
+    let refused = Some(Outcome::Refused {
+        reason: Reason::new(ReasonClass::Evidence),
+    });
+    for _ in 0..2 {
+        assert_eq!(arrive(&mut app, &wrong).await.outcome, refused);
+    }
+    let mut app = app.restart(compile(CARDS), &[1, 2]).await;
+    assert_eq!(arrive(&mut app, &wrong).await.outcome, refused);
+    app.shutdown().await;
+}
+
+/// The press runs once, also if it is sent again after its answer was lost or
+/// after a restart. A handler can also call an instance through a reference.
+#[tokio::test]
+async fn a_press_on_a_new_row_runs_once() {
+    let mut app = cards(CARDS).await;
+    let added = app.submit(1, click("Add"));
+    let make = app.submit(1, click("Make"));
+    let call = app.submit(1, click("Call")).event.unwrap();
+    assert_eq!(call.dependencies.len(), 1);
+    let earlier = added.event.as_ref().unwrap().client_event_id.clone();
+    assert!(committed(&app.settle(added).await));
+    app.miss_reply(&make).await;
+    let make = make.event.unwrap();
+    assert!(committed(&arrive(&mut app, &make).await));
+    let mut app = app.restart(compile(CARDS), &[1, 2]).await;
+    assert!(committed(&arrive(&mut app, &make).await));
+    assert_eq!(texts(app.view(0), "em"), ["1"]);
+    // These two arrive for the first time after the restart.
+    assert!(committed(&arrive(&mut app, &call).await));
+    let late = EventMessage {
+        client_event_id: vec![5; 32],
+        dependencies: vec![earlier],
+        ..make
+    };
+    assert!(committed(&arrive(&mut app, &late).await));
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "em"), ["2"]);
+    app.shutdown().await;
+}
+
 /// Each person may read only the lines that they added.
 const OWN_LINES: &str = r#"
 import { type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, handler, type InstanceRef, type JSX, listWithSkip, pattern, type PatternState, UI } from "@commonfabric/pattern-language";

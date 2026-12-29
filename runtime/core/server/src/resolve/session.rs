@@ -7,7 +7,7 @@ use std::{
 };
 
 use commonfabric_core_abi::{
-    Core,
+    Core, NewRows,
     resolve::{Kind, Resolved},
 };
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value, World, client};
@@ -240,12 +240,21 @@ impl Delivered {
     }
 
     /// Whether every identifier `value` names was sent to the session, or
-    /// belongs to one of the `own` rows of the tab that the event states.
-    fn known(&self, space: Identifier, value: &Datum, own: &BTreeSet<RowKey>) -> bool {
-        let check = |v| self.known(space, v, own);
+    /// belongs to one of the `own` rows of the tab that the event states, or is
+    /// one of the `names` that wait for their rows.
+    fn known(
+        &self,
+        space: Identifier,
+        value: &Datum,
+        own: &BTreeSet<RowKey>,
+        names: &NewRows,
+    ) -> bool {
+        let check = |v| self.known(space, v, own, names);
         match &*value.value {
             Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-                own.contains(row) || self.contains(space, *row.id.as_bytes())
+                own.contains(row)
+                    || self.contains(space, *row.id.as_bytes())
+                    || names.waits(row.id.as_bytes())
             }
             Value::Reference(Reference::ExternalInstance(target)) => {
                 target.0 != space && self.contains(target.0, *target.1.as_bytes())
@@ -333,40 +342,29 @@ impl SessionIds {
 
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
-    /// An event can name a row that an earlier event creates. Its arguments are
-    /// checked in `checked_arguments`, when that row has an identifier.
+    /// The name of a row that an earlier event creates is no identifier yet. It
+    /// passes here, and no decoder accepts it before its row is looked up.
     pub fn permits(&self, event: &EventMessage) -> bool {
-        if event.dependencies.is_empty() {
-            self.permits_arguments(event, false)
-        } else {
-            self.permits_target(event, false)
-        }
+        self.permits_naming(event, false, &NewRows::waiting(&event.dependencies))
     }
 
-    fn permits_target(&self, event: &EventMessage, installed: bool) -> bool {
+    fn permits_naming(&self, event: &EventMessage, installed: bool, names: &NewRows) -> bool {
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
         let table = self.table();
         let known =
             |bytes: &[u8]| Identifier::try_from(bytes).is_ok_and(|id| table.contains(space, id));
-        (installed || known(&event.instance))
-            && event
+        if (!installed && !known(&event.instance))
+            || event
                 .owning_row
                 .as_deref()
-                .is_none_or(|id| id.len() != 32 || known(id))
-    }
-
-    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
-        if !self.permits_target(event, installed) {
+                .is_some_and(|id| id.len() == 32 && !known(id))
+        {
             return false;
         }
-        let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
-            return false;
-        };
-        let table = self.table();
         let label = LabelDictionary::new().public();
-        let Some(tab) = Core::tab_values(&event.session_values, &label, &Default::default()) else {
+        let Some(tab) = Core::tab_values(&event.session_values, &label, names) else {
             return false;
         };
         let own = tab.lists.iter().flat_map(|(&relation, rows)| {
@@ -377,9 +375,11 @@ impl SessionIds {
         });
         let own: BTreeSet<_> = own.collect();
         let mut listed = tab.lists.values().flatten().flat_map(|r| r.fields.values());
-        if !listed.all(|value| table.known(space, value, &own))
+        if !listed.all(|value| table.known(space, value, &own, names))
             || !tab.fields.iter().all(|((row, _), value)| {
-                table.contains(space, *row.id.as_bytes()) && table.known(space, value, &own)
+                let row = row.id.as_bytes();
+                (table.contains(space, *row) || names.waits(row))
+                    && table.known(space, value, &own, names)
             })
         {
             return false;
@@ -387,8 +387,8 @@ impl SessionIds {
         if event.arguments.is_empty() {
             return true;
         }
-        Core::pending_arguments(&event.arguments, &label)
-            .is_some_and(|args| table.known(space, &args, &own))
+        Core::named_arguments(&event.arguments, &label, names)
+            .is_some_and(|args| table.known(space, &args, &own, names))
     }
 }
 
@@ -462,7 +462,7 @@ impl Resolver<'_> {
         // Each reference among the arguments is resolved under `access`.
         if self.writes_as(store).is_none()
             || event.space != self.space
-            || !ids.permits_arguments(event, installed)
+            || !ids.permits_naming(event, installed, &NewRows::default())
         {
             return Err(NotFound);
         }

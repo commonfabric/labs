@@ -1377,6 +1377,9 @@ pub fn event_arguments(
 /// The one row that an event created in each place, or none for several.
 type Places = BTreeMap<(SiteId, Place), Option<[u8; 32]>>;
 
+/// An event, and the site and the place where the page predicted its row.
+type Name = (Vec<u8>, SiteId, Option<Place>);
+
 /// The rows that earlier events of a session created, for the later events that
 /// name them. A name holds the place where the session predicted the row, and
 /// reaches no row that the server's run created in another place (CLIENT-46).
@@ -1384,9 +1387,42 @@ type Places = BTreeMap<(SiteId, Place), Option<[u8; 32]>>;
 pub struct NewRows {
     events: BTreeMap<Vec<u8>, Places>,
     missed: std::cell::Cell<bool>,
+    /// The names that were read, each with its number, before a lookup.
+    waiting: Option<std::cell::RefCell<BTreeMap<Name, u64>>>,
 }
 
 impl NewRows {
+    /// For names of rows of `events` that have not been looked up. Each name gets
+    /// an identifier that `waits` knows and no stored row has.
+    pub fn waiting(events: &[Vec<u8>]) -> Self {
+        Self {
+            events: events
+                .iter()
+                .map(|id| (id.clone(), Places::new()))
+                .collect(),
+            waiting: Some(Default::default()),
+            ..Default::default()
+        }
+    }
+
+    /// Whether the identifier stands for a name that was read.
+    pub fn waits(&self, id: &[u8; 32]) -> bool {
+        let read = self
+            .waiting
+            .as_ref()
+            .map_or(0, |names| names.borrow().len());
+        (0..read as u64).contains(&u64::from_le_bytes(
+            *id.first_chunk().expect("an identifier"),
+        )) && id[8..] == [0xff; 24]
+    }
+
+    /// Whether a name that was read is the one of this row of `event`.
+    pub fn names(&self, event: &[u8], row: &outcome::Minted) -> bool {
+        let name = (event.to_vec(), SiteId(row.site), row.place);
+        let names = self.waiting.as_ref();
+        names.is_some_and(|names| names.borrow().contains_key(&name))
+    }
+
     /// Adds the rows that the outcome of `event` lists.
     pub fn insert(&mut self, event: &[u8], minted: Vec<outcome::Minted>) {
         let rows = self.events.entry(event.to_vec()).or_default();
@@ -1403,6 +1439,14 @@ impl NewRows {
     pub fn get(&self, cause: &AllocationCause) -> Option<[u8; 32]> {
         let rows = self.events.get(&cause.event)?;
         let made = &cause.creation;
+        if let Some(names) = &self.waiting {
+            let mut names = names.borrow_mut();
+            let next = names.len() as u64;
+            let name = (cause.event.clone(), made.site, made.place);
+            let mut id = [0xff; 32];
+            id[..8].copy_from_slice(&names.entry(name).or_insert(next).to_le_bytes());
+            return Some(id);
+        }
         let id = made.place.and_then(|place| *rows.get(&(made.site, place))?);
         if id.is_none() {
             self.missed.set(true);
@@ -1594,12 +1638,35 @@ impl Core {
         Some((write.finish(), tab_values(&values, &Causes::new()).ok()?))
     }
 
+    /// Reads the names of rows of `events` in the arguments and the session values
+    /// of an event.
+    pub fn new_rows(
+        arguments: &[u8],
+        session_values: &[u8],
+        events: &[Vec<u8>],
+    ) -> Option<NewRows> {
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let names = NewRows::waiting(events);
+        Self::named_arguments(arguments, &label, &names)?;
+        Self::tab_values(session_values, &label, &names)?;
+        Some(names)
+    }
+
     /// Preserves untrusted receipts for a host that provides upload admission.
     pub fn pending_arguments(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
     ) -> Option<Datum> {
-        Self::decode_arguments(bytes, label, &NewRows::default(), true)
+        Self::named_arguments(bytes, label, &NewRows::default())
+    }
+
+    /// As `pending_arguments`, with the rows that `created` gives for names.
+    pub fn named_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        created: &NewRows,
+    ) -> Option<Datum> {
+        Self::decode_arguments(bytes, label, created, true)
     }
 
     fn decode_arguments(
@@ -2061,6 +2128,23 @@ mod tests {
             assert!(rows.missed());
         }
         let short = &stored[..stored.len() - 1];
+        assert!(Core::new_rows(short, &stored_values, &[vec![4]]).is_none());
+        // Reading the names finds the event and the place of each one.
+        let row = |place| outcome::Minted {
+            site: [7; 32],
+            ordinal: 3,
+            place: Some(Place::new([place; 32])),
+            id: [6; 32],
+        };
+        let names = Core::new_rows(&arguments, &values, &[vec![4]]).unwrap();
+        assert!(names.names(&[4], &row(1)));
+        assert!(!names.names(&[4], &row(2)) && !names.names(&[5], &row(1)));
+        let mut first = [0xff; 32];
+        first[..8].fill(0);
+        assert!(names.waits(&first) && !names.waits(&[0xff; 32]) && !names.waits(&[0; 32]));
+        assert!(!NewRows::default().waits(&first));
+        // The event does not state the one that the name is of.
+        assert!(Core::new_rows(&arguments, &values, &[vec![5]]).is_none());
         let rows = created(1);
         assert_eq!(Core::with_new_rows(short, &stored_values, &rows), None);
         assert!(!rows.missed());

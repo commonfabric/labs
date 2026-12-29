@@ -207,6 +207,25 @@ async fn sends(app: &mut Harness, press: Press, text: &str) {
     assert_eq!(sent(app), text);
 }
 
+/// A reviewed press names stored rows only, so it states no earlier event.
+#[tokio::test]
+async fn a_reviewed_press_that_states_a_dependency_is_refused() {
+    let mut app = orders().await;
+    let changed = app.fire(SENDER, click("Recode")).await;
+    let earlier = changed.submission.event.unwrap().client_event_id;
+    for dependency in [earlier, vec![7; 32]] {
+        let mut press = Press::new(&mut app);
+        press.submission.event.as_mut().unwrap().dependencies = vec![dependency];
+        let outcome = press.arrive(&mut app).await;
+        let reason = Reason::new(ReasonClass::Invalid);
+        assert_eq!(outcome, Outcome::Refused { reason });
+        assert_eq!(sent(&app), "");
+    }
+    let press = Press::new(&mut app);
+    sends(&mut app, press, "Tea two 1.5 true large plain").await;
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_reviewed_press_sends_exactly_the_place_the_person_signed() {
     use commonfabric_core_store::schema::Value;
