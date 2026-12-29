@@ -6,7 +6,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 69969
+    "bytes": 70004
   },
   "topics, 100 topics: open": {
     "rowsRead": 70,
@@ -15,7 +15,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 69969
+    "bytes": 70004
   },
   "topics, 100 topics: open a topic": {
     "rowsRead": 123,
@@ -60,7 +60,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 69873
+    "bytes": 69824
   },
   "topics, 500 topics: open": {
     "rowsRead": 70,
@@ -69,7 +69,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 69873
+    "bytes": 69824
   },
   "topics, 500 topics: open a topic": {
     "rowsRead": 123,
@@ -108,22 +108,22 @@
     "bytes": 28359
   },
   "fabrichat, 100 messages: open after a restart": {
-    "rowsRead": 275,
+    "rowsRead": 272,
     "rowsDecoded": 206,
-    "steps": 9478,
+    "steps": 9427,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 243093
+    "bytes": 243102
   },
   "fabrichat, 100 messages: open": {
-    "rowsRead": 19,
+    "rowsRead": 16,
     "rowsDecoded": 0,
-    "steps": 615,
+    "steps": 564,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 242251
+    "bytes": 242260
   },
   "fabrichat, 100 messages: send a message": {
     "rowsRead": 143,
@@ -135,22 +135,22 @@
     "bytes": 18289
   },
   "fabrichat, 1000 messages: open after a restart": {
-    "rowsRead": 2077,
+    "rowsRead": 2074,
     "rowsDecoded": 2006,
-    "steps": 77964,
+    "steps": 77913,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 243213
+    "bytes": 243222
   },
   "fabrichat, 1000 messages: open": {
-    "rowsRead": 19,
+    "rowsRead": 16,
     "rowsDecoded": 0,
-    "steps": 615,
+    "steps": 564,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 242371
+    "bytes": 242380
   },
   "fabrichat, 1000 messages: send a message": {
     "rowsRead": 143,
@@ -222,7 +222,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 113091
+    "bytes": 113093
   },
   "home, 10 spaces: open": {
     "rowsRead": 10,
@@ -231,7 +231,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 113091
+    "bytes": 113093
   },
   "home, 10 spaces: rename a space": {
     "rowsRead": 54,
@@ -258,7 +258,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 143601
+    "bytes": 143603
   },
   "home, 100 spaces: open": {
     "rowsRead": 10,
@@ -267,7 +267,7 @@
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 143601
+    "bytes": 143603
   },
   "home, 100 spaces: rename a space": {
     "rowsRead": 54,
