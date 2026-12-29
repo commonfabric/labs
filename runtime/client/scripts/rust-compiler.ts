@@ -41,16 +41,6 @@ interface Analysis {
   collections: [number, number][];
   /** Session fields eligible for local updates. */
   localEditors: number[][];
-  /** Exact template endorsements for disposable deployments. */
-  reviewedActions: {
-    kind: "template";
-    plan: string;
-    verb: number;
-    template: string;
-    action: string;
-    purpose: string;
-    inputs: Record<string, string>;
-  }[];
 }
 
 /** Writes the binary artifacts and canonical lock using the native codec. */
@@ -128,7 +118,6 @@ export async function compileRust(
       }
     }
     const plans = [];
-    const reviewedActions = [];
     for (const [index, artifact] of artifacts.entries()) {
       const hash = artifact.planHash;
       if (!reachable.has(hash)) continue;
@@ -140,8 +129,7 @@ export async function compileRust(
           join(output, stem + suffix),
         );
       }
-      const { links, reviewedActions: actions, ...details } = metadata[index];
-      for (const action of actions) reviewedActions.push(action);
+      const { links, ...details } = metadata[index];
       plans.push({
         name: names.get(hash)!,
         hash,
@@ -161,7 +149,7 @@ export async function compileRust(
       await Deno.readTextFile(join(dir, "root.lock")),
     );
     await Deno.copyFile(join(dir, "root.lock"), join(output, "instance.lock"));
-    return { lock, plans, source, reviewedActions };
+    return { lock, plans, source };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

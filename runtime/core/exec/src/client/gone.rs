@@ -1,13 +1,13 @@
 //! References whose row was removed read as absent (DATA-15).
 
 use super::{ConfirmedRow, TabValues};
-use crate::{Datum, Reference, Refusal, RowKey, Value, eval::Evaluator, runtime::RowTable};
+use crate::{Datum, Reference, Refusal, RowKey, Value, World, eval::Evaluator, runtime::RowTable};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, FieldType, RefKind, RelationId, Scope, TypeDef, TypeId,
+    ExecutablePlan, FieldId, FieldType, FieldUse, RefKind, RelationId, Scope, TypeDef, TypeId,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::schema::Value as Stored;
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 /// Marks each reference for which `gone` is true, before the row is decoded or
 /// sent, so that every reader of the row finds the same value. `gone` gets the
@@ -93,6 +93,45 @@ pub(super) fn marked(value: &Stored, found: &mut Vec<Vec<u8>>) {
         Stored::Union(_, Some(payload)) => marked(payload, found),
         _ => {}
     }
+}
+
+/// Whether a field of a tab can name a row of a list, such as the one that a person
+/// chose.
+pub fn is_choice(plan: &ExecutablePlan, field: &FieldUse) -> bool {
+    let relation = &plan.relations[&field.relation];
+    relation.scope == Scope::PerSession
+        && !relations_named_by(plan, vec![relation.fields[&field.field].ty.ty]).is_empty()
+}
+
+/// The relations whose rows a value of one of the types names itself.
+pub fn relations_named_by(plan: &ExecutablePlan, mut work: Vec<TypeId>) -> BTreeSet<RelationId> {
+    let (mut seen, mut types) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(ty) = work.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match plan.types.get(ty.0 as usize) {
+            Some(TypeDef::Optional { value } | TypeDef::Array { element: value }) => {
+                work.push(*value)
+            }
+            Some(TypeDef::Union { cases }) => work.extend(cases.values()),
+            Some(TypeDef::Record { fields }) => work.extend(fields.values().map(|f| f.ty)),
+            Some(TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::Writable { row_type, .. }
+                    | RefKind::FieldRef { row_type, .. },
+            }) => {
+                types.insert(*row_type);
+            }
+            _ => {}
+        }
+    }
+    let named = plan.relations.iter();
+    named
+        .filter(|(_, def)| types.contains(&def.row_type))
+        .map(|(&id, _)| id)
+        .collect()
 }
 
 /// The relation under which a reference without a row is kept.
@@ -232,6 +271,52 @@ pub fn forget_gone(
         value.label = labels.intern(label).map_err(|_| Refusal::Refused)?;
     }
     Ok(())
+}
+
+/// Applies DATA-15 to what a tab selected, before the browser draws. Returns nothing
+/// if each selected row is there. The browser draws a view that reads a selection
+/// only if the server sent it every list whose rows the selection can name. A view
+/// that the server drew does not read these values.
+pub(super) fn forget_selected(
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+) -> Result<Option<World>, Refusal> {
+    let plan = evaluator.plan().executable();
+    let mut kept = RowTable::default();
+    let mut changed = vec![];
+    for (key, row) in &evaluator.world.rows {
+        let Some(relation) = plan.relations.get(&key.relation) else {
+            continue;
+        };
+        if relation.scope != Scope::PerSession {
+            continue;
+        }
+        for (&field, value) in &row.fields {
+            let Some(definition) = relation.fields.get(&field) else {
+                continue;
+            };
+            let mut found = value.clone();
+            let gone =
+                |key: &RowKey, labels: &mut LabelDictionary| Ok(!evaluator.has_row(key, labels)?);
+            forget_gone(plan, &definition.ty, &mut found, gone, &mut kept, labels)?;
+            if found != *value {
+                changed.push((key.clone(), field, found));
+            }
+        }
+    }
+    if changed.is_empty() && kept.is_empty() {
+        return Ok(None);
+    }
+    let mut world = evaluator.world.clone();
+    for (key, field, value) in changed {
+        if let Some(row) = world.rows.get_mut(&key) {
+            row.fields.insert(field, value);
+        }
+    }
+    for key in kept.keys() {
+        world.gone.insert(key.clone(), ());
+    }
+    Ok(Some(world))
 }
 
 impl TabValues {

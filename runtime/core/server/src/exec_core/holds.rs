@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_compiler::needs::needs;
 
 /// Bound on the combined input rows that the browser draws for one page.
-const MAX_ROWS: usize = 50;
+pub(super) const MAX_ROWS: usize = 50;
 
 /// A short list can still contain large values outside the view. Leave room
 /// for the plan, finished windows and the other subscriptions in the frame.
@@ -66,33 +66,52 @@ impl Holds {
         }
         let mut browser = cursor::BrowserInputs::default();
         cursor::inspect(plan, demand.subscription.view, false, &mut browser);
-        if demand.text_properties.is_empty() && browser.predicted.is_empty() {
-            return Self::default();
-        }
-        let controllers = views::controllers(
-            plan,
-            demand.subscription.view,
-            demand.remote.iter().copied(),
-        );
-        if !views::session_fields(plan, policy, controllers.iter().copied()).is_empty()
-            && !demand.projected_only
+        if demand.text_properties.is_empty()
+            && browser.predicted.is_empty()
+            && demand.choices.is_empty()
         {
-            // A local change can open a region without asking the server.
-            // Keep the session synchronized for a later change of hold.
             return Self::default();
         }
         let mut holds = BTreeMap::new();
+        let affected = affected_views(plan, policy, demand, &browser.handlers);
         for &id in &demand.remote {
-            // A prediction updates holes in its own template. Keep independent
-            // lists as windows so their edits need no second read of the list.
-            // An ordinary root already holds its editable fields.
-            let predicts = demand.projected_only && browser.predicted.contains(&id);
+            // Keep unrelated lists as windows. A control can change several
+            // views, including a list outside the template of the button.
+            // With the whole list, the browser also shows a choice at once.
+            let predicts = affected.contains(&id)
+                || demand.choices.contains(&id)
+                || demand.projected_only && browser.predicted.contains(&id);
             if !predicts && !demand.text_properties.contains_key(&id) {
                 continue;
             }
             if let Some(inputs) = inputs(plan, policy, demand, id) {
                 holds.insert(id, inputs);
             }
+        }
+        let controllers = views::controllers(
+            plan,
+            demand.subscription.view,
+            demand.remote.iter().copied(),
+        );
+        // A withdrawal must see the tab's current selection. Keep the
+        // window if the browser cannot tell which controls to send once
+        // the inputs replace their windows.
+        let known = views::browser_controllers(
+            plan,
+            policy,
+            demand.subscription.view,
+            demand
+                .remote
+                .iter()
+                .copied()
+                .filter(|id| !holds.contains_key(id)),
+        );
+        let fields = views::session_fields(plan, policy, known.into_iter());
+        if views::session_fields(plan, policy, controllers.into_iter())
+            .iter()
+            .any(|field| !fields.contains(field))
+        {
+            return Self::default();
         }
         Self {
             views: holds,
@@ -122,6 +141,7 @@ impl Holds {
         image: &mut views::Image,
         withdrawn: bool,
         previous: Option<(&Recipient, u32)>,
+        worlds: &Worlds,
     ) -> HostResult<Vec<ConfirmedRow>> {
         if withdrawn {
             self.views.clear();
@@ -173,6 +193,13 @@ impl Holds {
                     .filter(|r| r.relation == relation)
                     .cloned()
                     .collect()
+            } else if !singleton
+                && let Some(collection) = worlds.collection(read, verified, relation, remaining)
+            {
+                match collection {
+                    world::Collection::Complete(rows) => rows,
+                    world::Collection::TooLong => continue,
+                }
             } else if let Some(rows) = collect(read, plan, &reader, relation, remaining)? {
                 rows
             } else {
@@ -250,6 +277,121 @@ impl Holds {
     }
 }
 
+/// The stored values that a handler can change.
+#[derive(Default)]
+pub(super) struct Written {
+    fields: BTreeSet<FieldUse>,
+    /// The relations to which it adds rows, or from which it removes some.
+    rows: BTreeSet<RelationId>,
+}
+
+impl Written {
+    fn touches(&self, relation: RelationId) -> bool {
+        self.rows.contains(&relation) || self.fields.iter().any(|f| f.relation == relation)
+    }
+
+    fn changes(&self, field: &FieldUse) -> bool {
+        self.rows.contains(&field.relation) || self.fields.contains(field)
+    }
+
+    #[cfg(feature = "measure")]
+    pub(super) fn relations(&self) -> impl Iterator<Item = RelationId> {
+        let fields = self.fields.iter().map(|field| field.relation);
+        self.rows.iter().copied().chain(fields)
+    }
+    pub(super) fn of(
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        handler: &HandlerDef,
+    ) -> Written {
+        let effects = &handler.effects;
+        let mut written = Written {
+            fields: effects.writes.iter().cloned().collect(),
+            rows: effects
+                .creates
+                .iter()
+                .chain(&effects.removes)
+                .copied()
+                .collect(),
+        };
+        for (parameter, fields) in &effects.writes_through_parameters {
+            let Some(input) = handler.state.get(parameter) else {
+                continue;
+            };
+            if let Some(field) = policy.inputs.get(input) {
+                written.fields.insert(field.clone());
+                continue;
+            }
+            // The input refers to rows that the page does not name.
+            if let TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. },
+            } = &plan.types[plan.inputs[input].ty.0 as usize]
+            {
+                let relations = plan.relations.iter();
+                let named = relations.filter(|(_, def)| def.row_type == *row_type);
+                written.fields.extend(named.flat_map(|(&relation, _)| {
+                    fields
+                        .iter()
+                        .map(move |&field| FieldUse { relation, field })
+                }));
+            }
+        }
+        written
+    }
+
+    pub(super) fn affects(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        view: ViewId,
+    ) -> bool {
+        demand::dependencies(plan, [ViewInput::View { view }])
+            .iter()
+            .any(|input| match input {
+                ViewInput::Relation { relation }
+                | ViewInput::BindingRelation { relation, .. }
+                | ViewInput::NextExpiry { relation }
+                | ViewInput::Members {
+                    collection: CollectionSource::Relation { relation },
+                    ..
+                } => self.touches(*relation),
+                ViewInput::ThroughField { field, target } => {
+                    self.changes(field) || self.touches(*target)
+                }
+                ViewInput::Binding { input } => policy
+                    .inputs
+                    .get(input)
+                    .is_some_and(|field| self.changes(field)),
+                ViewInput::Override { field } => self.changes(field),
+                _ => false,
+            })
+    }
+}
+
+/// Includes the summaries and lists that change with a predicted control.
+fn affected_views(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    demand: &Demand,
+    handlers: &BTreeSet<HandlerId>,
+) -> BTreeSet<ViewId> {
+    let mut edits = Written::default();
+    for id in handlers {
+        let written = Written::of(plan, policy, &plan.handlers[id]);
+        edits.fields.extend(written.fields);
+        edits.rows.extend(written.rows);
+    }
+    demand
+        .remote
+        .iter()
+        .copied()
+        .filter(|&id| edits.affects(plan, policy, id))
+        .collect()
+}
+
 /// A mounted list can use a different hold from its parent. A top-level
 /// scan with a client-supplied window stays with the server.
 fn inputs(
@@ -258,9 +400,9 @@ fn inputs(
     demand: &Demand,
     id: ViewId,
 ) -> Option<BTreeSet<RelationId>> {
-    let mut relations = BTreeSet::new();
+    let mut needed = BTreeSet::new();
     for input in demand::dependencies(plan, [ViewInput::View { view: id }]) {
-        let relation = match input {
+        match input {
             ViewInput::View { view } => {
                 // A later installation can replace the index while this
                 // instance keeps its plan. Both paths must send the same
@@ -291,17 +433,34 @@ fn inputs(
                 }
                 continue;
             }
-            ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => relation,
+            ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => {
+                needed.insert(relation);
+            }
             ViewInput::Binding { input } if plan.inputs[&input].wish.is_none() => {
-                policy.inputs.get(&input)?.relation
+                let field = policy.inputs.get(&input)?;
+                let def = &plan.relations[&field.relation];
+                // A tab already has its own drafts and selections. They
+                // require neither a stored singleton nor its support rows.
+                // With the whole list, the browser also sees that a selected
+                // row was removed (`client::gone::forget_selected`).
+                if def.scope == Scope::PerSession {
+                    let ty = def.fields[&field.field].ty.ty;
+                    let named = client::relations_named_by(plan, vec![ty]).into_iter();
+                    needed.extend(named.filter(|id| plan.relations[id].scope != Scope::PerSession));
+                } else {
+                    needed.insert(field.relation);
+                }
             }
             ViewInput::PolicyPosition
             | ViewInput::GrantPosition
             | ViewInput::Viewer
             | ViewInput::CurrentDate
-            | ViewInput::TimeBucket { .. } => continue,
+            | ViewInput::TimeBucket { .. } => {}
             _ => return None,
-        };
+        }
+    }
+    let mut relations = BTreeSet::new();
+    for relation in needed {
         let def = &plan.relations[&relation];
         if def.scope != Scope::PerSpace
             || def.source != RelationSource::Stored
@@ -334,18 +493,40 @@ fn inputs(
     if relations.is_empty() && !demand.text_properties.contains_key(&id) {
         return None;
     }
-    if id == demand.subscription.view
-        && matches!(
-            plan.queries[&plan.views[&id].query].nodes.first()?.operator,
-            Operator::Scan { .. }
-        )
-    {
-        return None;
+    if id == demand.subscription.view {
+        let query = &plan.queries[&plan.views[&id].query];
+        if matches!(query.nodes.first()?.operator, Operator::Scan { .. })
+            && !views::single_summary(plan, id)
+        {
+            return None;
+        }
     }
     if plan
         .templates
         .values()
-        .any(|t| t.view == id && !client::projected::sites(&t.root).is_empty())
+        .filter(|t| t.view == id)
+        .flat_map(|t| client::projected::sites(&t.root))
+        .any(|site| {
+            // A button bound to the page's own handler adds no source of
+            // rows or checked text. Other captures stay with the server.
+            let TemplateNode::Application { sub_plan, bindings } = site else {
+                return true;
+            };
+            let part = &plan.sub_plans[sub_plan];
+            let SubPlanTarget::Plan { hash } = part.target else {
+                return true;
+            };
+            if bindings.is_empty() && part.bindings.is_empty() {
+                return true;
+            }
+            part.bindings
+                .iter()
+                .chain(bindings)
+                .any(|(&input, binding)| {
+                    !matches!(binding, Binding::Verb { .. })
+                        || client::projected::parent_verbs(plan, hash, input).is_none()
+                })
+        })
     {
         return None;
     }
@@ -396,21 +577,20 @@ fn collect(
 ) -> HostResult<Option<Vec<ConfirmedRow>>> {
     let key = key(plan, relation);
     let directory = reader.selection.directory.as_ref();
-    // A configured collection in a directory can use several author IDs.
-    // It has no single owner to seek. Do not let the size of a sibling
-    // instance decide whether the root receives a finished window.
-    if directory.is_none() && read.host.directory_instances.is_some() {
-        return Ok(None);
-    }
     let mut rows = vec![];
     if let Some(source) = read.root.relation(key) {
         let mut slots = source.slots();
-        for _ in 0..limit {
-            let Some(slot) = slots.next() else {
-                return Ok(Some(rows));
-            };
+        // Without the configured projection, a limit on all the row
+        // headers would let sibling owners affect the choice of hold.
+        if directory.is_none() && !reader.selection.excluded.is_empty() {
+            return Ok(None);
+        }
+        for slot in slots.by_ref().take(limit) {
             let header = source.row_header(slot).ok_or("Missing row header")?;
             if reader.visible(plan, relation, &header) {
+                if rows.len() == limit {
+                    return Ok(None);
+                }
                 let Some(row) = source.unindexed_row(slot) else {
                     return Ok(None);
                 };
@@ -420,8 +600,8 @@ fn collect(
         if slots.next().is_none() {
             return Ok(Some(rows));
         }
-        // Even excluded slots count toward the scan limit. Seek just this
-        // owner so a large sibling cannot force a change of representation.
+        // Even excluded slots count toward the scan limit. Seek this
+        // owner if the installation has an owner index.
         rows.clear();
     }
     if let Some(directory) = directory {

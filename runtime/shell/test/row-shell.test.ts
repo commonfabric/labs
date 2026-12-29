@@ -14,8 +14,10 @@ import {
   hostChannel,
   hostProofBytes,
   RowDisconnected,
+  type RowDriver,
   RowSession,
   RowUnavailable,
+  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -50,6 +52,7 @@ import {
   identityConnections,
   matchesDelegation,
   openingAddress,
+  openingSpace,
   sendRowAction,
   spaceActFor,
   startRowShell,
@@ -74,6 +77,8 @@ import {
   empty,
   type LoadingNotice,
   registrationStatus,
+  reservedInstance,
+  resolveOpening,
   whenRunnable,
   whileLoading,
 } from "../src/row/panels.ts";
@@ -130,6 +135,7 @@ class Control {
   }
 
   setAttribute() {}
+  addEventListener() {}
 
   querySelector() {
     return null;
@@ -765,6 +771,56 @@ describe("previewExport()", () => {
   });
 });
 
+describe("resolveOpening()", () => {
+  it("shows one notice until the space answers, then removes it", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    new Control().append(panel);
+    const asked: string[] = [];
+    const notices: string[][] = [];
+    const driver = {
+      resolve(address: string): ReturnType<RowDriver["resolve"]> {
+        asked.push(address);
+        if (asked.length < 3) {
+          return Promise.resolve({ kind: "unavailable", retryAfterMs: 10 });
+        }
+        return Promise.resolve({ kind: "notFound" });
+      },
+    };
+    const answer = await resolveOpening(
+      panel as unknown as HTMLElement,
+      driver,
+      "page",
+      () => notices.push(panel.children.map((line) => line.textContent)),
+      0,
+    );
+    expect(answer.kind).toBe("notFound");
+    expect(asked).toEqual(["page", "page", "page"]);
+    expect(notices).toEqual([[
+      "This page is not available right now",
+      "The server cannot open its space. The page opens when it can.",
+    ]]);
+    expect(panel.children).toEqual([]);
+  });
+
+  it("stops retrying when the page has closed", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const opening = resolveOpening(
+      panel as unknown as HTMLElement,
+      {
+        resolve: () =>
+          Promise.resolve({ kind: "unavailable", retryAfterMs: 10 }),
+      },
+      "page",
+      undefined,
+      0,
+    );
+    await expect(opening).rejects.toThrow("Server unavailable");
+    expect(panel.children).toEqual([]);
+  });
+});
+
 describe("describeRunnable()", () => {
   it("says so only for an instance that the server cannot run", async () => {
     using _browser = browser();
@@ -1264,6 +1320,77 @@ describe("startSession()", () => {
     page.location.href = next;
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(page.location.href).toBe(next);
+  });
+});
+
+describe("openingSpace()", () => {
+  it("returns the space of a pattern's page and of a panel", () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const base = new URL("https://shell.invalid/");
+      const { did } = new SigningKey();
+      const address = `cf://shell.invalid/${did}/~root`;
+      for (const panel of [undefined, "members"] as const) {
+        const url = rowLocation(base, { address, embed: false, panel });
+        expect(openingSpace(url)).toBe(did);
+      }
+    } finally {
+      restore();
+    }
+  });
+
+  it("returns nothing for the personal page and an invalid address", () => {
+    for (const path of ["", "index.html", "not-a-space?panel=other"]) {
+      expect(openingSpace(new URL("https://shell.invalid/" + path)))
+        .toBeUndefined();
+    }
+  });
+});
+
+describe("reservedInstance()", () => {
+  const did = new SigningKey().did;
+
+  /** Asks for the space where the server gives `answer`. */
+  async function ask(
+    answer: Awaited<ReturnType<RowDriver["resolve"]>>,
+  ) {
+    using _browser = browser("https://shell.invalid/");
+    const [asked, forgotten]: string[][] = [[], []];
+    const connection = {
+      driver: {
+        resolve(address: string) {
+          asked.push(address);
+          return Promise.resolve(answer);
+        },
+      },
+      forgetPlans: (space: string) => void forgotten.push(space),
+    };
+    const instance = await reservedInstance(connection, did);
+    expect(asked).toEqual([`cf://shell.invalid/${did}/~space`]);
+    return { instance, forgotten };
+  }
+
+  it("forgets a missing page even when the space is readable", async () => {
+    const entity = "ab".repeat(32);
+    const found = {
+      kind: "found",
+      space: spaceDigest(did),
+      entity,
+      target: { kind: "instance", plan: "cd".repeat(32) },
+    } as Awaited<ReturnType<RowDriver["resolve"]>>;
+    expect(await ask(found)).toEqual({
+      instance: entity,
+      forgotten: [spaceDigest(did)],
+    });
+  });
+
+  it("removes the kept plans of a space that the server does not find", async () => {
+    expect(await ask({ kind: "notFound" })).toEqual({
+      instance: undefined,
+      forgotten: [spaceDigest(did)],
+    });
   });
 });
 
@@ -1767,31 +1894,19 @@ describe("Row shell browser", () => {
     });
   });
 
-  it("routes gestures to their issuing view before matching an identical target", async () => {
+  it("sends a journaled action through the mounted page", async () => {
     const lease = directory(await linked());
-    const sent: string[] = [];
-    const view = (name: string) => ({
-      send() {
-        sent.push(name);
+    const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
+    const bytes = encodeMessage(event);
+    const sent: Uint8Array[] = [];
+    const page = {
+      send(frame: Uint8Array) {
+        sent.push(frame);
         return true;
       },
-      owns: (id: string) => id === name,
-      matches: (space: string, instance: string) =>
-        space === lease.space && instance === lease.instance,
-    });
-    const first = "01".repeat(32);
-    const second = "02".repeat(32);
-    const sibling = "03".repeat(32);
-    for (const id of [first, second, sibling]) {
-      const event = lease.driver.event(7, Uint8Array.of(3), id, lease);
-      expect(
-        sendRowAction(encodeMessage(event), view(first), lease.driver, [
-          view(sibling),
-          view(second),
-        ]),
-      ).toBe(true);
-    }
-    expect(sent).toEqual([first, second, sibling]);
+    };
+    expect(sendRowAction(bytes, page, lease.driver)).toBe(true);
+    expect(sent).toEqual([bytes]);
   });
 
   it("submits and settles a signed projected action without a mounted pattern", async () => {

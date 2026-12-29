@@ -89,7 +89,11 @@ fn optional(page: &Page) -> [CompiledPlan; 2] {
 }
 
 fn gesture(step: &str) -> Gesture<'_> {
-    if ["Drop", "Choose", "More", "Use", "Edit", "Write", "Share"].contains(&step) {
+    if [
+        "Drop", "Choose", "More", "Use", "Edit", "Write", "Share", "Add", "Need",
+    ]
+    .contains(&step)
+    {
         click(step)
     } else {
         on("cf-input", "cf-input", json!({ "value": step }))
@@ -347,6 +351,73 @@ async fn a_page_that_only_compares_a_choice_learns_of_the_removal() {
         for person in [0, 1] {
             sees(&app, person, "strong", &["no pin"], served);
         }
+        app.shutdown().await;
+    }
+}
+
+/// The page shows another list, which the browser draws by itself, and only compares
+/// the choice. No text of the chosen row is on the page.
+#[tokio::test]
+async fn a_choice_from_a_list_that_the_page_does_not_show_is_absent_after_the_removal() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Note { text: string }
+interface Line { word: string }
+interface State { notes: Default<Note[], []>; lines: Default<Line[], []>; chosen?: PerSession<Note> }
+const write = handler<void, State>((_, s) => { s.notes.push({ text: "note" }); });
+const drop = handler<void, State>((_, s) => {
+  const first = s.notes.at(0);
+  if (first !== undefined) s.notes.remove(first);
+});
+const add = handler<void, State>((_, s) => { s.lines.push({ word: "line" }); });
+const choose = handler<void, State>((_, s) => {
+  const first = s.notes.at(0);
+  if (first !== undefined) s.chosen = first;
+});
+const need = handler<void, State>((_, s) => {
+  if (s.chosen !== undefined) throw new Error("chosen");
+  s.lines.push({ word: "free" });
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={write(s)}>Write</button><button onClick={drop(s)}>Drop</button>
+  <button onClick={add(s)}>Add</button><button onClick={choose(s)}>Choose</button>
+  <button onClick={need(s)}>Need</button>
+  <b>SHOWN</b>COUNT{s.lines.map((line) => <i>{line.word}</i>)}
+</main> }));"#;
+    // The browser draws the page if a press can change the number.
+    let pages = ["", "<em>{s.lines.length}</em>"]
+        .into_iter()
+        .flat_map(|count| {
+            [
+                (r#"{s.chosen === undefined ? "none" : "one"}"#, "one", count),
+                (r#"{s.chosen?.text ?? "none"}"#, "note", count),
+            ]
+        });
+    for (shown, chosen, count) in pages {
+        let when = format!("{shown} {count}");
+        let page = source.replace("SHOWN", shown).replace("COUNT", count);
+        let mut app = Harness::everyone_writes(compile(&page), &[1, 2]).await;
+        for step in ["Write", "Choose"] {
+            fire(&mut app, 0, step).await;
+        }
+        let added = app.submit(0, click("Add"));
+        assert_eq!(texts(&added.predicted, "i"), ["line"], "{when}");
+        assert_eq!(texts(&added.predicted, "b"), [chosen], "{when}");
+        if !count.is_empty() {
+            assert_eq!(texts(&added.predicted, "em"), ["1"], "{when}");
+        }
+        app.settle(added).await;
+        app.fire(0, click("Need")).await;
+        assert!(app.view(0).refused, "{when}");
+        sees(&app, 0, "i", &["line"], &when);
+
+        fire(&mut app, 1, "Drop").await;
+        sees(&app, 0, "b", &["none"], &when);
+        fire(&mut app, 0, "Need").await;
+        sees(&app, 0, "i", &["line", "free"], &when);
+        fire(&mut app, 1, "Write").await;
+        fire(&mut app, 0, "Choose").await;
+        sees(&app, 0, "b", &[chosen], &when);
         app.shutdown().await;
     }
 }
@@ -1353,4 +1424,86 @@ async fn a_field_names_a_row_whose_text_is_private() {
         }
         app.shutdown().await;
     }
+}
+
+/// A row that a press just made is there for its page, so a choice of it shows at
+/// once. If the server refuses that press, there was no such row.
+#[tokio::test]
+async fn a_page_shows_the_choice_of_a_new_row_before_any_answer() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Note { text: string }
+interface State { notes: Default<Note[], []>; closed: Default<boolean, false>; chosen?: PerSession<Note> }
+const write = handler<void, State>((_, s) => {
+  if (s.closed) throw new Error("closed");
+  s.notes.push({ text: "note" });
+});
+const close = handler<void, State>((_, s) => { s.closed = true; });
+const choose = handler<{ note: Note }, State>(({ note }, s) => { s.chosen = note; });
+export default pattern((s: PatternState<State>) => {
+  const chosen = choose(s);
+  return { [UI]: <main>
+    <button onClick={write(s)}>Write</button><button onClick={close(s)}>Close</button>
+    <b>SHOWN</b>
+    {s.notes.map((note) => <p>{note.text} <button onClick={() => chosen({ note })}>Choose</button></p>)}
+  </main> };
+});"#;
+    for (shown, chosen) in [
+        (r#"{s.chosen === undefined ? "none" : "one"}"#, "one"),
+        (r#"{s.chosen?.text ?? "none"}"#, "note"),
+    ] {
+        for closed in [false, true] {
+            let when = format!("{shown} {closed}");
+            let page = source.replace("SHOWN", shown);
+            let mut app = Harness::everyone_writes(compile(&page), &[1, 2]).await;
+            let written = app.submit(0, click("Write"));
+            assert_eq!(texts(&written.predicted, "b"), ["none"], "{when}");
+            let pressed = app.submit(0, click("Choose"));
+            assert_eq!(texts(&pressed.predicted, "b"), [chosen], "{when}");
+            if closed {
+                app.fire(1, click("Close")).await;
+            }
+            app.settle(written).await;
+            app.settle(pressed).await;
+            let expected = if closed { "none" } else { chosen };
+            sees(&app, 0, "b", &[expected], &when);
+            sees(&app, 1, "b", &["none"], &when);
+            app.shutdown().await;
+        }
+    }
+}
+
+/// Only the server can run the handlers that change the list, so the page draws the
+/// choice at once for no other reason than the choice itself.
+#[tokio::test]
+async fn a_page_shows_a_choice_before_the_answer_and_its_end_after_a_removal() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Note { text: string }
+interface State { notes: Default<Note[], []>; chosen?: PerSession<Note> }
+const write = handler<void, State>((_, s) => {
+  if (s.notes.at(0) === undefined) s.notes.push({ text: "note" });
+});
+const drop = handler<void, State>((_, s) => {
+  const first = s.notes.at(0);
+  if (first !== undefined) s.notes.remove(first);
+});
+const choose = handler<{ note: Note }, State>(({ note }, s) => { s.chosen = note; });
+export default pattern((s: PatternState<State>) => {
+  const chosen = choose(s);
+  return { [UI]: <main>
+    <button onClick={write(s)}>Write</button><button onClick={drop(s)}>Drop</button>
+    <b>{s.chosen === undefined ? "none" : "one"}</b>
+    {s.notes.map((note) => <p>{note.text} <button onClick={() => chosen({ note })}>Choose</button></p>)}
+  </main> };
+});"#;
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    fire(&mut app, 0, "Write").await;
+    let pressed = app.submit(0, click("Choose"));
+    assert_eq!(texts(&pressed.predicted, "b"), ["one"]);
+    app.settle(pressed).await;
+    sees(&app, 0, "b", &["one"], "chosen");
+    fire(&mut app, 1, "Drop").await;
+    sees(&app, 0, "b", &["none"], "removed");
+    app.shutdown().await;
 }

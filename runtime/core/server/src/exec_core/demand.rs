@@ -35,6 +35,8 @@ pub(super) struct Demand {
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
+    /// The views that are in `remote` only because they read which row a tab chose.
+    pub choices: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -245,17 +247,57 @@ pub(super) fn finished(
 
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
-pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
+pub(crate) fn needs_mounted_window(
+    assets: &PlanAssets,
+    parent: &ExecutablePlan,
+    child: &commonfabric_core_exec::VerifiedPlan,
+) -> bool {
+    // The same child plan can appear in a direct slot and under another
+    // parent. Only a direct slot has the root's event namespace.
+    let made = lookups::made(child);
+    let nested_verb = child.sub_plans.iter().any(|(id, site)| {
+        if made.contains(id) {
+            return false;
+        }
+        let receives_verb = |plan: &ExecutablePlan| {
+            plan.inputs.values().any(|input| {
+                matches!(
+                    plan.types[input.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Verb { .. }
+                    }
+                )
+            })
+        };
+        match site.target {
+            SubPlanTarget::Plan { hash } => assets
+                .entries
+                .get(&hash)
+                .is_none_or(|entry| receives_verb(&entry.installed.verified())),
+            SubPlanTarget::Reference { interface } => assets.entries.values().any(|entry| {
+                let plan = entry.installed.verified();
+                plan.interface.provides.contains_key(&interface) && receives_verb(&plan)
+            }),
+        }
+    });
+    nested_verb
+        || child.reads_membership()
         || !child.interface.reviewed_writers.is_empty()
         || checked_destinations(child)
-        || child.inputs.values().any(|input| {
+        || child.templates.values().any(|template| {
+            template.has_reviewed_event()
+                || template
+                    .holes
+                    .values()
+                    .any(|hole| matches!(hole.sink, SinkClass::Trusted { .. }))
+        })
+        || child.inputs.iter().any(|(&id, input)| {
             matches!(
                 child.types[input.ty.0 as usize],
                 TypeDef::Reference {
                     kind: RefKind::Verb { .. }
                 }
-            )
+            ) && client::projected::parent_verbs(parent, child.hash(), id).is_none()
         })
 }
 
@@ -636,47 +678,49 @@ impl Demand {
         }
         // The evaluator owns collection windows. A handler's effect set
         // describes potential work, never a license to send a collection.
-        let mut targets = relations.clone();
-        include_targets(plan, &mut targets);
-        targets.retain(|r| !relations.contains(r));
-        // Only the server knows that a row is gone which a tab still names.
-        let names_rows = |field: &FieldUse| {
-            let definition = &plan.relations[&field.relation];
-            definition.scope == Scope::PerSession
-                && !relations_named_by(plan, vec![definition.fields[&field.field].ty.ty]).is_empty()
-        };
-        let mut remote: BTreeSet<_> = mounted
+        // Support rows follow references in stored singletons. A selection
+        // kept by the tab adds no stored row to that search.
+        let mut targets = relations
             .iter()
             .copied()
-            .filter(|id| {
-                let view = &plan.views[id];
-                view.inputs.iter().any(|i| match i {
-                    ViewInput::Relation { relation }
-                    | ViewInput::BindingRelation { relation, .. }
-                    | ViewInput::NextExpiry { relation } => !relations.contains(relation),
-                    ViewInput::ThroughField { field, target } => {
-                        !relations.contains(&field.relation) || !relations.contains(target)
-                    }
-                    ViewInput::Binding { input } => match policy.inputs.get(input) {
-                        Some(field) => names_rows(field),
-                        None => plan.inputs[input].wish.is_some(),
-                    },
-                    ViewInput::View { .. } | ViewInput::Members { .. } => true,
-                    _ => false,
-                }) || plan.queries[&view.query].nodes.iter().any(|n| {
-                    matches!(
-                        n.operator,
-                        Operator::PerRow { .. }
-                            | Operator::PerRowRef { .. }
-                            | Operator::Members { .. }
-                            | Operator::Input { .. }
-                            | Operator::TextSearch { .. }
-                            | Operator::IndexedSearch { .. }
-                            | Operator::RecomputedSearch { .. }
-                    )
-                })
+            .filter(|id| plan.relations[id].scope != Scope::PerSession)
+            .collect::<BTreeSet<_>>();
+        include_targets(plan, &mut targets);
+        targets.retain(|r| !relations.contains(r));
+        // Only the server knows that a row is gone which a tab still names, unless
+        // the browser has the whole list (`holds`).
+        let by_server = |id: &ViewId, choices: bool| {
+            let view = &plan.views[id];
+            view.inputs.iter().any(|i| match i {
+                ViewInput::Relation { relation }
+                | ViewInput::BindingRelation { relation, .. }
+                | ViewInput::NextExpiry { relation } => !relations.contains(relation),
+                ViewInput::ThroughField { field, target } => {
+                    !relations.contains(&field.relation) || !relations.contains(target)
+                }
+                ViewInput::Binding { input } => match policy.inputs.get(input) {
+                    Some(field) => choices && client::is_choice(plan, field),
+                    None => plan.inputs[input].wish.is_some(),
+                },
+                ViewInput::View { .. } | ViewInput::Members { .. } => true,
+                _ => false,
+            }) || plan.queries[&view.query].nodes.iter().any(|n| {
+                matches!(
+                    n.operator,
+                    Operator::PerRow { .. }
+                        | Operator::PerRowRef { .. }
+                        | Operator::Members { .. }
+                        | Operator::Input { .. }
+                        | Operator::TextSearch { .. }
+                        | Operator::IndexedSearch { .. }
+                        | Operator::RecomputedSearch { .. }
+                )
             })
-            .collect();
+        };
+        let mut remote = mounted.clone();
+        remote.retain(|id| by_server(id, true));
+        let mut choices = remote.clone();
+        choices.retain(|id| !by_server(id, false));
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
         // A member's plan is selected by the released occurrence. Check
@@ -739,7 +783,8 @@ impl Demand {
             || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
+                needs_mounted_window(assets, plan, &child)
+                    || !child.interface.opened_handlers.is_empty()
             })
             || passes_collection(
                 assets,
@@ -835,6 +880,7 @@ impl Demand {
             session_editors,
             text_properties,
             remote,
+            choices,
             projected_only,
             prediction: if projected_only
                 && !directory
@@ -996,7 +1042,7 @@ pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -
 /// The relations whose rows a field of `relation` names itself.
 pub(super) fn named_relations(plan: &ExecutablePlan, relation: RelationId) -> BTreeSet<RelationId> {
     let types = plan.relations[&relation].fields.values();
-    relations_named_by(plan, types.map(|f| f.ty.ty).collect())
+    client::relations_named_by(plan, types.map(|f| f.ty.ty).collect())
 }
 
 /// The relations of this instance that cannot say whether a row is there. A row of
@@ -1011,40 +1057,6 @@ pub(crate) fn unlent(
         named.filter(move |relation| borrowed.get(relation) != Some(owner))
     });
     named.collect()
-}
-
-/// The relations whose rows a value of one of the types names itself.
-pub(super) fn relations_named_by(
-    plan: &ExecutablePlan,
-    mut work: Vec<TypeId>,
-) -> BTreeSet<RelationId> {
-    let (mut seen, mut types) = (BTreeSet::new(), BTreeSet::new());
-    while let Some(ty) = work.pop() {
-        if !seen.insert(ty) {
-            continue;
-        }
-        match plan.types.get(ty.0 as usize) {
-            Some(TypeDef::Optional { value } | TypeDef::Array { element: value }) => {
-                work.push(*value)
-            }
-            Some(TypeDef::Union { cases }) => work.extend(cases.values()),
-            Some(TypeDef::Record { fields }) => work.extend(fields.values().map(|f| f.ty)),
-            Some(TypeDef::Reference {
-                kind:
-                    RefKind::RowRef { row_type }
-                    | RefKind::Writable { row_type, .. }
-                    | RefKind::FieldRef { row_type, .. },
-            }) => {
-                types.insert(*row_type);
-            }
-            _ => {}
-        }
-    }
-    let named = plan.relations.iter();
-    named
-        .filter(|(_, def)| types.contains(&def.row_type))
-        .map(|(&id, _)| id)
-        .collect()
 }
 
 fn type_targets(

@@ -269,67 +269,6 @@ async fn board_caller(addr: std::net::SocketAddr) -> socket::Socket {
 }
 
 #[tokio::test]
-async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler() {
-    let source = BOARD
-        .replace("file: file(s),", "file: file(s), close: close(s),")
-        .replace(
-            "<span>{s.title}",
-            "<button onClick={file(s)}>File</button><span>{s.title}",
-        );
-    let (dir, hash, lock, file_handler) = seed_source(&source, true);
-    let file = lock.handlers.active["entry#close"];
-    let close = lock.exports.active["verb:entry#Topics.close"];
-    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
-        "plan": socket::hex(&hash.0), "verb": file, "template": socket::hex(&[1;32]),
-        "action":"confirm", "purpose":"file", "inputs":{}
-    }]}))
-    .unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
-    let mut caller = board_caller(addr).await;
-    for (id, verb) in [(1, file), (2, close)] {
-        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
-        event.handler = HandlerId(verb);
-        event.arguments.clear();
-        send(&mut caller, &event).await;
-        let outcome = receipt(&mut caller, &event).await;
-        if verb == file {
-            assert!(
-                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-                "{outcome:?}"
-            );
-        } else {
-            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-        }
-    }
-    let (mut browser, _) = socket::connect_view(
-        addr,
-        7,
-        hash,
-        1,
-        false,
-        lock.views.active["entry#Topics.[UI]"],
-    )
-    .await;
-    let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
-    click.handler = file_handler;
-    click.arguments.clear();
-    let mut stale = socket::browser_event(&browser, 7, PlanHash([0; 32]), &[4; 32]);
-    stale.handler = file_handler;
-    stale.arguments.clear();
-    send(&mut browser, &stale).await;
-    assert_eq!(receipt(&mut browser, &stale).await, Outcome::PlanChanged);
-    send(&mut browser, &click).await;
-    let outcome = receipt(&mut browser, &click).await;
-    assert!(
-        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
-        "{outcome:?}"
-    );
-    drop((caller, browser));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn an_endless_loop_is_refused_and_the_next_event_runs() {
     let source = BOARD
         .replace("file: file(s),", "file: file(s), close: close(s),")
@@ -361,7 +300,7 @@ async fn an_endless_loop_is_refused_and_the_next_event_runs() {
 }
 
 #[tokio::test]
-async fn a_template_endorsement_does_not_review_a_colliding_export() {
+async fn a_template_writer_does_not_require_a_press_for_a_colliding_export() {
     let source = BOARD
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
         .replace(
@@ -380,18 +319,7 @@ async fn a_template_endorsement_does_not_review_a_colliding_export() {
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();
     let file = lock.handlers.active["entry#close"];
     assert!(plan.interface.reviewed_writers.contains(&HandlerId(file)));
-    let template = plan
-        .templates
-        .values()
-        .find(|t| t.reviewed(0).is_some())
-        .unwrap();
-    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
-        "plan": socket::hex(&hash.0), "kind":"template", "verb": file,
-        "template": socket::hex(&commonfabric_core_ir::plan::template_hash(template).unwrap()),
-        "action":"0", "purpose":"close", "inputs":{}
-    }]}))
-    .unwrap();
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let mut caller = board_caller(addr).await;
     let mut call = socket::browser_event(&caller, 7, hash, &[1; 32]);
     call.handler = HandlerId(file);
@@ -939,8 +867,11 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         let space = installed::id(7).to_vec();
         let (tab, first) =
             socket::subscription(reader, space, instance.to_vec(), false, view).await;
-        assert!(contains(&first.rows, &format!("{rows} rows")));
-        tabs.push(tab);
+        let mut core = Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let painted = socket::paint(&mut core, &first);
+        assert!(contains(&painted, &format!("{rows} rows")));
+        tabs.push((tab, core));
     }
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
@@ -949,13 +880,15 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         (11, "add", more.as_str()),
         (12, "change", "Row changed changed"),
     ] {
-        let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+        let mut press = socket::browser_event(&tabs[0].0, 7, hash, &[id; 32]);
         press.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
         press.arguments.clear();
-        send(&mut tabs[0], &press).await;
-        for (page, tab) in tabs.iter_mut().enumerate() {
+        send(&mut tabs[0].0, &press).await;
+        for (page, (tab, core)) in tabs.iter_mut().enumerate() {
             let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
-            assert!(contains(&frame.deltas[0].delta, shown), "{name}: {frame:?}");
+            let message = ServerMessage::Frame(frame).encode().unwrap();
+            let painted = socket::paint(core, &message);
+            assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
     drop(tabs);

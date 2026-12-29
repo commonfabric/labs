@@ -136,6 +136,17 @@ impl Layout {
             .map_err(|_| ReasonClass::Invalid)
     }
 
+    /// The fields of `row` whose value the table does not keep. A default is no
+    /// loss, because the writer reads it there anyway.
+    pub fn dropped(&self, row: &Row) -> impl Iterator<Item = FieldId> {
+        let gone = self.later.iter().flat_map(|later| &later.gone);
+        gone.filter(|(id, default)| {
+            let written = row.fields.get(&id.0);
+            written.is_some_and(|value| default.as_ref() != Some(value))
+        })
+        .map(|(id, _)| *id)
+    }
+
     /// Completes a row whose own fields the writer has set, and returns the
     /// definition that the table follows. The row keeps the other fields that
     /// it has. Those that it lacks take their default. A value for a field that
@@ -156,10 +167,9 @@ impl Layout {
         let name = |version, id| field_name(lock(version).as_deref(), relation, id);
         let [present, own] = later.versions;
         let table = &later.plan.relations[&relation];
-        for (id, default) in &later.gone {
-            let written = row.fields.get(&id.0);
-            if written.is_some_and(|value| default.as_ref() != Some(value)) && first(*id) {
-                let name = name(own, *id);
+        for id in self.dropped(row) {
+            if first(id) {
+                let name = name(own, id);
                 crate::auth::log_error(
                     "Dropped a value",
                     format!(
@@ -205,15 +215,20 @@ fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> Stri
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
         let mut names = lock.relations.active.iter();
         let (list, _) = names.find(|(_, id)| **id == relation.0)?;
-        let fields = &lock.fields.get(&relation.0)?.active;
-        let (name, _) = fields.iter().find(|(_, id)| **id == field.0)?;
-        Some(format!("{list}.{name}"))
+        Some(format!("{list}.{}", own_name(&lock, relation, field)?))
     };
     name().unwrap_or_else(|| format!("field {} of relation {}", field.0, relation.0))
 }
 
-/// Gives rows of the store exactly the fields that `plan` declares. A field that
-/// the table no longer has takes its default. Without one, a view shows the rest
+/// The name of a field in the source of the plan that `lock` belongs to.
+pub(super) fn own_name(lock: &PlanLock, relation: RelationId, field: FieldId) -> Option<&str> {
+    let fields = &lock.fields.get(&relation.0)?.active;
+    let (name, _) = fields.iter().find(|(_, id)| **id == field.0)?;
+    Some(name)
+}
+
+/// Gives rows of the store the fields that `plan` declares. A field that the
+/// table no longer has takes its default. Without one, a view shows the rest
 /// of the row, and a handler that reads the row whole is refused.
 pub(super) fn fit_earlier_plan(
     plan: &ExecutablePlan,
@@ -321,6 +336,7 @@ mod tests {
         assert!(crate::auth::LOGGED.with_borrow(Vec::is_empty));
         for _ in 0..2 {
             row.fields.insert(OTHER.0, Value::Int(7));
+            assert_eq!(layout.dropped(&row).collect::<Vec<_>>(), [OTHER]);
             layout.fit(def, &mut row, |_| None, &reported).unwrap();
             assert!(!row.fields.contains_key(&OTHER.0));
         }

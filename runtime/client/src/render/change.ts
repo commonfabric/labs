@@ -95,6 +95,8 @@ export type Change =
   }
   | {
     readonly kind: "Refused";
+    /** The affected view when the core withholds its drawing. */
+    readonly subId?: number;
     readonly event: unknown;
     readonly reason: Reason;
   }

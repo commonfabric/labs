@@ -6,7 +6,7 @@ mod installed;
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::plan::{ViewId, decode_executable, template_hash};
+use commonfabric_core_ir::plan::{ViewId, decode_executable};
 use commonfabric_core_server::{
     auth::{Auth, hex},
     http::serve_directory,
@@ -69,8 +69,8 @@ export default pattern((s:PatternState<State>)=>({offer:offer(s),[UI]:<div><butt
 
 fn main() {
     let dir = std::path::PathBuf::from(std::env::args_os().nth(1).unwrap());
-    let (room, settings, _) = install(&dir, 7, SOURCE);
-    let (cards, _, supplier) = install(&dir, 8, CARDS);
+    let (room, _) = install(&dir, 7, SOURCE);
+    let (cards, supplier) = install(&dir, 8, CARDS);
     let key = SigningKey::from_seed(&[99; 32]);
     std::fs::write(
         dir.join("room.json"),
@@ -93,7 +93,7 @@ fn main() {
                 dir.join("public"),
                 Auth::new(key, Default::default()).unwrap(),
                 dir.join("spaces"),
-                settings,
+                Default::default(),
                 Default::default(),
                 std::future::pending(),
             )
@@ -106,11 +106,7 @@ fn install(
     dir: &std::path::Path,
     n: u8,
     source: &str,
-) -> (
-    serde_json::Value,
-    commonfabric_core_server::directory::CreationPolicy,
-    Option<serde_json::Value>,
-) {
+) -> (serde_json::Value, Option<serde_json::Value>) {
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -209,16 +205,8 @@ fn install(
         space.into_store().unwrap().park().unwrap();
         let mut other = address.clone();
         other["instance"] = json!(hex(supplier.instance_id.as_bytes()));
-        return (address, Default::default(), Some(other));
+        return (address, Some(other));
     }
-    let commonfabric_core_ir::plan::EventBindingTarget::Reviewed { handler, .. } =
-        &template.reviewed(0).unwrap().target
-    else {
-        panic!("Expected reviewed submitter");
-    };
-    let settings=serde_json::from_value(json!({"reviewed_actions":[{
-        "plan":hex(&output.plan_hash),"kind":"template","verb":handler.0,
-        "template":hex(&template_hash(template).unwrap()),"action":"0","purpose":"add note","inputs":{"0":"text"}
-    }]})).unwrap();
-    (address, settings, None)
+    assert!(template.reviewed(0).is_some());
+    (address, None)
 }

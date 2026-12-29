@@ -87,7 +87,6 @@ pub struct SpaceInstance {
     metadata: Space,
     founder: PrincipalId,
     journal: Option<transaction::IngressJournal>,
-    sender_role_enabled: bool,
     position: u64,
     admin: admin::Administration,
     settings: InvitationSettings,
@@ -117,7 +116,7 @@ impl SpaceInstance {
     }
 
     /// Rebuilds only derived indexes on wake. SQLite owns all retry decisions.
-    pub fn open(store: Store, sender_role_enabled: bool) -> Result<Self> {
+    pub fn open(store: Store, _sender_role_enabled: bool) -> Result<Self> {
         let genesis = store
             .space_genesis()?
             .ok_or(Error::Format("Missing space genesis"))?;
@@ -134,7 +133,6 @@ impl SpaceInstance {
                 deleted: false,
             },
             store,
-            sender_role_enabled,
             position: 0,
             admin: Default::default(),
             settings: Default::default(),
@@ -235,7 +233,7 @@ impl SpaceInstance {
         if self.metadata.deleted || self.fenced {
             return None;
         }
-        role(self.store.members(), principal, self.sender_role_enabled)
+        role(self.store.members(), principal)
     }
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
