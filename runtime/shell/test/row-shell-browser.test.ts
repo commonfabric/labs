@@ -213,6 +213,67 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
+/** Refuses chosen sessions of a page, and counts what the others do. */
+function refuseSessions(page: Page) {
+  let refusals = 0;
+  let alternating = false;
+  let turn = 0;
+  const counts = { refused: 0, created: 0, lostBeforeOpening: 0 };
+  const refuses = () => {
+    if (alternating ? turn++ % 2 : !refusals) return false;
+    if (!alternating) refusals--;
+    counts.refused++;
+    return true;
+  };
+  let live: WebSocketRoute | undefined;
+  const refusal = Buffer.from(encodeControl({
+    kind: "refused",
+    reason: "unavailable",
+    features: [],
+    retryAfterMs: 300,
+  }));
+  const ready = page.routeWebSocket(/\/ws$/, (route) => {
+    if (refuses()) {
+      route.send(refusal);
+      route.close();
+      return;
+    }
+    live = route;
+    const server = route.connectToServer();
+    route.onMessage((message) => {
+      const bytes = new Uint8Array(message as Buffer);
+      // Message 30 opens another session on this connection.
+      if (bytes[5] === 30 && refuses()) {
+        route.send(refusal);
+        return;
+      }
+      // Message 26 creates a space.
+      if (bytes[5] === 26) counts.created++;
+      server.send(message);
+    });
+    route.onClose(() => {
+      if (refusals) counts.lostBeforeOpening++;
+      server.close();
+    });
+  });
+  return Object.assign(counts, {
+    ready,
+    next(count: number) {
+      alternating = false;
+      refusals = count;
+    },
+    alternate() {
+      alternating = true;
+    },
+    /** Ends the sessions of the newest connection that was not refused. */
+    end() {
+      live!.send(Buffer.from(
+        encodeControl({ kind: "closing", reason: "authority" }),
+      ));
+    },
+  });
+}
+
 /** An owner whose page takes the seed from a file. */
 function ownerWithSeed() {
   const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -385,6 +446,7 @@ async function exerciseInstance(
   ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
+  otherQuota?: number,
 ) {
   const owner = ownerWithSeed();
   await withDirectory(
@@ -432,6 +494,7 @@ async function exerciseInstance(
     "commonfabric-row-server",
     // The shell also creates the owner's personal space at sign-in.
     standalone ? 3 : 2,
+    otherQuota,
   );
 }
 
@@ -1547,6 +1610,156 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.locator(`p:text-is("${text}")`).waitFor();
         expect(await draft.inputValue()).toBe("");
       },
+    );
+  });
+  it("waits while the server is unavailable, when it opens and when it returns (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const sockets: WebSocketRoute[] = [];
+        let refusals = Infinity;
+        let refused = 0;
+        await page.routeWebSocket(/\/ws$/, (route) => {
+          if (!refusals) {
+            route.connectToServer();
+            sockets.push(route);
+            return;
+          }
+          refusals--;
+          refused++;
+          route.send(Buffer.from(encodeControl({
+            kind: "refused",
+            reason: "unavailable",
+            features: [],
+            retryAfterMs: 300,
+          })));
+          route.close();
+        });
+        await page.reload();
+        const interrupted = page.getByText("Connection interrupted.");
+        await interrupted.waitFor();
+        refusals = 1;
+        await draft.waitFor();
+        expect(refused).toBeGreaterThanOrEqual(2);
+        expect(await interrupted.count()).toBe(0);
+
+        await draft.pressSequentially("Milk");
+        const shown = page.locator('span:text-is("Milk")');
+        await shown.waitFor();
+        await shown.evaluate((span) => span.dataset.drawn = "once");
+        const before = refused;
+        refusals = Infinity;
+        for (const socket of sockets.splice(0)) socket.close();
+        await interrupted.waitFor();
+        await page.getByRole("button", { name: "Save draft" }).click();
+        refusals = 1;
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(refused).toBeGreaterThan(before);
+        expect(await page.locator("span[data-drawn=once]").count()).toBe(1);
+      },
+    );
+  });
+  it("keeps the page's connection while a second sign-in waits for the server (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, key) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const refuse = refuseSessions(page);
+        await refuse.ready;
+        await page.reload();
+        await draft.waitFor();
+        refuse.next(Infinity);
+        await page.evaluate(() => {
+          location.hash = "k=malformed";
+        });
+        const loaded = page.waitForEvent("load");
+        await page.getByLabel("Identity key file").setInputFiles(key);
+        await page.getByText("The server is busy. Trying again…").waitFor();
+        refuse.next(1);
+        await loaded;
+        expect(refuse.refused).toBeGreaterThanOrEqual(2);
+        // Only the reload after the sign-in ends the page's connection.
+        expect(refuse.lostBeforeOpening).toBe(0);
+        await draft.waitFor();
+      },
+    );
+  });
+  it("creates one persona when each of its sessions is refused once (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, key) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const refuse = refuseSessions(page);
+        await refuse.ready;
+        await page.reload();
+        await draft.waitFor();
+        page.on("dialog", (dialog) => dialog.accept("Work"));
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        refuse.next(Infinity);
+        await page.getByRole("button", { name: "New persona profile" }).click();
+        // The person sees why nothing else happens.
+        await page.getByText("The server is busy. Trying again…").waitFor();
+        refuse.alternate();
+        await page.getByLabel("Identity key file").setInputFiles(key);
+        const loaded = page.waitForEvent("load");
+        await page.getByRole("button", { name: "Confirm" }).click();
+        await loaded;
+        await page.getByText("No profile yet.").waitFor();
+        expect(refuse.refused).toBeGreaterThanOrEqual(4);
+        // The persona has one Home and one profile.
+        expect(refuse.created).toBe(2);
+
+        // The page first asks the person's own Home for the persona.
+        const before = refuse.refused;
+        refuse.next(Infinity);
+        await page.reload();
+        await page.getByText("Connection interrupted.").waitFor();
+        refuse.next(1);
+        await page.getByText("No profile yet.").waitFor();
+        expect(refuse.refused).toBeGreaterThanOrEqual(before + 2);
+      },
+      false,
+      [],
+      5,
+    );
+  });
+  it("stops waiting to create a persona when the page's session ends (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const refuse = refuseSessions(page);
+        await refuse.ready;
+        await page.clock.install();
+        await page.reload();
+        await draft.waitFor();
+        page.on("dialog", (dialog) => dialog.accept("Work"));
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        refuse.next(Infinity);
+        await page.getByRole("button", { name: "New persona profile" }).click();
+        await page.getByText("The server is busy. Trying again…").waitFor();
+        // Each attempt reads the server's address first.
+        const address = "/.well-known/cf-server";
+        const attempt = page.waitForRequest((r) => r.url().includes(address));
+        await page.clock.runFor(20_000);
+        await attempt;
+        refuse.end();
+        await page.getByText("Session ended (authority).").waitFor();
+        let attempts = 0;
+        page.on("request", (request) => {
+          if (request.url().includes(address)) attempts++;
+        });
+        await page.clock.runFor(60_000);
+        expect(attempts).toBe(0);
+      },
+      false,
+      [],
+      5,
     );
   });
   it("keeps a separate session count for repeated static tabs", async () => {
