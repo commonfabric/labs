@@ -860,6 +860,36 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
     assert_eq!(found["position"], result["position"]);
     assert!(found["outcome_target"].is_string());
     assert!(lost_ack.pending().is_empty());
+    // A later edit that names one that never arrived waits for it, also when it
+    // is sent again. Once the earlier one is settled, it runs.
+    let (missing, later) = ([56; 16], [57; 16]);
+    let two = || {
+        let mut setter = pending();
+        setter.settled([55; 16]);
+        setter
+            .edit(&key(1), created + 200, missing, 1, 1, vec![0; 4])
+            .unwrap();
+        setter
+            .edit(&key(1), created + 200, later, 2, 2, vec![0; 4])
+            .unwrap();
+        setter.disconnect();
+        assert_eq!(setter.pending().len(), 2);
+        setter
+    };
+    let mut skipped = two();
+    skipped.settled(missing);
+    for _ in 0..3 {
+        let held = skipped.recover_on(&mut next, &address).await.unwrap();
+        assert_eq!(held.unwrap()["status"], "busy");
+        assert_eq!(skipped.pending().len(), 1);
+    }
+    let mut both = two();
+    for _ in 0..2 {
+        let ran = both.recover_on(&mut next, &address).await.unwrap();
+        assert_eq!(ran.unwrap()["status"], "committed");
+    }
+    let found = skipped.recover_on(&mut next, &address).await.unwrap();
+    assert_eq!(found.unwrap()["status"], "committed");
     drop((client, next, owner));
     server.stop().await;
 }

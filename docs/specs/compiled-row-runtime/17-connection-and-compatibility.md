@@ -649,6 +649,12 @@ write. Its own wait starts again with each write. The native client does what
 CONN-28 says, and also gives the number of the answer that it does not know. The
 rest of CONN-27, and CONN-28 in the browser, are not built.
 
+An edit in a run of edits to one value names the edit before it, and the server
+answers `busy` until that one is settled
+([STORE-89](06-store-and-commit.md)). If the edit before it is uncertain and
+never reached the server, the later edits of that value therefore wait until the
+next session, in which the client can send it again. Other events do not wait.
+
 ### Builds and assets
 
 - **CONN-19.** An engine client's core runs a plan only when the core
