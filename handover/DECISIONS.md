@@ -155,7 +155,9 @@ None will be closed without Berni's explicit yes. Grouped into **Keep / review**
 
 ## 6. New trade-offs encountered during execution
 
-*None yet.*
+- **Q18 — `#11649` (`codex/perf-w73-press-wire-bytes`, `f3000ea614`):** Per-delivery WebSocket DEFLATE (`cf-row-v1.deflate`) for frames `>= 4 KiB` cuts 27-page press wire bytes **-52.3%** (`992 → 473 KB`) and reload wire bytes **-52.0%** (`5.48 → 2.63 MB`) — Battleship Ready `97.1 → 18.8 KB`, Bar 42 `293.6 → 60.3 KB`, Line 4 `66.5/55.6 → 16.7/15.4 KB`. However, compressing a single view delivery containing both viewer-readable secrets and attacker-controlled text over TLS creates a classic single-frame BREACH length-oracle side channel (and adds ~10–15 ms zlib overhead on loopback Ready).
+  - **Options:** (A) Merge `#11649` as-is (accept TLS-observer BREACH, matching HTTPS/HTTP2 gzip); (B) Compress only label-homogeneous/public frames or structural headers; (C, recommended if zero BREACH surface desired) Hold `#11649` and shrink the 240 repeated placement/update frames structurally via wire ID interning/delta encoding without general DEFLATE.
+  - **Held pending Berni's call.**
 
 ---
 
