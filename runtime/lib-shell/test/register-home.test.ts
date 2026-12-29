@@ -579,7 +579,7 @@ describe("registerHome()", () => {
 
   const refusals: [string, string][] = [
     ["resolve ~space", "Request refused"],
-    ["view 2", "View unavailable"],
+    ["view 2", "This page does not exist, or you cannot open it."],
     ["event 25", "Home setup refused 25 refused policy"],
     ["source", "Request refused"],
   ];

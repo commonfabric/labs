@@ -25,10 +25,12 @@ import type { Delivery } from "./connection.ts";
 // worker acknowledges it, the journal owns the delay until the next send.
 type Attempt = "sent" | "retry" | EventOutcome;
 
-// Directory panels use low fixed subscriptions and allocate one-shot reads
-// down from u32::MAX. Mounted views never recycle a number on this lease.
+// Directory panels use low fixed subscriptions and numbers near i32::MAX.
+// One-shot reads count down from u32::MAX. Mounts and parts have disjoint
+// ranges in between and never recycle a number on this lease.
 const firstMount = 0x10000;
 const lastMount = 0x3fff_ffff;
+const lastPart = 0x5fff_ffff;
 
 /** Preserve the journal result if the worker cannot consume the rejection. */
 function rejection(
@@ -197,6 +199,11 @@ export class EngineSession {
       this.#socket,
       id,
       () => this.nextRequest(),
+      () => {
+        let count = 0;
+        for (const view of this.#views.values()) count += view.subscriptions;
+        return count < 256;
+      },
       (attempts) => {
         this.#views.delete(id);
         if (!settleDetached) return;
@@ -242,7 +249,10 @@ export class EngineSession {
     if (message.kind === "frame") {
       const deltas = message.deltas.filter((d) => !this.#mounted(d.subId));
       const refusals = message.refusals?.filter((r) => !this.#mounted(r.subId));
-      for (const { subId } of message.refusals ?? []) this.#refused(subId);
+      for (const { subId } of message.refusals ?? []) {
+        const view = this.#owner(subId);
+        if (view) this.#kept?.refused(view.spaceOf(subId));
+      }
       const outcomes = message.outcomes.filter((o) =>
         !this.#settleDetached(o) && !this.#owned(o.clientEventId)
       );
@@ -254,8 +264,8 @@ export class EngineSession {
       // One message can hold texts for several views. Each host picks out
       // the updates for its own editors.
       const ids = message.updates.flatMap((u) => u.editors.map((e) => e.subId));
-      for (const id of new Set(ids)) {
-        this.#views.get(id)?.receive(message, bytes);
+      for (const view of this.#views.values()) {
+        if (ids.some((id) => view.includes(id))) view.receive(message, bytes);
       }
       return;
     }
@@ -266,8 +276,13 @@ export class EngineSession {
       | { requestId: number }
       | { clientEventId: Bytes };
     if ("subId" in message && message.subId && this.#mounted(message.subId)) {
-      if (withdraws(message)) this.#refused(message.subId);
-      this.#views.get(message.subId)?.receive(message, bytes);
+      const view = this.#owner(message.subId);
+      if (view) {
+        if (withdraws(message)) {
+          this.#kept?.refused(view.spaceOf(message.subId));
+        }
+        view.receive(message, bytes);
+      }
       return;
     }
     for (const view of this.#views.values()) {
@@ -300,9 +315,11 @@ export class EngineSession {
     return true;
   }
 
-  #refused(subId: number) {
-    const view = this.#views.get(subId);
-    if (view) this.#kept?.refused(view.space);
+  #owner(subId: number) {
+    if (subId <= lastMount) return this.#views.get(subId);
+    for (const view of this.#views.values()) {
+      if (view.includes(subId)) return view;
+    }
   }
 
   #owned(id: string) {
@@ -313,7 +330,8 @@ export class EngineSession {
   }
 
   #mounted(id: number) {
-    return id >= firstMount && id < this.#subscription;
+    return (id >= firstMount && id < this.#subscription) ||
+      (id > lastMount && id <= lastPart);
   }
 
   #advance(seq: bigint) {
@@ -329,7 +347,9 @@ export class EngineView {
   readonly #socket: WebSocket;
   readonly #id: number;
   readonly #next: () => number;
+  readonly #room: () => boolean;
   readonly #release: (attempts: ReadonlyMap<string, Attempt>) => void;
+  readonly #parts = new Map<number, string | undefined>();
   readonly #requests = new Set<number>();
   readonly #events = new Map<string, Attempt>();
   #opening?: PromiseWithResolvers<FirstMessage>;
@@ -350,11 +370,13 @@ export class EngineView {
     socket: WebSocket,
     id: number,
     next: () => number,
+    room: () => boolean,
     release: (attempts: ReadonlyMap<string, Attempt>) => void,
   ) {
     this.#socket = socket;
     this.#id = id;
     this.#next = next;
+    this.#room = room;
     this.#release = release;
   }
 
@@ -363,9 +385,9 @@ export class EngineView {
     return this.#id;
   }
 
-  /** The space of the opening subscription, if this session sent it. */
-  get space() {
-    return this.#space;
+  /** The page and each of its parts can name different spaces. */
+  spaceOf(id: number) {
+    return id === this.#id ? this.#space : this.#parts.get(id);
   }
 
   /** Buffers ordered deliveries until the worker takes ownership of the baseline. */
@@ -422,6 +444,30 @@ export class EngineView {
     return request;
   }
 
+  /** Counts the page and all its parts against the session's limit. */
+  get subscriptions() {
+    return 1 + this.#parts.size;
+  }
+
+  /** Allocates a subscription across all pages, including after a renewal. */
+  nextPart() {
+    if (!this.#room()) return;
+    const id = lastMount + this.#next();
+    if (id > lastPart) return;
+    this.#parts.set(id, undefined);
+    return id;
+  }
+
+  /** Returns whether this worker draws the subscription. */
+  includes(id: number) {
+    return id === this.#id || this.#parts.has(id);
+  }
+
+  /** Ends the routing of a part that the page removed. */
+  forget(id: number) {
+    this.#parts.delete(id);
+  }
+
   /** Attaches the transport, retaining early messages until its first subscribe. */
   listen(listener: (bytes: Bytes) => void) {
     if (this.#closed) throw new Error("Engine connection closed");
@@ -432,6 +478,7 @@ export class EngineView {
   adopt(request: SubscribeMessage) {
     if (!this.#early) {
       if (request.subId === this.#id) this.#space = request.space;
+      else if (request.page) this.#parts.set(request.subId, request.space);
       return false;
     }
     if (request.subId !== this.#id) {
@@ -484,9 +531,9 @@ export class EngineView {
 
   /** Keeps the full policy dictionaries when splitting a mixed delivery. */
   frame(message: FrameMessage, bytes: Bytes) {
-    const deltas = message.deltas.filter((d) => d.subId === this.#id);
+    const deltas = message.deltas.filter((d) => this.includes(d.subId));
     const outcomes = message.outcomes.filter((o) => this.owns(o.clientEventId));
-    const refusals = message.refusals?.filter((r) => r.subId === this.#id);
+    const refusals = message.refusals?.filter((r) => this.includes(r.subId));
     if (!deltas.length && !outcomes.length && !refusals?.length) return false;
     for (const d of deltas) {
       if (d.requestId !== undefined) this.#requests.delete(d.requestId);
@@ -494,7 +541,9 @@ export class EngineView {
     for (const r of refusals ?? []) this.#requests.delete(r.requestId);
     for (const o of outcomes) this.#events.set(o.clientEventId, o);
     if (this.#opening && refusals?.length) {
-      this.#opening.reject(new Error(viewRefusalMessage()));
+      this.#opening.reject(
+        new Error(viewRefusalMessage(undefined, refusals[0].code)),
+      );
     }
     this.deliver(
       deltas.length === message.deltas.length &&
@@ -534,7 +583,9 @@ export class EngineView {
         const bound = message.reason === "refused" && message.code === "budget"
           ? message.bound
           : undefined;
-        this.#opening.reject(new Error(viewRefusalMessage(bound)));
+        this.#opening.reject(
+          new Error(viewRefusalMessage(bound, message.code)),
+        );
       } else if (message.kind === "first") {
         this.#opening.reject(new Error("Unexpected engine request"));
       }
@@ -570,10 +621,12 @@ export class EngineView {
     this.#listener = undefined;
     this.#opening?.reject(new Error("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
-      sendInOrder(
-        this.#socket,
-        encodeMessage({ kind: "unsubscribe", subId: this.#id }),
-      );
+      for (const subId of [this.#id, ...this.#parts.keys()]) {
+        sendInOrder(
+          this.#socket,
+          encodeMessage({ kind: "unsubscribe", subId }),
+        );
+      }
     }
   }
 }

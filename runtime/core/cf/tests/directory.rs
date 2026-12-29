@@ -42,6 +42,9 @@ fn binary() -> &'static Path {
 }
 
 fn build_server() -> PathBuf {
+    if let Some(bin) = std::env::var_os("CF_TEST_BIN_DIR") {
+        return PathBuf::from(bin).join("commonfabric-row-server");
+    }
     let dir = Path::new(env!("CARGO_BIN_EXE_cf")).parent().unwrap();
     let mut build = Command::new(env!("CARGO"));
     build.args([
@@ -118,7 +121,7 @@ impl Server {
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
             "creators": { did(1): 5 },
-            "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
+            "invitation_lifetime_ms": 120000
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
@@ -539,7 +542,7 @@ fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
     let space = created["address"].as_str().unwrap();
     let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{if(s.items.length===0)s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
     fs::write(s.dir.path().join("names.tsx"), source).unwrap();
     for command in ["check", "save"] {
@@ -1346,7 +1349,9 @@ fn signed_directory_lifecycle() {
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
     s.run(2, &["source", space, hash], 3);
-    s.run(2, &["call", &verb, &args], 4);
+    let refused = s.run(2, &["call", &verb, &args], 30);
+    assert_eq!(refused["class"], "role");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(0.0));
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
     let invite = s.ok(&[
@@ -3698,10 +3703,10 @@ fn a_follow_goes_on_through_a_pattern_update_and_ends_with_its_instance() {
     session.close();
 }
 
-/// A server allows one session 64 subscriptions by default.
+/// A server allows one session 256 subscriptions by default.
 #[test]
 fn a_session_follows_more_views_than_one_server_session_allows() {
-    const FOLLOWS: u64 = 100;
+    const FOLLOWS: u64 = 257;
     let s = Server::start();
     let (space, saved) = release_fixture(&s);
     let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]

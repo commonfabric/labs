@@ -7,10 +7,10 @@ envelope.
 
 The detail of a `limit_exceeded` error from `deliver`, `submit` or `tick` can
 name the bound that the page reached, as a limit name, a space and a decimal
-value. `plans 32` is the number of plans one page can hold. `fuel 1048576` and
-the other limits of an evaluation appear only when the viewer may see every row
-that the evaluation was given, with all of its contents. Otherwise the detail is
-empty.
+value. `plans 256` bounds the number of plans one page can hold and
+`plan-bytes 33554432` bounds their combined size. `fuel 1048576` and the other
+limits of an evaluation appear only when the viewer may see every row that the
+evaluation was given, with all of its contents. Otherwise the detail is empty.
 
 ## Primitives
 
@@ -456,21 +456,23 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command    | Tag | Payload                                                                |
-| ---------- | --- | ---------------------------------------------------------------------- |
-| Mount      | 0   | u32 instance, plan hash, u32 template, parent                          |
-| Unmount    | 1   | Instance reference                                                     |
-| SetHole    | 2   | Instance reference, u32 hole, value                                    |
-| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                       |
-| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item   |
-| ListMove   | 5   | List reference, row identity, optional row identity before             |
-| ListRemove | 6   | List reference, row identity                                           |
-| Rekey      | 7   | List reference, old row identity, new row identity                     |
-| Refused    | 8   | Optional event identifier                                              |
-| Threw      | 11  | Text with the message of a handler that refused in the browser         |
-| Outdated   | 12  | Nothing. See below                                                     |
-| Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
-| TextLost   | 15  | Nothing. See below                                                     |
+| Command     | Tag | Payload                                                                |
+| ----------- | --- | ---------------------------------------------------------------------- |
+| Mount       | 0   | u32 instance, plan hash, u32 template, parent                          |
+| Unmount     | 1   | Instance reference                                                     |
+| SetHole     | 2   | Instance reference, u32 hole, value                                    |
+| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                       |
+| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item   |
+| ListMove    | 5   | List reference, row identity, optional row identity before             |
+| ListRemove  | 6   | List reference, row identity                                           |
+| Rekey       | 7   | List reference, old row identity, new row identity                     |
+| Refused     | 8   | Optional event identifier and the event reply reason                   |
+| Threw       | 11  | Text with the message of a handler that refused in the browser         |
+| Outdated    | 12  | Nothing. See below                                                     |
+| Baseline    | 13  | Nothing. The batch paints a new baseline of a view already on the page |
+| TextLost    | 15  | Nothing. See below                                                     |
+| ViewRefused | 16  | u32 subscription whose view is withheld                                |
+| Ended       | 17  | u32 subscription ended by the server                                   |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new
@@ -497,10 +499,13 @@ parent instance.
 | Slot                          | 2   | Instance reference, u32 slot                                   |
 | Slot with an application step | 3   | Instance reference, u32 slot, u32 owner template, row identity |
 
-A Refused command carries the uniform reason. Value tags are 0 undefined, 1
-Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a
-list of values, 9 a list of u32 field and value pairs, and 10 u32 relation and
-row identity.
+A Refused command carries the class and detail of an action. The host reads the
+code and bound of a subscription refusal from the server message. Ended tells
+the renderer which subscription to retire. A window refusal keeps the current
+drawing and produces no action notice. Value tags are 0 undefined, 1 Boolean
+byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of
+values, 9 a list of u32 field and value pairs, and 10 u32 relation and row
+identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |

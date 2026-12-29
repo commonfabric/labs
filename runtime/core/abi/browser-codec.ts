@@ -1,5 +1,6 @@
 /** Adapts the browser CRAB payloads to the client host and renderer. */
 
+import { readReason } from "../../client/src/protocol/outcome.ts";
 import { readBlobRef, UploadedFile } from "../../client/src/protocol/blob.ts";
 import { deliveryFragment } from "../../client/src/protocol/binary.ts";
 import {
@@ -288,7 +289,7 @@ function change(read: FrameReader): Change {
       return {
         kind: "Refused",
         event: optional(read, () => read.identifier()),
-        reason: { class: "policy" },
+        reason: readReason(read).reason,
       };
     case 9:
       return {
@@ -326,6 +327,10 @@ function change(read: FrameReader): Change {
     }
     case 15:
       return { kind: "Refused", event: undefined, reason: textLost };
+    case 16:
+      return { kind: "ViewRefused", subId: read.u32() };
+    case 17:
+      return { kind: "Ended", subId: read.u32() };
     default:
       throw new TypeError("Invalid render command tag");
   }

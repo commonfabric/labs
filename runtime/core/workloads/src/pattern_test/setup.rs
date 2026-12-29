@@ -403,6 +403,7 @@ pub(super) fn open<'a>(
             id: *instance_id.as_bytes(),
             creator: founder.key.did().as_str().into(),
             sessions: Map::new(),
+            columns: Map::new(),
             rooms: Map::new(),
         });
     }

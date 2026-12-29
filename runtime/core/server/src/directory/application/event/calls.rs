@@ -336,6 +336,7 @@ pub(super) fn receipt(
 ) -> EventOutcome {
     EventOutcome::Invocation {
         receipt: Box::new(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(event.to_vec()),
             request: None,
@@ -1325,7 +1326,7 @@ impl Live {
 
         // From here on the event passes the checks of a direct call.
         let handler = receiver.export.handler;
-        let required = verb_role(provider.plan.executable(), handler);
+        let required = verb_role(provider.plan.executable(), handler).unwrap_or(Role::Reader);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
         if call.limited && session.is_none() {
@@ -1491,6 +1492,7 @@ impl Live {
             &queued,
             &registry,
         );
+        let over_day = execution.over_day.get();
         // A busy space or conflicting cuts need a fresh evaluation.
         let busy = self.application.busy_sources.borrow().first().copied();
         if let Some(space) = busy {
@@ -1516,7 +1518,7 @@ impl Live {
                     self.generation,
                     &delivery.key,
                     Disposition::Refused {
-                        reason: call::Reason::new(class),
+                        reason: budget_reason(class, over_day),
                     },
                     false,
                 )),
@@ -1534,8 +1536,8 @@ impl Live {
             others.extend(self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?);
         }
         let person = (actor, maker.as_deref());
-        let mut issues =
-            self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+        let mut issues = causes_rules(&overlay, &requests, &effects)
+            && self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
         for (target, plan) in effects.others() {
             if *target != call.instance {
                 issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;

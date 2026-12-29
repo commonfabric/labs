@@ -598,6 +598,10 @@ pub enum Refusal {
     /// The instance exists, and the server cannot run its plan.
     #[cfg(not(target_arch = "wasm32"))]
     Unavailable,
+    /// A page subscription needs a connection to another server.
+    NotSupported,
+    /// The visible instance exports no presentation.
+    NoView,
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -1017,6 +1021,8 @@ impl ServerMessage {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     Refusal::Unavailable => w.u8(5)?,
+                    Refusal::NotSupported => w.u8(6)?,
+                    Refusal::NoView => w.u8(7)?,
                 }
             }
             Self::Stream(m) => {
@@ -1322,6 +1328,8 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                 5 => Refusal::Refused,
                 #[cfg(not(target_arch = "wasm32"))]
                 5 => Refusal::Unavailable,
+                6 => Refusal::NotSupported,
+                7 => Refusal::NoView,
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {
@@ -1505,6 +1513,7 @@ impl Outcome {
             Self::PlanChanged => Disposition::PlanChanged,
         };
         call::Response::Settled(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: None,
@@ -1670,6 +1679,8 @@ mod tests {
             (7, Refusal::NotFound),
             (0, Refusal::Unavailable),
             (7, Refusal::Unavailable),
+            (7, Refusal::NotSupported),
+            (7, Refusal::NoView),
         ] {
             let sent = ServerMessage::Refusal(RefusalMessage {
                 seq: 1,

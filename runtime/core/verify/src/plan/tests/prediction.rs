@@ -215,7 +215,22 @@ fn prediction_charges_the_entire_walk_including_helpers_and_writable_inputs() {
         .body
         .instructions
         .push(instruction(None, Operation::RowScan { relation: RELATION }));
-    assert!(!admits(&plan));
+    assert!(admits(&plan));
+    plan.functions[2].body.instructions.push(instruction(
+        None,
+        Operation::RowSeek {
+            relation: RELATION,
+            index: SearchIndexId(0),
+            values: vec![],
+            first: false,
+        },
+    ));
+    assert!(admits(&plan));
+    for scope in [Scope::PerUser, Scope::PerSession] {
+        plan.relations.get_mut(&RELATION).unwrap().scope = scope;
+        assert!(!admits(&plan));
+    }
+    plan.relations.get_mut(&RELATION).unwrap().scope = Scope::PerSpace;
     plan.functions[2].body.instructions.clear();
     plan.functions[2].calls.insert(FunctionId(3));
     assert!(!admits(&plan));
@@ -318,5 +333,20 @@ fn another_space_and_a_server_operation_cannot_run_as_local_helpers() {
             .instructions
             .push(instruction(None, operation));
         assert_eq!(admits(&plan), !(elsewhere || server));
+    }
+}
+
+#[test]
+fn only_the_principal_and_event_time_are_available_for_prediction() {
+    let mut plan = fixture();
+    for (value, allowed) in [
+        (ContextValue::Time, true),
+        (ContextValue::Principal, true),
+        (ContextValue::Random, false),
+        (ContextValue::SessionKey, false),
+        (ContextValue::Owner, false),
+    ] {
+        plan.handlers.get_mut(&HANDLE).unwrap().effects.context = [value.clone()].into();
+        assert_eq!(admits(&plan), allowed, "{value:?}");
     }
 }

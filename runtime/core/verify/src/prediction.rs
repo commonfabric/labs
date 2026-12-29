@@ -1,4 +1,4 @@
-//! Decides which stored handlers a browser can replay from individual rows.
+//! Decides which stored handlers a browser can replay from the rows on a page.
 
 use commonfabric_core_ir::plan::*;
 
@@ -33,7 +33,7 @@ pub fn predictable(
         || effects
             .context
             .iter()
-            .any(|context| *context != ContextValue::Principal)
+            .any(|context| !matches!(context, ContextValue::Principal | ContextValue::Time))
     {
         return false;
     }
@@ -117,7 +117,16 @@ pub fn predictable(
         let mut needs = Needs::default();
         let mut available = true;
         function.body.operations(&mut |op| {
-            needs.add(plan, op);
+            // Only shared lists can replace a finished view (CLIENT-49).
+            // A stored write from a tab list needs the server to check
+            // which rows the event could state (CLIENT-53).
+            match op {
+                Operation::RowScan { relation } | Operation::RowSeek { relation, .. }
+                    if plan.relations.get(relation).is_some_and(|def| {
+                        def.scope == Scope::PerSpace && def.source == RelationSource::Stored
+                    }) => {}
+                _ => needs.add(plan, op),
+            }
             available &= charge(1)
                 && !matches!(
                     op,

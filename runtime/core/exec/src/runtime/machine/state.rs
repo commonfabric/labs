@@ -7,7 +7,7 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
     decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
@@ -108,6 +108,21 @@ impl Machine<'_, '_, '_> {
 
     /// Resolves the existence label of a read of the whole collection.
     pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
+        // Only shared lists can change between a hold and a window.
+        // Personal scans stay confirmed-only. Their session writes can
+        // still name a row created by the same press (CLIENT-46).
+        if self.handler.is_some()
+            && self.plan.relations[&relation].scope == Scope::PerSpace
+            && self
+                .environment
+                .world
+                .prediction_lists
+                .as_ref()
+                .is_some_and(|held| !held.contains(&relation))
+        {
+            self.overlay.reads.missing_list = true;
+            return Err(RunFault::MissingRow.into());
+        }
         if self.environment.world.withholds_any(relation) {
             return Err(Failure::read_refused());
         }
@@ -1158,6 +1173,16 @@ impl Machine<'_, '_, '_> {
         default: bool,
         site: &InstructionSite,
     ) -> Step<()> {
+        if let Destination::Effect(effect) = destination {
+            let environment = self.environment;
+            let recipient = environment.world.services.get(effect);
+            let recipient = *recipient.ok_or_else(Failure::policy_unavailable)?;
+            let asking = environment.session.clearance();
+            return match self.labels.may_send(asking, label, recipient)? {
+                Access::Allowed => Ok(()),
+                Access::Refused(_) => Err(Failure::write_refused(site)),
+            };
+        }
         let lent = match destination {
             Destination::Field(relation, _) | Destination::Membership(relation) => {
                 self.lent(*relation)

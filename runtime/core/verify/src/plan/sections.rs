@@ -237,7 +237,7 @@ impl Schema<'_> {
         Ok(editors)
     }
 
-    // Link release replaces the column in every row of the view. No other
+    // Releasing a link or part replaces the column in every row of the view. No other
     // consumer may see the replacement or the original destination.
     pub(super) fn display_columns(&self) -> Check<PersonInputs> {
         let mut inputs = PersonInputs::new();
@@ -260,15 +260,26 @@ impl Schema<'_> {
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
             )
         };
-        for template in self.plan.templates.values() {
+        let mut members = PlanSet::new();
+        let mut addresses = PlanSet::new();
+        for (&id, template) in &self.plan.templates {
             let mut title = false;
-            for hole in template.holes.values() {
-                if display(&hole.sink) {
+            for node in template.root.sites() {
+                if let TemplateNode::MemberView { member, .. } = node {
+                    require(template.holes.contains_key(member), UnknownHole(*member))?;
+                    members.insert((id, *member));
+                }
+            }
+            for (&key, hole) in &template.holes {
+                let column = (template.view, hole.field);
+                if members.contains(&(id, key)) {
+                    // Arms of a conditional event share the element's children.
+                    require(!display(&hole.sink), InvalidTemplate)?;
+                    addresses.insert(column);
                     reserved_views.insert(template.view);
-                    require(
-                        reserved.insert((template.view, hole.field)),
-                        InvalidTemplate,
-                    )?;
+                } else if display(&hole.sink) {
+                    reserved_views.insert(template.view);
+                    require(reserved.insert(column), InvalidTemplate)?;
                     if hole.sink == SinkClass::Title {
                         require(!title, InvalidTemplate)?;
                         title = true;
@@ -276,13 +287,16 @@ impl Schema<'_> {
                 }
             }
         }
+        for column in addresses {
+            require(reserved.insert(column), InvalidTemplate)?;
+        }
         let ordinary = |view, field| require(!reserved.contains(&(view, field)), InvalidTemplate);
         for (&template_id, template) in &self.plan.templates {
             let mut shortcuts = PlanKeys::new();
             let mut paired = PlanKeys::new();
             let view = template.view;
-            for hole in template.holes.values() {
-                if !display(&hole.sink) {
+            for (&key, hole) in &template.holes {
+                if !display(&hole.sink) && !members.contains(&(template_id, key)) {
                     ordinary(view, hole.field)?;
                 }
             }
@@ -307,6 +321,7 @@ impl Schema<'_> {
                         nodes.extend(children);
                         for attr in attributes.values() {
                             if let Some(hole) = attr.hole() {
+                                require(!members.contains(&(template_id, hole)), InvalidTemplate)?;
                                 require(
                                     template
                                         .holes
@@ -345,10 +360,8 @@ impl Schema<'_> {
                         }
                         continue;
                     }
-                    TemplateNode::MemberView {
-                        member: selector, ..
-                    }
-                    | TemplateNode::Hole { hole: selector } => {
+                    TemplateNode::MemberView { .. } => continue,
+                    TemplateNode::Hole { hole: selector } => {
                         check(selector)?;
                         continue;
                     }
@@ -468,6 +481,7 @@ impl Schema<'_> {
                     }
                     if let Prediction::Predict { holes } = &event.prediction {
                         for id in holes {
+                            require(!members.contains(&(template_id, *id)), InvalidTemplate)?;
                             require(
                                 template
                                     .holes

@@ -149,7 +149,7 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments);
-        // Admit only the two complete forms so no clock or host Date
+        // Recognize only complete calls on the global `Date`. No host
         // object enters the value language.
         if call.type_arguments.is_none()
             && !call.optional
@@ -161,6 +161,15 @@ impl<'a> Checker<'a, '_> {
                 m.property.name.as_str(),
                 args.as_slice(),
             ) {
+                (Expression::Identifier(id), "now", [])
+                    if id.name == "Date" && self.symbol(id).is_none() =>
+                {
+                    let key = (self.file.clone(), s.start, s.end);
+                    self.facts
+                        .calls
+                        .insert(key, (call, T::Builtin("Date.now".into()), vec![]));
+                    return Ok(T::Number);
+                }
                 (Expression::Identifier(id), "parse", [iso])
                     if id.name == "Date" && self.symbol(id).is_none() =>
                 {
@@ -860,9 +869,9 @@ impl<'a> Checker<'a, '_> {
                 ),
                 _ => self.error(
                     site,
-                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
-                     which runs only on the server. Move the call to a handler, and store the \
-                     result.",
+                    "A view or derived value cannot call a function that uses htmlToMarkdown or \
+                     parseMail, which run only on the server. Move the call to a handler, and \
+                     store the result.",
                 ),
             };
         }
@@ -1167,6 +1176,11 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::String)?;
                 self.change(Effect::SERVER, s);
                 T::String
+            }
+            ("parseMail", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                self.change(Effect::SERVER, s);
+                self.named(Origin::Author("Mail".into()), &[], s)?
             }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;

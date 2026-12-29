@@ -11,8 +11,8 @@ how they were made.
 - [x] Exact count from the compiled plans
 - [x] Step 1: send the rows of a short list for eligible views of shared data
 - [x] Step 2: draw choices, ticks, new rows and removed rows at once
-- [ ] Step 3: time in a new row
-- [ ] Step 4: handlers that read a whole list
+- [x] Step 3: time in a new row
+- [x] Step 4: handlers that read a whole list
 - [ ] Step 5: long lists, with a design of its own
 
 ## What a person sees
@@ -54,7 +54,7 @@ need the embedded patterns to be decided one by one.
 ## Why the page waits
 
 A press waits if its handler needs information the page lacks, such as
-the time of a commit, the result of a search or rows outside a window.
+the result of a search or rows outside a window.
 The compiler checks what a handler reads and calls. The browser can run
 eligible handlers only where it has the rows that the handler needs.
 For example, a finished view can show two titles without supplying either
@@ -281,23 +281,30 @@ step removes again.
 
 ### 3. Time in a new row
 
-The server gives an event its time from its own clock (SERVER-16). The page uses
-its own clock for the prediction. The confirmed row replaces it. Two rules are
-needed:
+The page uses the browser clock at the press and keeps that time when it
+runs the handler again. The server gives the event its own time (SERVER-16).
+A handler reads whole seconds with `ctx.time` or the same time in milliseconds
+with `Date.now()`. When the confirmed row replaces the predicted one, its
+time can change and a sorted list can put it in another place (CLIENT-50).
 
-- If the handler ends with a `throw` in the browser after it read the time, the
-  event is sent all the same, because the server's time can decide otherwise.
-  CLIENT-48 says that nothing is sent, so it needs this exception.
-- A random number stays with the server. A dice roll must not show two results.
-
-The verifier refuses such a plan today (`Predict` with `Time`), and CLIENT-50
-says nothing about time. Both change in this step.
+If the handler reads the time and then throws, the page sends the event
+without showing the failure or any partial edits. The server's clock can
+decide otherwise (CLIENT-48). A throw before the read still ends the press
+on the page. A random draw waits for the server so it shows only one result.
 
 ### 4. Handlers that read a whole list
 
-A handler that scans a list runs in the browser only if the page holds all rows
-of the list by step 1. Otherwise it stops with "a row is missing" and waits for
-the answer. Without this, "Clear completed" could show a wrong count.
+The page can count a shared list, find a row by a field or clear completed
+items when it holds the complete list from step 1. It checks at the scan or
+lookup, including on replay. A complete empty list counts as zero. An empty
+finished view can hide rows, so the page waits for the server and shows none
+of the handler's writes, including those before the read.
+
+A tab has its own lists. When a handler scans one and writes stored rows,
+the server checks the rows that the event can state (CLIENT-53). Personal
+lists arrive as finished views, so a handler that scans one waits for
+the answer. A following press can still
+name a personal row that the first press created and chose (CLIENT-46).
 
 ### 5. Long lists
 
@@ -367,11 +374,12 @@ d446443222 opens it with 300. More were not tried.
 | --- | --- |
 | 0 | 0, and about 2,300 bytes of script before compression |
 | 1 | Below 1 KB |
-| 2 | Measured growth of 7,918 bytes with gzip, to 649,736 bytes |
-| 3 | Close to 0 |
-| 4 | Below 1 KB |
+| 2 | Measured size of 673,498 bytes with gzip at `ad94a243b7` |
+| 3 | Measured growth of 765 bytes with gzip, to 674,263 bytes |
+| 4 | Measured growth of 1,647 bytes with gzip, to 675,910 bytes |
 | 5 | Unknown |
 
+The builds for steps 2 through 4 share the same base, `0a2c166b97`.
 The temporary limit of the module is 1,048,576 compressed bytes
 (`runtime/core/wasm-size-ceiling.txt`), giving ample headroom for steps 1, 2
 and 4 before a later pass shrinks the module back down. The
