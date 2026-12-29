@@ -300,9 +300,10 @@ pub(crate) fn needs_mounted_window(
         })
 }
 
-/// A part that takes values from a list keeps that list on the server
-/// (`holds::inputs()`). When its verb needs the whole list, send the
-/// mounted window so the server can retain the unchanged parts.
+/// A repeated part that takes values from its row keeps the list on the
+/// server (`holds::inputs()`). Its verb needs a mounted window when it
+/// scans that list (CLIENT-50). A standalone button can take a value from
+/// the page and still predict a press on a list the page holds.
 fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, HandlerId>) -> bool {
     plan.templates.values().any(|template| {
         client::projected::sites(&template.root)
