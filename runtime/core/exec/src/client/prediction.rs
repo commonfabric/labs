@@ -480,7 +480,8 @@ pub(super) fn missing(
         let relation = plan.relations.get(&row.relation);
         relation.is_some_and(|def| def.scope == Scope::PerSession)
     });
-    run.observations.rows.iter().any(absent)
+    run.observations.missing_list
+        || run.observations.rows.iter().any(absent)
         || selections
             .map(|(_, value)| value)
             .any(|value| names(value, &absent))

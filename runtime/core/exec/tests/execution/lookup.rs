@@ -721,7 +721,7 @@ fn an_index_reads_nothing_through_a_link_to_an_absent_row() {
         let before = read(&w, &mut labels);
         w.gone.insert(target.clone(), ());
         again(&mut w);
-        read(&w, &mut labels);
+        assert_ne!(read(&w, &mut labels), before, "{form:?}");
         w.gone.remove(&target);
         again(&mut w);
         assert_eq!(read(&w, &mut labels), before, "{form:?}");

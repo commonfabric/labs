@@ -462,6 +462,57 @@ async fn a_handler_finds_what_names_the_row_that_it_removed() {
     }
 }
 
+/// A page that holds a whole list can count its rows before the answer. A handler
+/// that also looks at a reference to a removed note, or to a note of another person,
+/// gets the count of the server there or waits for it.
+#[tokio::test]
+async fn a_page_counts_rows_beside_an_absent_note_like_the_server() {
+    let chosen = ("chosen?: PerSession<Note>", "chosen");
+    let pinned = ("pinned?: PerSpace<Note>", "pinned");
+    for (list, (field, name), dropped, counts) in [
+        (SHARED, chosen, false, ["11", "1"]),
+        (SHARED, chosen, true, ["1", "1"]),
+        (SHARED, pinned, false, ["11", "11"]),
+        (SHARED, pinned, true, ["1", "1"]),
+        (OWN, pinned, false, ["11", "1"]),
+        (OWN, pinned, true, ["1", "1"]),
+    ] {
+        let page = Page {
+            list,
+            field: &format!("words: PerSpace<Default<Word[], []>>; {field}"),
+            choose: &format!(r#"s.words.push({{ word: "a" }}); s.{name} = first;"#),
+            using: &format!("s.count = s.words.length + (s.{name} === undefined ? 0 : 10);"),
+            body: "{s.words.map((w) => <b>{w.word}</b>)}",
+        };
+        for (source, served) in page.sources().into_iter().zip(["engine", "directory"]) {
+            let plan = compile(&source.replace(
+                "\ninterface State",
+                "\ninterface Word { word: string }\ninterface State",
+            ));
+            let mut app = Harness::everyone_writes(plan, &[1, 2]).await;
+            for step in ["one", "Choose", "More", "More"] {
+                fire(&mut app, 0, step).await;
+            }
+            if dropped {
+                fire(&mut app, 0, "Drop").await;
+            }
+            for (person, count) in counts.into_iter().enumerate() {
+                let when = format!("{served}, {list}, {name}, removed: {dropped}, {person}");
+                fire(&mut app, person, "More").await;
+                let before = texts(app.view(person), "em");
+                let used = app.submit(person, gesture("Use"));
+                let early = texts(&used.predicted, "em");
+                let waits = served == "directory" || name == "pinned" || dropped && person == 0;
+                assert_eq!(early == [count], !waits, "{when}: {early:?}");
+                assert!(early == [count] || early == before, "{when}: {early:?}");
+                app.settle(used).await;
+                sees(&app, person, "em", &[count], &when);
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
 /// A handler that changes other parts of a list whose rows name a removed row
 /// keeps what the rows name. The undo shows it again.
 #[tokio::test]

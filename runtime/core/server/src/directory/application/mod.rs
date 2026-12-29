@@ -201,7 +201,6 @@ pub(super) struct Worker {
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
-    composition: super::CompositionPolicy,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -762,7 +761,6 @@ impl Worker {
             calls: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
-            composition: policy.composition,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
@@ -1266,6 +1264,16 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
+        // The checked template walk resolves each address that reaches the
+        // page. It records a dependency when the choice of opening needs
+        // the target's audience. Reading every provider here would also
+        // subscribe this page to every change of every card.
+        if matches!(execution.capture, Some(Capture::Window(_)))
+            && peer.verified.parts
+            && installed.plan.addresses_only()
+        {
+            current.handles.clear();
+        }
         let trail = Trail::new(instance);
         if wishes {
             return self.compose_projection(peer, installed, skip, current, &trail);

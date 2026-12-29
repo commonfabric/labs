@@ -66,6 +66,15 @@ fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode>
     })
 }
 
+/// Whether a page repeats a template over the rows of this view.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_list_view(plan: &ExecutablePlan, view: ViewId) -> bool {
+    plan.templates.values().any(|template| {
+        regions_and_lists(&template.root)
+            .any(|node| matches!(node, TemplateNode::List { view: list, .. } if *list == view))
+    })
+}
+
 fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
     regions_and_lists(root).filter_map(|node| match node {
         TemplateNode::List { window, .. } => Some(window),
@@ -1784,6 +1793,49 @@ pub fn browser_controllers(
     controller_views(plan, root, remote, Some(policy))
 }
 
+/// A mounted view of an unbound list has a window, even when no rows
+/// are visible, unless the server replaced it with the complete inputs.
+/// A row supplied to resolve a reference says nothing about its siblings.
+pub(super) fn held_lists(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    root: ViewId,
+    image: &Image,
+) -> Rc<PlanKeys<RelationId>> {
+    let mut held = PlanKeys::new();
+    // A finished root can come with just the windows that were drawn.
+    // A missing list under a region or another list could be unopened.
+    let mounted = if let Some(output) = image.get(&(root, 0)) {
+        plan.views[&root]
+            .template
+            .into_iter()
+            .filter(|_| !output.rows.is_empty())
+            .flat_map(|id| regions_and_lists(&plan.templates[&id].root))
+            .filter_map(|node| match node {
+                TemplateNode::List { view, .. } => Some(*view),
+                _ => None,
+            })
+            .collect()
+    } else {
+        browser_controllers(plan, policy, root, std::iter::empty())
+    };
+    for view in mounted {
+        if image.range((view, 0)..=(view, u32::MAX)).next().is_some() {
+            continue;
+        }
+        for input in &plan.views[&view].inputs {
+            if let ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } = input
+                && !policy.inputs.values().any(|f| f.relation == *relation)
+                && plan.relations[relation].scope == Scope::PerSpace
+                && plan.relations[relation].source == RelationSource::Stored
+            {
+                held.insert(*relation);
+            }
+        }
+    }
+    Rc::new(held)
+}
+
 fn controller_views(
     plan: &ExecutablePlan,
     root: ViewId,
@@ -2404,6 +2456,45 @@ mod tests {
                 ..Default::default()
             },
         )])
+    }
+
+    #[test]
+    fn an_unopened_list_under_a_finished_root_is_not_a_complete_empty_list() {
+        use crate::browser_fixture as fixture;
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let root = ViewId(1);
+        let mut view = plan.views[&fixture::VIEW].clone();
+        view.inputs.clear();
+        view.template = Some(TemplateId(1));
+        plan.views.insert(root, view);
+        let mut region = plan.templates[&TemplateId(0)].clone();
+        region.view = root;
+        region.root = TemplateNode::List {
+            view: fixture::VIEW,
+            item: TemplateId(0),
+            key: ElementIdentity::Input { from: NodeId(0) },
+            window: Window {
+                order: vec![],
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            },
+        };
+        plan.templates.insert(TemplateId(2), region.clone());
+        region.root = TemplateNode::Region {
+            selector: HoleId(0),
+            arms: [(1, TemplateId(2))].into(),
+            default: None,
+        };
+        plan.templates.insert(TemplateId(1), region);
+        let held = |image| held_lists(&plan, &BrowserPolicy::default(), root, &image);
+        assert!(held(window(1)).is_empty());
+        assert!(held(Image::new()).contains(&fixture::REL));
+        let mut finished = Image::new();
+        finished.insert((fixture::VIEW, 1), Output::default());
+        assert!(held(finished).is_empty());
     }
 
     #[test]

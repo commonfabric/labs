@@ -418,6 +418,9 @@ export interface RendererOptions {
    */
   readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
 
+  /** Reports a view that cannot be drawn until a fresh delivery. */
+  readonly onWithheld?: (subId: number) => void;
+
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes that waited for a composition, a report or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
@@ -678,11 +681,14 @@ export class Renderer {
         }
         return;
       }
+      case "ViewRefused":
+        if (!this.#options.parts?.withheld(change.subId)) {
+          this.#options.onWithheld?.(change.subId);
+        }
+        return;
+      case "Ended":
+        return;
       case "Refused":
-        if (
-          change.subId !== undefined &&
-          this.#options.parts?.withheld(change.subId)
-        ) return;
         this.#options.onRefused?.(change);
         return;
       case "Baseline":

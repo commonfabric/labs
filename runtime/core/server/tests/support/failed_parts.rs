@@ -9,7 +9,7 @@ use super::{
 use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
 
-const UNAVAILABLE: &str = "This item is not available.";
+const UNAVAILABLE: &str = "This page does not exist, or you cannot open it.";
 
 /// The page leaves out a field of `Stored` that has no default. The button of
 /// `Writer` writes a field of the page.

@@ -740,10 +740,13 @@ impl<'a> Evaluator<'a> {
         let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
             && match fault.fault {
-                RunFault::MissingRow => run.observations.rows.iter().any(|key| {
-                    !self.world.rows.contains_key(key)
-                        && !run.observations.allocations.contains_key(&key.id)
-                }),
+                RunFault::MissingRow => {
+                    run.observations.missing_list
+                        || run.observations.rows.iter().any(|key| {
+                            !self.world.rows.contains_key(key)
+                                && !run.observations.allocations.contains_key(&key.id)
+                        })
+                }
                 RunFault::FailedAssertion(_) => true,
                 _ => run.bound.is_some(),
             }

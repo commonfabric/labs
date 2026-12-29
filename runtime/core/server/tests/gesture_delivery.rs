@@ -6139,7 +6139,12 @@ export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
 /// The form and button work even when the browser lacks the note's marks.
 #[tokio::test]
 async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
-    show_notes(FORM_AND_NOTES, "section", "This item is not available.").await;
+    show_notes(
+        FORM_AND_NOTES,
+        "section",
+        "This page does not exist, or you cannot open it.",
+    )
+    .await;
 }
 
 /// Only another export needs the marks. The selected view can draw (CLIENT-41).
