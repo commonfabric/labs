@@ -586,14 +586,11 @@ struct Welcome {
     holds a newer chain, and after a reason it does not know if the message
     states a time to wait. A server states a time with each later reason that
     can pass by itself.
-  - _It waits_ before each such connection: the longer of the stated time, if
-    any, and its own wait, and then a random time of at most that length and at
-    most a minute.
-    Its own wait starts at 250 ms and doubles with each attempt up to 10 s.
-    Each session that a client keeps has its own, which starts again only
-    after that session has stayed open for more than 30 s. A person can ask
-    during a wait, and the client then tries at once. A program can limit how
-    long its client goes on, as the command line does for one command.
+  - _It waits_ before each such connection, as CONN-34 says. Each session that a
+    client keeps has its own, which starts again only after that session has
+    stayed open for more than 30 s. A person can ask during a wait, and the
+    client then tries at once. A program can limit how long its client goes on,
+    as the command line does for one command.
   - _Otherwise it stops_, or loads a newer build (CONN-21), and connects again
     only when its program asks. An interactive program asks only when its
     person asks. Any other program waits in the same way between its requests,
@@ -607,6 +604,12 @@ struct Welcome {
     person which actions were not confirmed. When the person closes the page or
     loads it again, [CLIENT-136](09-client-and-rendering.md#the-protocol) says
     what happens to the events that are not in that storage.
+- **CONN-34.** One wait is the default wherever any part of the system tries
+  again by itself after an error or a fault: the longer of the stated time, if
+  any, and its own wait, and then a random time of at most that length and at
+  most a minute. Its own wait starts at 250 ms, doubles with each failure up to
+  10 s, and starts again after more than 30 s without a failure. A rule that
+  needs another wait states it with the reason. Not every part follows this yet.
 - **CONN-28.** An answer to one request that the client does not know ends
   only that request.
 
