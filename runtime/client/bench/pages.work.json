@@ -89,28 +89,28 @@
       "green": {
         "local": true,
         "bytes": 6343,
-        "rows": 24,
+        "rows": 23,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote": {
         "local": true,
         "bytes": 6260,
-        "rows": 28,
+        "rows": 27,
         "syncs": 1,
         "transactions": 1
       },
       "green, 10 visitors": {
         "local": true,
         "bytes": 6343,
-        "rows": 64,
+        "rows": 33,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote, 10 visitors": {
         "local": true,
         "bytes": 6260,
-        "rows": 68,
+        "rows": 37,
         "syncs": 1,
         "transactions": 1
       }

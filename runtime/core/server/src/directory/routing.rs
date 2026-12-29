@@ -6845,16 +6845,26 @@ impl Live {
                     let mut tables = Dictionaries::default();
                     let released = if let Some(mut read) = demand.application.take() {
                         use super::application::Released;
-                        let result = read.release_with(
-                            self,
-                            &peer,
-                            demand,
-                            sub,
-                            &mut tables,
-                            true,
-                            Some(&mut fanout),
-                            background.filter(|_| !spared),
-                        );
+                        // The instance lookup and projection see one committed
+                        // image at the publication's common expiry time.
+                        let result = commonfabric_core_store::binding::Reader::with_snapshot(
+                            &self.reader,
+                            fanout.time,
+                            || {
+                                read.release_with(
+                                    self,
+                                    &peer,
+                                    demand,
+                                    sub,
+                                    &mut tables,
+                                    true,
+                                    Some(&mut fanout),
+                                    background.filter(|_| !spared),
+                                )
+                            },
+                        )
+                        .ok()
+                        .flatten();
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
                         }
@@ -14135,6 +14145,38 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             "expected reconnected browser session to receive projected 'ready' and 'Fresh idea'"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_publication_uses_one_read_mark_per_recipient_for_instances_and_links() -> HostResult<()> {
+        let source =
+            DIRECTORY_MEMBER_VIEW.replace("<section>", r#"<section><a href={s.title}>Open</a>"#);
+        with_editor_page(
+            &source,
+            |shared, turn, [(owner, inbox), (other, others)], page| {
+                let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                open_view(shared, turn, other, others, page.instance, view, 1)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                let publish = |live: &mut Live| {
+                    live.release([], true, None, Publication::Rebind(page.instance))
+                };
+                publish(live)?;
+                live.reader.borrow().take_work();
+                live.application.projections.take();
+                publish(live)?;
+                assert_eq!(live.application.projections.get(), 2);
+                let work = live.reader.borrow().take_work();
+                for peer in [owner, other] {
+                    assert!(live.subscribers[&peer.id].demands[&1].application.is_some());
+                }
+                // Each peer pins the versions once. The two projections share
+                // one head. The step budget includes the full-load check.
+                assert!(work.rows_read <= 3, "{work:?}");
+                assert!(work.read_steps <= 180, "{work:?}");
+                Ok(())
+            },
+        )
     }
 
     #[test]
