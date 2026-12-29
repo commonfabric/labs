@@ -481,7 +481,7 @@ impl Edits {
             }
             // The label of an index follows from the classes of the fields.
             if !incomplete.get() {
-                index_classes(&mut row, def, labels, &find)?;
+                index_classes(&mut row, def, labels, find)?;
             }
             result.upserts.push((k, row));
         }
