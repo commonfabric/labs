@@ -621,8 +621,12 @@ pattern connects again by itself after a lost connection, `restart` and
 `unavailable`. Its own wait has the bounds above, but after a lost connection
 it makes the first attempt at once. Its random time is at most half of the
 wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The rest of
-CONN-27, and CONN-28, are not built.
+events to storage, or tells the person which were not confirmed. The native
+client connects again by itself for a write that it sent, unless its program
+turns that off. It makes one attempt at once after a lost connection. After
+`restart`, `expired` and `unavailable` it waits as above, within the limit that
+its program sets for the write. Its own wait starts again with each write. The
+rest of CONN-27, and CONN-28, are not built.
 
 ### Builds and assets
 

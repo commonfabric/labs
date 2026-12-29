@@ -947,7 +947,9 @@ target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
 `CF_JOURNAL` or `$HOME/.cf/journal`. Protect this directory. It can
 contain source, results, invitation secrets and signed evidence in plaintext.
 A receipt is stored separately. On a transport error the client can reconnect
-and retry once within the server's retry window.
+and retry once within the server's retry window. It does so too when the server
+announces a restart or the session expires. It then waits as long as the server
+asks, but returns the error if the write would take more than 30 seconds.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.
