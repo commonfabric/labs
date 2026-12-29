@@ -4,8 +4,12 @@ import { ServerUnavailable } from "../../../client/src/driver/connection.ts";
 
 export { ServerUnavailable };
 
-/** The longest wait before an attempt, in milliseconds. */
+/** The first and the longest wait of a series, in milliseconds. */
+const SHORTEST = 250;
 const LONGEST = 10_000;
+
+/** The longest random time that a wait gets in addition. */
+const LONGEST_RANDOM = 60_000;
 
 /** The longest delay of a timer. A longer one would end at once. */
 const LONGEST_TIMER = 2 ** 31 - 1;
@@ -14,16 +18,17 @@ const LONGEST_TIMER = 2 ** 31 - 1;
 const LASTED = 30_000;
 
 /**
- * Spaces out attempts to connect. A connection that closes soon after it
- * opened counts as a failed attempt. Each interval is up to half longer at
- * random, so that clients that lost one server return at different times.
+ * Spaces out the attempts to connect again after a first one, which starts when
+ * an instance is constructed (CONN-27). A connection that closes soon after it
+ * opened counts as a failed attempt. Each interval is up to twice as long at random, so that clients that
+ * lost one server return at different times.
  */
 export class Backoff {
   readonly #now: () => number;
   readonly #random: () => number;
   #delay = 0;
   #least = 0;
-  #started?: number;
+  #started: number;
 
   /**
    * Constructs an instance that reads the time in milliseconds from `now`,
@@ -32,6 +37,7 @@ export class Backoff {
   constructor(now = () => performance.now(), random = Math.random) {
     this.#now = now;
     this.#random = random;
+    this.#started = now();
   }
 
   /**
@@ -49,14 +55,14 @@ export class Backoff {
    */
   next(opened = true): number {
     const now = this.#now();
-    const again = this.#started !== undefined &&
-      (!opened || now - this.#started < LASTED);
-    this.#delay = again ? Math.min(LONGEST, this.#delay * 2 || 250) : 0;
+    const again = !opened || now - this.#started <= LASTED;
+    this.#delay = again
+      ? Math.min(LONGEST, this.#delay * 2 || SHORTEST)
+      : SHORTEST;
+    const least = Math.max(this.#delay, this.#least);
     const wait = Math.min(
       LONGEST_TIMER,
-      Math.round(
-        Math.max(this.#delay, this.#least) * (1 + this.#random() / 2),
-      ),
+      Math.round(least + Math.min(least, LONGEST_RANDOM) * this.#random()),
     );
     this.#least = 0;
     this.#started = now + wait;
@@ -76,7 +82,6 @@ export async function whenAvailable<T>(
     new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<T> {
   const backoff = new Backoff();
-  backoff.next();
   while (true) {
     try {
       return await open();

@@ -727,7 +727,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await input.waitFor();
       const waits = gaps(opened);
       expect(waits).toHaveLength(5);
-      [1, 250, 500, 1000, 2000].forEach((least, i) =>
+      [250, 500, 1000, 2000, 4000].forEach((least, i) =>
         expect(waits[i]).toBeGreaterThanOrEqual(least)
       );
       expect(await shown()).toEqual(["shell", "interrupted", "shell"]);

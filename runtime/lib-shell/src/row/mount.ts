@@ -745,9 +745,9 @@ export async function mountAddress(
   function end(message: EndSession) {
     if (done || ending) return Promise.resolve();
     // The engine closes its socket after each of these, and the view moves to
-    // a new session: after the interval a restart asks for, at once for a
-    // lease the server did not renew, and at once for a chain a renewal
-    // already replaced.
+    // a new session: after the interval that the server asks for, if any, and
+    // otherwise after the client's own wait, for a lease that the server did
+    // not renew and for a chain that a renewal already replaced.
     if (message.kind === "closing") {
       if (message.reason === "restart" || invitesBack(message)) {
         restartDelay = message.retryAfterMs ?? 0;
