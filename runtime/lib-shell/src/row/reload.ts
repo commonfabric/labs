@@ -314,11 +314,11 @@ export class RowSession {
   }
 
   /**
-   * Gives up every waiting action, also in storage, so that no later page sends
-   * it. If the server has run an action already, its effect stays.
+   * Gives up the waiting actions `ids`, also in storage, so that no later page
+   * sends them. If the server has run an action already, its effect stays.
    */
-  async forget() {
-    await this.#store.forget();
+  async forget(ids: ReadonlySet<string>) {
+    await this.#store.forget(ids);
     this.#changed();
   }
 

@@ -541,10 +541,11 @@ struct Welcome {
   `journal_gap_gen`, and presenting the action for a fresh gesture only when
   `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
 
-  The shell offers to connect again after such an end. While events wait, it
-  sends them on the next session, as above. Its second offer is to connect
-  without them. The shell then lists them, and gives them up only when the
-  person confirms. It removes them from storage before it connects.
+  When the shell stops after an end, it offers to connect again. While events
+  wait, it sends them on the next session, as above. After `protocol` it also
+  offers to connect without them, because one of them can be the message that
+  the server could not read. It then lists them, and gives them up only when
+  the person confirms. It removes them from storage before it connects.
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
@@ -599,7 +600,7 @@ struct Welcome {
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
-  | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no

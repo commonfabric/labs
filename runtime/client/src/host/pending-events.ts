@@ -608,6 +608,11 @@ export class PendingEvents {
     return nextRetry;
   }
 
+  /** Removes events that are not to be sent again, whatever becomes of them. */
+  forget(ids: ReadonlySet<string>): void {
+    for (const id of ids) this.#events.delete(id);
+  }
+
   /** Drops the session's cached events. */
   clear(): void {
     this.#events.clear();
@@ -688,6 +693,8 @@ export interface EventStorage {
     key: string,
     records: ReturnType<PendingEvents["snapshot"]> | undefined,
   ): unknown;
+  /** Replaces a record by what `change` returns for it, in one transaction. */
+  update(key: string, change: (records: unknown) => unknown): unknown;
 }
 
 /** A failed read leaves the session usable but prevents replacing its queue. */
@@ -809,22 +816,20 @@ export class PendingEventsStore {
   }
 
   /**
-   * Gives up every action, in storage first. The record keeps the actions that
-   * another page has stored under the same key.
+   * Gives up the actions `ids`, in storage first. The record keeps the actions
+   * that another page has stored under the same key.
    */
-  async forget() {
+  async forget(ids: ReadonlySet<string>) {
     this.stopRecovery();
     if (this.#saved || this.#restored.size) {
-      const ids = new Set(this.actions.map((action) => action.clientEventId));
-      const records = await (this.#storage ?? binaryRecords()).read(this.#key);
-      if (Array.isArray(records)) {
-        await this.#write(
-          records.filter(({ clientEventId }) => !ids.has(clientEventId)),
-        );
-      }
+      await (this.#storage ?? binaryRecords()).update(this.#key, (records) => {
+        if (!Array.isArray(records)) return records;
+        const kept = records.filter((action) => !ids.has(action.clientEventId));
+        return kept.length ? kept : undefined;
+      });
     }
-    this.#queue = new PendingEvents();
-    this.#restored.clear();
+    this.#queue.forget(ids);
+    for (const id of ids) this.#restored.delete(id);
   }
 
   /** Recovers an uncertain action from its exact journaled invocation. */

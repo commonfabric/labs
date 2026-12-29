@@ -111,8 +111,6 @@ class Control {
   onclick?: (e: { isTrusted: boolean }) => void;
   onclose?: () => void;
 
-  focus() {}
-
   append(...children: Control[]) {
     for (const child of children) {
       child.parentNode = this;
@@ -1983,7 +1981,7 @@ describe("Row shell browser", () => {
         warn() {},
         send: (bytes) => sendRowAction(bytes, undefined, lease.driver),
       },
-      { read: () => undefined, write() {} },
+      { read: () => undefined, write() {}, update() {} },
     );
     await session.boot();
     const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
@@ -2584,19 +2582,22 @@ describe("Row shell browser", () => {
     const open = () => {
       const chosen = choosesToForget(actions);
       const dialog = page.body.children[0];
+      expect(dialog.children[0].textContent).toBe(
+        "2 changes are not confirmed.",
+      );
       expect(dialog.children[1].children.map((item) => item.textContent))
         .toEqual(lines);
       return { chosen, dialog };
     };
     const kept = open();
-    kept.dialog.children[2].onclick!({ isTrusted: false });
+    kept.dialog.children[4].onclick!({ isTrusted: false });
     expect(kept.dialog.open).toBe(true);
     kept.dialog.children[3].onclick!({ isTrusted: true });
     expect(await kept.chosen).toBe(false);
     expect(page.body.children).toEqual([]);
 
     const given = open();
-    given.dialog.children[2].onclick!({ isTrusted: true });
+    given.dialog.children[4].onclick!({ isTrusted: true });
     expect(await given.chosen).toBe(true);
     expect(page.body.children).toEqual([]);
   });
@@ -2836,7 +2837,7 @@ describe("Row shell browser", () => {
         }
         override setAttribute() {}
         prepend() {}
-        override focus() {}
+        focus() {}
         closest() {
           return this;
         }

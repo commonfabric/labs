@@ -99,6 +99,9 @@ function disk() {
       if (records === undefined) queues.delete(key);
       else queues.set(key, records);
     },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
+    },
     getItem: (key: string) => data.get(key) ?? null,
     setItem(key: string, value: string) {
       writes.push(key, value);
@@ -1809,6 +1812,9 @@ describe("Compiled-row shell", () => {
         queue.map((action) => action.clientEventId)
       );
 
+    const ids = ({ pending }: RowSession) =>
+      new Set(pending.map((action) => action.clientEventId));
+
     it("gives up the actions of this page and of the pages before it, for good", async () => {
       const storage = disk();
       const test = run(storage);
@@ -1824,7 +1830,7 @@ describe("Compiled-row shell", () => {
 
       let changes = 0;
       next.watch(() => changes++);
-      await next.forget();
+      await next.forget(ids(next));
       expect(next.pending).toEqual([]);
       expect(changes).toBe(1);
       expect(stored(storage)).toEqual([]);
@@ -1844,7 +1850,53 @@ describe("Compiled-row shell", () => {
       await other.boot();
       other.submit({ ...test.events[0], clientEventId: "e4" }, "Other");
       await other.reload();
-      await one.forget();
+      await one.forget(ids(one));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps what another page stores during the removal", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const [key, [first]] = [...storage.queues][0];
+      const { read, update } = storage;
+      // The other page writes as soon as this one leaves the record free.
+      const other = () => {
+        const records = storage.queues.get(key) ?? [];
+        storage.queues.set(key, [...records, {
+          ...first,
+          clientEventId: "e4",
+        }]);
+      };
+      storage.read = (name) => {
+        const records = read(name);
+        other();
+        return records;
+      };
+      storage.update = (name, change) => {
+        update.call({ ...storage, read }, name, change);
+        other();
+      };
+      await next.forget(ids(next));
+      expect(stored(storage)).toEqual([["e4"]]);
+    });
+
+    it("keeps an action that arrives while the person reads the list", async () => {
+      const storage = disk();
+      const test = run(storage);
+      test.submit();
+      await test.original.reload();
+      const next = test.open();
+      await next.boot();
+      const listed = ids(next);
+      next.submit({ ...test.events[0], clientEventId: "e4" }, "Late");
+      await next.forget(listed);
+      expect([...ids(next)]).toEqual(["e4"]);
+      expect(stored(storage)).toEqual([]);
+      await next.reload();
       expect(stored(storage)).toEqual([["e4"]]);
     });
 
@@ -1856,7 +1908,7 @@ describe("Compiled-row shell", () => {
       };
       await test.original.boot();
       test.submit();
-      await test.original.forget();
+      await test.original.forget(ids(test.original));
       expect(test.original.pending).toEqual([]);
     });
 
@@ -1870,7 +1922,7 @@ describe("Compiled-row shell", () => {
       storage.write = () => {
         throw new Error("Full");
       };
-      await expect(next.forget()).rejects.toThrow("Full");
+      await expect(next.forget(ids(next))).rejects.toThrow("Full");
       expect(next.pending).toHaveLength(3);
       expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
     });

@@ -30,6 +30,9 @@ function storage() {
       if (records === undefined) data.delete(key);
       else data.set(key, structuredClone(records));
     },
+    update(key: string, change: (records?: Queue) => Queue | undefined) {
+      return this.write(key, change(this.read(key)));
+    },
   };
 }
 

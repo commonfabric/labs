@@ -544,7 +544,10 @@ async function browserRuntime(
     release();
     try {
       if (!await session.end(message)) {
-        showEnd("Session ended (" + message.reason + ").");
+        showEnd(
+          "Session ended (" + message.reason + ").",
+          message.reason === "protocol",
+        );
       }
     } catch {
       showEnd(
@@ -553,22 +556,29 @@ async function browserRuntime(
     }
   }
 
-  /** Replaces the page with why it ended and how to open it again. */
-  function showEnd(why: string) {
+  /** Loads the page again. The next page sends the actions that still wait. */
+  async function reopen() {
+    if (!current || !session?.pending.length || !await session.reload()) {
+      location.reload();
+    }
+  }
+
+  /**
+   * Replaces the page with why it ended and how to open it again. `unreadable`
+   * says that the server could not read a message, which can be an action that
+   * waits. The person can then go on without the waiting actions.
+   */
+  function showEnd(why: string, unreadable = false) {
     document.body.replaceChildren(element("p", why));
     // The tab keeps an open invitation, so a join page shows it again.
     if (current || hasPendingInvitation()) {
-      action(document.body, "Reconnect", async () => {
-        // The next page sends the actions that still wait on this one.
-        if (!current || !session?.pending.length) return location.reload();
-        if (!await session.reload()) location.reload();
-      });
-      if (current && session?.pending.length) {
-        const waiting = session;
+      action(document.body, "Reconnect", reopen);
+      if (unreadable && current && session.pending.length) {
         action(document.body, "Reconnect without these changes", async () => {
-          if (!await choosesToForget(waiting.pending)) return;
-          await waiting.forget();
-          location.reload();
+          const { pending } = session;
+          if (!await choosesToForget(pending)) return;
+          await session.forget(new Set(pending.map((a) => a.clientEventId)));
+          await reopen();
         });
       }
     } else {

@@ -1204,6 +1204,10 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const { found } = await pressWithoutConnection(page, [refused]);
         found.resolve();
         await page.getByText("Session ended (authority).").waitFor();
+        // These changes did not end the session.
+        expect(
+          await page.getByText("Reconnect without these changes").count(),
+        ).toBe(0);
         await page.getByRole("button", {
           name: "Reconnect",
           exact: true,

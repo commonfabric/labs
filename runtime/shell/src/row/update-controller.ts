@@ -9,6 +9,7 @@ import {
   type UnconfirmedAction,
 } from "@commonfabric/lib-shell/row";
 
+import { element } from "./controls.ts";
 import { attachHost } from "./embed-bridge.ts";
 import { type InvitationClient, mountJoinPage } from "./join-link.ts";
 import {
@@ -18,33 +19,35 @@ import {
   showLocation,
 } from "./location.ts";
 
-/** Lists `actions` over the page, with a button that calls `proceed`. */
+/** Lists `actions` over the page, above `controls`. */
 function listActions(
   title: string,
   actions: readonly UnconfirmedAction[],
-  choice: string,
-  proceed: () => void,
+  ...controls: HTMLElement[]
 ) {
   const notice = document.createElement("dialog");
-  const heading = document.createElement("h2");
-  heading.textContent = title;
+  const heading = element("h2", title);
   const list = document.createElement("ol");
   for (const { label, space, instance, clientEventId } of actions) {
-    const item = document.createElement("li");
-    item.textContent = [label, space, instance, clientEventId].join(" · ");
-    list.append(item);
+    list.append(
+      element("li", [label, space, instance, clientEventId].join(" · ")),
+    );
   }
-  const button = document.createElement("button");
-  button.textContent = choice;
+  notice.append(heading, list, ...controls);
+  document.body.append(notice);
+  notice.showModal();
+  return notice;
+}
+
+/** A button that calls `proceed` once, and only for a person's own click. */
+function choice(label: string, proceed: () => void) {
+  const button = element("button", label);
   button.onclick = (event) => {
     if (!event.isTrusted || !navigator.userActivation.isActive) return;
     button.disabled = true;
     proceed();
   };
-  notice.append(heading, list, button);
-  document.body.append(notice);
-  notice.showModal();
-  return notice;
+  return button;
 }
 
 /** Keeps unsaved actions visible until a person explicitly chooses replacement. */
@@ -55,8 +58,7 @@ export function showUnconfirmed(
   const notice = listActions(
     "These unconfirmed actions could not be saved.",
     actions,
-    "Reload without saving",
-    proceed,
+    choice("Reload without saving", proceed),
   );
   notice.oncancel = (event) => event.preventDefault();
 }
@@ -64,20 +66,24 @@ export function showUnconfirmed(
 /** Lists the waiting actions, and returns whether the person gives them up. */
 export function choosesToForget(actions: readonly UnconfirmedAction[]) {
   const chosen = Promise.withResolvers<boolean>();
+  const keep = element("button", "Keep them");
+  keep.autofocus = true;
+  keep.onclick = () => notice.close();
   const notice = listActions(
-    "These changes are not confirmed. They will not be sent again.",
+    actions.length === 1
+      ? "1 change is not confirmed."
+      : actions.length + " changes are not confirmed.",
     actions,
-    "Give up these changes",
-    () => {
+    element(
+      "p",
+      "The server may have saved some of this already. The rest will be lost.",
+    ),
+    keep,
+    choice("Give up these changes", () => {
       chosen.resolve(true);
       notice.close();
-    },
+    }),
   );
-  const keep = document.createElement("button");
-  keep.textContent = "Keep them";
-  keep.onclick = () => notice.close();
-  notice.append(keep);
-  keep.focus();
   notice.onclose = () => {
     notice.remove();
     chosen.resolve(false);
