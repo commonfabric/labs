@@ -6,7 +6,7 @@ use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{
-        demand::{passes_collection, shows_members},
+        demand::{passes_storage, shows_members},
         embedded, install,
     },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
@@ -333,7 +333,7 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     // The browser does not get an instance that a row names. Only it has the
     // fields that a part keeps.
     let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
-    Some(shows || passes_collection(assets, plans))
+    Some(shows || passes_storage(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.

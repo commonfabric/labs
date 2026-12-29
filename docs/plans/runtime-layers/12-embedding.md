@@ -187,28 +187,11 @@ not find or print the text of a part that is not open.
    `server/src/page_policy.rs`. The list of origins stays too: a page that
    another host serves uses it (CONN-20).
 
-7. **A sub-pattern keeps state of its own** (ways 1 and 2). Measured on 23
-   December with a server and the core of the browser, for one part that counts
-   clicks:
+7. **A sub-pattern keeps state of its own** (ways 1 and 2). A handler of a part
+   can write a stored field that the page passes in. The field belongs to the
+   page. Its scope, label and rules govern the write. A field that a part keeps
+   for itself needs storage at the place where the page applies the part.
 
-   | Field of the part | `PerSession` | `PerUser`, `PerSpace` |
-   | --- | --- | --- |
-   | Its own, with or without a handler | works | the part is not drawn, `invalid_arguments` |
-   | Passed in, only shown | works | works |
-   | Passed in, and a handler of the part writes it | the press is refused, `policy` | the part is not drawn, `unknown_handle` |
-
-   The core refuses the first answer. `captured_world` in
-   `server/src/exec_core/mounts.rs` gives a part no inputs of its own, and no
-   code creates its state. The rest of the page works, and the place of the part
-   says "This item is not available." (`undrawn`). On a page that can show
-   instances, the server draws the part of the last row. A press on it then
-   changes nothing: the event names the plan of the part, the server answers
-   `plan-changed`, and the page is loaded again without a message. Three pull
-   requests:
-
-   - _b:_ a handler of the part writes a stored field that the page passes in.
-     The rules of that field decide. Depends on the branch
-     `claude/child-session-state-66b773`, which keeps the `PerSession` state.
    - _c:_ state of its own, as LANG-54 and DATA-36 to DATA-42 have it, outside a
      list and in each row of one. Each row names the row or the instance that it
      belongs to and the place that applies the sub-pattern, in the scope that
@@ -217,7 +200,7 @@ not find or print the text of a part that is not open.
      row has the label that its field declares, joined with the existence label
      of its owner, so nobody learns of a row that they may not know. The save
      compares the declarations with the stored state in the same pull request.
-     Depends on b and on the comparison of stored rows for created instances at
+     Depends on the comparison of stored rows for created instances at
      a save. This change also makes the server serve the shared text of a
      sub-pattern. Until then `ExecSpaceCore::editor_stream` answers
      `End::Unsupported` for an address with a path.
@@ -225,7 +208,7 @@ not find or print the text of a part that is not open.
      Its state also names that pattern, so another choice starts with the
      defaults, and the first one finds its state again. Depends on c.
 
-   _Tests:_ the cells of the table for two people, after a reorder, a filter
+   _Tests:_ a counter for two people in each scope, after a reorder, a filter
    that hides and shows the row, a reload, and after the owner is removed. A
    counter of a recipe that Ben may not know shows him nothing. A rating that
    the pattern declares private stays private; `PerUser` alone promises nothing.
