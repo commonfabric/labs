@@ -34,7 +34,6 @@ Paths are in `runtime/core/` unless they start with another directory.
 | `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
 | `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
 | No setting for delegate authorship | `application/event.rs` | An authored field names the principal and delegate in `AuthoredFor` | Use the same evidence for shared text | 3 |
-| `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
 | `invitation_by_secret` | `directory/create.rs` | The server logs and ignores the key. An owner can issue a link | Remove the key after rollout | 5 |
 | `sender_role` | `directory/create.rs` | The server logs and ignores the key. An owner can grant the role | Remove the key after rollout | 5, until plan 10 removes the role |
 
@@ -159,10 +158,11 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    wrote it for Ada. The agent's write cannot satisfy a field that requires a
    direct write from Ada's session. Bea's agent cannot write as Ada's.
    _A person notices:_ "Ada's agent wrote this". +40 −60.
-4. **`skip` decides.** Remove the flag, then `CompositionPolicy` and
-   `/api/composition-policy` with plan 3. _Tests:_ `composition/members.rs`,
-   `workloads/chat-extensions`: with `skip` the other entries appear; without
-   it, or without it at the provider, the list says why it fails. _A person
+4. **`skip` decides.** The listing and provider both authorize omission.
+   Remove `CompositionPolicy` and `/api/composition-policy` with plan 3.
+   _Tests:_ `composition/members.rs`, `workloads/chat-extensions`. With `skip`
+   the other entries appear. Without it at either end, the list says why it
+   fails. _A person
    notices:_ one incomplete entry no longer hides the chat. +60 −150.
 5. **Links and senders without a switch.** Three steps, 11.5a to 11.5c in the
    overview. (a) The code acts as with `true`, ignores both keys, and logs one

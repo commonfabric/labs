@@ -201,7 +201,6 @@ pub(super) struct Worker {
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
-    composition: super::CompositionPolicy,
 }
 
 /// What one application commit leaves for the next while no other writer
@@ -762,7 +761,6 @@ impl Worker {
             calls: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
-            composition: policy.composition,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,

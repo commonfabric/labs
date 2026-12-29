@@ -954,6 +954,8 @@ impl Frame {
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    /// A verified listing asks to skip withheld values. The provider must
+    /// also allow each omission, including one for missing evidence.
     /// `resolve` gives nothing for an instance whose value is unavailable.
     pub fn listing<'a>(
         &mut self,
@@ -961,7 +963,7 @@ impl Frame {
         query: QueryId,
         via: FieldId,
         labels: &mut LabelDictionary,
-        options: &mut Listing<'_>,
+        audit: &mut Audit<'_>,
         mut resolve: impl FnMut(Id) -> HostResult<Option<(&'a Declaration<'a>, &'a Projection)>>,
     ) -> HostResult<()> {
         let plan = &reader.plan;
@@ -1026,13 +1028,10 @@ impl Frame {
                     .ok_or("Missing integrity requirement")?;
                 sufficient &= labels.satisfies_integrity_id(floor, &projected.datum.label)?;
             }
-            if !sufficient && !options.skip_for_integrity {
-                return Err("Integrity required".into());
-            }
             if !readable || !sufficient {
                 let omission = ListingOmission::authorized(&provider.plan, projected.view)
                     .ok_or("Strict provider")?;
-                (options.audit)(query, &key, omission.source())?;
+                audit(query, &key, omission.source())?;
                 self.world.listing_omissions.insert((query, key), omission);
             }
         }
@@ -1087,10 +1086,6 @@ pub(crate) fn unavailable(
 }
 
 pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;
-pub struct Listing<'a> {
-    pub skip_for_integrity: bool,
-    pub audit: &'a mut Audit<'a>,
-}
 
 fn contract(
     reader: &Declaration,
