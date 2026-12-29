@@ -30,8 +30,7 @@ Paths are in `runtime/core/` unless they start with another directory.
 
 | Setting (default) | Read in | Effect | From now on | Change |
 | --- | --- | --- | --- | --- |
-| `require_plan_endorsement` (off), `endorsed_plans` | `CreationPolicy::surface` in `directory/gesture.rs` | On: a trusted control works only if the operator listed the hash of its plan | As with it off: the verified template declares the control | 6 |
-| `reviewed_actions` (empty) | `surface`, through `reviews` and `requires_review` | The operator makes a verb of one plan need a press, or changes the inputs of a control | A press is needed where the field or handler declares it | 6 |
+| No setting for trusted controls | `CreationPolicy::surface` in `directory/gesture.rs` | The verified template declares the control. A field or handler can require a press | Keep the declared contract | 6 |
 | No setting: `Supplied::proposals` (`directory/system.rs`) | `surface` | The decisions of the proposals pattern need a press | Gone with that pattern (plan 7, change 3) | 6 |
 | `outcome_policies` (empty) | `application/mod.rs`, `engine.rs`, then `check_delivery` in `exec_core.rs` | The operator gives the result of one handler an extra limit or grant | A result has the label of its values | 2 |
 | `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
@@ -179,10 +178,9 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    entry `sender` sends to a verb that admits senders and nowhere else, and
    reads nothing. _A person notices:_ links work on a server started with
    `bin/cf start`. +120 −350.
-6. **The operator names no plan and no control.** First (11.6a in the overview)
-   remove `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and
-   their lookups in `surface` at the calls between instances (labs#11123) and at
-   rules for new members (labs#11129). `reviews` and the lookup of
+6. **The operator names no plan and no control.** A call between instances
+   and a rule for new members use the declarations of the installed pattern.
+   `reviews` and the lookup of
    `Supplied::proposals` stay until plan 7, change 3, or its decisions would
    need no press. Then (11.6b) remove them with `Surface`, `SurfaceKind`,
    `EndorsedSurface`, `ReviewNonce::kind`, the branch of `Live::review_pattern`

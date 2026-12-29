@@ -6,10 +6,11 @@ switch to the Rust runtime removed 111 benchmark files. The
 lists them and what exists today.
 
 `deno task work-limits` fails a pull request that makes a main action in one of
-four apps do more work. The Topics page and some server operations are timed
-every night, and the work of a list of pages is compared every four hours. A test
-compares how the work of a press grows in small patterns. Other tests limit what
-single requests read, and check that some views of the Topics app use an index.
+four apps do more work. The pages of Topics, FabriChat, Lunch Poll and Home and
+some server operations are timed every night, and the work of a list of pages is
+compared every four hours. A test compares how the work of a press grows in small
+patterns. Other tests limit what single requests read, and check that some views
+of the Topics app use an index.
 
 ## Goals
 

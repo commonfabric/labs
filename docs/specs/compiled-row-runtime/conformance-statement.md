@@ -71,9 +71,8 @@ authority for each restriction that would block the copy (§5.3.3).
   or a digest mismatch prevent the action. A replacement disclosure requires
   authorization. For a paired control, the verifier checks its static action,
   surface and ordered integrity names against the write contract (§8.15.9).
-  A deployment can accept self-declarations or require independent endorsement
-  (CLIENT-70). A matching name alone establishes neither endorsement nor a
-  gesture.
+  The verified template declares its own bindings (CLIENT-70). A matching
+  name alone supplies no evidence of a gesture.
 - **Text and attribution.**
   [Row controls](../../../runtime/client/src/bindings/controls.ts) and
   [UI registration](../../../runtime/ui/src/v2/row-components.ts) select

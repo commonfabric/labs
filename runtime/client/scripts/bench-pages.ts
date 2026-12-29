@@ -529,7 +529,7 @@ export function fillIn(value: z.core.util.JSONType, n: number, row?: string) {
 }
 
 /** Runs `cf` and returns its output. */
-type Cf = (...args: string[]) => Promise<string>;
+export type Cf = (...args: string[]) => Promise<string>;
 
 /**
  * Calls a verb of an instance as often as the list says. `sources` holds the
@@ -601,11 +601,11 @@ interface Installed {
 }
 
 /** Makes an instance of a pattern in a new space and returns its address. */
-async function instantiate(
+export async function instantiate(
   cf: Cf,
   me: string,
   root: string,
-  listed: z.infer<typeof instanceSchema>,
+  listed: z.input<typeof instanceSchema>,
 ): Promise<string> {
   const { address: space } = parsed(
     z.object({ address: z.string() }),
@@ -618,7 +618,7 @@ async function instantiate(
       ...["save", space, join(root, listed.entry), "--root", base, "--first"],
     ),
   );
-  const bindings = JSON.stringify(listed.bindings).replaceAll(
+  const bindings = JSON.stringify(listed.bindings ?? {}).replaceAll(
     '"$me"',
     () => JSON.stringify(me),
   );
