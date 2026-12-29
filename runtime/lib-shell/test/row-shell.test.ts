@@ -1573,6 +1573,42 @@ describe("Compiled-row shell", () => {
     expect(asked).toBe(0);
   });
 
+  it("releases a subscription that arrives after close", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    original.submit(events[0], "Edit");
+    original.close();
+    const view = Promise.withResolvers<void>();
+    try {
+      await original.reconnected(() => {}, view.promise);
+      expect(original.pending).toHaveLength(1);
+    } finally {
+      view.resolve();
+    }
+  });
+
+  it("gives an existing view the receipt recovered during boot", async () => {
+    const { original, peer, events } = run(disk());
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    try {
+      await original.boot();
+      const receipts: string[] = [];
+      await original.reconnected((outcome) => {
+        receipts.push(outcome.clientEventId);
+      });
+      original.submit(events[0], "Edit");
+      await original.boot();
+      expect(receipts).toEqual(["e1"]);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
   it("asks for outcomes only after every view that moves has subscribed", async () => {
     const { original, peer, events } = run(disk());
     let asked = 0;
@@ -2108,6 +2144,40 @@ describe("Compiled-row shell", () => {
     expect(moved).toBe(false);
     expect(order).toEqual(["regression aa", "fresh aa"]);
     expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  it("settles an action only after the frame has one generation", async () => {
+    const { original, events } = run(disk());
+    try {
+      await original.boot();
+      await original.receive("aa", first(1n));
+      original.submit(events[0], "Edit");
+      const frame = {
+        ...first(1n),
+        kind: "frame" as const,
+        deltas: [1n, 2n].map((generation, index) => ({
+          subId: index + 1,
+          positions: { generation, space: 9n },
+          delta: Uint8Array.of(5),
+        })),
+        outcomes: [{
+          kind: "undisclosed" as const,
+          generation: 1n,
+          clientEventId: "e1",
+        }],
+      };
+      await expect(original.receive("aa", frame)).rejects.toThrow(
+        "Invalid store generation",
+      );
+      expect(original.pending).toHaveLength(1);
+      await original.receive("aa", {
+        ...frame,
+        deltas: frame.deltas.slice(0, 1),
+      });
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
   });
 
   it("follows the positions of a frame and drops refused and released baselines", async () => {
