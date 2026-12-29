@@ -560,6 +560,7 @@ async function browserRuntime(
         showEnd("Session ended (" + message.reason + ").");
       }
     } catch (error) {
+      if (error instanceof AnotherVersionNeeded) reloadNewest();
       showEnd(
         (error instanceof AnotherVersionNeeded
           ? error.message
@@ -1097,6 +1098,14 @@ async function browserRuntime(
   return { runtime, connect, principal };
 }
 
+/**
+ * Makes the next reload of this history entry load the newest build, as an
+ * update does. The page that a server returns can be of an older one (CONN-25).
+ */
+function reloadNewest() {
+  history.replaceState({ ...history.state, cfUpdate: true }, "");
+}
+
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
   showMessage(error instanceof Error ? error.message : "Shell unavailable");
@@ -1246,6 +1255,7 @@ export async function startRowShell(
     report(error);
     // The page ended before it had a session, and so without waiting actions.
     if (error instanceof AnotherVersionNeeded) {
+      reloadNewest();
       action(document.body, "Reconnect", () => {
         location.reload();
         return Promise.resolve();

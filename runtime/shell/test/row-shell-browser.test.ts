@@ -1063,17 +1063,20 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         before: "welcome",
         message: { kind: "refused", reason: "update-required", features: [] },
       } satisfies Cut;
-      const { opened } = await cutConnections(guest, [cut, cut]);
+      const { opened } = await cutConnections(guest, [cut, cut, cut]);
       await guest.goto(page.url());
       const file = guest.getByLabel("Identity key file");
       const loaded = guest.waitForEvent("load");
       await file.setInputFiles(key);
       await loaded;
       await file.setInputFiles(key);
-      await guest.getByText("This page needs another version").waitFor();
-      expect(opened).toHaveLength(2);
-      await guest.getByRole("button", { name: "Reconnect" }).click();
-      await file.setInputFiles(key);
+      // Each press asks the server once more, and never loads by itself again.
+      for (const asked of [2, 3]) {
+        await guest.getByText("This page needs another version").waitFor();
+        expect(opened).toHaveLength(asked);
+        await guest.getByRole("button", { name: "Reconnect" }).click();
+        await file.setInputFiles(key);
+      }
       await guest.locator("cf-input input").waitFor();
       await context.close();
     });
