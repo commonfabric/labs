@@ -12,10 +12,21 @@ use commonfabric_core_store::{
     schema::outcome::{Detail, Reason, ReasonClass},
 };
 
-use super::{PrincipalId, Session, SpaceInstance};
+use super::{PrincipalId, Session, SpaceInstance, SpaceVerb};
+use commonfabric_core_kernel::trusted::interaction::{Act, ActRefusal, SignedAct};
+
+/// Authenticated session interaction or a signature over a server challenge.
+pub enum ActEvidence<'a> {
+    Interaction {
+        signed: SignedAct,
+        nonce: [u8; 32],
+        digest: [u8; 32],
+    },
+    Challenge(&'a SignedReview),
+}
 
 pub use commonfabric_core_store::schema::admin::{
-    Review, ReviewEvidence, ReviewSurface, SpaceVerbId, space_review_signing_bytes,
+    Review, ReviewSurface, SignedReview, SpaceVerbId, space_review_signing_bytes,
 };
 
 /// Nonce and inclusive deadline returned by a successful review request.
@@ -67,6 +78,97 @@ impl SpaceInstance {
         ReviewNonceStore(self)
     }
 
+    /// A challenge signs the digest of the canonical terms. An interaction
+    /// carries the terms themselves. Both authorize the same change at commit.
+    pub(super) fn permit<'a>(
+        &mut self,
+        crypto: &dyn SessionCrypto,
+        session: Session,
+        verb: SpaceVerb<'a>,
+        evidence: Option<ActEvidence<'_>>,
+        now_ms: i64,
+    ) -> Result<
+        (
+            VerifiedReview,
+            commonfabric_core_store::space::Permitted<'a>,
+        ),
+        Reason,
+    > {
+        let role = self.role(session.principal);
+        let invalid = || Reason::new(ReasonClass::Evidence);
+        let change = Act {
+            space: self.space_id(),
+            verb: verb.id() as u32,
+            terms: verb.arguments(),
+        };
+        // Report a missing role before inspecting a challenge supplied by
+        // someone who cannot make the change. The challenge must authenticate
+        // these exact terms before the permission leaves this function.
+        let shown = match &evidence {
+            Some(ActEvidence::Challenge(_)) => std::slice::from_ref(&change),
+            Some(ActEvidence::Interaction { signed, .. }) => std::slice::from_ref(&signed.act),
+            None => &[],
+        };
+        let allowed =
+            commonfabric_core_store::space::Permitted::check(change.space, verb, role, shown)
+                .map_err(|error| match error {
+                    ActRefusal::Role => {
+                        Reason::new(ReasonClass::missing_role(role, super::Role::Owner))
+                    }
+                    ActRefusal::Evidence => invalid(),
+                })?;
+        let proof = match evidence.ok_or_else(invalid)? {
+            ActEvidence::Challenge(record) => self.verify(
+                crypto,
+                session,
+                verb.id(),
+                content_hash(&change.terms),
+                Some(record),
+                now_ms,
+            )?,
+            ActEvidence::Interaction {
+                signed,
+                nonce,
+                digest,
+            } => {
+                let surface = match signed.surface {
+                    1 => ReviewSurface::Shell,
+                    2 => ReviewSurface::Terminal,
+                    3 => ReviewSurface::Native,
+                    _ => return Err(invalid()),
+                };
+                if session.acts_for || signed.until_ms < now_ms as u64 || !verb.id().reviewed() {
+                    return Err(invalid());
+                }
+                let claim = commonfabric_core_store::space::ReviewNonce {
+                    nonce,
+                    space: change.space,
+                    principal: session.principal,
+                    verb: change.verb,
+                    expires_at_ms: i64::try_from(signed.until_ms).map_err(|_| invalid())?,
+                };
+                let unavailable = |_| Reason::new(ReasonClass::Unavailable);
+                self.store
+                    .register_act(claim, now_ms)
+                    .map_err(unavailable)?;
+                if self
+                    .store
+                    .review_nonce(nonce, now_ms)
+                    .map_err(unavailable)?
+                    != Some(claim)
+                {
+                    return Err(invalid());
+                }
+                VerifiedReview {
+                    nonce,
+                    digest,
+                    surface,
+                }
+            }
+        };
+        Ok((proof, allowed))
+    }
+
     /// Checks signed fields before the verb stages its change. The writer
     /// stays exclusive until the settlement consumes the verified nonce.
     pub(super) fn verify(
@@ -75,7 +177,7 @@ impl SpaceInstance {
         session: Session,
         verb: SpaceVerbId,
         args_digest: [u8; 32],
-        evidence: Option<&ReviewEvidence>,
+        evidence: Option<&SignedReview>,
         now_ms: i64,
     ) -> Result<VerifiedReview, Reason> {
         let invalid = || Reason::new(ReasonClass::Evidence);
@@ -198,7 +300,7 @@ impl ReviewNonceStore<'_> {
         session: Session,
         verb: SpaceVerbId,
         args_digest: [u8; 32],
-        evidence: Option<&ReviewEvidence>,
+        evidence: Option<&SignedReview>,
         now_ms: i64,
     ) -> Result<VerifiedReview, ReviewError> {
         if self.0.role(session.principal).is_none() {

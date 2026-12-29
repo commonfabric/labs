@@ -45,19 +45,20 @@ call them (LANG-125, SPACE-21). `SpaceInstance::invoke_in` decides:
 
 | Verb | Role | Evidence today |
 | --- | --- | --- |
-| `grant`, `revoke`, `invite`, `recover` | owner | the second kind |
-| `delete` | the only owner | the second kind, or none for a space that nobody else can read, from the person's own key (SPACE-26) |
-| `withdraw` | owner | none, but an agent is refused |
-| `leave` | an entry of one's own | none, but an agent is refused |
-| `redeem` | none | none, but an agent is refused |
+| `grant`, `revoke`, `invite` | owner | the signed act |
+| `delete` | the only owner | the signed act, or none for a space that nobody else can read, from the person's own key (SPACE-26) |
+| `withdraw`, `recover` | owner | none |
+| `leave` | an entry of one's own | none |
+| `redeem` | none | none |
 
 **Two kinds of evidence.** A press in a pattern gives `Authority::Reviewed`
 (`protocol/src/interaction.rs`), which `verify_gesture`
 (`server/src/directory/gesture.rs`) compares with the template and the values
-delivered. The second kind, `Authority::Space(1 | 2 | 3)` for shell, terminal
-and native, signs a verb and a digest of its arguments. `Live::signed_space`
-checks it, and `review_nonces` lets it count once. Nothing records what was
-displayed.
+delivered, including the ordered list of acts. The shell, terminal and native
+surfaces can sign a space act in `Authority::Space`. `Live::signed_space`
+authenticates the event. The kernel compares the act with the change and
+checks the owner's role. The commit spends the act in `review_nonces`.
+Agents can redeem, leave, withdraw and recover within their delegation.
 
 **What a person sees.** A pattern draws `cf-space-act` with an act and the name
 of a "result verb". The shell opens its own dialog with 32-byte identifiers,
@@ -74,7 +75,7 @@ space and the pattern's rows differ until a run that Home stores is resumed.
 | `shell/src/row/join-link.ts` | Preview and join. The secret of a link never enters an event journal |
 | `mintPersona` in `lib-shell/src/row/connection.ts` | Creates a persona and a public profile space |
 | `client/src/boot/history.ts` | "Recover space to this point" |
-| `cf space …` (`cf/src/args.rs`, `client/src/calls.rs`) | All verbs, with "Type yes to confirm" for five |
+| `cf space …` (`cf/src/args.rs`, `client/src/calls.rs`) | All verbs, with "Type yes to confirm" for four |
 | `patterns/system/`: `loom`, `profile`, `home`, `fabrichat/main`, `fabrichat/manager` | Nine uses of `cf-space-act` |
 
 Home's page also lists offers and spaces, without buttons for them.

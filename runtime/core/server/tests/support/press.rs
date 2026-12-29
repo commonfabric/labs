@@ -189,6 +189,7 @@ impl SignedPage {
             snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
             discloses_digest: discloses_digest(&shown, sha256).unwrap(),
             inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+            acts: vec![],
         };
         let supplied = sends
             .map(|text| (0, Value::Record([(0, Value::text(&text.into()))].into())))
