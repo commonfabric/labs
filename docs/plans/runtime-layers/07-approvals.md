@@ -52,7 +52,7 @@ it is embedded. Plan 12, change 1 repairs this.
 | `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
 | `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
-| `watchInlineSpaces` in `runtime/shell/src/row/panels.ts`; `reviewed_actions` and `endorsed_plans` in the server's settings | Home; configured patterns | a class name; hash | plan 12, change 4; plan 11, change 6 |
+| `reviewed_actions` and `endorsed_plans` in the server's settings | configured patterns | hash | plan 11, change 6 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
 
 ## Target
