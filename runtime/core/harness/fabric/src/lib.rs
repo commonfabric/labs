@@ -843,10 +843,11 @@ mod tests {
             deadline: Timestamp(client::now() + 60_000),
         };
         let address = row(10, 3).to_string();
-        let reference = |pointer: &str| Reference {
+        let order = row(10, 4).to_string();
+        let reference = |pointer: &str, identity: &str| Reference {
             pointer: pointer.into(),
             referent: Referent {
-                identity: address.clone(),
+                identity: identity.into(),
                 kind: "instance".into(),
                 space: None,
                 label: Some(people(&["ada"])),
@@ -854,7 +855,10 @@ mod tests {
             },
             held: None,
         };
-        let references = [reference("/reference"), reference("/handles/0")];
+        let references = [
+            reference("/reference", &address),
+            reference("/handles/0", &order),
+        ];
         let canceled = Canceled::new();
         let tool = ToolName::new("fabric_call").unwrap();
         let input = json!({});
@@ -869,7 +873,7 @@ mod tests {
             files: &Unused,
             progress: &Unused,
         };
-        let mut args = json!({"reference":"h_order"});
+        let mut args = json!({"reference":"h_instance"});
         views::bindings(call, "bind", &mut args).unwrap();
         assert_eq!(args, json!({"binding":address}));
         assert!(views::bindings(call, "bind", &mut json!({"binding":address})).is_err());
@@ -877,14 +881,14 @@ mod tests {
             views::bindings(
                 call,
                 "bind",
-                &mut json!({"reference":"h_order","binding":"another"})
+                &mut json!({"reference":"h_instance","binding":"another"})
             )
             .is_err()
         );
         let mut args =
             json!({"bindings":{"count":3},"handles":["h_order"],"references":{"order":0}});
         views::bindings(call, "create", &mut args).unwrap();
-        assert_eq!(args, json!({"bindings":{"count":3,"order":address}}));
+        assert_eq!(args, json!({"bindings":{"count":3,"order":order}}));
         for mut args in [
             json!({"references":{"order":1}}),
             json!({"references":{"order":0},"bindings":{"order":3}}),
