@@ -29,8 +29,8 @@ Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
-`ceiling` names you, and the gateway's `service` label has to admit that ceiling.
-`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+`ceiling` names you.
+`cf-harness config person` sets that ceiling, and `cf-harness config init --fabric FILE`
 does so in new files. What the agent reads of your data then goes to the
 gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
@@ -85,21 +85,16 @@ deployment closed the session, for the `reason` the result names, and gives
 `retry_after_ms` for a restart. `unreachable` means that no connection to the
 deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
-unknown, and `cf outcome ID` finds out. While the deployment refuses a new
-session as `unavailable`, `cf` waits and tries again, for at most a minute. If
-no deployment answers at the address, it ends at once. If the deployment closes the session
-with `restart` or `expired`, or the connection is lost, a write connects again
-and asks for the outcome before it sends the event again. It gives up after a
-minute. The status `uncertain` (exit 16) means that the deployment answered
-something that this `cf` does not know, so the event may have taken effect.
-`cf` does not send it again. A refusal for a reason that this `cf` does not
-know has the `class` `unknown`. `error` covers failures without a status of their
+unknown, and `cf outcome ID` finds out. The status `uncertain` (exit 16) means
+that the deployment answered something that this `cf` does not know, so the
+event may have taken effect. `cf` does not send it again. A refusal for a reason
+that this `cf` does not know has the `class` `unknown`. `error` covers failures without a status of their
 own. A committed call has `not_kept` in its result if the instance runs an
 earlier version of its pattern and wrote a value for a field that the installed
 version no longer has. That value is lost, and the rest is saved. A value that
 the caller may not read, or that equals the field's default, is not reported.
-The result does not name the field. Only a page that shows the instance gets the name,
-because the names are in the pattern's source, and `cf call` has no page open.
+The result names the field when the caller can read the source of the
+instance's version and its lock gives the name. No open page is needed.
 
 ### Configure services
 
@@ -479,10 +474,10 @@ cf read "$app/count"
   the present lock and `--update-lock`. The save takes the next revision and
   keeps every row. It is checked like any other update. Rows keep their
   present values. Use `undo` or `recover` to change them back. Take the
-  modules from version control, because `cf source` serves only the present
-  bundle. Reverse a `--rename` with another one. A name that only the later
-  version had is retired, and declaring it again gives it a new identifier
-  and no earlier values.
+  modules from version control. An earlier plan is available from `cf source`
+  only while a visible instance runs it. Reverse a `--rename` with another
+  one. A name that only the later version had is retired, and declaring it
+  again gives it a new identifier and no earlier values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
@@ -537,10 +532,13 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
-- `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly, with the lineage's `revision`. It
-  needs no running instance or subscription. A plan without source returns
-  `no-source`.
+- `source SPACE PLAN_HASH` fetches the entry, modules, lock, compiler
+  version, lineage revision and debug section (`debug`, in hexadecimal when
+  present). Readers and writers in their own unrestricted sessions can fetch
+  a pattern with an instance they can see. An owner can also fetch an unused
+  pattern. No subscription is needed. An agent acting for a member or a
+  session with a read bound cannot read source. A readable plan without
+  source returns `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
@@ -847,17 +845,10 @@ can be sent back unchanged. The Rust client returns such text as
     that the session has, and opens one only if there is none. Use it to learn
     whom the session acts as. Each connection reads the key and delegation files
     again.
-    After a loss, the session connects again by itself while a follow needs the
-    connection, and once for a request that it runs again. It waits before each
-    attempt: at first for 250 ms, then for twice as long each time, up to 10 s,
-    or for the time that the server asks for if that is longer. A random time of
-    at most the same length, and at most a minute, is added. The waits start
-    again at 250 ms after a connection has stayed open for more than 30 s.
-    If the server ends the session for a reason that does not pass by itself,
-    such as `authority` or `protocol`, the session waits for the next request or
-    `connect`. After `authority` it goes on if the delegation files have changed.
-    A request also waits for the next attempt, and requests that wait together
-    get the same failure. `connect` makes its attempt at once.
+    After a loss, the session makes one attempt to connect if there is a follow
+    to reopen or a request to run again. If that fails, or nothing needs the
+    connection, it waits for the next request or `connect`. It does not retry on
+    a timer.
     A read that was cut off runs once more, and so does a write that was not
     journaled. `call_reviewed`, `read_row` and `replay` do not. A follow sends the status
     `interrupted`, then a new first window when the connection is back. The same
@@ -962,7 +953,11 @@ target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
 `CF_JOURNAL` or `$HOME/.cf/journal`. Protect this directory. It can
 contain source, results, invitation secrets and signed evidence in plaintext.
 A receipt is stored separately. On a transport error the client can reconnect
-and retry once within the server's retry window.
+and retry once within the server's retry window. It does so too when the server
+announces a restart and states a time to wait, when the session expires, and
+when the server refuses the new connection as `unavailable`. It then waits at
+least as long as the server asks. It returns the error at once if that wait
+would end more than 30 seconds after the write began.
 
 - `journal [--pending]` lists local events and any receipts. Network commands
   warn about entries without receipts.

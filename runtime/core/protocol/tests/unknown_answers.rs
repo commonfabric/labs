@@ -1,4 +1,6 @@
-//! T-CONN-18: an answer that this build does not know ends its own request.
+//! T-CONN-19: an answer that this build does not know ends its own request.
+
+#![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_protocol::{
     interaction,
@@ -7,7 +9,7 @@ use commonfabric_core_protocol::{
     protocol::{
         DecodeError, EventOutcome, FrameMessage, Outcome, Refusal, RefusalMessage, ServerMessage,
     },
-    session::Routing,
+    session::{Closing, Control, Refused, Routing},
     space::{CreateResult, Created},
 };
 
@@ -248,4 +250,32 @@ fn an_unknown_interaction_failure_names_its_event() {
     let failure = interaction::Failure::decode(&bytes).unwrap();
     assert_eq!((failure.session, failure.client_event_id), (3, vec![4; 32]));
     assert_eq!(failure.reason, interaction::Reason::Unknown);
+}
+
+/// T-CONN-17: the time to wait stays readable beside a later reason.
+#[test]
+fn a_later_reason_is_unknown_and_keeps_its_time_to_wait() {
+    for retry_after_ms in [None, Some(700)] {
+        let closing = |reason| Control::Closing {
+            reason,
+            retry_after_ms,
+        };
+        let refused = |reason| Control::Refused {
+            reason,
+            features: vec![],
+            retry_after_ms,
+        };
+        for (known, unknown) in [
+            (closing(Closing::Restart), closing(Closing::Unknown)),
+            (refused(Refused::Features), refused(Refused::Unknown)),
+        ] {
+            let mut bytes = known.encode().unwrap();
+            // Header, count of fields, and the head of the first field.
+            let at = 10 + 4 + 5;
+            assert_eq!(bytes[at], 0);
+            bytes[at] = LATER;
+            assert_eq!(Control::decode(&bytes), Some(unknown.clone()));
+            assert_eq!(unknown.encode(), None);
+        }
+    }
 }

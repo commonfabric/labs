@@ -150,7 +150,7 @@ mod tests {
         let mut profile =
             serde_json::to_value(harness_kit::scenario::kit_base_profile().unwrap()).unwrap();
         profile["providers"] = serde_json::json!([{ "name": "bakery", "source": {
-            "tool_endpoint": { "connect": { "loopback": "127.0.0.1:1" },
+            "tool_endpoint": { "recipient":"deployment", "connect": { "loopback": "127.0.0.1:1" },
                                "secret": "a-secret-in-the-wrong-place" } } }]);
         let set = serde_json::json!({ "profiles": { "main": profile } });
         private::write(&home.profiles_file(), set.to_string().as_bytes()).unwrap();

@@ -1,6 +1,5 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import {
-  EVENT_WINDOW,
   type PendingEvents,
   PendingEventsStore,
 } from "../../client/src/host/pending-events.ts";
@@ -64,7 +63,9 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
+  AnotherVersionNeeded,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   createRoom,
   deviceChannel,
@@ -104,9 +105,6 @@ function disk() {
     write(key: string, records: Queue | undefined) {
       if (records === undefined) queues.delete(key);
       else queues.set(key, records);
-    },
-    update(key: string, change: (records?: Queue) => Queue | undefined) {
-      return this.write(key, change(this.read(key)));
     },
     getItem: (key: string) => data.get(key) ?? null,
     setItem(key: string, value: string) {
@@ -2046,152 +2044,6 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toHaveLength(1);
   });
 
-  describe("forget()", () => {
-    const stored = (storage: ReturnType<typeof disk>) =>
-      [...storage.queues.values()].map((queue) =>
-        queue.map((action) => action.clientEventId)
-      );
-
-    const ids = ({ pending }: RowSession) =>
-      new Set(pending.map((action) => action.clientEventId));
-
-    it("gives up the actions of this page and of the pages before it, for good", async () => {
-      const storage = disk();
-      const test = run(storage);
-      test.submit();
-      await test.original.reload();
-      const next = test.open();
-      await next.boot();
-      next.submit({ ...test.events[0], clientEventId: "e4" }, "Later");
-      expect(await next.end({ kind: "closing", reason: "protocol" }))
-        .toBe(false);
-      expect(next.pending).toHaveLength(4);
-      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
-      expect(next.unsaved.map((action) => action.clientEventId))
-        .toEqual(["e4"]);
-
-      let changes = 0;
-      next.watch(() => changes++);
-      await next.forget(ids(next));
-      expect(next.pending).toEqual([]);
-      expect(changes).toBe(1);
-      expect(stored(storage)).toEqual([]);
-      const { length } = test.sent;
-      next.close();
-      await test.open().boot();
-      expect(test.sent).toHaveLength(length);
-    });
-
-    it("keeps what another page has stored under the same name", async () => {
-      const storage = disk();
-      const test = run(storage);
-      test.submit();
-      await test.original.reload();
-      const [one, other] = [test.open(), test.open()];
-      await one.boot();
-      await other.boot();
-      other.submit({ ...test.events[0], clientEventId: "e4" }, "Other");
-      await other.reload();
-      await one.forget(ids(one));
-      expect(stored(storage)).toEqual([["e4"]]);
-    });
-
-    it("keeps what another page stores during the removal", async () => {
-      const storage = disk();
-      const test = run(storage);
-      test.submit();
-      await test.original.reload();
-      const next = test.open();
-      await next.boot();
-      const [key, [first]] = [...storage.queues][0];
-      const { read, update } = storage;
-      // The other page writes as soon as this one leaves the record free.
-      const other = () => {
-        const records = storage.queues.get(key) ?? [];
-        storage.queues.set(key, [...records, {
-          ...first,
-          clientEventId: "e4",
-        }]);
-      };
-      storage.read = (name) => {
-        const records = read(name);
-        other();
-        return records;
-      };
-      storage.update = (name, change) => {
-        update.call({ ...storage, read }, name, change);
-        other();
-      };
-      await next.forget(ids(next));
-      expect(stored(storage)).toEqual([["e4"]]);
-    });
-
-    it("keeps an action that arrives while the person reads the list", async () => {
-      const storage = disk();
-      const test = run(storage);
-      test.submit();
-      await test.original.reload();
-      const next = test.open();
-      await next.boot();
-      const listed = ids(next);
-      next.submit({ ...test.events[0], clientEventId: "e4" }, "Late");
-      await next.forget(listed);
-      expect([...ids(next)]).toEqual(["e4"]);
-      expect(stored(storage)).toEqual([]);
-      await next.reload();
-      expect(stored(storage)).toEqual([["e4"]]);
-    });
-
-    it("sends an action that the page held back, after the others are given up", async () => {
-      const test = run(disk());
-      const { original, commits } = test;
-      await original.boot();
-      const names = Array.from(
-        { length: EVENT_WINDOW + 1 },
-        (_, i) => "f0" + i.toString(16).padStart(2, "0"),
-      );
-      for (const clientEventId of names) {
-        original.submit({ ...test.events[0], clientEventId }, clientEventId);
-      }
-      expect(commits).toEqual(names.slice(0, EVENT_WINDOW));
-
-      const listed = original.unread.map((action) => action.clientEventId);
-      expect(listed).toEqual(names.slice(0, EVENT_WINDOW));
-      await original.forget(new Set(listed));
-      expect(commits).toHaveLength(EVENT_WINDOW);
-      await original.reload();
-      await test.open().boot();
-      expect(commits).toEqual(names);
-    });
-
-    it("does not need the storage when nothing is stored", async () => {
-      const storage = disk();
-      const test = run(storage);
-      storage.read = () => {
-        throw new Error("Blocked");
-      };
-      await test.original.boot();
-      test.submit();
-      await test.original.forget(ids(test.original));
-      expect(test.original.pending).toEqual([]);
-    });
-
-    it("keeps the actions when the storage cannot be changed", async () => {
-      const storage = disk();
-      const test = run(storage);
-      test.submit();
-      await test.original.reload();
-      const next = test.open();
-      await next.boot();
-      storage.write = () => {
-        throw new Error("Full");
-      };
-      await expect(next.forget(ids(next))).rejects.toThrow("Full");
-      expect(next.pending).toHaveLength(3);
-      expect(stored(storage)).toEqual([["e1", "e2", "e3"]]);
-    });
-  });
-
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
     const test = run(disk(), true);
     test.submit();
@@ -2202,6 +2054,54 @@ describe("Compiled-row shell", () => {
     );
     expect(test.original.pending).toHaveLength(3);
     expect(test.snapshots).toEqual([]);
+  });
+
+  describe("a server that asks for a newer build again", () => {
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    it("loads each build once, and keeps the actions for the person's own reload (CONN-21)", async () => {
+      const test = run(disk());
+      test.submit();
+      expect(await test.original.end(updates[0], claimUpdate)).toBe(true);
+      expect(test.snapshots).toHaveLength(1);
+
+      const next = test.open();
+      await next.boot();
+      for (const update of updates) {
+        await expect(next.end(update, claimUpdate)).rejects.toThrow(
+          AnotherVersionNeeded,
+        );
+      }
+      expect(test.snapshots).toHaveLength(1);
+      expect(next.pending).toHaveLength(3);
+      expect(next.leaving).toBe(false);
+      expect(await next.reload()).toBe(true);
+      expect(test.snapshots).toHaveLength(2);
+      expect(test.snapshots[1][0]).toHaveLength(3);
+    });
+
+    it("loads a build that the server lists later", async () => {
+      await run(disk()).original.end(updates[0], claimUpdate);
+      const { manifest } = run(disk()).server;
+      const later = { ...manifest, identifier: "later" };
+      const build = { manifest: later } as Parameters<typeof claimUpdate>[0];
+      expect(() => claimUpdate(build)).not.toThrow();
+      expect(() => claimUpdate(build)).toThrow(AnotherVersionNeeded);
+    });
+
+    it("stays on the page if the tab cannot record the build", async () => {
+      const test = run(disk());
+      test.submit();
+      using _set = stub(Storage.prototype, "setItem", () => {
+        throw new DOMException("Full", "QuotaExceededError");
+      });
+      await expect(test.original.end(updates[0], claimUpdate)).rejects.toThrow(
+        AnotherVersionNeeded,
+      );
+      expect(test.snapshots).toEqual([]);
+      expect(test.original.pending).toHaveLength(3);
+    });
   });
 
   describe("a browser core that cannot read a plan", () => {
@@ -2617,7 +2517,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2764,7 +2664,7 @@ describe("T-SHARE-14 room creation", () => {
           requestId: 0xffff_ffff,
           genesis: signGenesis(owner, owner.did),
         }),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("declined to create this space");
       expect(attempts).toBe(1);
     }
 
@@ -2792,7 +2692,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 25 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
 
     // 4. Ignores unrelated replies, aborts retry backoff on socket close or
@@ -2861,7 +2761,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 0 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow("did not answer the space creation request");
     }
     {
       // Already-closing socket aborts retry backoff immediately.

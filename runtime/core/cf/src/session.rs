@@ -3,11 +3,10 @@
 //! Requests run concurrently on one signed connection, which every follow
 //! shares. When there are many follows, further sessions on that connection
 //! carry some of them. By default the session ends its work with that
-//! connection. With `--recover` it replaces a connection that was lost, and
-//! waits longer before each attempt until one stays open. It goes on by itself
-//! while a follow needs the connection and the deployment's reason allows it,
-//! and otherwise when the host asks for something. The
-//! [CLI manual](../../../../docs/development/cf.md) describes the operations.
+//! connection. With `--recover` it replaces a lost connection, but never on a
+//! timer: a new one is opened at once after a loss, and otherwise when the host
+//! asks for something. The [CLI manual](../../../../docs/development/cf.md)
+//! describes the operations.
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,13 +18,12 @@ use std::{
 };
 
 use commonfabric_core_client::{
-    Address, Client, ClientError, Condition, Delivery, Edit, Ended, Entity, Failure, Id, Journal,
-    LabeledOutcome, Result, Retirement, Save, SourceBundle, Surface, Waits, at, fixed, random,
-    usage,
+    Address, Client, ClientError, Condition, Delivery, Edit, Entity, Failure, Id, Journal,
+    LabeledOutcome, Result, Retirement, Save, SourceBundle, Surface, at, fixed, random, usage,
 };
 use serde_json::{Map, Value, json};
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, mpsc, watch},
+    sync::{Mutex as AsyncMutex, mpsc, watch},
     task::{JoinHandle, spawn_blocking, spawn_local},
 };
 
@@ -164,13 +162,6 @@ impl Lease {
             .all(|lane| lane.client.is_connected())
     }
 
-    /// How the connection ended, or the first session on it that did.
-    fn ended(&self) -> Ended {
-        let lanes = self.lanes.borrow();
-        let mut ends = lanes.iter().filter_map(|lane| lane.client.ended());
-        ends.next().unwrap_or(Ended::LOST)
-    }
-
     /// A session with room for one more follow, opened if there is none.
     async fn lane(&self) -> Result<Lane> {
         let _turn = self.opening.lock().await;
@@ -232,14 +223,8 @@ struct Session {
     /// connection by itself does not advance it, since follows that a server
     /// keeps dropping would then wake each other without end.
     reached: watch::Sender<u64>,
-    /// The waits before the next connection.
-    waits: RefCell<Waits>,
-    /// Whether only the host can ask for the next connection.
-    stopped: Cell<bool>,
-    /// Ends a wait, because the host asks for a connection at once.
-    asked: Notify,
-    /// How many attempts have failed, and the reply for the last of them.
-    failed: RefCell<(u64, Value)>,
+    /// The newest connection when an attempt to replace it last failed.
+    unreplaced: Cell<Option<u64>>,
     questions: Arc<Questions>,
     /// Events that a request is sending or giving up.
     in_use: RefCell<HashSet<Id>>,
@@ -248,47 +233,12 @@ struct Session {
 }
 
 impl Session {
-    /// Opens a connection in `slot`, and starts the next wait if that fails.
+    /// Opens a connection with the key and delegations now in their files.
     async fn open(&self, slot: &mut Option<Lease>) -> Result<Lease> {
         *slot = None;
         self.current.take();
-        let opened = self.connect().await;
-        match &opened {
-            Ok(lease) => {
-                self.waits.borrow_mut().opened();
-                self.stopped.set(false);
-                *slot = Some(lease.clone());
-                self.current.replace(Some(lease.clone()));
-                self.newest.send_replace(lease.number);
-            }
-            Err(error) => self.note_end(Ended::of(error.as_ref())),
-        }
-        opened
-    }
-
-    /// Opens a connection once its wait is over, or at once if the host asks.
-    async fn open_later(&self, slot: &mut Option<Lease>) -> Result<Lease> {
-        let waits = self.waits.borrow().clone();
-        tokio::select! {
-            () = waits.pause() => {}
-            () = self.asked.notified() => {}
-        }
-        self.open(slot).await.map_err(|error| {
-            let reply = failure(error);
-            let mut failed = self.failed.borrow_mut();
-            *failed = (failed.0 + 1, reply.clone());
-            Failure(reply).into()
-        })
-    }
-
-    /// Records that the connection ended or was not opened.
-    fn note_end(&self, end: Ended) {
-        self.waits.borrow_mut().ended(end);
-        self.stopped.set(!end.by_itself);
-    }
-
-    /// Connects with the key and delegations now in their files.
-    async fn connect(&self) -> Result<Lease> {
+        let newest = *self.newest.borrow();
+        self.unreplaced.set(Some(newest));
         let endpoint = self
             .cli
             .server
@@ -300,37 +250,32 @@ impl Session {
         // The client's own reconnect would leave the other users of this lease
         // on the previous connection.
         client.manual_recovery();
-        Ok(Lease::new(*self.newest.borrow() + 1, client))
+        let lease = Lease::new(newest + 1, client);
+        *slot = Some(lease.clone());
+        self.current.replace(Some(lease.clone()));
+        self.newest.send_replace(lease.number);
+        Ok(lease)
     }
 
     /// The connection for a request of the host, opened if there is none.
-    ///
-    /// Several requests that wait for one attempt share its failure.
     async fn lease(&self) -> Result<Lease> {
-        let before = self.failed.borrow().0;
         let mut slot = self.lease.lock().await;
         if let Some(lease) = &*slot {
             return Ok(lease.clone());
         }
-        {
-            let failed = self.failed.borrow();
-            if failed.0 != before {
-                return Err(Failure(failed.1.clone()).into());
-            }
-        }
-        let lease = self.open_later(&mut slot).await?;
+        let lease = self.open(&mut slot).await?;
         self.reached();
         Ok(lease)
     }
 
-    /// The connection that replaces a lost one, or `None` when only the host
-    /// can ask for it.
+    /// The connection that replaces a lost one. `None` when an attempt to
+    /// replace it has already failed, so that several follows make one attempt.
     async fn replacement(&self) -> Result<Option<Lease>> {
         let mut slot = self.lease.lock().await;
         match &*slot {
             Some(lease) => Ok(Some(lease.clone())),
-            None if self.stopped.get() => Ok(None),
-            None => self.open_later(&mut slot).await.map(Some),
+            None if self.unreplaced.get() == Some(*self.newest.borrow()) => Ok(None),
+            None => self.open(&mut slot).await.map(Some),
         }
     }
 
@@ -338,14 +283,9 @@ impl Session {
     /// `number` already.
     async fn discard(&self, number: u64) {
         let mut slot = self.lease.lock().await;
-        if let Some(lease) = slot.take_if(|lease| lease.number == number) {
+        if slot.as_ref().is_some_and(|lease| lease.number == number) {
+            *slot = None;
             self.current.take();
-            let mut end = lease.ended();
-            // Another connection can present a delegation that has replaced
-            // the one that ended.
-            end.by_itself |= end.authority
-                && keys::credentials(&self.cli).is_ok_and(|now| now.chain != lease.client.chain());
-            self.note_end(end);
         }
     }
 
@@ -366,7 +306,6 @@ impl Session {
             "connect" => {
                 let keep = flag(message, "keep")?;
                 let client = if self.options.recover {
-                    self.asked.notify_waiters();
                     let mut slot = self.lease.lock().await;
                     let lease = match &*slot {
                         Some(lease) if keep && lease.is_connected() => lease.clone(),
@@ -419,7 +358,7 @@ impl Session {
                 return result;
             }
             self.discard(lease.number).await;
-            if repeated || self.stopped.get() || !self.repeatable(name, message) {
+            if repeated || !self.repeatable(name, message) {
                 return result;
             }
             repeated = true;
@@ -591,10 +530,6 @@ impl Session {
     /// was refused. An update then brings a window of its new plan, and the
     /// other two are refused again. Comparing plans bounds the attempts when a
     /// view is refused after each first window although nothing changed.
-    ///
-    /// A follow whose connection ended goes on until one opens, after the wait
-    /// that the session has before each attempt. It stops for a reason that
-    /// does not pass by itself, until a request of the host succeeds.
     async fn follow(&self, id: u64, message: &Value) -> Result<()> {
         let requested = requested_view(message)?;
         if !self.options.recover {
@@ -604,7 +539,7 @@ impl Session {
         let mut newest = self.newest.subscribe();
         let mut reached = self.reached.subscribe();
         let mut interrupted = false;
-        // Whether the follow may still start again at once on an open connection.
+        // Whether the loss of a connection may still be made good at once.
         let mut may_reopen = true;
         // The plan of the last window that a refusal followed.
         let mut refused = None;
@@ -614,7 +549,7 @@ impl Session {
             reached.borrow_and_update();
             // The plan of the last window that was delivered.
             let window = RefCell::new(None);
-            let mut connected = matches!(lease, Ok(Some(_)));
+            let connected = matches!(lease, Ok(Some(_)));
             let error = match lease {
                 Ok(None) => None,
                 Err(error) => Some(error),
@@ -628,7 +563,6 @@ impl Session {
                         return Ok(());
                     };
                     if !open.is_connected() {
-                        connected = false;
                         self.discard(open.number).await;
                     } else if refuses(error.as_ref()) {
                         let last = window.take();
@@ -657,7 +591,7 @@ impl Session {
                 may_reopen = true;
             } else if connected && may_reopen {
                 may_reopen = false;
-            } else if connected || self.stopped.get() {
+            } else {
                 reached.changed().await?;
                 may_reopen = true;
             }
@@ -919,10 +853,7 @@ pub(super) async fn run(cli: Cli, options: SessionOptions, journal: Journal) -> 
         current: RefCell::default(),
         newest: watch::Sender::new(0),
         reached: watch::Sender::new(0),
-        waits: Default::default(),
-        stopped: Cell::new(false),
-        asked: Notify::new(),
-        failed: Default::default(),
+        unreplaced: Cell::new(None),
         questions: Arc::new(Questions(Mutex::new(Some(HashMap::new())))),
         in_use: Default::default(),
         review: AsyncMutex::new(()),

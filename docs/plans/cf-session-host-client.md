@@ -124,10 +124,9 @@ With `--recover`:
 
 - [x] The process starts without a connection and writes a `ready` line.
       `connect` asks for a new connection.
-- [x] A lost connection is replaced if there is a follow to reopen or a request
-      to run again. The process waits before each attempt, as CONN-27 says, and
-      goes on while a follow needs the connection. Otherwise it waits for
-      `connect` or the next request.
+- [x] A lost connection is replaced once, at once, if there is a follow to
+      reopen or a request to run again. Otherwise, or if that fails, the process
+      waits for `connect` or the next request. It does not retry on a timer.
 - [x] A request runs again only if it could not have reached the server. For a
       write, this means that its event is not in the journal. A reviewed call,
       `read_row` and `replay` never run again: the first needs a new decision, the

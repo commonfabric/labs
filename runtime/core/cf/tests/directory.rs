@@ -1203,6 +1203,16 @@ fn signed_directory_lifecycle() {
     let hash = saved["plan_hash"].as_str().unwrap();
     let lineage = saved["lineage"].as_str().unwrap();
     let source = s.ok(&["source", space, hash]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let refused = |plan: &str| {
+        let mut reply = s.run(2, &["source", space, plan], 3);
+        assert_eq!(reply["status"], "refused");
+        assert_eq!(reply["plan_hash"].take(), plan);
+        reply
+    };
+    let unused = refused(hash);
+    assert_eq!(unused, refused(&"00".repeat(32)));
+    s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     assert_eq!(source["lock"], saved["lock"]);
     assert_eq!(source["modules"].as_object().unwrap().len(), 3);
     for file in ["main.tsx", "api.ts", "language.ts"] {
@@ -1348,12 +1358,22 @@ fn signed_directory_lifecycle() {
     s.run(2, &["resolve", space], 11);
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
-    s.run(2, &["source", space, hash], 3);
-    let refused = s.run(2, &["call", &verb, &args], 30);
-    assert_eq!(refused["class"], "role");
+    let read = s.run(2, &["source", space, hash], 0);
+    assert_eq!(read["modules"], source["modules"]);
+    assert_eq!(read["lock"], saved["lock"]);
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["debug"], source["debug"]);
+    assert!(
+        !hex::decode(read["debug"].as_str().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let call = s.run(2, &["call", &verb, &args], 30);
+    assert_eq!(call["class"], "role");
     assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(0.0));
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
+    assert_eq!(refused(hash), unused);
     let invite = s.ok(&[
         "invite",
         space,
@@ -3328,8 +3348,6 @@ impl Session {
 struct Relay {
     origin: String,
     open: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Counts the connections that ended because the relay was not open.
-    refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Drops what clients send, so that a request is never delivered.
     discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Receives a message for each piece that was dropped.
@@ -3352,20 +3370,17 @@ impl Relay {
             discarded,
             origin: format!("ws://{}", listener.local_addr().unwrap()),
             open: Default::default(),
-            refused: Default::default(),
             discarding: Default::default(),
             streams: Default::default(),
         };
         let target = s.origin.trim_start_matches("ws://").to_owned();
         let (open, streams) = (relay.open.clone(), relay.streams.clone());
-        let refused = relay.refused.clone();
         let discarding = relay.discarding.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let client = client.unwrap();
                 let mut kept = streams.lock().unwrap();
                 if !open.load(std::sync::atomic::Ordering::SeqCst) {
-                    refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     continue;
                 }
                 let server = std::net::TcpStream::connect(&target).unwrap();
@@ -3630,7 +3645,7 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     assert_eq!(lines[1]["reply"]["edits"], first["edits"], "{lines:?}");
     assert_eq!(lines[2]["reply"], connected, "{lines:?}");
 
-    // The connection comes back without a request.
+    // The connection comes back at once.
     relay.cut();
     let line = session.receive();
     assert_eq!(line["id"], 4);
@@ -3639,7 +3654,7 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     let again = session.receive();
     assert_eq!(again["reply"]["edits"], first["edits"], "{again}");
 
-    // A request that waits for the same attempt fails with it.
+    // The connection stays away until the host asks for something.
     relay.admit(false);
     relay.cut();
     let line = session.receive();
@@ -3654,20 +3669,6 @@ fn a_recovering_session_replaces_a_lost_connection_and_reopens_its_follows() {
     for line in &lines {
         assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     }
-
-    // The follow alone goes on after an attempt that failed.
-    let refused = relay.refused.load(std::sync::atomic::Ordering::SeqCst);
-    relay.admit(false);
-    relay.cut();
-    let line = session.receive();
-    assert_eq!(line["reply"]["status"], "interrupted", "{line}");
-    while relay.refused.load(std::sync::atomic::Ordering::SeqCst) == refused {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    relay.admit(true);
-    let line = session.receive();
-    assert_eq!(line["id"], 4);
-    assert_eq!(line["reply"]["edits"], first["edits"], "{line}");
     session.close();
 }
 

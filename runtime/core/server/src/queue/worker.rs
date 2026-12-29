@@ -139,15 +139,6 @@ pub trait SpaceCore {
         Ok(())
     }
 
-    /// Grants source access only for plans this session may receive (LABEL-96).
-    fn may_receive_plan(
-        &self,
-        _actor: ActingSession,
-        _hash: commonfabric_core_ir::plan::PlanHash,
-    ) -> bool {
-        false
-    }
-
     /// Installs verified executables and initializes the core's durable state.
     fn open(&mut self, _store: &mut Store) -> HostResult<()> {
         Ok(())

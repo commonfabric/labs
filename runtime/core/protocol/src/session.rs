@@ -176,7 +176,6 @@ pub enum Closing {
     Expired,
     Authority,
     Features,
-    Protocol,
     /// A reason that this build does not know. It is only read.
     Unknown,
 }
@@ -464,7 +463,6 @@ impl Control {
                     [1] => Closing::Expired,
                     [2] => Closing::Authority,
                     [3] => Closing::Features,
-                    [4] => Closing::Protocol,
                     [_] => Closing::Unknown,
                 },
                 retry_after_ms: f.optional_u32(2)?,

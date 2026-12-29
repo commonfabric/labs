@@ -221,9 +221,6 @@ describe("D52 session-bound interactions", () => {
         write: (_key, queue) => {
           records = queue;
         },
-        update: (_key, change) => {
-          records = change(records);
-        },
       });
     const store = open();
     store.track({
@@ -1924,7 +1921,6 @@ describe("D52 session-bound interactions", () => {
     const store = new PendingEventsStore("d52", "principal", "tab", {
       read: () => undefined,
       write: () => {},
-      update: () => {},
     });
     for (
       const [id, gen, kind] of [

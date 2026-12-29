@@ -698,7 +698,7 @@ fn run_13_a_snapshot_from_before_a_place_holds_a_schema_as_its_value() {
             secret: SecretValue {
                 value: secret.into(),
             },
-            spaces: Vec::new(),
+            recipient: harness_records::Recipient::Deployment,
             caller: None,
         });
         profile.owes = vec![ProfileOwed::Result {
@@ -3144,7 +3144,7 @@ async fn tool_8_a_profile_whose_entry_would_leave_an_outcome_unlabeled_opens_no_
 async fn agent_33_observe_records_each_failed_check_as_a_gap_and_disabled_records_none() {
     // A session whose every check fails: its unvouched provider states no
     // label, its changing call has no evidence, and the call's input leaves
-    // for a destination nothing flows to.
+    // for the open internet after reading private text.
     let run = async |mode: EnforcementMode| {
         let mut profile = profile();
         profile.enforcement = mode;
@@ -3158,13 +3158,18 @@ async fn agent_33_observe_records_each_failed_check_as_a_gap_and_disabled_record
                 Ok(outcome("posted", None))
             })],
         );
-        world.script.support.lock().unwrap().service = secret("bob");
         world
             .script
             .push([calls(&[("post", json!({}))]), says("done")]);
         let session = world.open("one").await;
         let report = world
-            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .turn(
+                &session,
+                vec![PromptPart {
+                    label: Some(secret("bob")),
+                    ..part(PromptRole::Context, "go")
+                }],
+            )
             .await;
         let decisions: Vec<(Check, Verdict)> = world
             .decisions(&session)
@@ -3264,7 +3269,6 @@ async fn t_agent_19_the_record_keeps_a_prompts_influence_apart_from_its_stated_l
     let mut profile = profile();
     profile.ceiling = secret("alice");
     let world = World::new(profile, vec![]);
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([says("done")]);
     let session = world.open("one").await;
     let stated = PromptPart {
@@ -3348,7 +3352,6 @@ async fn tool_6_the_report_lists_what_the_run_showed_its_model() {
             Ok(out)
         })],
     );
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([calls(&requests), says("done")]);
     let session = world.open("one").await;
 
@@ -3794,7 +3797,6 @@ async fn t_agent_2_whether_a_result_is_shown_is_what_the_kernel_returns() {
                     Ok(outcome("the value", Some(returned.clone())))
                 })],
             );
-            world.script.support.lock().unwrap().service = ceiling.clone();
             world
                 .script
                 .push([calls(&[("read", json!({}))]), says("done")]);
@@ -3830,7 +3832,6 @@ async fn t_agent_6_the_conversations_label_goes_out_with_a_later_call() {
             }),
         ],
     );
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([
         // The change in the response that reads carries the label as it
         // stood at that response.
@@ -3854,15 +3855,18 @@ async fn t_agent_6_the_conversations_label_goes_out_with_a_later_call() {
 }
 
 #[tokio::test]
-async fn agent_26_a_ceiling_that_is_not_within_the_model_services_label_refuses_the_session() {
-    let mut profile = profile();
-    profile.ceiling = secret("alice");
-    let world = World::new(profile, vec![]);
-
-    let refused = world.harness.open(world.request("one")).await;
-
-    assert_eq!(refused.unwrap_err().class, Class::configuration());
-    assert_eq!(world.store.session(&"one".into()).unwrap(), None);
+async fn agent_26_the_model_service_can_receive_each_persons_data() {
+    for person in ["alice", "bob"] {
+        let mut profile = profile();
+        profile.ceiling = secret(person);
+        let world = World::new(profile, vec![]);
+        world.script.push([says("done")]);
+        let session = world.open("one").await;
+        let mut note = part(PromptRole::Context, "My private note");
+        note.label = Some(secret(person));
+        world.turn(&session, vec![note]).await;
+        assert!(world.script.seen()[0].shown.contains("My private note"));
+    }
 }
 
 #[tokio::test]
@@ -3880,13 +3884,8 @@ async fn agent_56_a_call_leaves_the_deployment_only_where_the_conversation_flows
                 Ok(outcome("alice's notes", Some(secret("alice"))))
             }),
         ],
-        |config| {
-            config
-                .destinations
-                .insert("example.com".into(), Label::default());
-        },
+        |_| {},
     );
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([
         calls(&[("post", json!({ "n": 1 }))]),
         calls(&[("read", json!({}))]),
@@ -4588,7 +4587,6 @@ async fn agent_28_a_tool_whose_description_is_above_the_ceiling_is_not_offered()
     let mut described = tool("described", ToolEffect::Read, "x");
     described.label = Some(secret("bob"));
     let world = World::new(labeled, vec![hidden, described]);
-    world.script.support.lock().unwrap().service = secret("bob");
     world
         .script
         .push([calls(&[("hidden", json!({}))]), says("done")]);
@@ -4666,7 +4664,6 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
                 })
             }],
         );
-        world.script.support.lock().unwrap().service = secret("bob");
         world
             .script
             .push([calls(&[("read", json!({}))]), says("done")]);
@@ -5440,7 +5437,6 @@ async fn agent_45_a_label_read_twice_is_in_the_conversations_label_once() {
             ..tool("look", ToolEffect::Read, "it is there")
         }],
     );
-    world.script.support.lock().unwrap().service = secret("ada");
     let session = world.open("one").await;
     world.script.push([
         calls(&[("look", json!({})), ("look", json!({}))]),
@@ -5503,7 +5499,6 @@ async fn a_context_write_requires_a_known_input_that_fits_the_declared_sink() {
         profile.ceiling = secret("ada");
         profile.prompt_confidentiality = prompt.then(|| sink(secret("ada")).confidentiality);
         let world = World::new(profile, vec![change()]);
-        world.script.support.lock().unwrap().service = secret("ada");
         if let Some(label) = target {
             world
                 .kit
@@ -5572,7 +5567,6 @@ async fn every_write_in_a_response_must_fit_and_a_read_has_no_sink() {
                 .unwrap()
                 .insert("second".into(), sink(label));
         }
-        world.script.support.lock().unwrap().service = secret("ada");
         let session = world.open("batch").await;
         world.script.push([
             calls(&[("read", json!({}))]),

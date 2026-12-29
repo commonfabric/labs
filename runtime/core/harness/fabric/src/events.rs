@@ -519,7 +519,7 @@ impl Engine {
                     continue;
                 }
                 Err(e) if lost(&*e) && self.client.journaled(id)?.is_some() => {
-                    self.client.connect_again().await?;
+                    self.client.reconnect().await?;
                     replay = save;
                     if client::now() >= until {
                         return Ok(pending(PendingOn::Provider, &self.governed));

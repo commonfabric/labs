@@ -249,7 +249,7 @@ impl Client {
         Ok(reply)
     }
 
-    /// Fetches the owner's bundle without opening any subscription.
+    /// Fetches a readable bundle and its debug section without a subscription.
     pub async fn source(&mut self, address: &Address, hash: Id) -> Result<Json> {
         self.check_authority(address)?;
         let request_id = self.request_id()?;
@@ -285,16 +285,18 @@ impl Client {
                 bundle_hash,
                 bundle,
                 compiler_version,
+                debug,
                 ..
             }
             | SourceResult::FoundWithHistory {
                 bundle_hash,
                 bundle,
                 compiler_version,
+                debug,
                 ..
             } => json!({
                 "status":"found","bundle_id":hex::encode(bundle_hash),"entry":bundle.entry,"modules":bundle.modules,
-                "lock":bundle.lock.map(String::from_utf8).transpose()?,"compiler_version":compiler_version
+                "lock":bundle.lock.map(String::from_utf8).transpose()?,"compiler_version":compiler_version,"debug":debug.map(hex::encode)
             }),
             SourceResult::NoSource => json!({"status":"no-source"}),
             SourceResult::Refused => json!({"status":"refused"}),

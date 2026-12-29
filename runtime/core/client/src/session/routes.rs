@@ -236,15 +236,6 @@ impl Client {
         !self.commands.is_closed() && !self.routes.state.lock().unwrap().closed
     }
 
-    /// How this session ended, or `None` while it is open.
-    pub fn ended(&self) -> Option<Ended> {
-        if self.is_connected() {
-            return None;
-        }
-        let state = self.routes.state.lock().unwrap();
-        Some(state.failure.as_ref().map_or(Ended::LOST, |f| Ended::of(f)))
-    }
-
     pub(crate) fn request_id(&self) -> Result<u32> {
         // Exhaustion requires a fresh session. A late reply must never match a new request.
         self.routes

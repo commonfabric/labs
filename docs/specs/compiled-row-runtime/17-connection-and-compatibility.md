@@ -566,14 +566,6 @@ struct Welcome {
   `NotRecorded` falls before `trimmed_before_ms` or cannot exclude a
   `journal_gap_gen`, and presenting the action for a fresh gesture only when
   `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
-
-  When the shell stops after an end, it offers to connect again. While events
-  wait, it sends them on the next session, as above. After `protocol`, one of
-  those that it sent on that session, and that the server may not have read,
-  can be the message that the server could not read. The shell then also offers
-  to connect without these and the later ones that depend on them. It lists
-  them, and gives them up only when the person confirms. It removes them from
-  storage before it connects.
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
@@ -635,11 +627,15 @@ pattern connects again by itself after a lost connection, `restart` and
 `unavailable`. Its own wait has the bounds above, but after a lost connection
 it makes the first attempt at once. Its random time is at most half of the
 wait, and is not held to a minute. Before it loads a newer build, it writes its
-events to storage, or tells the person which were not confirmed. The native
-client connects again and waits as CONN-27 says, and does what CONN-28 says. For
-a session that ends during a request it goes on for at most a minute. A first
-connection goes on only after a refusal that can pass. The rest of CONN-27, and
-CONN-28 in the browser, are not built.
+events to storage, or tells the person which were not confirmed. The FUSE row
+mount connects again without a wait, when an operation needs the server, after a
+lost connection, `restart`, `expired` and `unavailable`. After any other reason
+it stops, and a person mounts it again. The native client connects again by
+itself for a write that it sent, unless its program turns that off. It makes one
+attempt at once after a lost connection. After `restart`, `expired` and
+`unavailable` it waits as above, within the limit that its program sets for the
+write. Its own wait starts again with each write. The native client does what
+CONN-28 says. The rest of CONN-27, and CONN-28 in the browser, are not built.
 
 ### Builds and assets
 
@@ -688,8 +684,9 @@ CONN-28 in the browser, are not built.
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
+  | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
-  | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no
@@ -802,10 +799,12 @@ CONN-28 in the browser, are not built.
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
   once. With storage unavailable, the client shows the three actions and
-  does not reload until the person chooses. A client whose core refuses a
-  plan with a section it does not know loads the newest build once. It
-  stays and reports a message when that build has the same core, or when the
-  build cannot read the plan either.
+  does not reload until the person chooses. A client that is told
+  `update-required` again after it loaded the newest build stays, reports a
+  message, and keeps the events until the person connects again. A client
+  whose core refuses a plan with a section it does not know loads the newest
+  build once. It stays and reports a message when that build has the same
+  core, or when the build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

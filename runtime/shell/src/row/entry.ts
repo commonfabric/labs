@@ -1,8 +1,11 @@
 /** Browser entry for canonical row addresses and fragment-only invitations. */
 
 import {
+  AnotherVersionNeeded,
+  asksForUpdate,
   Backoff,
   browserDeployment,
+  claimUpdate,
   connectDevice,
   type Deployment,
   describeSettled,
@@ -22,7 +25,6 @@ import {
   type RowSession,
   ServerUnavailable,
   spaceDigest,
-  type UnconfirmedAction,
   verifiedBuild,
   whenAvailable,
 } from "@commonfabric/lib-shell/row";
@@ -78,7 +80,6 @@ import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
   bootRowShell,
-  choosesToForget,
   type Runtime,
   startSession,
 } from "./update-controller.ts";
@@ -418,13 +419,12 @@ async function browserRuntime(
   // The root session can be needed to select a separate persona.
   const firstView = (active: { principal: string }) =>
     openingAddress(route, active.principal);
-  let enrolledSocket: WebSocket | undefined;
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
       await statements.write(statementKey, bytes);
     },
-    (message) => end(message, enrolledSocket),
+    end,
     requestedPersona ? undefined : firstView,
   );
   const wanted = () => !stopped && !ending;
@@ -440,22 +440,10 @@ async function browserRuntime(
     did: string,
     address?: string,
   ): Promise<DeviceConnection> => {
-    const connect = async () => {
-      let socket: WebSocket | undefined;
-      const connection = await connectDevice(
-        server,
-        as,
-        did,
-        (message) => end(message, socket),
-        address,
-      );
-      socket = connection.socket;
-      return connection;
-    };
+    const connect = () => connectDevice(server, as, did, end, address);
     return route ? connect() : opened(connect);
   };
   let initial = enrolled;
-  enrolledSocket = enrolled?.socket;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
@@ -539,8 +527,7 @@ async function browserRuntime(
       }
     });
   }
-  /** Handles the end of the session that `socket` carried. */
-  async function end(message: EndSession, socket?: WebSocket) {
+  async function end(message: EndSession) {
     if (ending || stopped) return;
     if (
       route && message.kind === "closing" &&
@@ -555,10 +542,9 @@ async function browserRuntime(
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
-      if (
-        message.reason === "update-required" || message.reason === "features"
-      ) {
+      if (asksForUpdate(message)) {
         const build = await verifiedBuild(server, "startup");
+        claimUpdate(build);
         history.replaceState({
           cfTab: history.state?.cfTab ?? crypto.randomUUID(),
           cfUpdate: build.manifest.identifier,
@@ -570,45 +556,40 @@ async function browserRuntime(
     ending = true;
     release();
     try {
-      if (!await session.end(message)) {
-        showEnd(
-          "Session ended (" + message.reason + ").",
-          message.reason === "protocol" && socket === primary?.socket
-            ? session.unread
-            : [],
-        );
+      if (!await session.end(message, claimUpdate)) {
+        showEnd("Session ended (" + message.reason + ").");
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AnotherVersionNeeded) reloadNewest();
       showEnd(
-        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
+        (error instanceof AnotherVersionNeeded
+          ? error.message
+          : "Could not verify the replacement build.") +
+          " Your unconfirmed actions are still on this page.",
       );
     }
   }
 
-  /** Loads the page again. The next page sends the actions that still wait. */
-  async function reopen() {
-    if (!current || !session?.pending.length || !await session.reload()) {
-      location.reload();
-    }
-  }
-
-  /**
-   * Replaces the page with why it ended and how to open it again. If the server
-   * could not read a message, `suspects` are the waiting actions that can be
-   * the cause. The person can then go on without them.
-   */
-  function showEnd(why: string, suspects: readonly UnconfirmedAction[] = []) {
+  /** Replaces the page with why it ended and how to open it again. */
+  function showEnd(why: string) {
     document.body.replaceChildren(element("p", why));
     // The tab keeps an open invitation, so a join page shows it again.
     if (current || hasPendingInvitation()) {
-      action(document.body, "Reconnect", reopen);
-      if (current && suspects.length) {
-        action(document.body, "Reconnect without these changes", async () => {
-          if (!await choosesToForget(suspects)) return;
-          await session.forget(new Set(suspects.map((a) => a.clientEventId)));
-          await reopen();
-        });
-      }
+      action(document.body, "Reconnect", async () => {
+        // The next page sends the actions that still wait on this one.
+        if (!current || !session?.pending.length) return location.reload();
+        let replaced;
+        try {
+          replaced = await session.reload();
+        } catch (cause) {
+          throw new Error(
+            (cause instanceof Error ? cause.message : "Action failed") +
+              " To open the page without these changes, reload it in the browser.",
+            { cause },
+          );
+        }
+        if (!replaced) location.reload();
+      });
     } else {
       document.body.append(
         element("p", "Reopen the invitation link to try again."),
@@ -1117,6 +1098,14 @@ async function browserRuntime(
   return { runtime, connect, principal };
 }
 
+/**
+ * Makes the next reload of this history entry load the newest build, as an
+ * update does. The page that a server returns can be of an older one (CONN-25).
+ */
+function reloadNewest() {
+  history.replaceState({ ...history.state, cfUpdate: true }, "");
+}
+
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
   showMessage(error instanceof Error ? error.message : "Shell unavailable");
@@ -1264,5 +1253,13 @@ export async function startRowShell(
     login.discardPending();
     assets?.startedWorker?.()?.close();
     report(error);
+    // The page ended before it had a session, and so without waiting actions.
+    if (error instanceof AnotherVersionNeeded) {
+      reloadNewest();
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    }
   }
 }
