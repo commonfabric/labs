@@ -1,4 +1,10 @@
 import {
+  committed as requireCommit,
+  creationError,
+  installed,
+} from "../src/row/members.ts";
+import { ActionRefused } from "../../client/src/driver/mod.ts";
+import {
   deviceKeys,
   savedDevice,
 } from "../../lib-shell/test/device.fixture.ts";
@@ -676,6 +682,49 @@ describe("resumeRun()", () => {
   });
 });
 
+describe("Space operations", () => {
+  it("tells an unanswered operation from a refusal and a server fault", () => {
+    expect(() => requireCommit({ kind: "fault", generation: 1n })).toThrow(
+      "wrong on this server",
+    );
+    expect(() => requireCommit({ kind: "plan-changed", generation: 1n }))
+      .toThrow("changed at the same time");
+    expect(() =>
+      requireCommit({ kind: "busy", clientEventId: "ab", retryAfterMs: 10 })
+    ).toThrow("cannot be reached");
+    expect(() =>
+      requireCommit({
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "handler", detail: "Enter a title" },
+      })
+    ).toThrow("Enter a title");
+    expect(creationError("busy").message).toContain("cannot be reached");
+    expect(creationError("refused").message).toContain("declined to create");
+  });
+
+  it("reports what prevented a pattern update", () => {
+    expect(() => installed({ kind: "rejected", diagnostics: [] })).toThrow(
+      "compiled",
+    );
+    expect(() =>
+      installed({
+        kind: "mismatch",
+        expectedPlanHash: "a",
+        planHash: "b",
+        compilerVersion: "test",
+      })
+    ).toThrow("differs");
+    expect(() => installed({ kind: "busy", retryAfterMs: 5 })).toThrow(
+      "cannot be reached",
+    );
+    expect(() => installed({ kind: "fault" })).toThrow("wrong on this server");
+    expect(() => installed({ kind: "refused" })).toThrow(
+      "declined this pattern update",
+    );
+  });
+});
+
 describe("joinRowSpace()", () => {
   const principal = "guest";
   const instance = "12".repeat(32);
@@ -1004,7 +1053,10 @@ describe("empty()", () => {
     Object.assign(page.location, { reload: () => opened++ });
     const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
     const calls: { verb: number; fields: Map<number, unknown> }[] = [];
-    const outcomes = ["refused", "committed"];
+    const outcomes = [{
+      kind: "refused",
+      reason: { class: "role", case: "owner" },
+    }, { kind: "committed" }];
     const driver = {
       describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
       read: (view: number) =>
@@ -1016,7 +1068,7 @@ describe("empty()", () => {
         }),
       call: (verb: number, args: Bytes) => {
         calls.push({ verb, fields: readSpaceArguments(args) });
-        return Promise.resolve({ kind: outcomes.shift() });
+        return Promise.resolve(outcomes.shift());
       },
     };
     const panel = new Control();
@@ -1027,7 +1079,7 @@ describe("empty()", () => {
     );
     const [button, status] = panel.children.slice(-2);
     await button.onclick!({ isTrusted: true });
-    expect(status.textContent).toBe("Space action refused");
+    expect(status.textContent).toBe("Only an owner of this space can do this.");
     expect(opened).toBe(0);
     await button.onclick!({ isTrusted: true });
     expect(status.textContent).toBe("");
@@ -2011,17 +2063,26 @@ describe("Row shell browser", () => {
     const signed = await lease.signed();
     expect(signed.createdAtMs).toBe(1234n);
     expect(signed.arguments.toHex()).toBe("030405");
-    expect(signed.authority).toEqual({ kind: "space", surface: 1 });
+    expect(signed.authority).toEqual({
+      kind: "space",
+      surface: 1,
+      untilMs: 86_401_234n,
+      act: {
+        space: Uint8Array.fromHex(lease.space),
+        verb: 2,
+        terms: Uint8Array.of(3, 4, 5),
+      },
+    });
     expect(identity.prompts).toBe(1);
   });
 
-  it("requires the enrolled identity and confirmation for a reviewed recovery", async () => {
+  it("requires the enrolled identity and confirmation for a reviewed grant", async () => {
     const identity = await linked();
     const lease = directory(identity);
     const target = {
       instance: lease.instance,
       planHash: lease.planHash,
-      handler: 6 as const,
+      handler: 1 as const,
     };
     const args = Uint8Array.of(3, 4, 5);
     const owner = new SigningKey();
@@ -2037,9 +2098,12 @@ describe("Row shell browser", () => {
       .toBeUndefined();
     await lease.driver.reviewSpace(target, args, confirm);
     expect(confirmations).toBe(2);
-    expect((await lease.signed()).authority).toEqual({
+    const signed = await lease.signed();
+    expect(signed.authority).toEqual({
       kind: "space",
       surface: 1,
+      untilMs: signed.createdAtMs + 86_400_000n,
+      act: { space: Uint8Array.fromHex(lease.space), verb: 1, terms: args },
     });
   });
 
@@ -2082,6 +2146,7 @@ describe("Row shell browser", () => {
       kind: "undisclosed",
       clientEventId: event.clientEventId,
     });
+    expect(() => requireCommit(receipt)).toThrow("did not disclose");
     expect(session.pending).toEqual([]);
     expect((await lease.signed()).target.handler).toBe(7);
     session.close();
@@ -2213,6 +2278,24 @@ describe("Row shell browser", () => {
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("explains a signed-out join without losing the invitation", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client } = invitations();
+    await bootRowShell({
+      ...client,
+      join: () =>
+        Promise.reject(new ActionRefused({ class: "session", case: "ended" })),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    await joinButton(page.body, "Join")!.onclick!({ isTrusted: true });
+    expect(page.body.children.map((item) => item.textContent)).toContain(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(hasPendingInvitation()).toBe(true);
+    await joinButton(page.body, "Cancel")!.onclick!({ isTrusted: true });
   });
 
   it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
@@ -2652,7 +2735,7 @@ describe("Row shell browser", () => {
     showUnconfirmed(actions, () => reloads++);
     const dialog = page.body.children[0];
     expect(dialog.children[1].children.map((item) => item.textContent)).toEqual(
-      actions.map(({ clientEventId }) => "Save · aa · bb · " + clientEventId),
+      actions.map(({ label }) => label),
     );
     dialog.children[2].onclick!({ isTrusted: false });
     expect(reloads).toBe(0);

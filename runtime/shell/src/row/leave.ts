@@ -9,6 +9,7 @@ import {
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 
+import { ActionRefused } from "../../../client/src/driver/mod.ts";
 import type { PersonalDirectory } from "./directory.ts";
 
 /** Entry read from the target space, independent of the directory row ID. */
@@ -99,6 +100,7 @@ async function driveRun(
         invitationKey(Uint8Array.fromHex(run.invitationId), secret),
         step("redeem"),
       );
+      if ("reason" in receipt) throw new ActionRefused(receipt.reason);
       if (receipt.kind !== "committed") throw new Error("Redemption refused");
       entry = await target.me();
     }

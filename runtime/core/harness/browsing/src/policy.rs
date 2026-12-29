@@ -146,11 +146,6 @@ impl Policy {
             .map(Some)
             .ok_or(())
     }
-
-    pub fn permits(&self, label: &Label) -> bool {
-        !matches!(self.destination, Destination::OpenInternet {})
-            || within_ceiling(&label.0, &Label::default().0)
-    }
 }
 
 impl Browsing {

@@ -30,7 +30,8 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
@@ -48,7 +49,8 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",

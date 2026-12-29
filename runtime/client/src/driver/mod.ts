@@ -46,6 +46,7 @@ import {
   outcomeQuery,
   type Positions,
   type ReadableExport,
+  type Reason,
   type RefusalMessage,
   type Resolve,
   type ResultValue,
@@ -107,13 +108,31 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
   instance?: string;
 };
 
+/** The server supplied a reason for an action that did not commit. */
+export class ActionRefused extends Error {
+  readonly #reason: Reason;
+
+  constructor(reason: Reason) {
+    super(reason.class);
+    this.#reason = reason;
+  }
+
+  /** The reason disclosed to this session. */
+  get reason() {
+    return this.#reason;
+  }
+}
+
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {
   /**
-   * `code` is set for an instance whose plan the server cannot run, and for a
-   * view that passes a limit.
+   * A missing instance or cursor leaves `code` unset so a paged read can
+   * resume from an earlier position.
    */
-  constructor(message: string, readonly code?: "unavailable" | "budget") {
+  constructor(
+    message: string,
+    readonly code?: "unavailable" | "budget" | "no-view" | "not-supported",
+  ) {
     super(message);
   }
 }
@@ -130,7 +149,7 @@ export class DirectoryBusy extends Error {
 }
 
 /** Returns the error for a view that the server refused or cannot serve yet. */
-function refusedView(refusal: RefusalMessage) {
+export function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
     ? new DirectoryBusy(refusal.retryAfterMs)
     : unavailable(viewRefusalMessage(), refusal);
@@ -147,7 +166,7 @@ function unavailable(message: string, refusal: RefusalMessage) {
         code,
       )
       : message,
-    code === "unavailable" || code === "budget" ? code : undefined,
+    code === "not-found" ? undefined : code,
   );
 }
 
@@ -659,17 +678,24 @@ export class RowDriver {
     });
   }
 
-  /** Signs a fresh shell review only after confirmation of the target. */
+  /** Confirms the chosen history position before sending the recovery. */
   async recover(position: bigint, confirm: ConfirmRecovery) {
     if (!this.#reserved) await this.spaceInstance();
     const { instance, planHash } = this.#reserved!;
-    const result = await this.reviewSpace(
-      { instance, planHash, handler: spaceVerbs.recover },
+    if (!await confirm(this.#space, position)) return false;
+    const event = this.event(
+      spaceVerbs.recover,
       spacePosition(position),
-      (space) => Promise.resolve(confirm(space, position)),
+      undefined,
+      {
+        instance,
+        planHash,
+      },
     );
-    if (!result) return false;
+    const binding = this.#connection.interaction(this.session);
+    const result = await this.#invoke(event, binding?.signedActs === false);
     if (result.kind !== "committed") {
+      if ("reason" in result) throw new ActionRefused(result.reason);
       throw new Error("Space recovery " + result.kind);
     }
     return true;
@@ -879,6 +905,10 @@ export class RowDriver {
 
   /** Returns the full receipt or admission response for this event. */
   invoke(event: EventMessage) {
+    return this.#invoke(event, false);
+  }
+
+  #invoke(event: EventMessage, reviewedSpace: boolean) {
     return this.#exchange(
       event,
       (message) =>
@@ -887,12 +917,13 @@ export class RowDriver {
             item.clientEventId === event.clientEventId
           )
           : undefined,
+      reviewedSpace,
     );
   }
 
   /** SPACE-25. The trusted shell confirms the exact terms before signing. */
   async reviewSpace(
-    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 | 6 },
+    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 },
     args: Bytes,
     confirm: (space: string, handler: number, terms: Bytes) => Promise<boolean>,
     clientEventId?: string,
@@ -913,22 +944,13 @@ export class RowDriver {
       instance,
       planHash,
     });
-    return this.#exchange(
-      event,
-      (message) =>
-        message.kind === "frame"
-          ? message.outcomes.find((item) =>
-            item.clientEventId === event.clientEventId
-          )
-          : undefined,
-      true,
-    );
+    return this.#invoke(event, true);
   }
 
   /** Signs the terms confirmed by the trusted shell against this space. */
   async invokeReviewed(action: {
     space: string;
-    handler: 1 | 2 | 4 | 5 | 6;
+    handler: 1 | 2 | 4 | 5;
     arguments: Bytes;
     createdAtMs: number;
     dispose(): void;
@@ -944,14 +966,7 @@ export class RowDriver {
         ...this.event(handler, args, clientEventId, { instance }),
         createdAtMs,
       };
-      return await this.#exchange(
-        event,
-        (m) =>
-          m.kind === "frame"
-            ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
-            : undefined,
-        true,
-      );
+      return await this.#invoke(event, true);
     } finally {
       args?.fill(0);
       action.dispose();
@@ -1171,10 +1186,8 @@ export class RowDriver {
       evidence,
     });
     if (outcome.kind !== "committed") {
-      throw new Error(
-        "Space action " + outcome.kind +
-          ("reason" in outcome ? " (" + outcome.reason.class + ")" : ""),
-      );
+      if ("reason" in outcome) throw new ActionRefused(outcome.reason);
+      throw new Error("Space action " + outcome.kind);
     }
     if (outcome.result.kind !== "value") {
       throw new Error("Space result withheld");
