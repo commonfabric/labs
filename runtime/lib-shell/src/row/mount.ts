@@ -54,7 +54,7 @@ import {
 } from "./connection.ts";
 import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
 import { pageNotice } from "./notice.ts";
-import { unsavedNotices } from "./notices.ts";
+import { LimitNotice, unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -313,6 +313,7 @@ export async function mountPattern(
     const refused = (reason: Reason) => {
       if (!closed && root.isConnected) notice.show(refusalMessage(reason));
     };
+    const limit = new LimitNotice(root, document.createElement("p"));
     const unsaved = callbacks.unsaved ?? unsavedNotices(root);
     const guests = guestSession(
       server.base,
@@ -389,7 +390,8 @@ export async function mountPattern(
 
         // The receipt reports the reason for a reconciled event once.
         onRefused: ({ event, reason }) => {
-          if (event === undefined) refused(reason);
+          // The message about a limit says more than the uniform one.
+          if (event === undefined && !limit.shown) refused(reason);
         },
       },
       entryCounter: {
@@ -482,12 +484,22 @@ export async function mountPattern(
       onRedrawn: () =>
         console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound, code) {
+        const ended = request === "subscribe" && !closed;
+        if (ended && bound) {
+          // The host draws the view again once it is within the limit.
+          limit.show(bound);
+          return;
+        }
         report(new Error(viewRefusalMessage(bound, code)));
-        if (request === "subscribe" && !closed) withdraw(code);
+        if (ended) withdraw(code);
+      },
+      onLoadingChange(id, loading) {
+        if (id === sub.subId) limit.update(loading);
       },
     });
     // The person may no longer read what the view shows.
     const withdraw = (code: RefusalCode) => {
+      limit.remove();
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.(code);
     };
@@ -517,6 +529,7 @@ export async function mountPattern(
         session.releaseRecovered(forwardRecovered);
         detach();
         notice.hide();
+        limit.remove();
         if (!callbacks.unsaved) unsaved.close();
         provider.remove();
         return closing;

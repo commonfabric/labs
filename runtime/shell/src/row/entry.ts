@@ -374,6 +374,9 @@ async function browserRuntime(
     globalThis;
   let session: RowSession;
   let primary: DeviceConnection;
+  // The connection on which the server refused the page's view for a reason
+  // that the page does not know.
+  let refusedOn: DeviceConnection | undefined;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
   const patternAssets = async (): Promise<PatternAssets> => ({
@@ -928,6 +931,7 @@ async function browserRuntime(
                 onWithdrawn(code) {
                   if (code === "unknown") {
                     // The next session opens the address again.
+                    refusedOn = primary;
                     closePattern()?.catch(report);
                     return;
                   }
@@ -1073,6 +1077,9 @@ async function browserRuntime(
       },
       report,
       send(bytes) {
+        // The driver can send only calls of exported functions. An action of
+        // the refused view waits for the next view.
+        if (!pattern && refusedOn === primary) return false;
         return sendRowAction(bytes, pattern, primary.driver);
       },
       discard() {
