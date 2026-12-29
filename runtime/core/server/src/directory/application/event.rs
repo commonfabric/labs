@@ -2854,9 +2854,8 @@ impl Execution<'_> {
         // the display admission checks even when the writer can share them.
         let reviewed =
             matches!(input, Input::Verb(..)) && plan.interface.reviewed_writers.contains(&handler);
-        // A template writer needs an admitted mount. A scalar contract
-        // can also have a separately approved named export. The admission
-        // route chooses the namespace even when the numeric IDs collide.
+        // A template writer needs an admitted mount. An exported verb with
+        // the same number cannot supply the control's evidence.
         if reviewed && installed.ui.is_none() && plan.template_actions(handler).next().is_some() {
             return Err(ReasonClass::Evidence);
         }
@@ -4153,10 +4152,8 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Unsupported(Unsupported::Call));
             }
-            // The call does not carry the evidence of the press that caused it.
-            if self.application.reviewed.contains(&(forwarded.hash, verb)) {
-                return Err(ReasonClass::Evidence);
-            }
+            // The receiver has no gesture. Its field policies apply to the
+            // writes it makes, including when the same verb can do nothing.
             lenders = self.lend(
                 actor,
                 (&forwarded.plan, handler),
@@ -5614,7 +5611,7 @@ impl Live {
                 };
                 let prepared = prepared.unwrap_or_else(|reason| {
                     // Nobody is shown this refusal, so the log has it. The
-                    // configuration names an exported verb by its own number.
+                    // log uses the verb number for an exported handler.
                     let name = match handler.exported_verb {
                         Some(verb) => format!("Verb {}", verb.0),
                         None => format!("Handler {}", rule.handler.0),

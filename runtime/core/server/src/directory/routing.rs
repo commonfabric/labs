@@ -17412,7 +17412,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     }
 
     #[test]
-    fn engine_mount_binds_opened_results_and_requires_evidence_for_both_review_surfaces()
+    fn engine_mount_binds_opened_results_and_requires_evidence_for_a_template_writer()
     -> HostResult<()> {
         use crate::protocol::ReasonClass;
         use commonfabric_core_compiler::{
@@ -17486,15 +17486,6 @@ export const Form = pattern((s: PatternState<State>) => ({
             root.path(),
             super::super::CreationPolicy {
                 default: Some(1),
-                reviewed_actions: vec![super::super::Surface {
-                    plan: crate::auth::hex(&hash),
-                    kind: super::super::SurfaceKind::Verb,
-                    verb: reset,
-                    template: crate::auth::hex(&[9; 32]),
-                    action: "reset".into(),
-                    purpose: "Reset the title".into(),
-                    inputs: Default::default(),
-                }],
                 ..Default::default()
             },
         )?;
@@ -17523,7 +17514,7 @@ export const Form = pattern((s: PatternState<State>) => ({
             .instance_id
             .as_bytes();
         // Only save needs a field binding. Its unavailable lock cannot
-        // prevent a separate deployment review of reset.
+        // affect an ordinary verb such as reset.
         let mut installed = live.instance_plan(&peer, instance, None).unwrap();
         installed.lock = None;
         let reset_handler =
@@ -17567,7 +17558,7 @@ export const Form = pattern((s: PatternState<State>) => ({
         engine
             .writer()
             .observe_commits(move |n, _| sent.send(n).unwrap());
-        for (id_byte, handler) in [(1, save), (2, reset), (3, add), (4, record)] {
+        for (id_byte, handler) in [(1, save), (3, add), (4, record), (5, reset)] {
             let arguments = if handler == save {
                 let detail = call::Value::Record([(0, call::Value::text(&"Room".into()))].into());
                 commonfabric_core_abi::space::arguments(&[(0, detail)].into()).unwrap()
@@ -17629,6 +17620,12 @@ export const Form = pattern((s: PatternState<State>) => ({
                 assert!(wait);
                 peer.verified.invocation.lock().unwrap().take();
                 // The shell awaits the result verb's receipt before leaving.
+                assert!(
+                    matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
+                    "{frame:?}"
+                );
+                assert_eq!(frame.deltas.len(), 1);
+            } else if handler == reset {
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
                     "{frame:?}"
