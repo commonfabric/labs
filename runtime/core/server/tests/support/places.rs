@@ -708,8 +708,10 @@ impl Stage {
                 if let ServerMessage::Refusal(refusal) = &message {
                     let refused = Refused(match refusal.reason {
                         Refusal::Refused => ReasonClass::Policy,
-                        Refusal::NotFound => ReasonClass::NotFound,
-                        Refusal::Busy { .. } | Refusal::Unavailable => ReasonClass::Unavailable,
+                        Refusal::NotFound | Refusal::NoView => ReasonClass::NotFound,
+                        Refusal::Busy { .. } | Refusal::NotSupported | Refusal::Unavailable => {
+                            ReasonClass::Unavailable
+                        }
                         Refusal::Limit { .. } => ReasonClass::Budget,
                     });
                     let again =
