@@ -646,21 +646,31 @@ export class RowMountVfs {
       };
       // One live window per page. A change can move the next boundary, so
       // discard a paged image as a unit before exposing any mixed positions.
-      const load = async () => {
+      const load = async (canRestart: boolean): Promise<View> => {
         let cursor: Bytes = new Uint8Array();
         let position: string | undefined;
         let paged = false;
         do {
           const after = cursor;
           cursor = new Uint8Array();
+          let restart = false;
           let initial = true;
           await session.subscribe(
             { space: target.space, instance: target.instance, view: entry.id },
             (message, id) => {
               subscriptions.add(id);
               if (message.kind === "refusal") {
+                // A continuation can lose its cursor. Restart at the first
+                // page once, since even earlier pages can have moved.
+                if (
+                  initial && after.length && canRestart &&
+                  message.reason === "refused" &&
+                  (!message.code || message.code === "not-found")
+                ) {
+                  restart = true;
+                  return;
+                }
                 reset();
-                // A missing cursor invalidates the window, not the directory.
                 if (
                   !after.length || message.reason === "refused" &&
                     message.code && message.code !== "not-found"
@@ -699,7 +709,7 @@ export class RowMountVfs {
                   ) ?? packet.edits.findLast((e) =>
                     e.kind === "update"
                   );
-                  if (!last || view.rows.has(last.id)) {
+                  if (!last || after.length && view.rows.has(last.id)) {
                     throw new MountError("EIO");
                   }
                   cursor = Uint8Array.fromHex(last.id);
@@ -714,12 +724,19 @@ export class RowMountVfs {
             },
             pageSize,
             after,
-          );
+          ).catch((error) => {
+            if (!restart || !(error instanceof ViewRefused)) throw error;
+          });
           if (view.error) throw view.error;
+          if (restart) {
+            for (const id of subscriptions) session.unsubscribe(id);
+            subscriptions.clear();
+            return load(false);
+          }
         } while (cursor.length);
         return view;
       };
-      ready = load().catch((error) => {
+      ready = load(true).catch((error) => {
         // A refusal has an error already, which depends on the page.
         const cause = view.error ?? error;
         reset();

@@ -135,6 +135,11 @@ export async function previewInvitation(
 export function committed(outcome: EventOutcome | Outcome) {
   if (outcome.kind === "committed") return;
   if ("reason" in outcome) throw new Error(refusalMessage(outcome.reason));
+  if (outcome.kind === "undisclosed") {
+    throw new Error(
+      "The server did not disclose whether the action took effect.",
+    );
+  }
   if (outcome.kind === "fault") {
     throw new Error("Something went wrong on this server.");
   }

@@ -272,11 +272,16 @@ function ownsClick(element: DomElement, event: Event) {
 }
 
 function controlName(element: DomElement) {
-  const controlName = (element.getAttribute("aria-label") ??
-    element.getAttribute("label") ?? element.getAttribute("placeholder") ??
+  const text = (nodes: DomElement["labels"]) =>
+    Array.from(nodes ?? [], (node) => node.textContent?.trim()).filter(Boolean)
+      .join(" ");
+  const controlName = text(element.ariaLabelledByElements) ||
+    element.getAttribute("aria-label")?.trim() || text(element.labels) ||
+    element.getAttribute("label")?.trim() ||
+    element.getAttribute("placeholder")?.trim() ||
     (element.localName === "button" || element.localName === "cf-button"
-      ? element.textContent
-      : undefined))?.trim();
+      ? element.textContent?.trim()
+      : undefined);
   return controlName ? { controlName } : {};
 }
 

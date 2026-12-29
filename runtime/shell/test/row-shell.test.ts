@@ -1,3 +1,8 @@
+import {
+  committed as requireCommit,
+  creationError,
+  installed,
+} from "../src/row/members.ts";
 import { ActionRefused } from "../../client/src/driver/mod.ts";
 import {
   deviceKeys,
@@ -674,6 +679,49 @@ describe("resumeRun()", () => {
     );
     expect(sent).toEqual([]);
     expect(await home.spaces()).toHaveLength(1);
+  });
+});
+
+describe("Space operations", () => {
+  it("tells an unanswered operation from a refusal and a server fault", () => {
+    expect(() => requireCommit({ kind: "fault", generation: 1n })).toThrow(
+      "wrong on this server",
+    );
+    expect(() => requireCommit({ kind: "plan-changed", generation: 1n }))
+      .toThrow("changed at the same time");
+    expect(() =>
+      requireCommit({ kind: "busy", clientEventId: "ab", retryAfterMs: 10 })
+    ).toThrow("cannot be reached");
+    expect(() =>
+      requireCommit({
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "handler", detail: "Enter a title" },
+      })
+    ).toThrow("Enter a title");
+    expect(creationError("busy").message).toContain("cannot be reached");
+    expect(creationError("refused").message).toContain("declined to create");
+  });
+
+  it("reports what prevented a pattern update", () => {
+    expect(() => installed({ kind: "rejected", diagnostics: [] })).toThrow(
+      "compiled",
+    );
+    expect(() =>
+      installed({
+        kind: "mismatch",
+        expectedPlanHash: "a",
+        planHash: "b",
+        compilerVersion: "test",
+      })
+    ).toThrow("differs");
+    expect(() => installed({ kind: "busy", retryAfterMs: 5 })).toThrow(
+      "cannot be reached",
+    );
+    expect(() => installed({ kind: "fault" })).toThrow("wrong on this server");
+    expect(() => installed({ kind: "refused" })).toThrow(
+      "declined this pattern update",
+    );
   });
 });
 
@@ -2086,6 +2134,7 @@ describe("Row shell browser", () => {
       kind: "undisclosed",
       clientEventId: event.clientEventId,
     });
+    expect(() => requireCommit(receipt)).toThrow("did not disclose");
     expect(session.pending).toEqual([]);
     expect((await lease.signed()).target.handler).toBe(7);
     session.close();

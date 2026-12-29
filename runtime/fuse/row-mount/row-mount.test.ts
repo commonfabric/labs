@@ -159,6 +159,8 @@ function setup(
     pages?: boolean;
     /** Refuses the page that is read as this one, counted from zero. */
     refusedPage?: number;
+    busyPage?: number;
+    refusedSource?: boolean;
     refusedView?: number;
     code?: "not-found" | "no-view" | "unavailable" | "not-supported";
     links?: boolean;
@@ -290,15 +292,17 @@ function setup(
           requestId: m.requestId,
           revision,
           seq: ++seq,
-          result: {
-            kind: "found",
-            planHash: plan,
-            entry: "main.ts",
-            modules,
-            bundleHash: plan,
-            compilerVersion: "fixture",
-            lock: source.encode("{}"),
-          },
+          result: options.refusedSource
+            ? { kind: "refused", reason: "refused", planHash: plan }
+            : {
+              kind: "found",
+              planHash: plan,
+              entry: "main.ts",
+              modules,
+              bundleHash: plan,
+              compilerVersion: "fixture",
+              lock: source.encode("{}"),
+            },
         }));
       } else if (m.kind === "save") {
         saves.push(m);
@@ -327,6 +331,19 @@ function setup(
       else if (m.kind === "subscribe") {
         subscriptions.set(m.view, m);
         if (options.pages) pages.push(m.window.cursor);
+        if (options.busyPage === pages.length - 1) {
+          send(
+            encodeMessage({
+              kind: "refusal",
+              seq: ++seq,
+              subId: m.subId,
+              requestId: m.requestId,
+              reason: "busy",
+              retryAfterMs: 1,
+            }),
+          );
+          return;
+        }
         if (
           options.refusedPage === pages.length - 1 ||
           options.refusedView === m.view
@@ -346,7 +363,8 @@ function setup(
         const more = options.pages && pages.length === 1;
         const page = () => {
           const writer = new FrameWriter("payload");
-          const offset = (pages.length - 1) * m.window.count;
+          const start = pages.findLastIndex((cursor) => !cursor.length);
+          const offset = (pages.length - 1 - start) * m.window.count;
           const n = Math.min(m.window.count, 65537 - offset);
           for (const v of [0, 1, 1, 0, n]) writer.u32(v);
           for (let i = 0; i < n; i++) {
@@ -462,6 +480,19 @@ function setup(
     settle,
     update,
     revoke,
+    withdraw() {
+      const { subId, requestId } = subscriptions.get(2)!;
+      send(encodeMessage({
+        kind: "frame",
+        seq: ++seq,
+        plans: empty,
+        labels: empty,
+        identifiers: empty,
+        refusals: [{ subId, requestId, code: "not-found" }],
+        deltas: [],
+        outcomes: [],
+      }));
+    },
     invalidated,
   };
 }
@@ -492,11 +523,17 @@ describe("RowMountVfs", () => {
       refusedPage: 1,
     };
     const { mount, pages } = setup("owner", undefined, options);
-    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
-    options.refusedPage = undefined;
-    // The fixture sends the pages of its list by their number.
-    pages.length = 0;
     expect((await mount.readdir(view)).length).toBe(65537);
+    expect(pages.filter((cursor) => !cursor.length)).toHaveLength(2);
+  });
+
+  it("does not restart a busy page or offer a partial listing", async () => {
+    const { mount, pages } = setup("owner", undefined, {
+      pages: true,
+      busyPage: 1,
+    });
+    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
+    expect(pages).toHaveLength(2);
   });
 
   it("reports a refusal without a code on the first page", async () => {
@@ -723,6 +760,35 @@ describe("RowMountVfs", () => {
     expect(await mount.read(row)).toBe('{"title":"fresh"}');
   });
 
+  it("evicts a withdrawn subscription when a frame ends it", async () => {
+    const { mount, withdraw, invalidated, subscriptions } = setup();
+    await mount.readdir(view);
+    const before = subscriptions.get(2);
+    invalidated.length = 0;
+    withdraw();
+    expect(invalidated).toContain(view);
+    expect(await mount.read(row)).toBe('{"title":"one"}');
+    expect(subscriptions.get(2)).not.toBe(before);
+  });
+
+  it("distinguishes a refused source from an invalid name or file operation", async () => {
+    const { mount } = setup("owner", undefined, {
+      source: true,
+      refusedSource: true,
+    });
+    await expect(mount.readdir(base + "/~source")).rejects.toThrow("EACCES");
+    await expect(mount.readdir(prefix + "/bad--name")).rejects.toThrow(
+      "ENOENT",
+    );
+    await expect(mount.readdir(row)).rejects.toThrow("ENOTDIR");
+    await expect(mount.read(view)).rejects.toThrow("EISDIR");
+    await expect(mount.readlink(row)).rejects.toThrow("EINVAL");
+    await expect(mount.getxattr(row, "user.unknown")).rejects.toThrow(
+      "ENODATA",
+    );
+    await expect(mount.retry("never")).rejects.toThrow("ENOENT");
+  });
+
   it("states why a field has no value beside its label", async () => {
     const { mount, update } = setup();
     await mount.readdir(view);
@@ -864,6 +930,7 @@ describe("RowMountVfs", () => {
         ][i],
       ]),
       [{ clientEventId: "ab", generation: 1n, kind: "fault" }, "EIO"],
+      [{ clientEventId: "ab", generation: 1n, kind: "undisclosed" }, "EACCES"],
       [
         { clientEventId: "ab", kind: "rejected", reason: { class: "invalid" } },
         "EINVAL",
