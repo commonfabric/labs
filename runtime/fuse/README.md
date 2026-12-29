@@ -26,8 +26,9 @@ reason that a new one does not repair, operations fail until you mount again:
 with `EACCES` when the identity, its delegation or its access no longer holds,
 and otherwise with `EIO`. The mount reads the delegation file when it starts, so
 mount again after you replace it. A write without an outcome stays in the
-journal, and a mount with the same identity, read bound and delegation recovers
-it.
+journal. A later mount recovers it if it uses the same server URL, identity,
+read bound, delegation and journal directory, and selects the space of the
+write. With a delegation, it has to select the same spaces.
 
 Use `--space` to select spaces, `--row-delegation` for a delegation file and
 `--row-journal` for the journal directory. Run
