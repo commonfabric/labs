@@ -112,7 +112,12 @@ pub(super) fn arguments(
                 selection(plan, input, gesture, &supplier(labels)?)?
             }
             EventArgument::Payload { name } => {
-                let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
+                let value = match gesture.payload.get(name) {
+                    Some(value) => value,
+                    // A press with the keyboard has no place, for example.
+                    None if input.optional => continue,
+                    None => return Err(Refusal::Refused),
+                };
                 let supplied = supplier(labels)?;
                 let label = &supplied;
                 let wrap = |v| Datum::new(v, label.clone());
@@ -464,6 +469,22 @@ pub(super) fn dependencies(
     (dependencies, causes)
 }
 
+/// A tombstone records a known removal. A window can otherwise show
+/// the handle of a row without supplying the row to this recipient.
+pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
+    run.observations.rows.iter().any(|key| {
+        !world.rows.contains_key(key)
+            && !world.tombstones.contains_key(key)
+            && !run.observations.allocations.contains_key(&key.id)
+    })
+}
+
+/// A shifted loop can no longer supply a provisional row to the next press.
+pub(super) enum Replayed {
+    Applied(crate::runtime::Run),
+    Shifted(crate::runtime::Run),
+}
+
 impl Pending {
     /// Replays at the original event time with the current authenticated clearance.
     pub(super) fn replay(
@@ -473,8 +494,8 @@ impl Pending {
         labels: &mut LabelDictionary,
         mut revisions: Option<&mut Revisions>,
         failed: &mut PlanSet<Vec<u8>>,
-    ) -> Option<crate::runtime::Run> {
-        if self.dependencies.iter().any(|id| failed.contains(id)) {
+    ) -> Option<Replayed> {
+        if self.withdrawn || self.dependencies.iter().any(|id| failed.contains(id)) {
             failed.insert(self.id.clone());
             return None;
         }
@@ -505,14 +526,16 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        for state in replay.local {
-            if state.ordinal > self.ordinal
-                && state.space == self.space
-                && state.plan == self.plan
-                && state.instance == self.instance
-            {
-                run.changes.retain(|edit| !state.replaces(edit));
-            }
+        if missing(&run, &stated) {
+            failed.insert(self.id.clone());
+            return None;
+        }
+        // Filter both runs even on the first replay after a new local edit.
+        run.changes
+            .retain(|edit| !self.superseded(edit, replay.local));
+        if self.shifted(&run, replay.local) {
+            failed.insert(self.id.clone());
+            return Some(Replayed::Shifted(run));
         }
         if let Some(changes) = &mut revisions {
             for entry in &run.changes {
@@ -525,22 +548,294 @@ impl Pending {
                 }
             }
         }
-        crate::runtime::apply_rows(world, &run.changes, replay.session.partition());
+        // The next press can itself read principalOf. Preserve the
+        // original writes for settlement and replay only unattested values.
+        let mut visible = run.changes.clone();
+        for edit in &mut visible {
+            if unconfirmed(&mut edit.change, labels).is_err() {
+                failed.insert(self.id.clone());
+                return None;
+            }
+        }
+        crate::runtime::apply_rows(world, &visible, replay.session.partition());
         if let Some(changes) = revisions {
             for (key, _, after) in changes {
                 *after = world.rows.get(key).cloned();
             }
         }
-        Some(run)
+        Some(Replayed::Applied(run))
     }
 
-    pub(super) fn record(&mut self, run: Option<crate::runtime::Run>) {
+    pub(super) fn record(&mut self, plan: &ExecutablePlan, replay: Option<Replayed>) {
+        if self.withdrawn {
+            return;
+        }
+        let run = match replay {
+            Some(Replayed::Applied(run)) => Some(run),
+            Some(Replayed::Shifted(run)) => {
+                self.varied
+                    .get_or_insert_with(PlanSet::new)
+                    .extend(matching::created_ids(plan, &self.edits));
+                self.edits = run.changes;
+                self.withdrawn = true;
+                self.handler = None;
+                self.confirmed_mixed = None;
+                self.allocations.clear();
+                return;
+            }
+            None => None,
+        };
+        let varied = match &run {
+            Some(run) => !matching::same_rows(plan, &self.edits, &run.changes),
+            None => matching::creates(plan, &self.edits),
+        };
+        if varied {
+            self.varied
+                .get_or_insert_with(PlanSet::new)
+                .extend(matching::created_ids(plan, &self.edits));
+        }
         if let Some(run) = run {
             self.edits = run.changes;
             self.allocations = run.observations.allocations;
         } else {
+            if self.allocations.values().any(|made| made.place.is_none()) {
+                self.handler = None;
+            }
             self.edits.clear();
             self.allocations.clear();
+        }
+    }
+}
+
+/// Compares stored values independently of the evidence on the server's copy.
+fn same_values(a: &crate::Row, b: &crate::Row) -> bool {
+    a.fields.len() == b.fields.len()
+        && a.fields.iter().all(|(field, value)| {
+            b.fields
+                .get(field)
+                .is_some_and(|v| value.value.same_key(&v.value))
+        })
+}
+
+/// Final values of the rows a run created and did not remove again.
+fn creations<'a>(
+    edits: impl IntoIterator<Item = &'a Staged>,
+) -> PlanMap<Id, (RelationId, crate::Row)> {
+    let mut rows = PlanMap::new();
+    for edit in edits {
+        match &edit.change {
+            RowChange::Create(key, row) => {
+                rows.insert(key.id, (key.relation, row.clone()));
+            }
+            RowChange::Set(key, field, value) => {
+                if let Some((_, row)) = rows.get_mut(&key.id) {
+                    row.fields.insert(*field, value.clone());
+                }
+            }
+            RowChange::Remove(key) => {
+                rows.remove(&key.id);
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+impl Pending {
+    fn superseded(&self, edit: &Staged, local: &[SessionOverlay]) -> bool {
+        local.iter().any(|state| {
+            state.ordinal > self.ordinal && state.reaches(self) && state.replaces(edit)
+        })
+    }
+
+    /// Replaying a loop reuses its provisional ordinals. A different set
+    /// of creations must never take over the elements of the previous run.
+    fn shifted(&self, run: &crate::runtime::Run, local: &[SessionOverlay]) -> bool {
+        if !self.allocations.values().any(|made| made.place.is_none()) {
+            return false;
+        }
+        let before = creations(
+            self.edits
+                .iter()
+                .filter(|edit| !self.superseded(edit, local)),
+        );
+        let after = creations(&run.changes);
+        before.len() != after.len()
+            || before.iter().any(|(id, (relation, row))| {
+                !after
+                    .get(id)
+                    .is_some_and(|(next, value)| next == relation && same_values(row, value))
+            })
+    }
+
+    /// Keeps a site's elements only when each ordinal names the same, unique
+    /// value on both sides. A new first pass of a loop can shift every ordinal.
+    pub(super) fn retain_elements(
+        &self,
+        confirmed: &image::Decoded,
+        mapped: &PlanMap<(SiteId, u64), Id>,
+        retained: &mut PlanSet<Id>,
+    ) {
+        if self.allocations.is_empty() || mapped.is_empty() {
+            return;
+        }
+        let rows = creations(&self.edits);
+        let mut sites = PlanMap::<SiteId, Vec<_>>::new();
+        for (&id, made) in &self.allocations {
+            sites.entry(made.site).or_default().push((id, made.ordinal));
+        }
+        let mut counts = PlanMap::<SiteId, usize>::new();
+        for &(site, _) in mapped.keys() {
+            *counts.entry(site).or_default() += 1;
+        }
+        for (site, group) in sites {
+            if counts.get(&site) != Some(&group.len()) {
+                continue;
+            }
+            let mut seen = Vec::new();
+            if group.iter().all(|&(id, ordinal)| {
+                let (Some(&(relation, ref row)), Some(&new)) =
+                    (rows.get(&id), mapped.get(&(site, ordinal)))
+                else {
+                    return false;
+                };
+                if !confirmed
+                    .row(&RowKey { relation, id: new })
+                    .is_some_and(|other| same_values(row, other))
+                    || seen.iter().any(|&other| same_values(row, other))
+                {
+                    return false;
+                }
+                seen.push(row);
+                true
+            }) {
+                retained.extend(group.into_iter().map(|(id, _)| id));
+            }
+        }
+    }
+}
+
+/// Selects the current predictions after replay. A later edit of this tab
+/// takes precedence even if the earlier event has yet to settle.
+pub(super) fn visible_edits(
+    plan: &ExecutablePlan,
+    request: &BrowserSubscription,
+    pending: &[Pending],
+    replayed: &PlanMap<u64, Vec<Staged>>,
+    local: &[SessionOverlay],
+    labels: &mut LabelDictionary,
+) -> Result<Vec<Staged>, Refusal> {
+    let mut edits = Vec::new();
+    for event in pending.iter().filter(|event| same_target(request, event)) {
+        if event.withdrawn {
+            continue;
+        }
+        let current = replayed.get(&event.ordinal).unwrap_or(&event.edits);
+        for edit in current {
+            let presence = matches!(&edit.change, RowChange::Set(key, field, _)
+                if plan.relations[&key.relation].fields[field].storage == StorageClass::Presence);
+            if !(event.predict || presence) || event.superseded(edit, local) {
+                continue;
+            }
+            let mut edit = edit.clone();
+            unconfirmed(&mut edit.change, labels)?;
+            edits.push(edit);
+        }
+    }
+    Ok(edits)
+}
+
+/// A local copy can carry a label from a confirmed source. It cannot
+/// attest who authored the new value, even when the source was signed.
+fn unconfirmed(change: &mut RowChange, labels: &mut LabelDictionary) -> Result<(), Refusal> {
+    let strip = |value: &mut Datum, labels: &mut LabelDictionary| {
+        visit_value(value, &mut |part| {
+            part.label = labels
+                .without_authorship(&part.label)
+                .map_err(|_| Refusal::Refused)?;
+            Ok(())
+        })
+    };
+    match change {
+        RowChange::Create(_, row) => {
+            row.existence = labels
+                .without_authorship(&row.existence)
+                .map_err(|_| Refusal::Refused)?;
+            for value in row.fields.values_mut() {
+                strip(value, labels)?;
+            }
+        }
+        RowChange::Set(_, _, value) => strip(value, labels)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{IntegrityAtom, Label, PrincipalClaim};
+
+    #[test]
+    fn principal_of_waits_for_confirmation_even_on_copied_fields() {
+        let mut labels = LabelDictionary::default();
+        let public = labels.public();
+        let reader = BrowserSession {
+            id: vec![1],
+            principal: "reader".into(),
+        };
+        let (session, _) = BrowserPolicy::default()
+            .session(&reader, 0, &labels)
+            .unwrap();
+        let signed = labels
+            .intern(Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "writer".into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let author = |labels: &mut LabelDictionary, label: &TimedLabel| {
+            labels
+                .principal_of(
+                    session.clearance(),
+                    [label],
+                    &public,
+                    PrincipalClaim::AuthoredBy,
+                )
+                .unwrap()
+                .0
+        };
+        let key = RowKey {
+            relation: RelationId(0),
+            id: Id::from_bytes([1; 32]),
+        };
+        let inner = Datum::new(Value::Int(1), signed.clone());
+        let field = Datum::new(Value::Array(vec![inner]), signed.clone());
+        let row = crate::Row {
+            existence: signed.clone(),
+            fields: [(FieldId(0), field.clone())].into(),
+        };
+        for mut change in [
+            RowChange::Create(key.clone(), row),
+            RowChange::Set(key, FieldId(0), field),
+        ] {
+            unconfirmed(&mut change, &mut labels).unwrap();
+            let value = match &change {
+                RowChange::Create(_, row) => {
+                    assert_eq!(author(&mut labels, &row.existence), None);
+                    &row.fields[&FieldId(0)]
+                }
+                RowChange::Set(_, _, value) => value,
+                _ => unreachable!(),
+            };
+            assert_eq!(author(&mut labels, &value.label), None);
+            assert_eq!(
+                author(&mut labels, &value.children().next().unwrap().label),
+                None
+            );
+            assert_eq!(author(&mut labels, &signed).as_deref(), Some("writer"));
         }
     }
 }

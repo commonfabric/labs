@@ -213,6 +213,7 @@ fn event(ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }
 }
 
@@ -1498,7 +1499,6 @@ fn bind_effect(s: &mut Store) {
             10,
             false,
             &outbox::Binding {
-                grant: grant(2).id,
                 idempotent: true,
                 response_label: Default::default(),
                 instance: [1; 32],
@@ -1926,9 +1926,11 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         drain(store, 1);
         let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
         let refs = || {
-            db.query_row("SELECT coalesce(sum(refs),0) FROM blobs", [], |r| {
-                r.get::<_, u64>(0)
-            })
+            db.query_row(
+                "SELECT coalesce(sum(refs % (1 << 60)),0) FROM blobs",
+                [],
+                |r| r.get::<_, u64>(0),
+            )
             .unwrap()
         };
         assert_eq!(refs(), 1);

@@ -634,7 +634,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(self
                 .state
                 .get(&name)
-                .filter(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())
+                .filter(|s| s.field.is_none())
                 .map(|_| false));
         }
         let mut inputs = Vec::new();
@@ -1145,13 +1145,11 @@ impl<'a> Lower<'a, '_> {
             return Ok(None);
         };
         let input = &self.plan.inputs[&slot.input];
-        Ok(
-            (staged && slot.field.is_none() && input.wish.is_none()).then_some(CollectionRows {
-                owned: input.default.is_some(),
-                search,
-                equality,
-            }),
-        )
+        Ok((staged && slot.field.is_none()).then_some(CollectionRows {
+            owned: input.default.is_some(),
+            search,
+            equality,
+        }))
     }
 
     /// Assigns the longest keys first so an equality can share an ordered
@@ -1169,6 +1167,9 @@ impl<'a> Lower<'a, '_> {
         for (id, read) in reads {
             let relation = read.relation;
             let def = &self.plan.relations[&relation];
+            let Some(declared) = read.declares_read(&self.plan, id) else {
+                continue;
+            };
             let existing = def.indexes.iter().find_map(|(&id, index)| {
                 matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
             });
@@ -1184,9 +1185,9 @@ impl<'a> Lower<'a, '_> {
                             0
                         }
                 });
-                if let Some(eq) = &read.equality {
+                for test in &read.filter.tests {
                     number = number.rotate_left(13)
-                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ test.field.0.wrapping_mul(0x9e3779b1)
                         ^ keys.len() as u32;
                 }
                 while indexes.contains_key(&SearchIndexId(number)) {
@@ -1196,14 +1197,7 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
-            // An older verifier refuses a declared read of a window whose
-            // rows are mapped before the view draws them. The server finds
-            // the index without it.
-            let nodes = &self.plan.queries[&id].nodes;
-            if let [.., before, last] = nodes.as_slice()
-                && matches!(before.operator, Operator::Map { .. })
-                && matches!(last.operator, Operator::Project { .. })
-            {
+            if !declared {
                 continue;
             }
             self.plan
@@ -1265,7 +1259,7 @@ impl<'a> Lower<'a, '_> {
         let Some(slot) = self.state.get(&name) else {
             return Ok(None);
         };
-        if slot.field.is_some() || self.plan.inputs[&slot.input].wish.is_some() {
+        if slot.field.is_some() {
             return Ok(None);
         }
         let relation = slot.relation;
@@ -2193,7 +2187,7 @@ impl<'a> Lower<'a, '_> {
                 rel.policies.existence,
                 rel.policies.write_ceiling != rel.policies.declared_floor,
             ));
-            if self.plan.inputs[&slot.input].wish.is_some() || slot.field.is_some() {
+            if slot.field.is_some() {
                 let input = slot.input;
                 pipe.inputs.insert(ViewInput::Binding { input });
                 return Ok(pipe.add(
@@ -2665,6 +2659,39 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Tells the author that the server computes these rows because they read
+    /// stored values, and that it finds a list of the tab empty (CLIENT-142).
+    fn notice_tab_list(&mut self, file: &str, span: Span, inputs: &Set<ViewInput>) {
+        let of_tab =
+            |relation: &RelationId| self.plan.relations[relation].scope == Scope::PerSession;
+        let read = |slot: &Slot| {
+            let relation = slot.relation;
+            slot.field.is_none() && inputs.contains(&ViewInput::Relation { relation })
+        };
+        let Some(name) = (self.state.iter())
+            .find(|(_, slot)| of_tab(&slot.relation) && read(slot))
+            .map(|(name, _)| name.clone())
+        else {
+            return;
+        };
+        let stored = inputs.iter().any(|input| match input {
+            ViewInput::Relation { relation }
+            | ViewInput::ThroughField {
+                target: relation, ..
+            }
+            | ViewInput::BindingRelation { relation, .. } => !of_tab(relation),
+            // An engine can bind a stored field in the browser. A server
+            // that computes the list without that binding finds no tab rows.
+            ViewInput::Binding { input } => {
+                (self.state.values()).any(|slot| slot.input == *input && !of_tab(&slot.relation))
+            }
+            _ => false,
+        });
+        if stored {
+            self.notice(file, span, TAB_LIST, &empty_tab_list(&name));
+        }
+    }
+
     pub(super) fn list(
         &mut self,
         f: &mut Frame,
@@ -2793,6 +2820,7 @@ impl<'a> Lower<'a, '_> {
             from: NodeId(from as u32),
         };
         let inputs = pipe.inputs;
+        self.notice_tab_list(&f.file, c.span, &inputs);
         self.plan.views.insert(
             view,
             ViewDef {

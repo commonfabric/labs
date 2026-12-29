@@ -287,6 +287,87 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
+/// A handler can make instances of a pattern that keeps fields. The page shows
+/// them through references, and they are no parts of it. So they do not decide
+/// whether the server composes the page, and it still follows what they look up.
+#[test]
+fn a_pattern_that_only_a_handler_makes_is_no_part_of_the_page() {
+    const PAGE: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+interface Marks {marks:Default<number,0>;WISH}
+const Form = pattern((s:PatternState<{text:PerSession<Default<string,"">>}>)=>({[UI]:<i>{s.text}</i>}));
+export const Extra = pattern((s:PatternState<{more:Default<number,0>}>)=>({title:"Extra",[UI]:<p>{s.more}</p>}));
+const copy = handler<void,{marks:number}>(()=>{const extra:InstanceRef<Shown>=Extra({});});
+export const Note = pattern((s:PatternState<Marks>)=>({title:"Note",COPY[UI]:<p>{s.marks}INNER</p>}));
+interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<Shown>}[],[]>}
+const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
+const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
+const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
+const Page = pattern((s:PatternState<State>)=>({MAKE[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+export default Page;
+"#;
+    let part = ("OUTER", "<Maker title={s.title}/>");
+    let composed = |parts: &[(&str, &str)]| {
+        let mut source = PAGE.to_owned();
+        for name in ["OUTER", "INNER", "WISH", "MAKE", "COPY"] {
+            let part = parts.iter().find(|(n, _)| *n == name);
+            source = source.replace(name, part.map_or("", |(_, code)| code));
+        }
+        let compiled = compile(&source);
+        let dir = tempfile::tempdir().unwrap();
+        for link in &compiled.links {
+            write(dir.path(), &decode_executable(&link.plan_bytes).unwrap());
+        }
+        let page = decode_executable(&compiled.plan_bytes).unwrap();
+        let hash = write(dir.path(), &page);
+        let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+        if parts == [part] {
+            // The mounted Maker can draw without the plan of the Note it makes.
+            let mut drawn = assets.part_hashes([hash]).unwrap();
+            drawn.remove(&hash);
+            let maker = drawn.pop_first().unwrap();
+            assert!(drawn.is_empty());
+            let maker = assets.entries[&maker].installed.verified();
+            assert!(!demand::needs_mounted_window(
+                &PlanAssets::default(),
+                &page,
+                &maker,
+            ));
+        }
+        let subscription = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: hash,
+            view: ViewId(compiled.updated_lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let policy = BrowserPolicy::default();
+        let demand = Demand::new(&assets, &page, subscription, &policy, false, false).unwrap();
+        let asset = &assets.entries[&hash];
+        assert!(asset.parts.lookups.is_empty());
+        (demand.project_children, asset.wishes().count())
+    };
+    // The handler that makes them is in the page, in a part of the page, or in
+    // an instance that the page shows.
+    let page = ("MAKE", "make:make(s),");
+    let shown = ("COPY", "copy:copy(s),");
+    for parts in [&[page][..], &[part], &[shown], &[page, part, shown]] {
+        assert_eq!(composed(parts), (true, 0), "{parts:?}");
+    }
+    // What they show can have a part with a field, and they can have a wish.
+    let form = ("INNER", "<Form/>");
+    let wish = ("WISH", r#"name?:Wish<string,"space","name">"#);
+    for made_in in [page, part] {
+        assert_eq!(composed(&[made_in, form]), (true, 0), "{made_in:?}");
+        assert_eq!(composed(&[made_in, wish]), (true, 1), "{made_in:?}");
+    }
+    // Only the browser has what a part of the page keeps.
+    assert_eq!(composed(&[page, ("OUTER", "<Form/>")]), (false, 0));
+}
+
 pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
@@ -397,6 +478,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
                 evidence: None,
                 dependencies: vec![],
                 session_values: vec![],
+                statement: vec![],
             };
             queue.request(session, ClientMessage::Event(event), 1)?;
             Some(queue.take_step().unwrap().batch().unwrap())
@@ -987,6 +1069,17 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
 /// time has no position for that, so its page loads its rows at each change.
 #[test]
 fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(false)
+}
+
+/// The same holds for a page with a place for another instance, as long as none
+/// is there.
+#[test]
+fn a_page_with_an_empty_place_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(true)
+}
+
+fn counts_loads(place: bool) -> HostResult<()> {
     #[derive(Clone, Copy, Debug)]
     enum Change {
         None,
@@ -995,6 +1088,9 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         /// A commit that names no rows, after which the image is loaded again.
         Unnamed(RelationId, u8),
         Role(Role),
+        /// Another person got or lost a role. A page can show that nobody may
+        /// make its request.
+        Members,
     }
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
@@ -1046,6 +1142,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         panic!("Missing delivery")
     };
     drop(sequencer);
+    let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
+    let demand = peer.demand.get_mut(&1).unwrap();
+    demand.shows_exports = place;
+    demand.reads_members = place;
 
     let mut revision = 0;
     // The change, the seconds since the start, and what they cost and show. The
@@ -1064,6 +1164,8 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
         (Change::Role(Role::Writer), 104, [1, 1, 2]),
         (Change::Row(hidden, 14), 104, [0, 0, 2]),
+        (Change::Members, 104, [1, 0, 2]),
+        (Change::None, 104, [0, 0, 2]),
         (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
         (Change::Row(hidden, 11), 106, [0, 0, 3]),
         // The class of a label does not hold its deadline, so nobody may read
@@ -1082,6 +1184,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
                 core.bindings.roots.roles =
                     commonfabric_core_exec::roles::SpaceRoles::new(store.members());
             }
+            Change::Members => core.bindings.publication.role_revision += 1,
             Change::Unnamed(relation, id) => {
                 write(&mut store, relation, id, None, 0)?;
                 revision += 1;
@@ -1543,6 +1646,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
             evidence: None,
             dependencies: vec![],
             session_values: vec![],
+            statement: vec![],
         };
         queue.request(session.clone(), ClientMessage::Event(event), 1)?;
         sessions.push((session, output));
@@ -1648,6 +1752,38 @@ export default pattern((s:PatternState<State>)=>({
         if let Ok((bound, rows)) = made {
             assert!(bound.is_empty() && rows.contains_key(&relation));
         }
+    }
+}
+
+// Only an event that can write the list of a role ends its batch. A message that
+// holds its author does not.
+#[test]
+fn an_event_that_can_change_a_role_ends_its_batch() {
+    use crate::directory::application::inputs::may_change_a_role;
+    let compiled = compile(
+        r#"
+import {handler,pattern,UI,type Confidential,type Default,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={bakers:Principal[];title:Default<string,"">;
+ notes:Default<{author:Principal;text:Confidential<string,readonly [UserRole<"bakers">]>}[],[]>};
+const join=handler<void,State>((_,s,{issuer})=>{s.bakers=[...s.bakers,issuer];});
+const rename=handler<void,State>((_,s)=>{s.title="New";});
+const say=handler<void,State>((_,s,{issuer})=>{s.notes.push({author:issuer,text:"Hello"});});
+export const Page=pattern((s:PatternState<State>)=>({join:join(s),rename:rename(s),say:say(s),
+ [UI]:<div>{s.title}{s.notes.map(note=><p>{note.text}</p>)}</div>}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let place = FieldUse {
+        relation: RelationId(relation),
+        field: FieldId(lock.fields[&relation].active["bakers"]),
+    };
+    for (name, expected) in [("join", true), ("rename", false), ("say", false)] {
+        let handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let ends = may_change_a_role(&plan, handler, |field| field == place);
+        assert_eq!(ends, expected, "{name}");
+        assert!(!may_change_a_role(&plan, handler, |_| false), "{name}");
     }
 }
 
@@ -1832,6 +1968,72 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
     Ok(())
 }
 
+/// The notice of a value that is not kept goes only with a committed outcome,
+/// and only to a receiver who may read the row (CALL-31).
+#[test]
+fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (core, mut store, _, actor, request) = prepared_scan(dir.path());
+    let plan = fixture();
+    let relation = key(&plan, REL);
+    let sender = PrincipalId([4; 32]);
+    let member = commonfabric_core_store::members::Subject::Principal(sender);
+    store.set_member(member, Some(Role::Sender))?;
+    let indexes = store.indexes(relation)?;
+    let row = [5; 32];
+    store.write(|w| {
+        let mut row = empty(row, actor.principal.0, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(0, Stored::Int(42));
+        w.upsert(relation, &row)?;
+        Ok(())
+    })?;
+    let target = |instance| {
+        commonfabric_core_store::events::EventTarget {
+            instance,
+            handler: 1,
+            owning_row: None,
+        }
+        .encode()
+    };
+    let lost = |field, row| NotKept::Field {
+        plan: [1; 32],
+        relation: REL.0,
+        field,
+        row,
+    };
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let deliver = |core: &ExecSpaceCore, target: &[u8], receiver| -> HostResult<call::Outcome> {
+        let mut receipt = call::Outcome {
+            event: Some(vec![1; 32]),
+            request: None,
+            generation: 0,
+            disposition: Disposition::Committed {
+                positions: Default::default(),
+                result: Shown::Value(Stored::Unit),
+                minted: vec![],
+            },
+            not_kept: vec![lost(98, [6; 32]), lost(99, row), lost(99, row)],
+            observation: None,
+        };
+        Receipts::detached(&store, core)?.deliver_to(&store, receiver, target, &mut receipt)?;
+        Ok(receipt)
+    };
+    // The first row is not there. The two others are one place.
+    let shown = deliver(&core, &target(instance), actor.principal)?;
+    assert_eq!(shown.not_kept, [lost(99, row)]);
+    // The row's label does not name the sender, who may still learn that the
+    // event committed.
+    let shown = deliver(&core, &target(instance), sender)?;
+    assert!(matches!(shown.disposition, Disposition::Committed { .. }));
+    assert_eq!(shown.not_kept, []);
+
+    let withheld = deliver(&core, &target([9; 32]), actor.principal)?;
+    assert_eq!(withheld.disposition, Disposition::Undisclosed);
+    assert_eq!(withheld.not_kept, []);
+    Ok(())
+}
+
 /// Two readers can see the same titles even when one may not read the
 /// notes beside them. Only the reader of the entire list gets stored rows.
 #[test]
@@ -1862,12 +2064,16 @@ export const Page = pattern((s: PatternState<State>) => ({
     let seed = tempfile::tempdir()?;
     let database = seed.path().join("db");
     Store::open(&database)?.park()?;
+    enum Page {
+        Added(bool),
+        Configured(bool),
+    }
     let subscribe =
         |hidden: Option<&str>,
          hidden_rows: u8,
          count: u8,
          added: u8,
-         siblings: bool|
+         page: Page|
          -> HostResult<_> {
             let dir = tempfile::tempdir()?;
             std::fs::copy(&database, dir.path().join("db"))?;
@@ -1880,6 +2086,18 @@ export const Page = pattern((s: PatternState<State>) => ({
             Arc::make_mut(&mut state.selection).directory = Some(
                 install::DirectoryInputs::unbound(instance, actor.principal, hash),
             );
+            let siblings = match page {
+                Page::Added(with_rows) => with_rows,
+                Page::Configured(with_rows) => {
+                    core.bindings.directory_instances = Some(BTreeSet::new());
+                    let selection = Arc::make_mut(&mut state.selection);
+                    selection.directory = None;
+                    if with_rows {
+                        selection.excluded.insert([3; 32]);
+                    }
+                    with_rows
+                }
+            };
             let private = labels.intern_labels(&mut store, &[private(&did(&[2; 32]))])?[0];
             let indexes = store.indexes(list)?;
             let write = |store: &mut Store, id, hidden: Option<&str>, withhold| {
@@ -1910,10 +2128,12 @@ export const Page = pattern((s: PatternState<State>) => ({
                 // Force the in-memory path with more than a page of rows
                 // from a sibling instance in the same relation.
                 store.write(|w| {
-                    for id in 150..210 {
-                        let mut row = empty([id; 32], [3; 32], 0, &indexes);
+                    for id in 0..300u16 {
+                        let mut key = [150; 32];
+                        key[..2].copy_from_slice(&id.to_be_bytes());
+                        let mut row = empty(key, [3; 32], 0, &indexes);
                         row.version = 1;
-                        row.occurrence = Some(vec![id]);
+                        row.occurrence = Some(id.to_be_bytes().to_vec());
                         row.fields
                             .insert(fields.active["title"], Stored::text(&"Other".into()));
                         w.upsert(list, &row)?;
@@ -2061,9 +2281,17 @@ export const Page = pattern((s: PatternState<State>) => ({
             ))
         };
     let open = |hidden: Option<&str>, hidden_rows, count, added| {
-        subscribe(hidden, hidden_rows, count, added, false)
+        subscribe(hidden, hidden_rows, count, added, Page::Added(false))
     };
-    assert_eq!(open(None, 0, 2, 0)?, subscribe(None, 0, 2, 0, true)?);
+    assert_eq!(
+        open(None, 0, 2, 0)?,
+        subscribe(None, 0, 2, 0, Page::Added(true))?
+    );
+    // Sibling owners must not affect a configured root's choice of hold.
+    assert_eq!(
+        subscribe(None, 0, 2, 0, Page::Configured(false))?,
+        subscribe(None, 0, 2, 0, Page::Configured(true))?
+    );
     let hidden = open(Some("x"), 0, 2, 0)?;
     assert_eq!(hidden, open(Some("a longer secret"), 0, 2, 0)?);
     assert_eq!(hidden, open(Some(""), 0, 2, 0)?);

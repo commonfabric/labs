@@ -276,6 +276,7 @@ impl Edits {
             let before = overlay.get(k, &id)?;
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
+                // The directory takes the events that write to such a list.
                 if directory.borrowed.contains_key(&r) {
                     return Err("Borrowed collection is read-only".into());
                 }
@@ -583,8 +584,8 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses because a called verb needs an
-    /// owner or a reviewed press, or for a file of another space.
+    /// disposition if a called verb needs an owner or sends a file of another
+    /// space. The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -661,10 +662,6 @@ impl Transaction<'_, '_> {
                 let class = ReasonClass::missing_role(person, Role::Owner);
                 return Ok(Some(refused(class)));
             }
-            let verb = definition.handlers[&handler].exported_verb;
-            if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
-                return Ok(Some(refused(ReasonClass::Evidence)));
-            }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
             let dictionary = &mut projection.dictionary;
@@ -678,7 +675,7 @@ impl Transaction<'_, '_> {
                 ))?
             };
             let (mut session, display) =
-                checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+                checked(policy.session(&host.browser(actor), 0, dictionary))?;
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -865,6 +862,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             })
             .collect();
         let mut target = None;
@@ -911,9 +909,8 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     target = Some(collaborative::field(plan, address));
                     assert_eq!(world.text[address].version(), event.ingress - 1);
                     let dictionary = &mut projection.dictionary;
-                    let (session, viewer) = policy
-                        .session(&browser(&host.connections, actor), 0, dictionary)
-                        .unwrap();
+                    let (session, viewer) =
+                        policy.session(&host.browser(actor), 0, dictionary).unwrap();
                     let bindings = Default::default();
                     let authority = Default::default();
                     let evaluator = Evaluator::new(
@@ -1059,7 +1056,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             assets: &host.assets,
             root: reopened.sequenced(),
             actor,
-            session: &browser(&host.connections, actor),
+            session: &host.browser(actor),
             labels: &labels,
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    connectors::{Connector, Delivery, Registry, Reply, SinkBinding},
+    connectors::{Connector, Delivery, Registry, Reply, test_service},
     directory::{
         Directory, layout,
         system::{PROPOSALS, PROPOSALS_SOURCE},
@@ -16,11 +16,10 @@ use commonfabric_core_client::{
     releases::{Apply, Audience, Mode, Publish, Source},
 };
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::outbox::SinkSpec;
+use commonfabric_core_identity::releases::{Replacement, ReplacementMap};
 use commonfabric_core_ir::{
     bundle::content_hash,
-    identity::SiteId,
-    plan::{Constant, EffectId, Literal},
+    plan::{Constant, Literal},
 };
 use commonfabric_core_store::history::HOST;
 use commonfabric_core_verify::{PlanRejection, REFUSED};
@@ -82,7 +81,7 @@ async fn publish(host: &mut Host, space: SpaceId, lineage: Hash, number: u8) {
         base: u64::from(number) - 1,
         offer_source: true,
     };
-    let event = [30 + number; 32];
+    let event = content_hash(&[&lineage[..], &[number]].concat());
     let published = host
         .client
         .publish(&address, lineage, options, event, |_| {});
@@ -100,6 +99,8 @@ async fn shows(host: &mut Host, space: SpaceId, path: &str, text: &str) {
     let mut last = String::new();
     let read = async {
         loop {
+            // The first read can open the space and start recompilation.
+            let changed = host.shared.following.compiler_changed.notified();
             last = match host.client.read_named(&address, Read::default()).await {
                 Ok(read) => read.to_string(),
                 Err(error) => format!("{error:?}"),
@@ -107,7 +108,7 @@ async fn shows(host: &mut Host, space: SpaceId, path: &str, text: &str) {
             if last.contains(text) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            changed.await;
         }
     };
     let result = tokio::time::timeout(Duration::from_secs(180), read).await;
@@ -205,8 +206,7 @@ fn a_plan_is_offered_until_its_release_is_retracted_or_the_pattern_deprecated() 
     }
 }
 
-/// A registry with one binding for `plan`.
-fn bound(plan: PlanHash) -> Registry {
+fn named_service() -> Registry {
     struct Unused;
     impl Connector for Unused {
         fn sink_id(&self) -> Hash {
@@ -222,27 +222,15 @@ fn bound(plan: PlanHash) -> Registry {
             unreachable!()
         }
     }
-    let spec = SinkSpec {
-        sink_id: [7; 32],
-        ceiling: vec![],
-        integrity: vec![],
-        response_confidentiality: vec![],
-        repeatable: false,
-        idempotent: true,
-        max_retries: 0,
-        max_response_bytes: 4096,
-    };
-    let binding = SinkBinding {
-        plan,
-        effect: EffectId(0),
-        name: "save".into(),
-        site: SiteId([1; 32]),
-        grant: [7; 32],
-        lifetime: Duration::from_secs(60),
-        demand_installer: None,
-    };
     let mut registry = Registry::default();
-    registry.register(spec, Unused, vec![binding]).unwrap();
+    registry
+        .register(
+            "save",
+            Duration::from_secs(60),
+            test_service(7, false),
+            Unused,
+        )
+        .unwrap();
     registry
 }
 
@@ -287,11 +275,11 @@ async fn a_plan_that_something_names_by_its_hash_stays() {
             None
         );
 
-        // The binding names one plan, and could name any plan of the space.
-        live.application.effects = Arc::new(bound(PROPOSALS.hash()));
+        // A service keeps its name when the compiler changes the plan.
+        live.application.effects = Arc::new(named_service());
         assert_eq!(
             wanted(&shared, rt, live, &page, Cause::Outdated).unwrap(),
-            None
+            now
         );
         live.application.effects = Default::default();
         assert_eq!(
@@ -407,40 +395,17 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     std::fs::create_dir(root.path().join("public")).unwrap();
     let mut host = Host::start(root.path()).await;
     let source = host.create(None, 10).await;
-    let draft = host.create(None, 9).await;
-    let draft = save(&mut host, draft, PAGE, None, 0).await;
-    let lineage = draft["lineage"].as_str().unwrap().to_owned();
-    earlier_greeting(&lineage);
-    let first = release(&mut host, source, PAGE, draft["lock"].as_str(), 1).await;
-    assert_ne!(first["plan_hash"], draft["plan_hash"]);
-    let (id, plan) = (digest(&first["lineage"]), digest(&first["plan_hash"]));
-    let publisher = Source {
-        address: host.address(source),
-        lineage: id,
-        publisher: SigningKey::from_seed(&[1; 32]).did().clone(),
-    };
-
+    let (first, publisher) = older_release(&mut host, source, 9).await;
+    let lineage = first["lineage"].as_str().unwrap().to_owned();
+    let (id, plan) = (publisher.lineage, digest(&first["plan_hash"]));
     let backup = root.path().join("backup.sqlite");
     let shared = host.shared.clone();
     let compiler = &shared.following.runtime().compiler;
     let mut followers = vec![];
     for n in [40, 50] {
         let permit = compiler.turn(false).await.unwrap();
-        let space = host.create(Some(id), n).await;
-        host.follow(space, &publisher, Mode::Review, n + 1).await;
+        let (space, path) = follower(&mut host, &publisher, n).await;
         let address = host.address(space);
-        let apply = Apply::Release(1);
-        let applied = host.client.apply(&address, id, apply, [n + 2; 32]);
-        committed(applied.await.unwrap());
-        let verb = at(&address, Entity::SpaceInstance, vec!["instantiate".into()]);
-        let args = json!({"lineage": lineage, "bindings": {}, "root": false});
-        let (verb, event) = (verb.unwrap(), [n + 3; 32]);
-        let mut confirm = |_: &Value| Ok(false);
-        let made = host.client.call(&verb, args, event, &mut confirm);
-        let made = committed(made.await.unwrap());
-        let instance = made["instance"].as_str().unwrap();
-        let path = instance.rsplit('/').next().unwrap().to_owned();
-        shows(&mut host, space, &path, "good morning").await;
         if followers.is_empty() {
             // Take the backup after installation but before comparison.
             let turn = shared.turn(space).await.ok().unwrap();
@@ -476,12 +441,7 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     drop(shared);
 
     // This build refuses the plan, and its compiler gives another one.
-    let compiles = Arc::new(AtomicUsize::new(0));
-    let count = compiles.clone();
-    other_compiler::select(&lineage, &VERSION.to_string(), move |_| {
-        count.fetch_add(1, Ordering::Relaxed);
-    });
-    REFUSED.lock().unwrap().insert(PlanHash(plan));
+    let compiles = refuse(&first);
     let mut host = Host::start(root.path()).await;
     let mut replacement = None;
     for (space, path) in &followers {
@@ -517,5 +477,160 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     shows(&mut host, restored, &path, "goodbye").await;
     assert_eq!(versions(&host, restored, id).await.1, history);
     host.stop().await;
+    REFUSED.lock().unwrap().remove(&PlanHash(plan));
+}
+
+/// Publishes the page with a greeting from an earlier compiler.
+async fn older_release(host: &mut Host, space: SpaceId, event: u8) -> (Value, Source) {
+    let draft = host.create(None, event).await;
+    let draft = save(host, draft, PAGE, None, 0).await;
+    let lineage = draft["lineage"].as_str().unwrap();
+    earlier_greeting(lineage);
+    let first = release(host, space, PAGE, draft["lock"].as_str(), 1).await;
+    assert_ne!(first["plan_hash"], draft["plan_hash"]);
+    let publisher = Source {
+        address: host.address(space),
+        lineage: digest(&first["lineage"]),
+        publisher: SigningKey::from_seed(&[1; 32]).did().clone(),
+    };
+    (first, publisher)
+}
+
+/// Creates a space that follows the older release, and an instance in
+/// it. Returns the space and the instance's path.
+async fn follower(host: &mut Host, publisher: &Source, event: u8) -> (SpaceId, String) {
+    let id = publisher.lineage;
+    let space = host.create(Some(id), event).await;
+    host.follow(space, publisher, Mode::Review, event + 1).await;
+    let address = host.address(space);
+    let apply = Apply::Release(1);
+    let applied = host.client.apply(&address, id, apply, [event + 2; 32]);
+    committed(applied.await.unwrap());
+    let verb = at(&address, Entity::SpaceInstance, vec!["instantiate".into()]);
+    let args = json!({"lineage": hex(&id), "bindings": {}, "root": false});
+    let (verb, event) = (verb.unwrap(), [event + 3; 32]);
+    let mut confirm = |_: &Value| Ok(false);
+    let made = host.client.call(&verb, args, event, &mut confirm);
+    let made = committed(made.await.unwrap());
+    let instance = made["instance"].as_str().unwrap();
+    let path = instance.rsplit('/').next().unwrap().to_owned();
+    shows(host, space, &path, "good morning").await;
+    (space, path)
+}
+
+/// Copies the stored file of `space`. The server has stopped.
+fn back_up(root: &std::path::Path, space: SpaceId) -> std::path::PathBuf {
+    let file = layout::locate(&root.join("spaces/data"), space).unwrap();
+    let backup = root.join("backup.sqlite");
+    rusqlite::Connection::open(file.join("space.sqlite"))
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    backup
+}
+
+/// Refuses the plan of `first` from here on. Returns how often the compiler of
+/// this build, which gives another plan, has compiled its source.
+fn refuse(first: &Value) -> Arc<AtomicUsize> {
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let count = compiles.clone();
+    let lineage = first["lineage"].as_str().unwrap();
+    other_compiler::select(lineage, &VERSION.to_string(), move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let plan = PlanHash(digest(&first["plan_hash"]));
+    REFUSED.lock().unwrap().insert(plan);
+    compiles
+}
+
+/// The plan that the stored replacement map of `lineage` starts at.
+async fn mapped_from(host: &Host, space: SpaceId, lineage: Hash) -> Hash {
+    let turn = host.shared.turn(space).await.ok().unwrap();
+    let core = &turn.slot.live.as_ref().unwrap().core;
+    let map = core.replacement_map(LineageId(lineage)).unwrap().unwrap();
+    *map.first_chunk().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_with_a_recompiled_release_takes_the_replacement_pattern() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let source = host.create(None, 10).await;
+    let (first, publisher) = older_release(&mut host, source, 9).await;
+    let (id, plan) = (publisher.lineage, digest(&first["plan_hash"]));
+    let (space, path) = follower(&mut host, &publisher, 40).await;
+    host.wait_for_compiler(space, plan, "0.0.0").await;
+    host.stop().await;
+    let backup = back_up(root.path(), space);
+
+    refuse(&first);
+    let mut host = Host::start(root.path()).await;
+    shows(&mut host, space, &path, "hello").await;
+    let (running, _) = versions(&host, space, id).await;
+    assert_ne!(running.plan_hash.0, plan);
+
+    // The publisher's statement names the release, and so the refused plan.
+    let other = host.create(None, 11).await;
+    let text = PAGE.replace("hello", "welcome");
+    let next = release(&mut host, other, &text, None, 1).await;
+    let (next, wanted) = (digest(&next["lineage"]), digest(&next["plan_hash"]));
+    let replacement = Replacement {
+        source_space: MlDsa65Did::from_digest(other),
+        lineage: next,
+        map: Some(ReplacementMap {
+            publisher: publisher.publisher.clone(),
+            number: 1,
+            sinks: vec![],
+            verbs: vec![],
+        }),
+    };
+    let address = host.address(source);
+    let note = "Use the other one".into();
+    let sent = host
+        .client
+        .deprecate(&address, id, note, Some(replacement), [60; 32]);
+    committed(sent.await.unwrap());
+    let statement = {
+        let turn = host.shared.turn(source).await.ok().unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let statements = store.list_release_statements(id).unwrap();
+        SignedStatement::decode_stored(&statements.last().unwrap().bytes).unwrap()
+    };
+    let apply = Apply::Replacement(statement.digest().unwrap());
+    let address = host.address(space);
+    let applied = host.client.apply(&address, id, apply, [61; 32]);
+    committed(applied.await.unwrap());
+    assert_eq!(versions(&host, space, next).await.0.plan_hash.0, wanted);
+    // The deprecated pattern keeps the plan that the server made. The pairs of
+    // the map belong to the release that the publisher signed them for.
+    assert_eq!(versions(&host, space, id).await.0, running);
+    assert_eq!(mapped_from(&host, space, next).await, plan);
+    host.stop().await;
+
+    // A restored space gets both again.
+    let spaces = root.path().join("spaces");
+    Directory::restore_backup(&spaces, space, &backup, false).unwrap();
+    let mut host = Host::start(root.path()).await;
+    shows(&mut host, space, &path, "hello").await;
+    // The old instance can show its greeting before the replacement is restored.
+    let restored = async {
+        loop {
+            let changed = host.shared.following.compiler_changed.notified();
+            {
+                let turn = host.shared.turn(space).await.ok().unwrap();
+                let core = &turn.slot.live.as_ref().unwrap().core;
+                if let Some(running) = core.running(LineageId(next)) {
+                    return running.plan_hash.0;
+                }
+            }
+            changed.await;
+        }
+    };
+    let plan_after_restore = tokio::time::timeout(Duration::from_secs(60), restored).await;
+    assert_eq!(plan_after_restore.unwrap(), wanted);
+    assert_eq!(mapped_from(&host, space, next).await, plan);
+    host.stop().await;
+    other_compiler::clear(first["lineage"].as_str().unwrap());
     REFUSED.lock().unwrap().remove(&PlanHash(plan));
 }

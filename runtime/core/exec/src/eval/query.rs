@@ -102,7 +102,7 @@ impl QueryOutput {
     // A row that an instance reads from another one keeps its identity there.
     // A list that the other instance puts together can hold a row twice. The
     // second time it is known by its position.
-    pub(super) fn array_rows(
+    pub(crate) fn array_rows(
         identity: &SpaceIdentity,
         collection: Id,
         input: InputId,
@@ -530,9 +530,17 @@ impl Read<'_, '_> {
         let mut params = Vec::new();
         for parameter in &query.parameters {
             self.charge(1)?;
-            let value = self
-                .evaluator
-                .query_parameter(id, parameter, &mut caller, self.labels)?;
+            let lacking = self.evaluator.partial
+                && matches!(&parameter.source, ParameterSource::Input { input }
+                    if !self.evaluator.world.inputs.contains_key(input)
+                    && !self.evaluator.world.query_parameters.contains_key(&(id, parameter.id)));
+            let value = if lacking {
+                let reason = Value::Reason(UnavailableReason::Error);
+                Datum::new(reason, self.labels.public())
+            } else {
+                self.evaluator
+                    .query_parameter(id, parameter, &mut caller, self.labels)?
+            };
             // Each expression that uses a failed value fails by itself, and so
             // does one that uses a wish whose offer is unavailable or cannot be
             // read now. Another value that is refused or not there yet stops
@@ -765,6 +773,7 @@ impl Read<'_, '_> {
     fn window_prefix(&mut self, id: QueryId, params: &Params<'_>) -> Option<Vec<Id>> {
         use super::indexed::WindowRead;
         use commonfabric_core_store::schema::Index;
+        use commonfabric_core_verify::Operand;
 
         let e = self.evaluator;
         let mount = e.mounted?;
@@ -822,7 +831,7 @@ impl Read<'_, '_> {
             .as_ref()
             .map(|s| s.0)
             .into_iter()
-            .chain(read.equality.as_ref().map(|eq| eq.field))
+            .chain(read.filter.tests.iter().map(|test| test.field))
         {
             if def.fields[&field].ty.requires_integrity.is_some()
                 || e.world.field_labels.get(&(relation, field))? != &public
@@ -867,15 +876,31 @@ impl Read<'_, '_> {
             }
         }
         let mut prefix = Vec::new();
-        if let Some(eq) = read.equality {
-            let value = argument(&eq.argument)?;
-            if eq.member.is_some()
+        for test in &read.filter.tests {
+            let (bound, member) = match &test.value {
+                Operand::Argument { argument, member } => (argument, member),
+                Operand::NegatedZero => {
+                    prefix.push(Some(commonfabric_core_store::schema::Value::number(0.)));
+                    continue;
+                }
+                Operand::Flag(value) => {
+                    let value = commonfabric_core_store::schema::Value::Bool(*value);
+                    prefix.push(Some(value));
+                    continue;
+                }
+                Operand::Absent => {
+                    prefix.push(None);
+                    continue;
+                }
+            };
+            let value = argument(bound)?;
+            if member.is_some()
                 || !matches!(*value.value, Value::Number(n) if f64::from_bits(n.bits()).is_finite() && f64::from_bits(n.bits()) != 0.)
             {
                 return None;
             }
             prefix.push(Some(
-                crate::client::encode_field(plan, def.fields[&eq.field].ty.ty, &value).ok()?,
+                crate::client::encode_field(plan, def.fields[&test.field].ty.ty, &value).ok()?,
             ));
         }
         let index = Index::Declared(declared.index.0);
@@ -913,9 +938,12 @@ impl Read<'_, '_> {
         seek.now = now;
         seek.prefix = &prefix;
         let mut rows = seek.public_ids(mount)?;
-        if rows.is_empty() && !prefix.is_empty() {
-            // A miss still evaluates the predicate and observes the bound.
-            seek.prefix = &[];
+        // A miss still observes every bound reached by a partial match.
+        for length in (0..prefix.len()).rev() {
+            if !rows.is_empty() {
+                break;
+            }
+            seek.prefix = &prefix[..length];
             seek.count = 1;
             rows = seek.public_ids(mount)?;
         }
@@ -1190,6 +1218,7 @@ impl Read<'_, '_> {
             }
         }
         let mut filtered: Option<Rows> = None;
+        let mut lacking = std::collections::BTreeSet::new();
         for (i, node) in query
             .nodes
             .iter()
@@ -1198,6 +1227,14 @@ impl Read<'_, '_> {
             .skip(results.len())
         {
             let usage = &demand[i];
+            if self.evaluator.partial && usage.uses != 0 && self.lacks(node, &lacking) {
+                if i == end {
+                    return Err(Refusal::Refused);
+                }
+                lacking.insert(i);
+                results.push(vec![self.missing_rows()]);
+                continue;
+            }
             // The first match depends on every row before it, also on those that
             // an earlier step rejected.
             let by_row = matches!(
@@ -1525,14 +1562,15 @@ impl Read<'_, '_> {
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;
-                self.charge(list.rows.len())?;
+                let members = list.for_plan(self.evaluator.plan(), node.row_type);
+                self.charge(members.len())?;
                 let mut rows = vec![];
-                for (i, (id, row)) in list.rows.iter().enumerate() {
+                for (i, (id, record)) in members.enumerate() {
                     self.push_row(
                         &mut rows,
                         OutputRow {
-                            id: *id,
-                            record: row.clone(),
+                            id,
+                            record,
                             order: ordinal(i),
                         },
                     )?;
@@ -1558,6 +1596,18 @@ impl Read<'_, '_> {
             ),
             Operator::Input { input, arguments } => {
                 self.evaluator.world.withheld.read_input(input);
+                if let Some(&owner) = self.evaluator.world.left_out.get(input) {
+                    let list = self.evaluator.list_input(*input, self.labels)?;
+                    let output = QueryOutput::array_rows(
+                        self.evaluator.identity,
+                        owner,
+                        *input,
+                        &list,
+                        false,
+                    )
+                    .ok_or(Refusal::InvalidInput)?;
+                    return self.bound_output(output);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(source) = self.evaluator.world.member_arrays.get(input) {
                     use crate::runtime::ArraySource;
@@ -2015,6 +2065,35 @@ impl Read<'_, '_> {
         ))
     }
 
+    /// Whether `node` needs rows that a partial world does not have. A function
+    /// over whole arrays runs all the same, because it can use the others.
+    fn lacks(&self, node: &QueryNode, lacking: &std::collections::BTreeSet<usize>) -> bool {
+        match &node.operator {
+            Operator::Scan { relation } => !self.evaluator.world.existence.contains_key(relation),
+            Operator::Present { field } => !self
+                .evaluator
+                .world
+                .field_labels
+                .contains_key(&(field.relation, field.field)),
+            Operator::Apply { .. } | Operator::ApplyWithArguments { .. } => false,
+            operator => {
+                let mut lacks = false;
+                operator.visit_inputs(|edge| lacks |= lacking.contains(&(edge.node.0 as usize)));
+                lacks
+            }
+        }
+    }
+
+    /// Stands for the rows of a relation that a partial world does not have.
+    fn missing_rows(&self) -> OutputRow {
+        let reason = Value::Reason(UnavailableReason::Error);
+        OutputRow {
+            id: Id::from_bytes([0; 32]),
+            record: Datum::new(reason, self.labels.public()),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        }
+    }
+
     /// Passes large relation inputs as ordered keys. The parameter's array
     /// shape and each reference are checked before entering the machine.
     fn query_arrays(
@@ -2030,6 +2109,14 @@ impl Read<'_, '_> {
         for source in sources {
             let rows = &graph[source.node.0 as usize];
             self.charge(rows.len())?;
+            // Each expression that uses the missing array fails by itself.
+            if self.evaluator.partial
+                && let [row] = &rows[..]
+                && row.record.failed()
+            {
+                args.push(row.record.clone());
+                continue;
+            }
             bytes = bytes.saturating_add(rows.len().saturating_mul(128));
             if bytes > MAX_VALUE_BYTES {
                 return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
@@ -2518,6 +2605,12 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = declaration.source else {
             return Ok(None);
         };
+        // The default is the part's own choice for a value that nobody passed. It
+        // needs no evidence, and its label gives none (§8.10.3.1).
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+        if self.evaluator.world.left_out.contains_key(&input) {
+            return Ok(None);
+        }
         if self.evaluator.plan.inputs[&input].wish.is_some()
             && !self.evaluator.world.inputs.contains_key(&input)
         {
@@ -3465,6 +3558,10 @@ impl Evaluator<'_> {
                     TypeDef::Optional { .. }
                 );
                 Some(self.looked_up(input, optional, labels)?)
+            }
+            ParameterSource::Input { input } if self.world.left_out.contains_key(&input) => {
+                let value = self.input(input, labels)?;
+                Some(super::with_presence(self.plan, parameter.ty, value))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)

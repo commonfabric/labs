@@ -22,6 +22,7 @@ fn property(name: &str) -> bool {
         "box-sizing",
         "color",
         "column-gap",
+        "contain",
         "cursor",
         "display",
         "flex",

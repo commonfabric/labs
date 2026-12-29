@@ -76,22 +76,22 @@ can join existing spaces but cannot create one.
 }
 ```
 
-The optional booleans `sender_role` and `invitation_by_secret` default to false.
-Set `invitation_lifetime_ms` to a positive bound for invitations.
+Owners can grant the `sender` role and issue invitation links. Set
+`invitation_lifetime_ms` to a positive bound for invitations. The server accepts
+`sender_role` and `invitation_by_secret` in `creation.json`, logs each key it
+finds and ignores its value.
 
-The temporary `require_plan_endorsement` flag in `creation.json` defaults to
-false. Any pattern can declare a trusted action in its verified template. To
-restrict these actions to approved plans or bindings, set the flag to true and
-configure
-[reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
-Both modes require the person's signed confirmation.
+A pattern declares
+[reviewed actions](../../../docs/development/cf.md#reviewed-pattern-actions) in
+its verified template. Each action requires the person's signed confirmation.
+Before deploying, remove `require_plan_endorsement`, `endorsed_plans` and
+`reviewed_actions` from `data/creation.json`. The server cannot start with
+unknown keys in that file.
 
-The `record_delegate_authors` flag in `creation.json` defaults to false. An
-agent's session acts for a person, and what it writes never carries that
-person's authorship. Set the flag to true to store a claim that names both of
-them, as
-[Experimental flags](../../../docs/development/EXPERIMENTAL_OPTIONS.md#recording-what-a-delegate-writes)
-describes.
+On a field that declares authorship, a direct write from a person's session
+carries that person's `AuthoredBy` claim. A write from an agent's session
+carries `AuthoredFor`, which names the agent and the person it acts for, even
+when the agent copies the text unchanged (LABEL-112).
 
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
@@ -219,10 +219,12 @@ because an older catalog can lack later revocations.
 
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
-marked writers, interrupted creations and deletions, and pending effects.
-Disabling connectors leaves pending effects marked for recovery. The catalog
-also holds creator counts, revocations, one-shot wake deadlines and follow
-subscriptions. Deleting the catalog loses schedules and subscriptions.
+marked writers, interrupted creations and deletions, and pending effects. A
+pending effect whose service has no entry any more waits until its time is over
+(`request_ms`, one hour by default) and then ends with an error. If the entry
+comes back before that, the server sends it. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -244,10 +246,16 @@ booleans, arrays and objects. For example,
 `CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
 `CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
 individual lists. By default, the server requires `base` and offers `base`,
-`acts-for-write-bound`, `lock-edits`, `d52-compact` and `first-view`. Include
-`first-view` in a custom offer list to let an engine request a view during the
-handshake. Use `CF_CREATION_FILE` to select a policy file or `CF_CREATION` to
-supply the policy as JSON.
+`acts-for-write-bound`, `lock-edits`, `d52-compact`, `first-view`, `held-plans`,
+`editor-occurrence` and `event-provenance`. Include `first-view` in a custom
+offer list to let an engine request a view during the handshake, and
+`editor-occurrence` to let people type in shared editors in an instance's own
+view, including its conditions and lists, even when another page shows that
+instance. Editors in patterns that the view applies stay read-only. With
+`event-provenance`, sessions state where the values of an event are from.
+Include `held-plans` to let a browser name the plans that it kept, so that the
+server does not send their bytes again. Use `CF_CREATION_FILE` to select a
+policy file or `CF_CREATION` to supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
@@ -305,10 +313,11 @@ space. The server appends one JSON line for each request: its kind (`subscribe`,
 `window`, `event` or `other`), its time in `micros` from acquiring the worker
 with the space turn held to its outcome (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
-`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
-the space's projection reader while the request was served, and under `writer`
-the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection and auxiliary
+`rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
+machine instructions in read statements) that the store binding counted on the
+space's projection reader while the request was served, and under `writer` the
+`rows_read`, `read_steps`, `pages_read`, `bytes_read`, `bytes_written`, `syncs`
+and `transactions` it counted on the space's writer connection and auxiliary
 projection readers. `projections` is how often the server collected the rows of
 an instance of the space with `project_with()`. It includes the instances that a
 page refers to. It does not grow with the pages that other people have open. A
@@ -406,10 +415,9 @@ setting only when every machine in that tailnet may host pages.
 Install `directory::system::REQUESTS_SOURCE` with the lock from
 `REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
 Register that instance and the workers' signing keys with
-`Registry::register_harness` before opening `Directory::with_effects`. Bind the
-originating executable and effect as for any other M9 site. Use a
-non-repeatable, idempotent sink with a sink integrity stamp and a live send
-grant. Workers also need write access to the instance.
+`Registry::register_harness` under the name that the effect states, before
+opening `Directory::with_effects`. Use a non-repeatable, idempotent sink with a
+sink integrity stamp. Workers also need write access to the instance.
 
 A handler enqueues text. A direct read of a text field of the person's event
 preserves authorship. The server writes the request locally and releases the

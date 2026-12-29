@@ -131,6 +131,8 @@ pub struct Client {
     pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
     pub(crate) lock_edits: bool,
+    /// Whether the server reads what this client states with an event.
+    pub(crate) statements: bool,
     pub(crate) system_patterns: Option<Arc<Json>>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
@@ -721,6 +723,7 @@ impl Client {
             writer: None,
             auto_reconnect: true,
             lock_edits: ready.lock_edits,
+            statements: ready.statements,
             system_patterns: None,
         }
     }
@@ -844,6 +847,7 @@ mod tests;
 struct Ready {
     interaction: commonfabric_core_protocol::interaction::Session,
     lock_edits: bool,
+    statements: bool,
     session: u32,
     principal: MlDsa65Did,
     routes: Arc<Routes>,
@@ -1278,6 +1282,8 @@ impl Connection {
                 let ready = Ready {
                     interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
+                    statements: (offers.iter())
+                        .any(|name| name == commonfabric_core_protocol::statement::FEATURE),
                     session: id,
                     principal: proof.principal.clone(),
                     routes: routes.clone(),

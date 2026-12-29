@@ -106,6 +106,15 @@ impl super::SpaceInstance {
         }))
     }
 
+    /// The plan whose source this space's host compiled to get the running plan
+    /// of `lineage`, or the running plan itself. A publisher's statement names
+    /// that plan.
+    pub fn compiled_from(&self, lineage: LineageId) -> Option<PlanHash> {
+        let mut versions = self.admin.newest_first(lineage);
+        let installed = versions.find(|saved| saved.actor != HOST)?;
+        Some(installed.plan_hash)
+    }
+
     /// Whether this space's host has replaced the plan of `running` before. The
     /// space has gone back to it since then.
     pub fn replaced_by_host(&self, running: &Saved) -> bool {
@@ -141,7 +150,8 @@ impl super::SpaceInstance {
     /// the installation is evidence of no gesture (LIFE-90). The caller has
     /// checked that the compiler is a later one.
     ///
-    /// Temporary: LIFE-90 permits a looser label and a looser integrity floor
+    /// An owner or the installed source can hold back a change under LIFE-91.
+    /// LIFE-90 permits a looser label and a looser integrity floor
     /// here. The comparison refuses both, because `recompiled` in `compiled`
     /// stays empty. Before that can change, a value that a handler computed
     /// from a field has to follow the field's new label (LIFE-96).
@@ -183,6 +193,11 @@ impl super::SpaceInstance {
                 for_now: matches!(
                     reason,
                     SaveRefusal::TooLarge
+                        | SaveRefusal::HeldBack {
+                            by_owner: true,
+                            by_source: false,
+                            ..
+                        }
                         | SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(_))
                 ),
                 reason: format!("The upgrade is refused: {reason:?}"),
