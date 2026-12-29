@@ -1301,12 +1301,8 @@ impl Machine<'_, '_, '_> {
         // only what everybody who knows the row may know.
         // RULING-PENDING(LABEL-131)
         let decided = self.operation_label()?;
-        let mut told = true;
-        for (existence, _) in &replaced {
-            told &= self.labels.can_write_ids(&decided, existence)?;
-        }
-        if !told {
-            for (_, previous) in &replaced {
+        for (existence, previous) in &replaced {
+            if !self.labels.can_write_ids(&decided, existence)? {
                 self.operand(previous)?;
             }
         }

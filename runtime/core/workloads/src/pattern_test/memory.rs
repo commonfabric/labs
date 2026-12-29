@@ -93,7 +93,7 @@ impl Initial {
     // required collection binds a handle, a defaulted list binds row references.
     fn bind(
         self,
-        store: &Store,
+        store: &mut Store,
         plan: &ExecutablePlan,
         instance: Id,
         ingress: u64,
@@ -105,6 +105,14 @@ impl Initial {
         } = self;
         let identity = store.space_identity()?;
         let mut seeds = Vec::new();
+        if collections.is_empty() {
+            return Ok((bindings, seeds));
+        }
+        let invalid = |error| match error {
+            commonfabric_core_store::labels::Error::Binding(error) => error,
+            _ => binding::Error::Format("Invalid collection index label"),
+        };
+        let mut classes = LabelStore::open(store).map_err(invalid)?;
         for (input, list) in collections {
             let Collection {
                 relation,
@@ -131,33 +139,41 @@ impl Initial {
                     },
                 );
                 references.push(Some(Value::Ref(*id.as_bytes())));
-                seeds.push((
-                    key,
-                    binding::Row {
-                        id: *id.as_bytes(),
-                        owner,
-                        partition: 0,
-                        issuer: None,
-                        expiry: None,
-                        version: ingress as i64,
-                        occurrence: Some(ordinal.to_be_bytes().to_vec()),
-                        labels: binding::RowLabels {
-                            declared: public,
-                            derived: public,
-                            existence,
-                            link: public,
-                            integrity: public,
-                        },
-                        field_labels: fields.keys().map(|id| (*id, labels[id])).collect(),
-                        fields,
-                        reference_labels: Map::new(),
-                        visibility: indexes
-                            .iter()
-                            .cloned()
-                            .map(|index| (index, existence))
-                            .collect(),
+                let mut seed = binding::Row {
+                    id: *id.as_bytes(),
+                    owner,
+                    partition: 0,
+                    issuer: None,
+                    expiry: None,
+                    version: ingress as i64,
+                    occurrence: Some(ordinal.to_be_bytes().to_vec()),
+                    labels: binding::RowLabels {
+                        declared: public,
+                        derived: public,
+                        existence,
+                        link: public,
+                        integrity: public,
                     },
-                ));
+                    field_labels: fields.keys().map(|id| (*id, labels[id])).collect(),
+                    fields,
+                    reference_labels: Map::new(),
+                    visibility: Map::new(),
+                };
+                for &index in &indexes {
+                    let shape = seed
+                        .index_label(&plan.relations[&relation], index, |id| {
+                            classes.class_shape(id)
+                        })
+                        .ok_or(binding::Error::Format("Missing collection index label"))?;
+                    let class = match classes.find_class(&shape) {
+                        Some(class) => class,
+                        None => classes
+                            .write(store, |tx| tx.intern_class_shape(&shape))
+                            .map_err(invalid)?,
+                    };
+                    seed.visibility.insert(index, class);
+                }
+                seeds.push((key, seed));
             }
             let ty = plan.inputs[&input].ty;
             let row = plan.relations[&relation].row_type;

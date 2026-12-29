@@ -107,7 +107,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const listed = viewer === state.owner
     ? new Set(listedOffers(state.offers, state.choices, state.blocked))
     : new Set<Offer>();
-  const activeOffers = state.offers.filter((row) => listed.has(row));
+  const activeOffers = viewer === state.owner
+    ? state.offers.filter((row) => listed.has(row))
+    : [];
   const chosen = state.defaultProfile !== undefined &&
       !state.defaultProfile.retired &&
       state.profiles.includes(state.defaultProfile)

@@ -121,40 +121,37 @@ impl Live {
         let (relation, field) = (place.relation, Some(place.field));
         let label = arguments::stored_readers(plan, space, relation, field, actor, || {
             // A role can name the person that a field of another instance holds.
-            self.core
-                .store()
-                .read(|snapshot| {
-                    let present = if let Some(owner) = owner {
-                        let lenders = arguments::lenders(plan, bindings);
-                        arguments::Present::stored(
-                            snapshot,
-                            plan,
-                            Some(&lock),
-                            owner,
-                            bindings,
-                            &lenders,
-                        )?
-                    } else {
-                        arguments::Present::default()
-                    };
-                    let declared = |hash| {
-                        let bytes = snapshot.plan_bytes(hash)?;
-                        let plans = &self.application.plans;
-                        Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
-                    };
-                    let policies = plan.policies.values().collect::<Vec<_>>();
-                    let roles = arguments::policy_roles(
+            self.core.store().read(|snapshot| {
+                let present = if let Some(owner) = owner {
+                    let lenders = arguments::lenders(plan, bindings);
+                    arguments::Present::stored(
                         snapshot,
-                        &mut classes,
-                        &policies,
+                        plan,
+                        Some(&lock),
+                        owner,
                         bindings,
-                        &present,
-                        declared,
-                        |_| {},
-                    )?;
-                    Ok(arguments::people(roles))
-                })
-                .ok()
+                        &lenders,
+                    )?
+                } else {
+                    arguments::Present::default()
+                };
+                let declared = |hash| {
+                    let bytes = snapshot.plan_bytes(hash)?;
+                    let plans = &self.application.plans;
+                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                };
+                let policies = plan.policies.values().collect::<Vec<_>>();
+                let roles = arguments::policy_roles(
+                    snapshot,
+                    &mut classes,
+                    &policies,
+                    bindings,
+                    &present,
+                    declared,
+                    |_| {},
+                )?;
+                Ok(Some(arguments::people(roles)))
+            })
         })?;
         if label.confidentiality.is_empty() {
             return Ok(());

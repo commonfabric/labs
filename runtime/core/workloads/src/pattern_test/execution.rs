@@ -1823,11 +1823,18 @@ impl Runner<'_> {
             } else if let Ok((mut pending, state)) =
                 instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
             {
-                match pending.prepare(&mut self.store, principal).map_err(debug)? {
+                let prepared = pending
+                    .prepare(&mut self.store, principal)
+                    .map_err(debug)
+                    .inspect_err(|_| self.store.0.admission_mut().release(&admission))?;
+                match prepared {
                     Ok(rows) => {
                         let labels = &mut self.labels;
                         let state =
-                            children::Children::labeled(state, &pending, labels, &self.store)?;
+                            children::Children::labeled(state, &pending, labels, &self.store)
+                                .inspect_err(|_| {
+                                    self.store.0.admission_mut().release(&admission)
+                                })?;
                         first = rows;
                         Some((pending, state))
                     }

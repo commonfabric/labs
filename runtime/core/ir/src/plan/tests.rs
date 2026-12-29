@@ -2242,6 +2242,23 @@ fn a_shared_place_keeps_the_readers_that_name_the_acting_person() {
     assert_eq!(kept(&plan, None), [listed]);
     assert_eq!(kept(&plan, Some(FIELD)), [listed, column]);
     assert!(plan.replaces_unseen(RELATION, FIELD));
+    // Only the floor already checked on the row can be left out.
+    let on_edit = |plan: &ExecutablePlan| {
+        plan.readers_for_write(RELATION, Some(FIELD), false)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on_edit(&plan), [column]);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .policies
+        .existence = Some(column);
+    assert_eq!(on_edit(&plan), [listed, column]);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .policies
+        .existence = Some(listed);
     // The next text is an edit of the one before it.
     set(&mut plan, Some(column), StorageClass::CollaborativeText);
     assert_eq!(kept(&plan, Some(FIELD)), [listed, column]);

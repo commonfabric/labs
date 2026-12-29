@@ -55,8 +55,9 @@ agents: `SpaceInstance::check` (`exec/src/space_instance/verbs.rs:269`) lets
 nobody else read or write, a Home has no invitations (`invitations.rs:77`), and
 a sender reads only the answers to their own events. Plan 10 removes this test.
 By convention a Home gets no second reader. An owner who invites one all the
-same is told that this person can read everything already there, and that
-includes older rows of these lists.
+same is warned about older rows of these lists. The person can read rows
+without a writer's clause if their other labels allow it. The invitation
+does not add the person to a clause stored under LABEL-130.
 
 A role in such a declaration is stored with the members that it has at the
 write. A new baker does not read reviews from before, and a former baker still
@@ -252,8 +253,9 @@ An ordinary pattern needs only these declarations:
       the baker can clear a note for the baker alone, and not one for the
       customer and the baker. A missing note that is cleared for a private
       reason still reads "No note yet" to Ben. _Person:_ Ben sees "No
-      note yet" where there is no note. Depends on 1, on change 5 of plan 1 and
-      on change 5 of plan 2. Without the first of these two, one hidden note
+      note yet" where there is no note. This uses the readers stored under
+      LABEL-130 and depends on change 5 of plan 1 and change 5 of plan 2.
+      Without the first of these two, one hidden note
       refuses the whole page. Without the second, a private draft also counts as
       what decided the write, and could not become the first note. The notice
       waits for 2. Fields stored before with their default keep it, and others

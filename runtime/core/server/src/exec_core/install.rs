@@ -1723,7 +1723,7 @@ pub(crate) fn initial_state(
     // The actor also stores the text rows. Only the key of the space may give
     // some, so it names the space here.
     let mut stored = |labels: &mut LabelStore, relation, field| -> HostResult<Option<u32>> {
-        let roles = || inputs::roles(plan, bindings, Some(&*labels));
+        let roles = || Ok(inputs::roles(plan, bindings, Some(&*labels)));
         let readers = inputs::stored_readers(plan, Some(actor.0), relation, field, actor, roles)
             .map_err(|_| "Unbound readers of a text row")?;
         if readers.confidentiality.is_empty() {

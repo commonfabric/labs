@@ -672,7 +672,7 @@ pub(super) fn keep_readers(
         let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
         let field = Some(place.field);
         let readers = stored_readers(plan, None, place.relation, field, actor, || {
-            roles(plan, bindings, Some(&classes))
+            Ok(roles(plan, bindings, Some(&classes)))
         })?;
         let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
             Some(Source::Value(value)) => &mut value.label,
@@ -711,14 +711,16 @@ pub(crate) fn stored_readers(
     relation: RelationId,
     field: Option<FieldId>,
     actor: PrincipalId,
-    roles: impl FnOnce() -> Option<BTreeMap<InputId, Vec<String>>>,
+    roles: impl FnOnce() -> commonfabric_core_store::binding::Result<
+        Option<BTreeMap<InputId, Vec<String>>>,
+    >,
 ) -> Result<commonfabric_core_kernel::Label> {
     let mut label = commonfabric_core_kernel::Label::default();
     let mut policies = plan.stored_readers(relation, field).peekable();
     if policies.peek().is_none() {
         return Ok(label);
     }
-    let roles = roles().ok_or_else(invalid)?;
+    let roles = roles()?.ok_or_else(invalid)?;
     let name = did(&actor.0);
     for policy in policies {
         let declared = &plan.policies[&policy];

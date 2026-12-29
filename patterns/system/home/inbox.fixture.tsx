@@ -60,11 +60,13 @@ export const InboxFixture = pattern((state: PatternState<Inbox>, {
   const listed = viewer === state.owner
     ? new Set(listedOffers(state.offers, state.choices, state.blocked))
     : new Set<Offer>();
-  const open = state.offers.filter((row) => listed.has(row));
+  const open = viewer === state.owner
+    ? state.offers.filter((row) => listed.has(row))
+    : [];
   return {
     open,
     // Keep a reference available to simulate accepting a stale listing.
-    deliveries: state.offers.filter(() => viewer === state.owner),
+    deliveries: viewer === state.owner ? state.offers : [],
     joins: viewer === state.owner
       ? state.protocolRuns.filter((r) => r.kind === "join").length
       : 0,

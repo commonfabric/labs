@@ -977,10 +977,9 @@ impl ExecutablePlan {
             .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
             .map(|definition| match field {
                 Some(field) => [
-                    definition
-                        .policies
-                        .declared_floor
-                        .filter(|_| bind_collection),
+                    definition.policies.declared_floor.filter(|floor| {
+                        bind_collection || Some(*floor) != definition.policies.existence
+                    }),
                     definition.fields.get(&field).and_then(|field| field.floor),
                 ],
                 None => [definition.policies.existence, None],
