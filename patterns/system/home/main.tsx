@@ -625,10 +625,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                           <h3 style="font-size:15px;margin:0 0 12px">
                             Default profile
                           </h3>
-                          <div
-                            className="cf-inline-space"
-                            aria-label={chosen.address}
-                          />
+                          {chosen.target}
                         </section>
                       )}
                       {state.profileRoot !== "" && (

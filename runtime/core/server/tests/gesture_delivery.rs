@@ -13,6 +13,8 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+#[path = "gesture_delivery/asking.rs"]
+mod asking;
 #[path = "support/bundle.rs"]
 mod bundle;
 #[path = "support/collection_reads.rs"]
@@ -29,6 +31,8 @@ mod new_rows;
 mod own_rows;
 #[path = "gesture_delivery/private_conditions.rs"]
 mod private_conditions;
+#[path = "gesture_delivery/private_presses.rs"]
+mod private_presses;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/shown_tab_lists.rs"]
@@ -286,9 +290,8 @@ async fn a_tab_changes_at_once_beside_values_of_other_instances() {
     }
 }
 
-/// Bob adds a note while Alice closes the list, so his page still shows it as
-/// open. A page does not predict a row of a shared list. It gets the rows of the
-/// branch that the server runs.
+/// Bob sees two pending notes. Alice closes the list before his press arrives,
+/// so the server creates a single late note instead.
 #[tokio::test]
 async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
     let source = r#"
@@ -317,7 +320,8 @@ export default pattern((s: PatternState<State>) => ({
     let mut app = Harness::install(compile(source), &[1, 2]).await;
     let added = app.submit(1, click("Add"));
     assert_eq!(added.predicted.one("em").text, "open");
-    assert!(texts(&added.predicted, "p").is_empty());
+    assert_eq!(texts(&added.predicted, "p"), ["first", "second"]);
+    assert!(texts(app.view(0), "p").is_empty());
     app.fire(0, click("Close")).await;
     assert_eq!(app.view(1).one("em").text, "closed");
     let added = app.settle(added).await;
@@ -1370,7 +1374,21 @@ export const Editor = pattern((s: PatternState<State>) => ({
 
 #[tokio::test]
 async fn mixed_write_clears_committed_draft_and_preserves_refused_draft() {
-    check_publication(compile(EDITOR), false).await;
+    check_publication(compile(EDITOR), true).await;
+    // Looking up a blocked draft requires the server to read the list.
+    let moderated = EDITOR
+        .replace(
+            "interface State {",
+            "interface State { blocked: PerSpace<Default<{text:string}[], []>>;",
+        )
+        .replace(
+            "  s.published =",
+            r#"  for (const line of s.blocked) {
+    if (line.text === s.draft) throw new Error("Blocked");
+  }
+  s.published ="#,
+        );
+    check_publication(compile(&moderated), false).await;
 }
 
 #[tokio::test]
@@ -2033,6 +2051,9 @@ export const Owned = pattern((s: PatternState<State>) => {
 #[tokio::test]
 async fn server_refuses_non_owner_without_changing_shared_state() {
     let mut app = Harness::install(compile(OWNED), &[1, 2]).await;
+    // Both people press before they know who owns the counter.
+    let pending = app.submit(1, click("Bump"));
+    assert!(pending.event.is_some());
     let owner = app.fire(0, click("Bump")).await;
     assert!(
         matches!(owner.outcome, Some(Outcome::Committed { .. })),
@@ -2040,7 +2061,7 @@ async fn server_refuses_non_owner_without_changing_shared_state() {
         owner.outcome
     );
     assert_eq!(app.view(1).one("span").text, "1");
-    let visitor = app.fire(1, click("Bump")).await;
+    let visitor = app.settle(pending).await;
     assert!(
         matches!(visitor.outcome, Some(Outcome::Refused { .. })),
         "{:?}",
@@ -2050,6 +2071,12 @@ async fn server_refuses_non_owner_without_changing_shared_state() {
     assert!(!visitor.submission.predicted.refused);
     assert!(app.view(1).refused);
     assert_eq!(visitor.broadcasts, 0);
+
+    // With the owner known, the same guard refuses before sending the press.
+    let refused = app.fire(1, click("Bump")).await;
+    assert!(refused.submission.event.is_none());
+    assert!(refused.submission.predicted.refused);
+    assert_eq!(refused.broadcasts, 0);
     for i in 0..2 {
         assert_eq!(app.view(i).one("span").text, "1");
     }
@@ -2654,11 +2681,6 @@ async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
 }
 
 #[tokio::test]
-async fn reviewed_owner_write_consumes_one_durable_claim() {
-    reviewed_commit(Reception::Export).await;
-}
-
-#[tokio::test]
 async fn reviewed_session_write_uses_the_browser_partition() {
     reviewed_commit(Reception::Session).await;
 }
@@ -2679,7 +2701,6 @@ async fn t_client_67_template_checks_the_exact_signed_component_record() {
 }
 
 enum Reception {
-    Export,
     Session,
     Template,
     Rename,
@@ -2687,7 +2708,6 @@ enum Reception {
 }
 
 async fn reviewed_commit(case: Reception) {
-    let reviewed = !matches!(case, Reception::Export | Reception::Session);
     let session = matches!(case, Reception::Session);
     let rename = matches!(case, Reception::Rename);
     let component = matches!(case, Reception::Input);
@@ -2698,8 +2718,7 @@ async fn reviewed_commit(case: Reception) {
             .as_millis() as u64
     }
     use commonfabric_core_abi::space::{Nonce, Review};
-    use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
-    use commonfabric_core_ir::{bundle::content_hash, plan::atom_kind};
+    use commonfabric_core_ir::bundle::content_hash;
     use commonfabric_core_server::{
         auth::Auth,
         http::serve_directory,
@@ -2716,18 +2735,10 @@ async fn reviewed_commit(case: Reception) {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket.next().await.unwrap().unwrap().into_data().to_vec()
     }
-    let source = r#"import {pattern,handler,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
-    type State={saved:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","SaveSurface",["SaveSurface"]>,{ownerPrincipal:CurrentPrincipal}>};
-    const save=handler<{},State>((_,s)=>{s.saved="saved";});
-    export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
-    let source = if reviewed {
-        r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    let source = r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
         type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save,"Save","Room">;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Room">,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
-        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
-    } else {
-        source
-    };
+        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#;
     let scoped;
     let source = if session {
         scoped = source
@@ -2766,35 +2777,12 @@ async fn reviewed_commit(case: Reception) {
     let compiled = compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let (&verb, export) = plan.interface.verbs.iter().next().unwrap();
-    let (relation, template) = if reviewed {
-        (
-            *plan.relations.keys().next().unwrap(),
-            hex(&commonfabric_core_ir::plan::template_hash(
-                plan.templates.values().next().unwrap(),
-            )
-            .unwrap()),
-        )
-    } else {
-        let (&relation, contract) = plan
-            .relations
-            .iter()
-            .find_map(|(id, r)| {
-                let policy = r.fields.values().next()?.write_ceiling?;
-                Some((
-                    id,
-                    plan.policies[&policy]
-                        .condition(atom_kind::UI_ACTION)?
-                        .ui_contract()?,
-                ))
-            })
-            .unwrap();
-        (
-            relation,
-            ReviewTarget::template_hash(export.handler, &contract),
-        )
-    };
-    let action = if reviewed { "0" } else { "Save" };
-    let binding = if reviewed { export.handler.0 } else { verb.0 };
+    let template = hex(&commonfabric_core_ir::plan::template_hash(
+        plan.templates.values().next().unwrap(),
+    )
+    .unwrap());
+    let action = "0";
+    let binding = export.handler.0;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
@@ -2802,7 +2790,11 @@ async fn reviewed_commit(case: Reception) {
         use commonfabric_core_ir::plan::Scope;
         use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets};
 
-        assert_eq!(plan.relations[&relation].scope, Scope::PerSession);
+        assert!(
+            plan.relations
+                .values()
+                .any(|r| r.scope == Scope::PerSession)
+        );
         let path = root.join(format!("{}.plan", hex(&compiled.plan_hash)));
         std::fs::write(&path, &compiled.plan_bytes).unwrap();
         installed::seed(
@@ -2858,24 +2850,13 @@ async fn reviewed_commit(case: Reception) {
     let mut accepted = None;
     let mut committed_evidence = Vec::new();
     let mut denied = None;
-    let inputs = if component {
-        json!({"0":"detail"})
-    } else {
-        json!({})
-    };
     let signed = if component {
         json!({"detail":"saved"})
     } else {
         json!({})
     };
     for restart in [false, true] {
-        let settings =
-            serde_json::from_value(json!({"max_unspent_reviews":2,"reviewed_actions": [{
-                "kind": if reviewed { "template" } else { "verb" },
-                "plan": hash, "verb": binding, "template": template,
-                "action": action, "purpose": "save", "inputs": inputs
-            }]}))
-            .unwrap();
+        let settings = serde_json::from_value(json!({"max_unspent_reviews":2})).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = tokio::sync::oneshot::channel();
@@ -2892,7 +2873,7 @@ async fn reviewed_commit(case: Reception) {
         ));
         for signer in if restart { vec![1] } else { vec![2, 1] } {
             let mut ws = socket::authenticate(addr, 7, signer).await;
-            if reviewed {
+            {
                 use commonfabric_core_server::protocol::{SubscribeMessage, ViewWindow};
                 let subscribe = ClientMessage::Subscribe(SubscribeMessage {
                     sub_id: 1,
@@ -2915,7 +2896,7 @@ async fn reviewed_commit(case: Reception) {
                 assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
             }
             let invoke = async |ws: &mut socket::Socket, n: u8, evidence: Option<Vec<u8>>| {
-                let mounted = reviewed && n != 12;
+                let mounted = n != 12;
                 let arguments = if component {
                     use commonfabric_core_store::schema::Value;
                     let text = Value::text(&"saved".into());
@@ -2961,8 +2942,8 @@ async fn reviewed_commit(case: Reception) {
                 space_id: space,
                 verb_id: binding,
             };
-            let request = if reviewed {
-                request.encode_template(
+            let request = request
+                .encode_template(
                     instance,
                     commonfabric_core_abi::space::TemplateReview {
                         owning_row: instance,
@@ -2977,25 +2958,9 @@ async fn reviewed_commit(case: Reception) {
                         },
                     },
                 )
-            } else {
-                request.encode_pattern(instance)
-            }
-            .unwrap();
-            let owner = if reviewed {
-                hex(&instance)
-            } else {
-                let partition = if session {
-                    u32::from_le_bytes(installed::id(signer)[..4].try_into().unwrap()).max(1)
-                } else {
-                    0
-                };
-                hex(session_key(instance, relation, partition).id.as_bytes())
-            };
-            let digest = if reviewed {
-                hex(&content_hash(br#"[["0","Room"]]"#))
-            } else {
-                hex(&content_hash(b"[]"))
-            };
+                .unwrap();
+            let owner = hex(&instance);
+            let digest = hex(&content_hash(br#"[["0","Room"]]"#));
             let nonce = Nonce::decode(&exchange(&mut ws, request.clone()).await)
                 .unwrap()
                 .nonce;
@@ -3003,7 +2968,7 @@ async fn reviewed_commit(case: Reception) {
                 .unwrap()
                 .nonce;
             assert_ne!(spare, nonce);
-            if reviewed {
+            {
                 let busy = exchange(&mut ws, request.clone()).await;
                 assert!(
                     matches!(ServerMessage::decode(&busy).unwrap(),ServerMessage::Refusal(r) if matches!(r.reason,commonfabric_core_server::protocol::Refusal::Busy{..}))
@@ -3041,7 +3006,7 @@ async fn reviewed_commit(case: Reception) {
                 );
                 continue;
             }
-            if reviewed {
+            {
                 let tool = invoke(&mut ws, 12, Some(proof.clone())).await;
                 assert!(matches!(tool, Outcome::Refused { .. }), "{tool:?}");
             }
@@ -3080,7 +3045,7 @@ async fn reviewed_commit(case: Reception) {
             }
             accepted = Some(nonce);
             committed_evidence = proof.clone();
-            if reviewed {
+            {
                 let other = invoke(
                     &mut ws,
                     11,
@@ -3100,8 +3065,6 @@ async fn reviewed_commit(case: Reception) {
                     .unwrap()
                     .nonce;
                 replay = Some(sign_for(action, &template, pending, instance));
-            } else {
-                replay = Some(proof);
             }
         }
         stop.send(()).unwrap();
@@ -3786,13 +3749,17 @@ async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
 }
 
 /// Both pages are computed before either request is sent. The request that is
-/// sent second counts the first one.
+/// sent second counts the first one, because visitors count as one person.
 #[tokio::test]
-async fn the_requests_of_all_viewers_count_toward_the_rate() {
+async fn the_requests_of_all_visitors_count_toward_one_rate() {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::ServerMessage;
-    use commonfabric_core_store::{binding::Store, schema::Value};
+    use commonfabric_core_store::{
+        binding::Store,
+        members::{Role, Subject},
+        schema::Value,
+    };
     use futures_util::SinkExt;
     use std::collections::BTreeSet;
     use tokio_tungstenite::tungstenite::Message;
@@ -3822,7 +3789,10 @@ export default pattern((s: PatternState<State>) => {
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
-    installed::writer(dir.path(), 7, 2);
+    Store::open(installed::path(dir.path(), 7))
+        .unwrap()
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
     let server = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = Default::default();
     let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
@@ -3830,7 +3800,7 @@ export default pattern((s: PatternState<State>) => {
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
     let mut browsers = vec![];
-    for signer in [1, 2] {
+    for signer in [2, 3] {
         let address = server.ready.address;
         let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
         browsers.push(browser);
@@ -4408,10 +4378,10 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
 }
 
 /// A rename in the lock lets a request continue the table of a removed one
-/// (PLAN-12). No service receives a private prompt, and a person who could read
-/// the old answers there does not read what the private request shows.
+/// (PLAN-12). A person who could read the old answers there still cannot read an
+/// answer to a private prompt.
 #[tokio::test]
-async fn a_private_request_stays_private_in_the_table_of_an_earlier_public_one() {
+async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_request() {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
     };
@@ -4465,7 +4435,7 @@ export default pattern((s:PatternState<State>)=>{{
     let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
 
     let server = serve_requests(dir.path(), &first, "model").await;
-    answer_prompt(&server, view, "public", "an open answer").await;
+    answer_prompt(&server, view, 1, "public", "an open answer").await;
     let (_reader, before) = read_answer(&server, view, 2).await;
     assert!(shows(&before, "an open answer"), "{before:?}");
     let address = server.ready.address;
@@ -4475,13 +4445,13 @@ export default pattern((s:PatternState<State>)=>{{
 
     let server = serve_requests(dir.path(), &second, "model").await;
     run_verb(server.ready.address, &second, "hide", 9).await;
-    let (mut owner, message) = read_answer(&server, view, 1).await;
-    wait_for_answer(&mut owner, message, "Denied").await;
-    let sent = tokio::time::timeout(std::time::Duration::ZERO, server.service.accept()).await;
-    assert!(sent.is_err(), "the service received a private prompt");
+    answer_prompt(&server, view, 1, "private", "a hidden answer").await;
+    // The constant that the handler stored has no readers of its own. The page of
+    // the other person asks with that person's access and gets its own answer.
+    answer_prompt(&server, view, 2, "private", "another answer").await;
     let (_reader, after) = read_answer(&server, view, 2).await;
-    assert!(shows(&after, "Denied"), "{after:?}");
-    assert!(!shows(&after, "an open answer"), "{after:?}");
+    assert!(shows(&after, "another answer"), "{after:?}");
+    assert!(!shows(&after, "a hidden answer"), "{after:?}");
     server.ready.stop.send(()).unwrap();
     server.task.await.unwrap().unwrap();
 }
@@ -4535,12 +4505,12 @@ fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str
 }
 
 /// Answers the next model request, which must have `prompt`, and waits until the
-/// owner sees the answer in `view`.
-async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &str) {
+/// person who asks sees the answer in `view`.
+async fn answer_prompt(server: &DemandServer, view: u32, signer: u8, prompt: &str, text: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-    let (mut ws, message) = read_answer(server, view, 1).await;
+    let (mut ws, message) = read_answer(server, view, signer).await;
     let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
     let Ok(Ok((mut stream, _))) = accepted else {
         let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;

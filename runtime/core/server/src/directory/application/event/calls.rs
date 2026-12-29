@@ -336,6 +336,7 @@ pub(super) fn receipt(
 ) -> EventOutcome {
     EventOutcome::Invocation {
         receipt: Box::new(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(event.to_vec()),
             request: None,
@@ -1491,6 +1492,7 @@ impl Live {
             &queued,
             &registry,
         );
+        let over_day = execution.over_day.get();
         // A busy space or conflicting cuts need a fresh evaluation.
         let busy = self.notes.busy_sources.borrow().first().copied();
         if let Some(space) = busy {
@@ -1516,7 +1518,7 @@ impl Live {
                     self.generation,
                     &delivery.key,
                     Disposition::Refused {
-                        reason: call::Reason::new(class),
+                        reason: budget_reason(class, over_day),
                     },
                     false,
                 )),

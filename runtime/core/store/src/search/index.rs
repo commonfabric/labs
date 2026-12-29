@@ -326,10 +326,36 @@ impl Writer<'_> {
         old: Option<&Document<'_>>,
         new: Option<&Document<'_>>,
     ) -> Result<()> {
+        let Some(key) = old.or(new).map(|row| row.key) else {
+            return Ok(());
+        };
         // Descending row numbers can flush a segment on every insert.
         // Check the current directory inside the row transaction, even when
         // this site has no turn in the shared maintenance budget.
-        let state = self.write_op(|db| db.run(|c| index.state(c)))?;
+        let state = self.write_op(|db| {
+            index.validate()?;
+            if old
+                .into_iter()
+                .chain(new)
+                .any(|row| row.key != key || row.fields.len() != index.fields)
+            {
+                return Err(Error::Format(
+                    "Text search row has a mismatched identity or field count",
+                ));
+            }
+            db.run(|c| index.state(c))
+        })?;
+        if state != State::Inactive
+            && let Some(left) = self.posting_budget.get()
+        {
+            let fields = old.into_iter().chain(new).flat_map(|row| row.fields);
+            let left = fields.fold(left, |n, text| n.saturating_sub(text.index_key().len()));
+            self.posting_budget.set(Some(left));
+            if left == 0 {
+                self.start_text_reset(index)?;
+                return self.change_text_number(key, new.is_some());
+            }
+        }
         if state == State::Inactive
             || matches!(
                 self.write_op(|db| db.run(|c| index.structure(c, RETIRE_SEGMENTS)))?,
@@ -339,10 +365,7 @@ impl Writer<'_> {
             if state != State::Inactive {
                 self.unpublish_text_site(index)?;
             }
-            if let Some(row) = old.or(new) {
-                self.change_text_number(row.key, new.is_some())?;
-            }
-            return Ok(());
+            return self.change_text_number(key, new.is_some());
         }
         if old.is_some() {
             self.finish_text_appends()?;
@@ -357,7 +380,7 @@ impl Writer<'_> {
                     index.append_only(connection, true)?;
                     slot.insert(index);
                 }
-                if index.change(connection, state, old, new)? {
+                if index.change(connection, state, key, old, new)? {
                     self.queue_text_merge(index, state == State::Building);
                 }
                 Ok(())
@@ -580,22 +603,10 @@ impl Index {
         self,
         db: &Connection,
         state: State,
+        key: &super::RowKey,
         old: Option<&Document<'_>>,
         new: Option<&Document<'_>>,
     ) -> Result<bool> {
-        let Some(key) = old.or(new).map(|row| row.key) else {
-            return Ok(false);
-        };
-        self.validate()?;
-        if old
-            .into_iter()
-            .chain(new)
-            .any(|row| row.key != key || row.fields.len() != self.fields)
-        {
-            return Err(Error::Format(
-                "Text search row has a mismatched identity or field count",
-            ));
-        }
         if old.is_none() {
             // A rebuild can have numbered the row already. Even an ignored
             // insert advances SQLite's sequence on each restart.

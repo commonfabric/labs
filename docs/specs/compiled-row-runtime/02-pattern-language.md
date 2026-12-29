@@ -978,7 +978,10 @@ ends.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
-  and write the same field.
+  and write the same field. A page can also pass an instance that it applies
+  itself, as `note` in `const note = Note({})` and `<Card item={note} />`.
+  No server makes that instance yet, so a server cannot open such a page,
+  and the compiler says so in a notice.
   An input whose type is an `interface` refers to a row if a pattern that
   uses this one has rows of that `interface`, in a list or in an input.
   Otherwise it is a record if a use of the pattern gives it, or if a pattern
@@ -1030,9 +1033,9 @@ ends.
   listed, quoted, and shown through that minimum.
 - **LANG-84.** A member of a collection of instances is placed in JSX as a
   value, as `{member}` inside an element. That mounts the member's own view
-  there, or the reader's minimum where the member's plan exports no view
-  (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
-  it is, and a short text stands in its place. The form holds inside an item
+  there. The reference can name an instance in any space on any server
+  (CLIENT-41). A member that cannot be drawn leaves the rest of the page
+  as it is, with a message or link in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
   chat message that frames a body of a kind the chat does not name. A
   reference that is absent or `null` has nothing in its place. In a
@@ -1698,7 +1701,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   _expected type_ flows down from a written type, a parameter's type, a
   function's result type, or a field's type, into an object literal, an
   array literal, a conditional expression, the parameters of an arrow
-  function, and a literal. A literal has its literal type where its
+  function, and a literal. The left side of `??` and `||` gives an expected
+  type to a literal on the right side that has an empty array where the left
+  side has an array. A literal has its literal type where its
   expected type is a literal union or where it is the whole initializer of
   a `const`, and its base type elsewhere. The type of an array literal's
   elements, of a conditional expression, and of a function with several
@@ -1977,9 +1982,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
   - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
     costs little more, so a loop can use an array as a queue. The cost of the
-    other methods grows with the length of the array. The first change after
-    the array went into a record, another array or a `Map` copies the elements,
-    so a loop that puts it back after each `push` pays for its length each time.
+    other methods grows with the length of the array. A record, another array or
+    a `Map` that holds the array changes none of these costs, so a loop can
+    group entries in the arrays of a `Map`.
   - `for (const x of list)`, and the same over `list.entries()`, `list.keys()`
     or `list.values()`, sees every change that the body makes. A method such as
     `forEach` or `map` goes through as many elements as there were at the call,
@@ -2247,7 +2252,7 @@ with the fixtures that the compiler refuses.
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
-| Dates | The context's coarse time and its day in UTC, `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now`, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
+| Dates | The context's coarse time and its day in UTC, `Date.now()` in a handler (the event's whole seconds times 1,000), `Temporal` (LANG-165), `decode` of a date (LANG-167), `new Date(ms).toISOString()`, and `Date.parse` of the ISO 8601 forms of ECMAScript and of the dates of mail (LANG-167). `Date.parse` is `NaN` for any other text, for a day that the month does not have, for a time without an offset, and for letters of a zone that RFC 5322 does not define | `Date.now` outside handlers, `Temporal.Now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
@@ -2267,7 +2272,7 @@ Each exclusion has a replacement in the language or outside it.
 | Excluded | Why | What replaces it |
 | --- | --- | --- |
 | `async`, `await`, promises, timers | A function has run completely when its event ends, and a derived value has no time | An effect request and its response as a later event; a rule; a time bucket from the context |
-| `Date.now()`, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
+| `Date.now()` outside handlers, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
 | `try`, `catch`, `finally` | A refusal ends its event | `throw` to refuse; an explicit test before the operation that could fail |
 | `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance; a pattern reference (LANG-86) |
 | Classes with fields, inheritance, getters, setters, `this` | State is rows, and every value has a layout | Interfaces, records, and functions |

@@ -48,7 +48,7 @@ impl ParkedRead {
         let db = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.keep_wal_on_close()?;
         db.batch("BEGIN DEFERRED")?;
-        if !current_metadata(&db)? {
+        if !current_metadata(&db, true)? {
             return Err(Error::Format("Parked space requires migration"));
         }
         // Pin the SQLite read mark before inspecting committed WAL frames.

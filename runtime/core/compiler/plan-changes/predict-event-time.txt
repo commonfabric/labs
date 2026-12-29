@@ -1,0 +1,1 @@
+A handler can read its event time with Date.now() and predict edits using the clock.
