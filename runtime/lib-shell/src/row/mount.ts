@@ -39,6 +39,7 @@ import {
   providePeople,
 } from "../../../client/src/bindings/people.ts";
 import { registerComponents } from "../../../client/src/boot/components.ts";
+import { RowDisconnected } from "../../../client/src/driver/connection.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
@@ -579,6 +580,13 @@ export function interfaceView(
   };
 }
 
+/** Whether an attempt lost its connection, or could not make one. */
+function lostConnection(error: unknown) {
+  return error instanceof DeviceHandshakeInterrupted ||
+    error instanceof DeploymentUnavailable ||
+    error instanceof RowDisconnected;
+}
+
 /** What ended a mount. */
 export type MountEnd =
   /** The caller closed it. */
@@ -680,11 +688,11 @@ export interface Mount {
  * says that it is unavailable, the first session waits too. If the element
  * leaves the page meanwhile, the mount fails when that wait is over. When the
  * server refuses the view, the mount opens the address again and draws it from
- * the start. Either way the journal checks
- * unconfirmed actions and retries eligible ordinary writes under their
- * original identifiers. Reviewed actions require a fresh gesture after a
- * conclusive miss. Any other end of a session ends the mount, and `ended`
- * says why, also when the server refused the first session.
+ * the start, and tries that again too while the server cannot be reached. Either
+ * way the journal checks unconfirmed actions and retries eligible ordinary
+ * writes under their original identifiers. Reviewed actions require a fresh
+ * gesture after a conclusive miss. Any other end of a session ends the mount,
+ * and `ended` says why, also when the server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to
@@ -804,9 +812,10 @@ export async function mountAddress(
   };
 
   /**
-   * Boots the session, again after each restart the server announces. With
-   * `again`, the host had a view, and hears that it has no connection when the
-   * server is unavailable.
+   * Boots the session, again after each restart the server announces and
+   * while the server is unavailable. With `again`, the host had a view. It then
+   * hears that it has no connection, and a lost connection does not end the
+   * mount.
    */
   async function open(again = false) {
     while (!done && !ending) {
@@ -825,9 +834,11 @@ export async function mountAddress(
         ) return;
         if (error instanceof ServerUnavailable) {
           restartDelay = error.retryAfterMs ?? 0;
-          if (again && !done && !ending) sayConnected(false);
+        } else if (again && lostConnection(error)) {
+          restartDelay ??= 0;
         }
         if (restartDelay === undefined) throw error;
+        if (again && !done && !ending) sayConnected(false);
       }
     }
   }
@@ -888,8 +899,7 @@ export async function mountAddress(
         if (
           restartDelay === undefined &&
           !(error instanceof ServerUnavailable) &&
-          !(error instanceof DeviceHandshakeInterrupted) &&
-          !(error instanceof DeploymentUnavailable)
+          !lostConnection(error)
         ) throw error;
       }
     }
