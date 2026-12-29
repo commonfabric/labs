@@ -1366,9 +1366,8 @@ a setting this table does not list.
 | Setting | Requirement | With it off |
 | --- | --- | --- |
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
-| `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
 
-Neither setting changes a rule on confidentiality or lets a handler run
+This setting does not change a rule on confidentiality or lets a handler run
 without the integrity it requires (LABEL-93). A test
 that depends on a setting runs with it off and with it on, and states
 what holds in each case.
