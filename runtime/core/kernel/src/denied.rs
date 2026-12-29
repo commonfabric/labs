@@ -276,6 +276,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_delivered_value_can_go_to_a_service_but_keeps_its_readers_and_expiration() {
         for restriction in [user("ada"), Atom::Expires(20)] {
