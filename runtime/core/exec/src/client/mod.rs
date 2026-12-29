@@ -41,7 +41,10 @@ pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
     storage_columns, update_rows, valid_input,
 };
-pub use session::{SessionResult, session_values};
+pub use session::{
+    ListChange, ListChanges, ListDelivery, ListPlace, ListStep, ListValue, SessionResult,
+    TabChanges, Told, tab_changes,
+};
 pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
@@ -1147,7 +1150,14 @@ impl BrowserCore {
         let mut returned = PlanMap::new();
         for mut delta in frame.deltas {
             for result in std::mem::take(&mut delta.session) {
-                returned.insert(result.event.clone(), result);
+                // The fields and the lists of one event arrive apart.
+                match returned.get_mut(&result.event) {
+                    None => _ = returned.insert(result.event.clone(), result),
+                    Some(known) if known.plan == result.plan => {
+                        known.changes.join(result.changes)?;
+                    }
+                    Some(_) => return Err(Refusal::InvalidInput),
+                }
             }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
@@ -1258,11 +1268,8 @@ impl BrowserCore {
                     let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
                         let key = (allocation.site, allocation.ordinal);
-                        if mapped
-                            .insert(key, image::parse_id(&allocation.confirmed))
-                            .is_some()
-                            || !confirmed.insert(allocation.confirmed)
-                        {
+                        let id = image::parse_id(&allocation.confirmed);
+                        if mapped.insert(key, id).is_some() || !confirmed.insert(id) {
                             return Err(Refusal::InvalidInput);
                         }
                     }
@@ -1279,9 +1286,10 @@ impl BrowserCore {
                         None
                     };
                     let event = &self.pending[index];
-                    let allocations = replay
-                        .as_ref()
-                        .map_or(&event.allocations, |run| &run.observations.allocations);
+                    let allocations = match &replay {
+                        Some(run) => run.observations.allocations.clone(),
+                        None => event.allocations.clone(),
+                    };
                     // A resumed connection can already hold the confirmed
                     // rows in its first frame when the outcome arrives.
                     let decoded = replacement
@@ -1294,8 +1302,8 @@ impl BrowserCore {
                     let edits = replay.as_ref().map_or(&event.edits, |run| &run.changes);
                     let plan = self.plans[&event.plan].verified();
                     let same = event.varied.is_none()
-                        && matching::same_places(plan.executable(), edits, allocations, &mapped);
-                    for (&id, made) in allocations {
+                        && matching::same_places(plan.executable(), edits, &allocations, &mapped);
+                    for (&id, made) in &allocations {
                         if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
                             replaced.insert(id, new);
                             if same {
@@ -1304,10 +1312,7 @@ impl BrowserCore {
                         }
                     }
                     if !same {
-                        differing.insert(
-                            settlement.id.clone(),
-                            mapped.values().copied().collect::<PlanSet<_>>(),
-                        );
+                        differing.insert(settlement.id.clone(), confirmed.clone());
                     }
                     let replay = replay.map(|run| run.changes);
                     if let Some(result) = returned
@@ -1325,14 +1330,22 @@ impl BrowserCore {
                             matching::forget_rows(
                                 plan.executable(),
                                 &mut edits,
-                                &mut std::mem::take(confirmed),
+                                confirmed,
                                 &self.labels.public(),
                             );
                         }
-                        self.replace_session(index, result, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
+                        let mut lost =
+                            self.replace_session(index, result, &allocations, &mut edits);
+                        // A later press can still name a tab row that lost
+                        // a required reference. It can choose a stored row
+                        // by its confirmed name independently of this press.
+                        if let Some(discarded) = differing.get_mut(&settlement.id) {
+                            discarded.retain(|id| !confirmed.contains(id));
+                            lost.extend(std::mem::take(discarded));
+                        }
+                        recovered.insert(settlement.id.clone(), (edits, lost));
                     } else if let Some(edits) = replay {
-                        recovered.insert(settlement.id.clone(), edits);
+                        recovered.insert(settlement.id.clone(), (edits, PlanSet::new()));
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1405,7 +1418,9 @@ impl BrowserCore {
                     }
                     self.session_local.retain(|state| !state.edits.is_empty());
                 }
-                if let Some(edits) = recovered.remove(&entry.id) {
+                let mut lost = entry.varied.take().unwrap_or_default();
+                if let Some((edits, missing)) = recovered.remove(&entry.id) {
+                    lost.extend(missing);
                     entry.edits = edits;
                 } else {
                     for overlay in &mut self.session_local {
@@ -1415,10 +1430,12 @@ impl BrowserCore {
                 let verified = plans[&entry.plan].verified();
                 let plan = verified.executable();
                 let public = self.labels.public();
-                let mut lost = entry.varied.take().unwrap_or_default();
-                if let Some(mut confirmed) = differing.remove(&entry.id) {
+                let confirmed = differing.remove(&entry.id);
+                if confirmed.is_some() {
                     lost.extend(matching::created_ids(plan, &entry.edits));
-                    matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
+                }
+                matching::forget_rows(plan, &mut entry.edits, &mut lost, &public);
+                if let Some(mut confirmed) = confirmed {
                     // A replay after reconnect can find the stored copy before
                     // the provisional one. Only the event's own run can have
                     // mistaken it for its choice. A later press can choose it.
@@ -2935,14 +2952,21 @@ impl BrowserCore {
 
     /// Puts the session values of the server's run in the place of those that
     /// this browser computed.
-    fn replace_session(&mut self, index: usize, result: &SessionResult, edits: &mut Vec<Staged>) {
+    /// `allocations` has the rows that this browser's run created.
+    fn replace_session(
+        &mut self,
+        index: usize,
+        result: &SessionResult,
+        allocations: &PlanTable<Id, Creation>,
+        edits: &mut Vec<Staged>,
+    ) -> PlanSet<Id> {
         let event = &self.pending[index];
         let Snapshot {
             policy, request, ..
         } = &self.snapshots[&event.subscription];
         let plan = self.plans[&event.plan].verified();
         let Ok(instance) = event.instance.as_slice().try_into() else {
-            return;
+            return PlanSet::new();
         };
         // The view can show a newer version of the pattern than the event.
         let owner = if request.space == event.space
@@ -2953,11 +2977,27 @@ impl BrowserCore {
         } else {
             slots::child_owner(policy, event.plan, Id::from_bytes(instance))
         };
-        let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
-            return;
+        let own = (owner, policy.partition);
+        let Ok(values) = result.restore(&plan, own, allocations, edits, &mut self.labels) else {
+            return PlanSet::new();
         };
-        edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
+        // A kept field or a later local press can still name a row of this
+        // prediction. Only a matching creation restores it under that name.
+        let mut lost = PlanSet::new();
+        edits.retain(|edit| {
+            let removed = result.replaces(&plan, edit, owner, policy.partition);
+            if removed && let RowChange::Create(key, _) = &edit.change {
+                lost.insert(key.id);
+            }
+            !removed
+        });
+        for edit in &values {
+            if let RowChange::Create(key, _) = &edit.change {
+                lost.remove(&key.id);
+            }
+        }
         edits.extend(values);
+        lost
     }
 
     // A finalized session owns current row state, independent of pending capacity.
