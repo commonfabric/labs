@@ -382,8 +382,19 @@ closes that connection without an `open`.
      `first-drawing`. The plans that `open` names (CONN-8) are left out
      of the response as out of any other `first`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
-  server did not send on this connection, or that arrives after the time
-  the deployment's configuration allows, is refused.
+  server did not send on this connection, or for which no `challenge` is
+  outstanding, is refused with `authentication`. The deployment's
+  configuration limits the time for an answer to a `challenge`. After that
+  time the nonce is not accepted, and the reason is `unavailable`, because a
+  late answer says nothing about the credentials and a new `challenge` can
+  succeed:
+
+  - Where the connection carries no session, the server sends the refusal
+    when the time ends, whether or not an `open` comes.
+  - Where it carries a session, the server sends nothing when the time ends,
+    because the client could take the refusal for one of its first session.
+    It refuses the next `open`, unless the client has sent another `further`.
+    Only one `open` gets this reason.
 - **CONN-11.** A `refused` has one of these reasons, and the connection ends
   after it, unless it answers a further `open` (CONN-24):
 
@@ -392,7 +403,7 @@ closes that connection without an `open`.
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold, or an operator blocked the client (CONN-23) | Does not retry by itself with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
+  | `unavailable` | The server cannot open a session now, or the answer to its `challenge` did not come in time (CONN-10) | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -729,10 +740,13 @@ not built.
 - **T-CONN-4. Authentication.** A session opens with a signature over the
   nonce, the server's identity, and the authority. An `open` with a nonce
   from another connection, with a signature made for another server's
-  identity, with a second use of a nonce, and after the allowed time is
-  each refused with `authentication`. A client that holds the
-  deployment's identity ends a connection whose `welcome` carries a
-  signature by another key. The Rust and the TypeScript implementation
+  identity, with a second use of a nonce, and without a `challenge` is
+  each refused with `authentication`. A connection that gets no `open` in the
+  allowed time is refused with `unavailable` and a time to wait. So is a late
+  further `open`, after which the open session goes on, the same `open` is
+  refused with `authentication`, and a new `further` opens a session.
+  A client that holds the deployment's identity ends a connection whose
+  `welcome` carries a signature by another key. The Rust and the TypeScript implementation
   read one file of `open` envelopes. Each verifies the valid one as the
   same signing key. Each refuses to decode one whose public key has
   another length, and one whose signature field is not the one encoding of
