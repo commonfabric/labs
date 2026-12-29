@@ -542,7 +542,7 @@ fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
     let space = created["address"].as_str().unwrap();
     let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{if(s.items.length===0)s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
     fs::write(s.dir.path().join("names.tsx"), source).unwrap();
     for command in ["check", "save"] {
@@ -1349,7 +1349,9 @@ fn signed_directory_lifecycle() {
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
     s.run(2, &["source", space, hash], 3);
-    s.run(2, &["call", &verb, &args], 4);
+    let refused = s.run(2, &["call", &verb, &args], 30);
+    assert_eq!(refused["class"], "role");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(0.0));
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
     let invite = s.ok(&[

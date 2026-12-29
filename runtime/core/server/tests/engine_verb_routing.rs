@@ -3537,11 +3537,11 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "add", None),
             (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "hidden", None),
             (3, "add", Some(ReasonClass::Role(Role::Writer))),
             (3, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "hidden", None),
             (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );
@@ -3565,6 +3565,8 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
         (person(3), text("my reason")),
         (person(2), text("my reason")),
         (person(2), text("hidden")),
+        (person(3), text("hidden")),
+        (person(3), text("hidden")),
         (person(2), text("added")),
     ];
     expected.sort_by_key(|vote| format!("{vote:?}"));
@@ -3615,4 +3617,165 @@ async fn a_call_without_a_page_finds_no_list_of_a_tab() {
         let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
         assert_eq!(stored, [title]);
     }
+}
+
+/// The same button reads a stored list, opens the selection in the tab and
+/// remembers it for the person. Saving the selection would change the list.
+#[tokio::test]
+async fn a_reader_unfolds_a_stored_list_and_changes_only_their_own_selection() {
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerSession,
+ type PerUser, UI} from "@commonfabric/pattern-language";
+type State = {
+  items: Default<{title:string}[], []>;
+  open: PerSession<Default<string, "">>;
+  filter: PerUser<Default<string, "">>;
+};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"Lemon"});});
+const unfold = handler<void,State>((_,s)=>{
+  for (const item of s.items) s.open = item.title;
+});
+const select = handler<void,State>((_,s)=>{
+  for (const item of s.items) s.filter = item.title;
+});
+const save = handler<void,State>((_,s)=>{
+  s.filter = "Lost";
+  for (const item of s.items) item.title = "Lemon";
+});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={unfold(s)}>Open</button>
+    <button onClick={select(s)}>Select</button>
+    <button onClick={save(s)}>Save</button>
+    <p>{s.open}</p><p>{s.filter}</p>
+    {s.items.map(item => <p>{item.title}</p>)}
+  </div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    for member in [3, 4] {
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(member))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+    }
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    for (member, name, id) in [
+        (1, "add", 1),
+        (3, "unfold", 2),
+        (3, "select", 3),
+        (3, "save", 4),
+        (4, "select", 5),
+    ] {
+        let (mut tab, _) = socket::connect_view(addr, 7, hash, member, false, view).await;
+        let event = click(&tab, hash, &lock, name, id);
+        let answer = settle(&mut tab, &event).await;
+        if name == "save" {
+            assert!(
+                matches!(&answer, Outcome::Refused{reason} | Outcome::Rejected{reason} if reason.class()==ReasonClass::Role(Role::Writer)),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Outcome::Committed { .. }),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (fields, rows) = stored_rows(dir.path(), &lock, "filter");
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].owner, rows[1].owner);
+    assert!(
+        rows.iter()
+            .all(|row| row.fields[&fields["filter"]] == shown("Lemon"))
+    );
+    assert_eq!(stored(dir.path(), &lock, "title"), [shown("Lemon")]);
+}
+
+#[tokio::test]
+async fn the_personal_row_limit_is_per_reader_and_charges_only_live_rows() {
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type PerUser, UI}
+ from "@commonfabric/pattern-language";
+type State = { notes: PerUser<Default<{note:string}[], []>> };
+const add = handler<void,State>((_,s)=>{s.notes.push({note:"a".repeat(80000)});});
+const clear = handler<void,State>((_,s)=>{for (const note of s.notes) s.notes.remove(note);});
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]:<div><button onClick={add(s)}>Add</button><button onClick={clear(s)}>Clear</button><span>{s.notes.length}</span></div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    for member in [3, 4] {
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(installed::id(member))),
+                Some(Role::Reader),
+            )
+            .unwrap();
+    }
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut tab, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    let mut written = 0;
+    for id in 1..=16 {
+        let event = click(&tab, hash, &lock, "add", id);
+        let answer = settle(&mut tab, &event).await;
+        if let Outcome::Refused { reason } = &answer {
+            use commonfabric_core_store::schema::outcome::{Detail, Limit};
+            assert_eq!(
+                reason.detail(),
+                Some(&Detail::Limit {
+                    limit: Limit::ValueBytes,
+                    value: 1_048_576
+                })
+            );
+            break;
+        }
+        assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+        written += 1;
+    }
+    assert!((1..16).contains(&written), "{written}");
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 4, false, view).await;
+    let event = click(&other, hash, &lock, "add", 20);
+    let answer = settle(&mut other, &event).await;
+    assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, rows) = stored_rows(dir.path(), &lock, "note");
+    assert_eq!(rows.len(), written + 1);
+    let foreign = rows
+        .iter()
+        .find(|row| row.owner == installed::id(3))
+        .unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 4, false, view).await;
+    let mut event = click(&other, hash, &lock, "clear", 21);
+    event.owning_row = Some(foreign.id);
+    let answer = settle(&mut other, &event).await;
+    assert!(
+        matches!(&answer, Outcome::Refused {reason} | Outcome::Rejected {reason}
+        if reason.class() == ReasonClass::NotFound),
+        "{answer:?}"
+    );
+    let (mut tab, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    for (name, id) in [("clear", 22), ("add", 23)] {
+        let event = click(&tab, hash, &lock, name, id);
+        let answer = settle(&mut tab, &event).await;
+        assert!(matches!(answer, Outcome::Committed { .. }), "{answer:?}");
+    }
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored_rows(dir.path(), &lock, "note").1.len(), 2);
 }

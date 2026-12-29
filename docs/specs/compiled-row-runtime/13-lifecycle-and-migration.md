@@ -43,7 +43,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-3.** A rename keeps the identifier. It is recorded by a tool that
   edits the lock, and a reviewer sees it. When a field disappears from
   the source and a field of a compatible type appears, the compiler asks for
-  the decision, rename or remove and add, and compiles neither guess.
+  the decision, rename or remove and add, and compiles neither guess. An
+  interface has no name in the source. The compiler makes one from its
+  members and asks for no decision when they change.
 - **LIFE-4.** A site, which is an allocation, an application of a
   sub-pattern, or a call that issues an effect, is identified by the
   identifier of its enclosing declaration and a name the lock records.
@@ -66,6 +68,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; an optional field becomes required; a relation is split or merged | A migration function | The affected rows, in logged batches |
+| A source asks another interface of the instances or the patterns that its rows refer to | Nothing | Nothing. Each use of such a reference checks the interface (XSPACE-37). |
 | A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Nothing for confidentiality, because each read adds the installed declaration to the labels that a row stores (LABEL-72). A raised floor rewrites the rows it verifies, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
@@ -638,12 +641,12 @@ anything in this section.
 - **LIFE-18.** An undo restores a column only if the column still holds what
   the original event wrote, judged from the batch log. A column someone else
   has changed since is left, and the undo's outcome says so.
-- **LIFE-19.** A value restored by an undo or a recovery is a fresh write,
-  under the join of its old label and the location's current declared
-  label. A clause of the declared label that names the current person adds
-  nobody: the value keeps the people whom its old label names, and does not
-  get the one who undoes. Integrity that was bound to the earlier value or to
-  its provenance is not restored.
+- **LIFE-19.** A value restored from the space's own log keeps its recorded
+  evidence, including its author, and joins the old and current declared
+  limits (CFC §8.12.10). The request names the person who asked for the
+  operation. It adds no author to the data. An undo checks the selected
+  fields against today's floors and ceilings. If a check fails, the undo
+  leaves that row in place and reports the skipped locations.
 - **LIFE-100.** An undo, a recovery, a merge and a branch apply to a row the
   declarations of the plan that its instance runs, and those of a removed
   instance's last plan. A row without an instance has those of the lineage's
@@ -690,8 +693,10 @@ anything in this section.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
-  untouched. If any row would fail a floor that has been raised since, the
-  whole recovery is refused with a report.
+  untouched. The store commits the whole recovery together with the
+  requesting principal and the requested position. The original transaction
+  established the writer and evidence (CFC §8.12.10). The current policy
+  still applies when the data is read.
 - **LIFE-25.** Undo and recovery reach as far back as the batch log is
   retained.
 - **LIFE-87.** A _rewind_ is a host operation on a space's files that no
@@ -700,9 +705,9 @@ anything in this section.
   batch whose time is at most a given moment, in one forward batch, or to
   the oldest retained batch if all are later, and says so. No owner
   authorizes it and it acts for no member: its one input names the host,
-  a principal no key's digest is. Unlike a recovery's (LIFE-19, LIFE-24),
-  each row returns exactly as recorded, labels and integrity included,
-  with no floor checked, because its purpose is the earlier state itself.
+  a principal no key's digest is. Each row returns exactly as recorded,
+  with no tightening of its declared label, because the purpose of the
+  rewind is the earlier state itself.
   Like a recovery it leaves the planes of grants, revocations, policies,
   plans and pending effects as they are at the head. A host serving a
   rewound copy configures no effect sinks, so no pending effect leaves.
@@ -1158,7 +1163,7 @@ an outcome, a retry key, and a place in the batch log
 | A rehearsal of a policy change on a branch changes the main line | LIFE-22 | T-LIFE-8 | A-047 |
 | A raised integrity floor trusts old rows without checking them | The schema-change table, LIFE-24 | T-LIFE-2, T-LIFE-8 | A-054 |
 | A migration stalls live events | LIFE-8 | T-LIFE-3 | A-063, A-194 |
-| An undo restores integrity that belonged to an earlier value | LIFE-19 | T-LIFE-8 | A-190 |
+| An undo attributes a value to the person who asked for the undo | LIFE-19 | T-LIFE-8 | A-190 |
 | Two editors read one source, and the second save silently replaces the first | LIFE-63, LIFE-64 | T-LIFE-16 | E-081 |
 | A condition by plan hash misses a concurrent change of a comment, and the first editor's text is lost | LIFE-63, LIFE-65 | T-LIFE-16 | E-081 |
 | A save sent again after a lost response installs twice, or is refused by its own condition | LIFE-66 | T-LIFE-17 | E-081 |
@@ -1233,14 +1238,14 @@ an outcome, a retry key, and a place in the batch log
 - **T-LIFE-7. No path for importing rows.** The core exports no call that
   writes rows other than through an event (LIFE-27).
 - **T-LIFE-8. Undo, branch, recovery.** An undo of a field someone else
-  changed since leaves it. A restored value lacks the integrity bound to
-  the earlier value. A policy tightened on a branch does not affect the
-  main line, and a grant revoked on the main line is revoked on the branch.
-  A merge replays and reports a refused event. A recovery leaves revocations
-  in place, leaves out expired rows, and is refused whole when a row fails
-  a raised floor. An undo and a branch work for the instances that a page
-  creates, also when an update of the page gave the later ones another version,
-  and for values whose declared label names the current person.
+  changed since leaves it. A restored value keeps its author, and a
+  value that had none gets none. A policy tightened on a branch does not
+  affect the main line, and a grant revoked on the main line is revoked on
+  the branch. A merge replays and reports a refused event. A recovery leaves
+  revocations in place, leaves out expired rows and keeps a raised floor in
+  force. An undo and a branch work for the instances that a page creates,
+  also when an update of the page gave the later ones another version, and
+  for values whose declared label names the current person.
 - **T-LIFE-9. Parity.** For each workload pattern, a pattern test covers
   each behavior kept from the original, by a send and by an activation of
   the rendered control, with no browser. The cases include a person who has
@@ -1512,7 +1517,6 @@ Every row is also in
 
 | Item | Why it needs a ruling |
 | --- | --- |
-| Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from §8.12 |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
 | An owner reads the bundle of a lineage with no instance | LIFE-72 adds the owner to those who may read a plan's source |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when the space changed, which says when others acted |

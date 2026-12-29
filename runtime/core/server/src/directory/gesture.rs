@@ -11,7 +11,7 @@ use crate::{
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{
     cfc::{GivenCommand, ReviewTarget},
-    space_instance::SpaceVerbId,
+    space_instance::{Role, SpaceVerbId},
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
 use commonfabric_core_kernel::{
@@ -254,17 +254,19 @@ impl Live {
         } else {
             let verb = installed.plan.interface.verbs.get(&VerbId(m.verb_id))?;
             let name = String::from_utf16(&verb.name.current.to_utf16()).ok()?;
-            if !peer
-                .verified
-                .permits(installed.plan.header.lineage.0, &name)
-            {
+            if !peer.verified.permits_role(
+                installed.plan.header.lineage.0,
+                &name,
+                crate::describe::verb_role(&installed.plan, verb.handler).unwrap_or(Role::Reader),
+            ) {
                 return None;
             }
             verb.handler
         };
         if peer.session.acts_for
             || !installed.plan.handlers.contains_key(&handler)
-            || peer.access(self)? < crate::describe::verb_role(&installed.plan, handler)
+            || peer.access(self)?
+                < crate::describe::verb_role(&installed.plan, handler).unwrap_or(Role::Reader)
             || (action.is_some() && !installed.plan.interface.reviewed_writers.contains(&handler))
             || (action.is_none() && installed.plan.template_actions(handler).next().is_some())
         {

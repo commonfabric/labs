@@ -92,10 +92,10 @@ struct Accepted {
     growth: Growth,
 }
 
-/// Reads the counts of the last events in the log, one for each press. Events
+/// Reads the events in the log, one for each press. Events
 /// must be all that the space did since the last page opened, `sent` in number.
 /// The server has to have stopped, so that no line is missing.
-fn last_events(log: &Path, sent: usize, count: usize) -> Vec<Counts> {
+fn press_log(log: &Path, sent: usize) -> Vec<serde_json::Value> {
     let text = fs::read_to_string(log).unwrap();
     let lines: Vec<serde_json::Value> = text
         .lines()
@@ -104,11 +104,18 @@ fn last_events(log: &Path, sent: usize, count: usize) -> Vec<Counts> {
     let opened = lines
         .iter()
         .rposition(|line| line["request"] == "subscribe");
-    let events: Vec<_> = lines[opened.unwrap()..]
-        .iter()
+    let events: Vec<_> = lines
+        .into_iter()
+        .skip(opened.unwrap())
         .filter(|line| line["request"] == "event")
         .collect();
     assert_eq!(events.len(), sent, "One line for each press");
+    events
+}
+
+/// Counts the work of the last presses, after the warmup.
+fn last_events(log: &Path, sent: usize, count: usize) -> Vec<Counts> {
+    let events = press_log(log, sent);
     let number = |value: &serde_json::Value| value.as_u64().unwrap();
     events[events.len() - count..]
         .iter()
@@ -274,6 +281,32 @@ async fn count(
     last_events(log, 2 * presses.len(), presses.len())
 }
 
+/// Only the page itself can need a projection on a change to an unopened
+/// card. Counting the page's work includes the checks on the event.
+#[tokio::main]
+async fn like_without_opening_the_card(log: &Path, items: u64) -> (u64, u64, u64) {
+    fs::write(log, []).unwrap();
+    let mut pages = Pages::install(&cards_page("entry.card"), true).await;
+    pages.fill(items).await;
+    let card = cards(&pages.desk, &[&pages.root, &pages.app])[0];
+    let like = pages.event(card, "like").await;
+    pages.open(0).await;
+    // Only the receipt comes back. Count the second press, as in count().
+    pages.send(&like, true).await;
+    pages.send(&like, true).await;
+    drop(pages.tab);
+    pages.desk.server.stop().await;
+    let entries = press_log(log, 2);
+    let entry = &entries[1];
+    let total =
+        |name: &str| entry[name].as_u64().unwrap() + entry["writer"][name].as_u64().unwrap();
+    (
+        entry["projections"].as_u64().unwrap(),
+        total("rows_read"),
+        total("read_steps"),
+    )
+}
+
 /// Counts rows loaded from memory too. The test runs alone in its process,
 /// with one page open, and each press waits for its own delivery.
 #[tokio::main]
@@ -407,6 +440,10 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
         return;
     };
     let log = Path::new(&log);
+    let small = like_without_opening_the_card(log, 1);
+    let large = like_without_opening_the_card(log, 20);
+    assert!(large.0 <= 1, "The page projected its cards: {large:?}");
+    assert_eq!(large, small, "The other cards added SQLite work");
     let mut found = BTreeMap::new();
     let presses = ["hit", "note", "add"];
     let titles = cards_page("entry.title");

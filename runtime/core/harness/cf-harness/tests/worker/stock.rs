@@ -363,6 +363,16 @@ pub(super) async fn serve_work(
     instance: [u8; 32],
     policy: commonfabric_core_server::directory::CreationPolicy,
 ) -> Deployment {
+    serve_work_for(dir, instance, policy, 2 * LIMIT).await
+}
+
+/// Keeps each request live for the time its worker has to reach it.
+pub(super) async fn serve_work_for(
+    dir: &Path,
+    instance: [u8; 32],
+    policy: commonfabric_core_server::directory::CreationPolicy,
+    lifetime: std::time::Duration,
+) -> Deployment {
     let spec = SinkSpec {
         integrity: vec![IntegrityAtom::PolicyCertified {
             policy_id: "harness".into(),
@@ -375,7 +385,6 @@ pub(super) async fn serve_work(
         workers: [installed::id(2), installed::id(3)].into(),
         max_lease_ms: 45_000,
     };
-    let lifetime = std::time::Duration::from_secs(120);
     let mut registry = Registry::default();
     registry
         .register_harness("harness", lifetime, spec, queue)
@@ -1499,7 +1508,6 @@ export const Work=pattern((s:PatternState<State>)=>{
             ingress: next.ingress(),
             now_ms: commonfabric_core_client::now() as i64,
             plan_hash: executable_hash(&plan).unwrap().0,
-            author: None,
         },
     )
     .unwrap();

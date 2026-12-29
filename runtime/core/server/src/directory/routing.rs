@@ -24404,6 +24404,145 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_creator_with_the_sender_role_waits_for_a_promotion_to_write() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let code = r#"
+import {pattern,handler,once,type AdmitsSender,type PerUser,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>; mine:PerUser<Default<{copy:string}[],[]>>}
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"task"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+const remember=handler<{text:string},State>(({text},s)=>{s.mine.push({copy:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s), keep=remember(s);
+ return {add:add(s),send,keep,tasks:s.tasks.map(task=>({
+  pending:once(send,{text:task.text}).pending,
+  remembering:once(keep,{text:task.text}).pending
+ }))};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            sender_role: true,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let creator = Subject::Principal(second.session.principal);
+        space.edit(shared, &mut turn, |s| {
+            Ok(s.set_member(creator, Some(Role::Writer))?)
+        })?;
+        let child = space.another(&mut turn, &second, 33)?;
+        child.edit(shared, &mut turn, |s| {
+            Ok(s.set_member(creator, Some(Role::Sender))?)
+        })?;
+        child.submit(shared, &mut turn, 1, &second, "add")?;
+        let count = |turn: &Turn, name: &str| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store.read(|s| s.scan_relation(child.relation(name)))?.len())
+        };
+        assert_eq!(count(&turn, "note")?, 0);
+        child.submit(shared, &mut turn, 2, &first, "add")?;
+        assert_eq!(count(&turn, "note")?, 0);
+        assert_eq!(count(&turn, "copy")?, 0);
+        // A grant can leave the second event of a rule to the next round.
+        // Always split the pair so machine speed cannot decide the result.
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        // Reader suffices for the creator's personal copies. Restoring
+        // membership as a writer sends only the two shared writes.
+        for (role, shared_rows) in [
+            (Some(Role::Reader), 0),
+            (None, 0),
+            (Some(Role::Writer), 2),
+            (Some(Role::Owner), 2),
+        ] {
+            child.edit(shared, &mut turn, |s| Ok(s.set_member(creator, role)?))?;
+            turn.slot.update(|live| {
+                live.membership_changed(&shared.policy, first.id, &mut Default::default())
+            })?;
+            if matches!(role, Some(Role::Reader | Role::Writer)) {
+                let field = if role == Some(Role::Reader) {
+                    "copy"
+                } else {
+                    "note"
+                };
+                assert_eq!(count(&turn, field)?, 1);
+                let live = turn.slot.live.as_ref().unwrap();
+                let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(at);
+                    Ok(live
+                        .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                        .0)
+                })?;
+            }
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            assert_eq!(count(&turn, "note")?, shared_rows);
+            assert_eq!(count(&turn, "copy")?, 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_stores_a_personal_row_but_starts_no_agent() -> HostResult<()> {
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type PerUser,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:PerUser<Default<{text:string}[],[]>>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s), runs:s.tasks.map(task=>({pending:agent<PerUser<string>>({prompt:task.text}).pending}))
+}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, owner, _out_a) = connect(&host);
+        let (_b, reader, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.edit(shared, &mut turn, |s| {
+            Ok(s.set_member(
+                Subject::Principal(reader.session.principal),
+                Some(Role::Reader),
+            )?)
+        })?;
+        space.submit(shared, &mut turn, 1, &reader, "add")?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert_eq!(
+            store
+                .read(|s| s.scan_relation(space.relation("text")))?
+                .len(),
+            1
+        );
+        let rule = space.plan.rules.keys().next().unwrap();
+        let markers = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+        assert_eq!(markers.len(), 1);
+        let reason = Value::text(&"budget".into());
+        assert_eq!(
+            markers[0].fields[&11],
+            Value::Record([(0, reason), (1, Value::Bool(false))].into())
+        );
+        assert_eq!(markers[0].fields[&5], Value::Bytes(vec![]));
+        Ok(())
+    }
+
     /// Two instances of one pattern in a space, made by two people. A sender's
     /// change starts the event of its row, as the creator, also through a session
     /// that covers only this space. It starts no run of an agent and no call in the
@@ -25660,8 +25799,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::Direct).await?;
         check_rule_delivery(true, Role::Writer, AuthorityCase::Direct).await?;
-        // The creator of the instance may write, so the event is sent even if
-        // the person whose commit caused it may not.
+        // The creator can still store the stamp. The reader's act has no
+        // allowance for the request that accompanies it.
         check_rule_delivery(true, Role::Reader, AuthorityCase::Direct).await?;
         check_rule_delivery(true, Role::Reader, AuthorityCase::Agent).await?;
         Ok(())
@@ -26795,17 +26934,17 @@ export const Work=pattern((s:PatternState<State>)=>{
                 // The server has no agent for the run that started. The other one
                 // was refused in the next interval, because the person may only
                 // read by then.
-                // A run starts after its rule has read the rows, and nothing read
-                // them for this one.
+                // The rule still reads the rows for the reader. Its marker
+                // records the budget refusal without starting a request.
                 let next = Value::Int(4_000_000_000_000);
-                for (reason, refused) in [(NO_AGENT, false), ("role", true)] {
+                for (reason, refused) in [(NO_AGENT, false), ("budget", true)] {
                     let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
                     let row = row.unwrap();
                     let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
                     assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
                     assert_eq!(row.fields[&11], Value::Record(error.into()));
                 }
-                assert!(live.application.after_rule_read.is_some());
+                assert!(live.application.after_rule_read.is_none());
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],
@@ -26986,7 +27125,10 @@ export const Work=pattern((s:PatternState<State>)=>{
         let expected = Value::text(&if personal { "" } else { "42" }.into());
         assert_eq!(rows[0].fields[&stamp], expected);
         assert_eq!(*observed.lock().unwrap(), [expected]);
-        assert_eq!(calls.lock().unwrap().len(), usize::from(!personal));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            usize::from(!personal && role.can_write())
+        );
         assert!(!live.application.pending);
         {
             let event = live
@@ -27005,7 +27147,21 @@ export const Work=pattern((s:PatternState<State>)=>{
                 consumer
             };
             assert_eq!(event.principal, runner);
-            if personal && !role.can_write() || matches!(case, AuthorityCase::Revoked) {
+            if personal && role == Role::Reader {
+                assert!(event.outcome.applied());
+                let marker = RelationKey {
+                    lineage,
+                    relation: commonfabric_core_ir::plan::RelationId(
+                        plan.rules.keys().next().unwrap().0,
+                    ),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(marker))?;
+                assert_eq!(rows.len(), 1);
+                let error = [(0, Value::text(&"budget".into())), (1, Value::Bool(false))];
+                assert_eq!(rows[0].fields[&11], Value::Record(error.into()));
+                assert_eq!(rows[0].fields[&5], Value::Bytes(vec![]));
+            }
+            if matches!(case, AuthorityCase::Revoked) {
                 assert!(matches!(
                     event.outcome,
                     commonfabric_core_store::log::EventOutcome::Refused(_)

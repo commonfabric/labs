@@ -6,6 +6,7 @@ use super::{
     socket::{receive, signed_session, subscribe},
     stock::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
+        serve_work_for,
     },
     stock::{asked_by, fields, instantiate, scoped_for, work_for},
     support::{LIMIT, World, calls, held, says},
@@ -25,6 +26,7 @@ use commonfabric_core_store::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
+use std::time::Duration;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -372,13 +374,14 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
         ),
         ("return {", "return {\n    answers,"),
     ]);
-    let bench = Bench::start(&source, false).await;
+    // Every request takes durable writes in the queue and in Home. The first
+    // request and the delegation must both last until the last row arrives.
+    let wait = 4 * LIMIT;
+    let lifetime = LIMIT + wait;
+    let bench = Bench::start(&source, false, lifetime).await;
     let outcome = bench.press(1, &[], None).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
-    // Each request takes several durable writes in the queue and in the Home.
-    // The delegation must cover connecting and the entire wait for all rows.
-    let wait = 4 * LIMIT;
     let mut worker = scoped_for(
         bench.dir.path(),
         bench.serving.addr,
@@ -386,7 +389,7 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
         1,
         Some(&[]),
         Scope::ALL,
-        LIMIT + wait,
+        lifetime,
     )
     .await;
     let queued = timeout(wait, async {
@@ -511,7 +514,7 @@ async fn another_persons_press_gives_no_command() {
 /// number of the control.
 #[tokio::test]
 async fn an_agent_cannot_press_a_control_for_its_person() {
-    let mut bench = Bench::start(BAKERY, true).await;
+    let mut bench = Bench::start(BAKERY, true, 2 * LIMIT).await;
     let mut page = bench.open(1).await;
     let now = commonfabric_core_client::now();
     let link = Delegation::issue(
@@ -757,6 +760,7 @@ struct Bench {
     dir: tempfile::TempDir,
     plan: commonfabric_core_ir::plan::ExecutablePlan,
     queue: [u8; 32],
+    lifetime: Duration,
     serving: Deployment,
     owner: Client,
     requests: Address,
@@ -765,7 +769,7 @@ struct Bench {
 impl Bench {
     /// Everybody can read the space unless it is `private`, so a harness that
     /// reads only public values finds the requests.
-    async fn start(source: &str, private: bool) -> Self {
+    async fn start(source: &str, private: bool, lifetime: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
@@ -775,7 +779,7 @@ impl Bench {
         }
         let queue = install_queue(root);
         home(root);
-        let serving = serve_work(root, queue, CreationPolicy::default()).await;
+        let serving = serve_work_for(root, queue, CreationPolicy::default(), lifetime).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -784,6 +788,7 @@ impl Bench {
             dir,
             plan,
             queue,
+            lifetime,
             serving,
             owner,
             requests,
@@ -797,7 +802,7 @@ impl Bench {
         self.serving.task.await.unwrap().unwrap();
         let root = self.dir.path();
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, self.queue, policy).await;
+        let serving = serve_work_for(root, self.queue, policy, self.lifetime).await;
         let owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, self.queue, "requests");
         Self {
@@ -863,7 +868,7 @@ impl Bench {
 }
 
 async fn run(case: Case) -> Ran {
-    let mut bench = Bench::start(&case.source, case.private).await;
+    let mut bench = Bench::start(&case.source, case.private, 2 * LIMIT).await;
     if let Some(author) = case.author {
         let mut writer = connect(bench.dir.path(), bench.serving.addr, author, author, &[]).await;
         let draft = json!({"text": case.shown[0]});

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use crate::{
     Fuel, bytes,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
-    markdown,
+    mail, markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     time_zone,
@@ -43,6 +43,8 @@ pub enum Shape {
     RecordRest,
     Array(&'static Shape),
     Optional(&'static Shape),
+    /// A field that a record can lack.
+    OptionalField(&'static Shape),
     Nullable(&'static Shape),
     Record(&'static [Shape]),
     Either(&'static Shape, &'static Shape),
@@ -191,6 +193,25 @@ const HOMOGENEOUS_RECORD: Shape = RecordOf(&ITEM);
 const TEST_NUMBER: Shape = Either(&Number, &Optional(&Number));
 const OPTIONAL_STRING: Shape = Optional(&String);
 const STRINGS: Shape = Array(&String);
+const TEXT_FIELD: Shape = OptionalField(&String);
+const ADDRESSES: Shape = Array(&Record(&[String, TEXT_FIELD]));
+const MAIL: Shape = Record(&[
+    Array(&Record(&[Bytes, TEXT_FIELD, TEXT_FIELD, String])),
+    ADDRESSES,
+    ADDRESSES,
+    TEXT_FIELD,
+    ADDRESSES,
+    Array(&Record(&[String, String])),
+    TEXT_FIELD,
+    STRINGS,
+    TEXT_FIELD,
+    STRINGS,
+    STRINGS,
+    ADDRESSES,
+    TEXT_FIELD,
+    TEXT_FIELD,
+    ADDRESSES,
+]);
 #[cfg(feature = "text")]
 const MATCH: Shape = Record(&[Array(&OPTIONAL_STRING), Number, Input, RegExpGroups]);
 
@@ -229,7 +250,7 @@ impl BootstrapLibraryOp {
     /// Reports whether the browser build leaves the operation out. Then only a
     /// handler can use it, and the browser does not predict that handler.
     pub fn server_only(id: u32) -> bool {
-        id == Self::HtmlToMarkdown as u32
+        [Self::HtmlToMarkdown as u32, Self::ParseMail as u32].contains(&id)
     }
 
     /// For an operation that only chooses and orders the elements of an array,
@@ -469,6 +490,7 @@ profile! {
             Ok(time_zone::instant(&text(&args, 0)?, number(&args, 1)?, start, fuel)?
                 .map_or(collections::UNDEFINED, Data::number))
         });
+    119 => ParseMail [Bytes] [] None, MAIL, None, Execute::Direct(mail::parse);
 }
 
 /// Looks up an operation by its portable profile ID.

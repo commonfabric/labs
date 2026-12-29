@@ -956,3 +956,112 @@ async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
     assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
     app.shutdown().await;
 }
+
+const TASKS: &str = r#"
+import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Line { title: string; done: boolean }
+interface State { lines: Default<Line[], []>; total: Default<number, 42> }
+const add = handler<void, State>((_, s) => {
+  s.lines.push({title:"milk", done:true});
+  s.lines.push({title:"rice", done:false});
+});
+const count = handler<void, State>((_, s) => {
+  s.total = 99;
+  s.total = s.lines.length;
+});
+const finish = handler<void, State>((_, s) => {
+  for (const line of s.lines.filter(l => l.title === "rice")) line.done = true;
+});
+const clear = handler<void, State>((_, s) => {
+  for (const line of s.lines.filter(l => l.done)) s.lines.remove(line);
+});
+export default pattern((s: PatternState<State>) => ({[UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={count(s)}>Count</button>
+  <button onClick={finish(s)}>Finish</button>
+  <button onClick={clear(s)}>Clear completed</button>
+  <b>{s.total}</b>
+  {s.lines.map(line => <p>{line.title}{line.done ? " done" : ""}</p>)}
+</main>}));"#;
+
+/// A second press sees the rows that the first press has left, before
+/// either answer. A seek sees the same complete list as a scan.
+#[tokio::test]
+async fn a_page_counts_and_edits_a_complete_list_before_the_answer() {
+    let mut app = Harness::install(compile(TASKS), &[1]).await;
+    let empty = app.submit(0, click("Count"));
+    assert_eq!(empty.predicted.one("b").text, "0");
+    app.settle(empty).await;
+    app.fire(0, click("Add")).await;
+    let clear = app.submit(0, click("Clear completed"));
+    assert_eq!(texts(&clear.predicted, "p"), ["rice"]);
+    let count = app.submit(0, click("Count"));
+    assert_eq!(count.predicted.one("b").text, "1");
+    app.settle(clear).await;
+    app.settle(count).await;
+    let finish = app.submit(0, click("Finish"));
+    assert_eq!(texts(&finish.predicted, "p"), ["rice done"]);
+    app.settle(finish).await;
+    app.reload(0).await;
+    assert_eq!(texts(app.view(0), "p"), ["rice done"]);
+    assert_eq!(app.view(0).one("b").text, "1");
+    app.shutdown().await;
+}
+
+/// The count must wait once a finished view replaces the rows. The write
+/// before the scan does not appear either.
+#[tokio::test]
+async fn a_page_stops_counting_when_the_list_outgrows_its_hold() {
+    let source = TASKS.replace(
+        r#"s.lines.push({title:"rice", done:false});"#,
+        r#"for (let i = 0; i < 50; i++) s.lines.push({title:"rice", done:false});"#,
+    );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    assert_eq!(texts(app.view(0), "p").len(), 51);
+    let count = app.submit(0, click("Count"));
+    assert!(count.event.is_some());
+    assert_eq!(count.predicted.one("b").text, "42");
+    app.settle(count).await;
+    assert_eq!(app.view(0).one("b").text, "51");
+    let finish = app.submit(0, click("Finish"));
+    assert_eq!(texts(&finish.predicted, "p")[1], "rice");
+    app.settle(finish).await;
+    assert_eq!(texts(app.view(0), "p")[1], "rice done");
+    app.shutdown().await;
+}
+
+/// A list can grow between the two executions. The server needs the draft
+/// from the press even though the page did not reach the read.
+#[tokio::test]
+async fn a_count_that_changes_before_the_commit_keeps_the_draft() {
+    let source = TASKS
+        .replace("type Default,", "type Default, type PerSession,")
+        .replace(
+            "interface State {",
+            "interface State { draft: PerSession<Default<number, 0>>;",
+        )
+        .replace(
+            "const count =",
+            "const typeDraft = handler<void, State>((_, s) => { s.draft = 7; }); const count =",
+        )
+        .replace(
+            "<main>",
+            "<main><button onClick={typeDraft(s)}>Type</button>",
+        )
+        .replace(
+            "s.total = s.lines.length;",
+            "if (s.lines.length > 0) s.total = s.draft;",
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, click("Type")).await;
+    let count = app.submit(0, click("Count"));
+    assert_eq!(count.predicted.one("b").text, "99");
+    app.fire(1, click("Add")).await;
+    assert!(matches!(
+        app.settle(count).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(0).one("b").text, "7");
+    app.shutdown().await;
+}

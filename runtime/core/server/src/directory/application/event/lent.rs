@@ -17,6 +17,7 @@ pub(in crate::directory::application) type Borrowed = BTreeMap<RelationId, [u8; 
 pub(super) struct Lender {
     pub instance: [u8; 32],
     pub installed: InstancePlan,
+    pub configured: bool,
 }
 
 /// The owner of each lent list, or why this event cannot write to the list.
@@ -40,6 +41,12 @@ pub(super) fn written(lenders: Lenders, overlay: &EventOverlay) -> Vec<([u8; 32]
     let deletes = overlay.deletes.iter().map(|(key, _)| key.relation);
     let relations = upserts
         .chain(deletes)
+        .chain(
+            overlay
+                .personal_columns
+                .iter()
+                .map(|((key, _), _)| key.relation),
+        )
         .collect::<std::collections::BTreeSet<_>>();
     let mut owners = BTreeMap::new();
     for (relation, lender) in lenders {
@@ -193,6 +200,7 @@ impl Execution<'_> {
         let lender = Lender {
             instance,
             installed: *installed,
+            configured,
         };
         Ok((lent, lender))
     }

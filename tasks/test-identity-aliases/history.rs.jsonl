@@ -1,0 +1,1 @@
+{"date": "2026-12-29", "from": {"k": "unit", "s": "core", "n": "runtime/core/store/tests/history.rs::recovery_refuses_all_failing_fields"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/store/tests/history.rs::undo_checks_the_live_floor_and_recovery_keeps_the_recorded_evidence"}}

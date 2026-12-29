@@ -412,18 +412,14 @@ async function profile(enabled: boolean) {
               });
               expect(again.kind).toBe("committed");
               const result = await bea.read(ids.chat, "[UI]");
-              if (enabled) {
-                expect(result.ui?.text).toContain("Soup leads, 1 to 0");
-              } else expect(result.kind).toBe("refusal");
+              expect(result.ui?.text).toContain("Soup leads, 1 to 0");
               const ballot = await bea.read(linked, "[UI]");
               const second = ballot.ui?.refs.find((r) => r !== choice);
               if (!second) throw new Error("Missing Salad");
-              if (enabled) {
-                expect(
-                  result.dom?.buttons.filter((b) => b === "Vote for Salad"),
-                ).toHaveLength(2);
-                await bea.read(ids.chat, "[UI]");
-              }
+              expect(
+                result.dom?.buttons.filter((b) => b === "Vote for Salad"),
+              ).toHaveLength(2);
+              if (enabled) await bea.read(ids.chat, "[UI]");
               const answer = enabled
                 ? await bea.click("Vote for Salad")
                 : await bea.invoke(linked, "vote", {
@@ -436,16 +432,14 @@ async function profile(enabled: boolean) {
               expect(tally.dom?.text).toContain("Soup 1");
               expect(tally.dom?.text).toContain("Salad 1");
               const updated = await ada.read(ids.chat, "[UI]");
-              if (enabled) {
-                if ("instance" in answer) expect(answer.instance).toBe(linked);
-                // Check each body independently of the repeated list summaries.
-                expect(updated.dom?.text.match(/Soup 1 Vote for Soup/g))
-                  .toHaveLength(2);
-                expect(updated.dom?.text.match(/Salad 1 Vote for Salad/g))
-                  .toHaveLength(2);
-                expect(updated.ui?.text.filter((t) => t === "Tied at 1").length)
-                  .toBeGreaterThanOrEqual(2);
-              }
+              if ("instance" in answer) expect(answer.instance).toBe(linked);
+              // Check each body independently of the repeated list summaries.
+              expect(updated.dom?.text.match(/Soup 1 Vote for Soup/g))
+                .toHaveLength(2);
+              expect(updated.dom?.text.match(/Salad 1 Vote for Salad/g))
+                .toHaveLength(2);
+              expect(updated.ui?.text.filter((t) => t === "Tied at 1").length)
+                .toBeGreaterThanOrEqual(2);
               const privatePoll = await ada.invoke(id, "create", true);
               expect(privatePoll.kind).toBe("committed");
               const privateRow = privatePoll.minted![0].id;
@@ -870,35 +864,33 @@ async function profile(enabled: boolean) {
           expect(post.kind, name).toBe("committed");
           const result = await ada.read(ids.chat, "[UI]");
           reads.push({ name, post: post.kind, ui: result });
-          if (enabled) {
-            expect(result.kind, name).toBe("first");
-            expect(result.wasmEdits, name).toBeGreaterThan(0);
-            expect(result.paintBytes, name).toBeGreaterThan(0);
-            if (name === "text") {
-              expect(result.dom?.text).toContain("Lunch on Friday");
-              for (const button of ["Offer help", "Co-sign", "Quote"]) {
-                expect(result.dom!.buttons.filter((b) => b === button))
-                  .toHaveLength(3);
-              }
-            }
-            if (name === "secondTask") {
-              expect(result.dom?.text).toContain("Book a table");
-              expect(result.dom?.text).toContain("Bring napkins");
-              expect(result.dom?.text).toContain("Done");
-              expect(result.dom?.buttons).toContain("Mark done");
-              const finish = await ada.click("Mark done");
-              expect(finish.kind).toBe("committed");
-              expect(finish.instance).toBe(ids.secondTask);
-              const done = await bea.read(ids.secondTask, "done");
-              expect(done.values).toEqual([{ kind: "bool", value: true }]);
-              reads.push({ name, finish, via: "Chat", done });
-            }
-            if (name === "sticker") expect(result.dom?.text).toContain("★");
-            if (name === "checklist") {
-              expect(result.dom?.buttons).toContain("○ Cups");
+          expect(result.kind, name).toBe("first");
+          expect(result.wasmEdits, name).toBeGreaterThan(0);
+          expect(result.paintBytes, name).toBeGreaterThan(0);
+          if (name === "text") {
+            expect(result.dom?.text).toContain("Lunch on Friday");
+            for (const button of ["Offer help", "Co-sign", "Quote"]) {
+              expect(result.dom!.buttons.filter((b) => b === button))
+                .toHaveLength(3);
             }
           }
-          if (enabled && name === "poll") {
+          if (name === "secondTask") {
+            expect(result.dom?.text).toContain("Book a table");
+            expect(result.dom?.text).toContain("Bring napkins");
+            expect(result.dom?.text).toContain("Done");
+            expect(result.dom?.buttons).toContain("Mark done");
+            const finish = await ada.click("Mark done");
+            expect(finish.kind).toBe("committed");
+            expect(finish.instance).toBe(ids.secondTask);
+            const done = await bea.read(ids.secondTask, "done");
+            expect(done.values).toEqual([{ kind: "bool", value: true }]);
+            reads.push({ name, finish, via: "Chat", done });
+          }
+          if (name === "sticker") expect(result.dom?.text).toContain("★");
+          if (name === "checklist") {
+            expect(result.dom?.buttons).toContain("○ Cups");
+          }
+          if (name === "poll") {
             expect(result.ui?.text).toContain("Tied at 1");
           }
         }
@@ -909,68 +901,64 @@ async function profile(enabled: boolean) {
         for (const p of plans) expect(after.get(p.lock.lineage)).toBe(p.hash);
         expect(new Map(await ada.catalog(9))).toEqual(instances);
 
-        if (enabled) {
-          const seen = new Set(instances.keys());
-          for (
-            const button of ["Co-sign", "Offer help", "Offer help", "Quote"]
-          ) {
-            const before = await ada.read(ids.chat, "[UI]");
-            expect(before.dom?.buttons).toContain(button);
-            const drafts = before.dom!.buttons.filter((b) =>
-              b === "Cancel"
-            ).length;
-            const opened = await ada.click(button);
-            expect(opened.kind, button).toBe("committed");
-            expect(opened.instance).toBe(ids.chat);
-            const draft = await ada.read(ids.chat, "[UI]");
-            expect(draft.dom?.buttons.filter((b) => b === "Cancel"))
-              .toHaveLength(drafts + 1);
-            const other = await bea.read(ids.chat, "[UI]");
-            expect(other.kind).toBe("first");
-            expect(other.dom?.buttons).not.toContain("Cancel");
-            expect(other.dom?.buttons).not.toContain("Sign");
-            const created = (await ada.catalog(9)).filter(([id]) =>
-              !seen.has(id)
-            );
-            expect(created).toHaveLength(1);
-            seen.add(created[0][0]);
-            reads.push({
-              name: "picker",
-              button,
-              opened,
-              draft,
-              created: created[0],
-              other: other.kind,
-              otherControls: other.dom?.buttons,
-            });
-            if (button === "Co-sign") {
-              expect(draft.dom?.buttons).toContain("Sign");
-              const result = await ada.click("Sign");
-              expect(result.instance).toBe(created[0][0]);
-              reads.push({ name: "publish", result });
-              await ada.read(ids.chat, "[UI]");
-            }
-            const cancel = await ada.click("Cancel", drafts);
-            expect(cancel.instance).toBe(ids.chat);
-            const after = await ada.read(ids.chat, "[UI]");
-            expect(after.kind).toBe("first");
-            const remaining = after.dom!.buttons.filter((b) =>
-              b === "Cancel"
-            ).length;
-            expect(cancel.kind).toBe("committed");
-            expect(remaining).toBe(drafts);
-            reads.push({ name: "cancel", button, cancel, remaining });
+        const seen = new Set(instances.keys());
+        for (
+          const button of ["Co-sign", "Offer help", "Offer help", "Quote"]
+        ) {
+          const before = await ada.read(ids.chat, "[UI]");
+          expect(before.dom?.buttons).toContain(button);
+          const drafts = before.dom!.buttons.filter((b) =>
+            b === "Cancel"
+          ).length;
+          const opened = await ada.click(button);
+          expect(opened.kind, button).toBe("committed");
+          expect(opened.instance).toBe(ids.chat);
+          const draft = await ada.read(ids.chat, "[UI]");
+          expect(draft.dom?.buttons.filter((b) => b === "Cancel"))
+            .toHaveLength(drafts + 1);
+          const other = await bea.read(ids.chat, "[UI]");
+          expect(other.kind).toBe("first");
+          expect(other.dom?.buttons).not.toContain("Cancel");
+          expect(other.dom?.buttons).not.toContain("Sign");
+          const created = (await ada.catalog(9)).filter(([id]) =>
+            !seen.has(id)
+          );
+          expect(created).toHaveLength(1);
+          seen.add(created[0][0]);
+          reads.push({
+            name: "picker",
+            button,
+            opened,
+            draft,
+            created: created[0],
+            other: other.kind,
+            otherControls: other.dom?.buttons,
+          });
+          if (button === "Co-sign") {
+            expect(draft.dom?.buttons).toContain("Sign");
+            const result = await ada.click("Sign");
+            expect(result.instance).toBe(created[0][0]);
+            reads.push({ name: "publish", result });
+            await ada.read(ids.chat, "[UI]");
           }
+          const cancel = await ada.click("Cancel", drafts);
+          expect(cancel.instance).toBe(ids.chat);
+          const after = await ada.read(ids.chat, "[UI]");
+          expect(after.kind).toBe("first");
+          const remaining = after.dom!.buttons.filter((b) =>
+            b === "Cancel"
+          ).length;
+          expect(cancel.kind).toBe("committed");
+          expect(remaining).toBe(drafts);
+          reads.push({ name: "cancel", button, cancel, remaining });
         }
         const notePost = await ada.invoke(ids.chat, "post", {
           instance: ids.note,
         });
         expect(notePost.kind).toBe("committed");
-        reads.push({
-          name: "note",
-          post: notePost.kind,
-          ui: await ada.read(ids.chat, "[UI]"),
-        });
+        const withNote = await ada.read(ids.chat, "[UI]");
+        expect(withNote.kind).toBe("refusal");
+        reads.push({ name: "note", post: notePost.kind, ui: withNote });
         const planner = plans.find((p) => p.name === "planner")!;
         // Later installations can retire the original browser session.
         // Observe the row on the session that will submit it.
@@ -1013,7 +1001,6 @@ async function profile(enabled: boolean) {
           serverBuild,
           requested: {
             release_by_gesture: enabled,
-            skip_for_integrity: enabled,
           },
           effectiveSettings:
             await (await fetch(url + "/api/composition-policy")).json(),
@@ -1030,12 +1017,9 @@ async function profile(enabled: boolean) {
             "Task state isolation, Checklist toggle, Note stamp activity",
             "Bea title before rename, fresh subscription, reload and Link",
             "Wasm cold paints and checked browser DOM",
-            ...(enabled
-              ? [
-                "Repeated Poll vote through Chat, mounted Task completion and Sticker",
-                "Picker creation, private controls, Sign and Cancel attempts",
-              ]
-              : []),
+            "Mounted Task completion and Sticker",
+            "Picker creation, private controls, Sign and Cancel attempts",
+            enabled ? "Repeated Poll vote through Chat" : "Direct Poll vote",
           ],
           gesture_release_exercised: false,
           inferredPasses: [],
@@ -1062,9 +1046,7 @@ async function profile(enabled: boolean) {
             sharedNote: control,
           },
           blocked: {
-            K: enabled
-              ? "Partial viewer controls and restricted bodies"
-              : "Strict provider blocks populated Chat",
+            K: "Partial viewer controls and restricted bodies",
             R: "Publication and adoption incomplete",
             S: "Standalone Note controls, no shared editor in Chat",
             W: "Mixed window incomplete, scale and counters unavailable",
@@ -1089,7 +1071,7 @@ async function profile(enabled: boolean) {
 describe("T-VERIFY-5 browser boundaries", { ignore: unitOnly }, () => {
   for (const enabled of [false, true]) {
     it(
-      "probes the signed directory with both settings requested " +
+      "probes the signed directory with gesture release requested " +
         (enabled ? "on" : "off"),
       () => profile(enabled),
     );

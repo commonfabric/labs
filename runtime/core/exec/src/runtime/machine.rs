@@ -333,11 +333,12 @@ impl InputFuel {
         paid
     }
 
-    /// The work of reading a text: the walk before the operation, and one unit
-    /// for each UTF-16 code unit.
+    /// The work of reading a text or bytes: the walk before the operation, and
+    /// one unit for each UTF-16 code unit or byte.
     fn reading(value: &Value) -> u64 {
         let (bytes, units) = match value {
             Value::Text(text) => (text.index_key().len(), text.units()),
+            Value::Bytes(bytes) => (bytes.0.len(), bytes.0.len()),
             Value::Opaque(item) => (
                 item.0.len(),
                 std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),
@@ -1003,11 +1004,11 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
-    /// Lets an event pay for reading the text that it carries. Returns what the
-    /// text could still pay.
-    fn parses(&mut self, text: &Datum) -> u64 {
-        let allowed = self.input.allowed(text);
-        let paid = self.input.spend(text, InputFuel::reading(&text.value));
+    /// Lets an event pay for reading the text or bytes that it carries.
+    /// Returns the unused allowance for that input.
+    fn parses(&mut self, input: &Datum) -> u64 {
+        let allowed = self.input.allowed(input);
+        let paid = self.input.spend(input, InputFuel::reading(&input.value));
         self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
         allowed - paid
     }
@@ -1070,6 +1071,19 @@ impl<'p> Machine<'p, '_, '_> {
             return Err(Failure::value_bytes());
         }
         self.allocate(value.allocation_bytes())
+    }
+
+    /// Counts the values inside a new one, which `allocate_value` leaves out.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn allocate_children(&mut self, value: &Value) -> Step<()> {
+        let mut parents = vec![value];
+        while let Some(value) = parents.pop() {
+            for child in value.children() {
+                self.allocate(child.value.allocation_bytes())?;
+                parents.push(&child.value);
+            }
+        }
+        Ok(())
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
