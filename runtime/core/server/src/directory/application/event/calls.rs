@@ -14,7 +14,7 @@ use crate::{
         routing::{RuleCause, RuleWriter},
         views::members_label,
     },
-    exec_core::Retry,
+    exec_core::{Retry, answers::Asked},
     interconnect::GateRefusal,
     persistence,
 };
@@ -65,6 +65,8 @@ struct Caller {
     peer: Weak<Peer>,
     message: EventMessage,
     edits: Option<Edits>,
+    /// Only the original sender can recover the values when its page is gone.
+    asked: Option<Asked>,
 }
 
 /// Changes to a view's session state by a handler that made a call. They
@@ -1060,7 +1062,7 @@ impl Live {
             return Ok(false);
         };
         let callers = self.application.calls.callers.entry(sequence).or_default();
-        callers.retain(|caller| caller.peer.strong_count() != 0);
+        callers.retain(|caller| caller.asked.is_some() || caller.peer.strong_count() != 0);
         if !callers
             .iter()
             .any(|caller| caller.peer.upgrade().is_some_and(|p| p.id == peer.id))
@@ -1069,6 +1071,7 @@ impl Live {
                 peer: self.application.writer.clone(),
                 message: message.clone(),
                 edits: None,
+                asked: None,
             });
         }
         Ok(true)
@@ -1160,12 +1163,17 @@ impl Live {
         calls
             .makers
             .insert(sequence, self.application.writer.clone());
+        let asked = edits
+            .as_ref()
+            .and_then(|edits| edits.returned.as_ref())
+            .and_then(|_| Asked::by(&peer.verified, peer.session.principal, message));
         calls.callers.insert(
             sequence,
             vec![Caller {
                 peer: self.application.writer.clone(),
                 message: message.clone(),
                 edits,
+                asked,
             }],
         );
         Ok((self, None))
@@ -1640,18 +1648,30 @@ impl Live {
             .ok_or("Missing ingress reservation")?;
         let mut callers = Vec::new();
         let mut author = None;
-        for caller in self
+        let mut recovery = None;
+        let mut waiting = self
             .application
             .calls
             .callers
             .remove(&sequence)
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        for caller in &mut waiting {
+            // A closed view receives no edits. Its tab can still ask for the
+            // answer with the original key after the call commits (CLIENT-144).
+            if let Some(asked) = caller.asked
+                && let Some(kept) = caller
+                    .edits
+                    .as_ref()
+                    .and_then(|edits| edits.returned.as_ref())
+            {
+                recovery = Some((asked, kept.clone(), &caller.message));
+            }
             let Some(peer) = caller.peer.upgrade() else {
                 continue;
             };
             if let Some(edits) = caller
                 .edits
+                .take()
                 .and_then(|edits| edits.resume(self.engine.as_mut(), &peer, call.caller, sequence))
             {
                 author = Some(Author {
@@ -1660,7 +1680,7 @@ impl Live {
                     edits,
                 });
             }
-            callers.push((peer, caller.message));
+            callers.push((peer, &caller.message));
         }
         let mut frames = BTreeMap::new();
         let outcome = match admission {
@@ -1721,7 +1741,19 @@ impl Live {
                     settings,
                     author.as_mut(),
                 )?;
-                report.outcomes.into_iter().last().map(|(_, o)| o)
+                let outcome = report.outcomes.into_iter().last().map(|(_, o)| o);
+                if let Some(EventOutcome::Invocation { receipt, .. }) = &outcome
+                    && matches!(receipt.disposition, Disposition::Committed { .. })
+                    && let Some((asked, kept, message)) = recovery
+                    && self
+                        .application
+                        .receipts
+                        .always_shown(self.core.store(), message)?
+                    && let Some(directory) = self.application.directory.upgrade()
+                {
+                    directory.answers.keep(asked, kept);
+                }
+                outcome
             }
             Admission::Redelivery { outcome, .. } => {
                 author = None;
@@ -1745,9 +1777,9 @@ impl Live {
         for (peer, message) in callers {
             let mut outcome = Outcome::Receipt(receipt.clone());
             self.application
-                .filter_receipt(self.core.store(), &peer, &message, &mut outcome)?;
+                .filter_receipt(self.core.store(), &peer, message, &mut outcome)?;
             let reply = crate::protocol::EventOutcome {
-                client_event_id: message.client_event_id,
+                client_event_id: message.client_event_id.clone(),
                 kind: outcome,
             };
             replies.push((peer, reply));
@@ -1838,9 +1870,6 @@ impl Live {
         {
             if !self.application.receipts.always_shown(&store, message)? {
                 edits.returned = None;
-            }
-            if let Some(kept) = &edits.returned {
-                self.application.keep_answer(peer, message, kept);
             }
             if let Some(engine) = &mut self.engine {
                 engine.commit_controls(
