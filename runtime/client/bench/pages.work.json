@@ -25,7 +25,7 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 108205,
+      "bytes": 70252,
       "rows": 114,
       "syncs": 0,
       "transactions": 0
@@ -42,7 +42,7 @@
   },
   "topics": {
     "load": {
-      "bytes": 131399,
+      "bytes": 85983,
       "rows": 118,
       "syncs": 0,
       "transactions": 0
@@ -80,7 +80,7 @@
   },
   "lunch-poll": {
     "load": {
-      "bytes": 146364,
+      "bytes": 77971,
       "rows": 108,
       "syncs": 0,
       "transactions": 0
@@ -118,7 +118,7 @@
   },
   "shared-note": {
     "load": {
-      "bytes": 157368,
+      "bytes": 98982,
       "rows": 117,
       "syncs": 0,
       "transactions": 0
@@ -180,7 +180,7 @@
   },
   "project-list": {
     "load": {
-      "bytes": 144313,
+      "bytes": 82776,
       "rows": 106,
       "syncs": 0,
       "transactions": 0
@@ -235,7 +235,7 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 93724,
+      "bytes": 72920,
       "rows": 130,
       "syncs": 0,
       "transactions": 0
@@ -273,7 +273,7 @@
   },
   "long-list": {
     "load": {
-      "bytes": 79694,
+      "bytes": 70768,
       "rows": 129,
       "syncs": 0,
       "transactions": 0
@@ -349,7 +349,7 @@
   },
   "cuttings": {
     "load": {
-      "bytes": 460893,
+      "bytes": 123278,
       "rows": 121,
       "syncs": 0,
       "transactions": 0
@@ -357,14 +357,14 @@
     "presses": {
       "Jam jar": {
         "local": false,
-        "bytes": 9843,
+        "bytes": 7301,
         "rows": 32,
         "syncs": 1,
         "transactions": 1
       },
       "Clay pot": {
         "local": false,
-        "bytes": 9843,
+        "bytes": 7292,
         "rows": 32,
         "syncs": 1,
         "transactions": 1
@@ -373,7 +373,7 @@
   },
   "do-you-know-anyone-notebook": {
     "load": {
-      "bytes": 115550,
+      "bytes": 76184,
       "rows": 109,
       "syncs": 0,
       "transactions": 0
@@ -397,7 +397,7 @@
   },
   "do-you-know-anyone": {
     "load": {
-      "bytes": 120637,
+      "bytes": 76918,
       "rows": 114,
       "syncs": 0,
       "transactions": 0
@@ -406,7 +406,7 @@
   },
   "laundry-room": {
     "load": {
-      "bytes": 430015,
+      "bytes": 116886,
       "rows": 117,
       "syncs": 0,
       "transactions": 0
@@ -468,7 +468,7 @@
   },
   "line-4-blank-network": {
     "load": {
-      "bytes": 428562,
+      "bytes": 95291,
       "rows": 129,
       "syncs": 0,
       "transactions": 0
@@ -516,7 +516,7 @@
   },
   "nine-assumptions": {
     "load": {
-      "bytes": 240305,
+      "bytes": 76927,
       "rows": 120,
       "syncs": 0,
       "transactions": 0
@@ -525,7 +525,7 @@
   },
   "nine-part-machine": {
     "load": {
-      "bytes": 154614,
+      "bytes": 76646,
       "rows": 111,
       "syncs": 0,
       "transactions": 0
@@ -533,7 +533,7 @@
     "presses": {
       "Take the covers off": {
         "local": true,
-        "bytes": 10464,
+        "bytes": 6634,
         "rows": 26,
         "syncs": 1,
         "transactions": 1
@@ -549,7 +549,7 @@
   },
   "nine-part-machine-box-office": {
     "load": {
-      "bytes": 78507,
+      "bytes": 71482,
       "rows": 108,
       "syncs": 0,
       "transactions": 0
@@ -558,7 +558,7 @@
   },
   "oat-milk-court": {
     "load": {
-      "bytes": 257995,
+      "bytes": 96770,
       "rows": 117,
       "syncs": 0,
       "transactions": 0
@@ -567,7 +567,7 @@
   },
   "one-paragraph": {
     "load": {
-      "bytes": 182523,
+      "bytes": 81576,
       "rows": 116,
       "syncs": 0,
       "transactions": 0
@@ -576,7 +576,7 @@
   },
   "oven-2-is-lying": {
     "load": {
-      "bytes": 281301,
+      "bytes": 79085,
       "rows": 132,
       "syncs": 0,
       "transactions": 0
@@ -585,7 +585,7 @@
   },
   "shadow-line": {
     "load": {
-      "bytes": 163392,
+      "bytes": 79765,
       "rows": 114,
       "syncs": 0,
       "transactions": 0
@@ -609,7 +609,7 @@
   },
   "snowed-at-christmas": {
     "load": {
-      "bytes": 379956,
+      "bytes": 107125,
       "rows": 124,
       "syncs": 0,
       "transactions": 0
@@ -631,7 +631,7 @@
       },
       "Every Christmas": {
         "local": true,
-        "bytes": 12960,
+        "bytes": 7826,
         "rows": 16,
         "syncs": 0,
         "transactions": 0
@@ -645,7 +645,7 @@
       },
       "One week": {
         "local": true,
-        "bytes": 21118,
+        "bytes": 9538,
         "rows": 16,
         "syncs": 0,
         "transactions": 0

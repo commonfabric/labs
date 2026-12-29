@@ -5,7 +5,7 @@ import {
   FrameReader,
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
-import { hasRoute, routeFrame } from "../protocol/codec.ts";
+import { hasRoute, isEditorMessage, routeFrame } from "../protocol/codec.ts";
 import {
   decodeControl,
   encodeControl,
@@ -398,8 +398,13 @@ class Wire {
   #draining = false;
   #stopped = false;
   #share = true;
-  readonly #incoming: { bytes: Bytes; arrived: number }[] = [];
+  // A set preserves arrival order and lets a long burst of editor
+  // updates drain without shifting the remaining messages each time.
+  readonly #incoming = new Set<
+    { bytes: Bytes; arrived: number; editor: boolean }
+  >();
   #incomingBytes = 0;
+  #incomingDeliveries = 0;
 
   /** Constructs an instance on a new physical socket. */
   constructor(
@@ -410,7 +415,7 @@ class Wire {
     this.#changed = changed;
     socket.binaryType = "arraybuffer";
     socket.addEventListener("close", () => {
-      if (!this.#incoming.length) this.stop(true);
+      if (!this.#incoming.size) this.stop(true);
     });
     socket.addEventListener("message", ({ data }) => {
       if (this.#stopped || this.#draining) return;
@@ -419,23 +424,24 @@ class Wire {
           throw new TypeError("Expected binary reply");
         }
         const bytes = new Uint8Array(data);
-        if (!this.#incoming.length && bytes[0] !== 0) {
+        if (!this.#incoming.size && bytes[0] !== 0) {
           this.#receive(bytes);
           return;
         }
-        // Bound the backlog on the physical socket. Only the first
-        // message can also have an expanded copy.
+        // As in RowClientHost, the page can have more open editors
+        // than view deliveries. All packets count toward the byte limit.
+        const editor = bytes[0] !== 0 && isEditorMessage(bytes[5]);
         this.#incomingBytes += bytes.length;
+        if (!editor) this.#incomingDeliveries++;
         if (
           this.#incomingBytes > 2 * MAX_FRAME_BYTES ||
-          this.#incoming.length >= 256
+          this.#incomingDeliveries > 256
         ) {
           this.stop();
           return;
         }
-        if (this.#incoming.push({ bytes, arrived: performance.now() }) === 1) {
-          void this.#deliver();
-        }
+        this.#incoming.add({ bytes, arrived: performance.now(), editor });
+        if (this.#incoming.size === 1) void this.#deliver();
       } catch {
         this.stop();
       }
@@ -547,7 +553,7 @@ class Wire {
   stop(disconnected = false) {
     if (this.#stopped) return;
     this.#stopped = true;
-    this.#incoming.length = 0;
+    this.#incoming.clear();
     this.#socket.close();
     const opening = this.#opening;
     // An idle connection can expire between selecting it and the server
@@ -571,8 +577,8 @@ class Wire {
   /** Keeps later messages and the close event behind an expansion. */
   async #deliver() {
     try {
-      while (this.#incoming.length) {
-        const { bytes, arrived } = this.#incoming[0];
+      for (const message of this.#incoming) {
+        const { bytes, arrived, editor } = message;
         let frame = bytes;
         if (bytes[0] === 0) {
           if (
@@ -586,8 +592,9 @@ class Wire {
         }
         if (this.#stopped || this.#draining) return;
         this.#incomingBytes -= bytes.length;
+        if (!editor) this.#incomingDeliveries--;
         this.#receive(frame, arrived);
-        this.#incoming.shift();
+        this.#incoming.delete(message);
       }
       if (this.#socket.readyState === WebSocket.CLOSED) this.stop(true);
     } catch {

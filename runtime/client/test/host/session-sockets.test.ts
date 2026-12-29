@@ -461,6 +461,64 @@ describe("SessionSockets", () => {
         }
       });
 
+      it("keeps both sessions open through a burst of editor updates behind a compressed frame", async () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open();
+        const [remote] = peers;
+        remote.socket.protocol = "cf-row-v1.deflate";
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const done = Promise.withResolvers<void>();
+        a.channel.addEventListener("message", () => {
+          if (a.received.length === 3) done.resolve();
+        });
+        a.channel.onclose = () => done.reject(new Error("Lost the session"));
+        remote.deliver(await compress(encodeMessage(largeFrame)));
+        for (let seq = 1; seq <= 257; seq++) {
+          remote.deliver(encodeMessage({
+            kind: "snapshot",
+            session: 1,
+            seq: BigInt(seq),
+            subId: 1,
+            view: 2,
+            hole: seq,
+            version: 1n,
+            text: "Milk",
+          }));
+        }
+        remote.deliver(encodeMessage({ ...largeFrame, seq: 2n }));
+        await done.promise;
+        expect(b.received).toHaveLength(258);
+        expect(a.channel.readyState).toBe(WebSocket.OPEN);
+        expect(b.channel.readyState).toBe(WebSocket.OPEN);
+      });
+
+      it("counts editor updates against the byte limit during expansion", async () => {
+        const { open, peers } = fixture();
+        const { channel } = open();
+        const [remote] = peers;
+        remote.socket.protocol = "cf-row-v1.deflate";
+        remote.authenticate(0);
+        const frame = await compress(encodeMessage(largeFrame));
+        remote.deliver(frame);
+        const editor = encodeMessage({
+          kind: "snapshot",
+          seq: 1n,
+          subId: 1,
+          view: 2,
+          hole: 3,
+          version: 1n,
+          text: "x".repeat(32000),
+        });
+        const capacity = Math.floor(
+          (2 * MAX_FRAME_BYTES - frame.length) / editor.length,
+        );
+        for (let i = 0; i < capacity; i++) remote.deliver(editor);
+        expect(channel.readyState).toBe(WebSocket.OPEN);
+        remote.deliver(editor);
+        expect(channel.readyState).toBe(WebSocket.CLOSED);
+      });
+
       it("bounds the messages waiting for an expansion", async () => {
         const { open, peers } = fixture();
         const { channel, received } = open();
