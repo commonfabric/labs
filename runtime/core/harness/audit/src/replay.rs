@@ -801,3 +801,74 @@ impl Records {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_distinguishes_recipient_decisions_from_earlier_label_comparisons() {
+        let mut records = Records {
+            passages: Default::default(),
+            grant: None,
+            snapshot: serde_json::from_str(include_str!(
+                "../../records/examples/Snapshot.session.json"
+            ))
+            .unwrap(),
+            events: vec![],
+            handles: serde_json::from_str(include_str!(
+                "../../records/examples/HandleTable.session.json"
+            ))
+            .unwrap(),
+            outputs: Default::default(),
+        };
+        let private = Label(kernel::Label {
+            confidentiality: vec![vec![kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        let mut decision = Decision {
+            check: Check::Destination,
+            subject: Subject::Call("order".into()),
+            reason: None,
+            warning: None,
+            verdict: Verdict::Allowed,
+            class: None,
+            raw: Some(DecisionBasis {
+                recipient: Some(Recipient::Deployment),
+                labels: vec![ComparedLabel {
+                    role: LabelRole::Conversation,
+                    label: private.clone(),
+                }],
+                ..Default::default()
+            }),
+        };
+        records.decision(&decision, 8).unwrap();
+        decision.raw.as_mut().unwrap().recipient = Some(Recipient::Everyone);
+        assert_eq!(
+            records.decision(&decision, 8),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+        decision.verdict = Verdict::Refused;
+        decision.class = Some(Class::new("destination").unwrap());
+        records.decision(&decision, 8).unwrap();
+
+        decision.raw.as_mut().unwrap().recipient = None;
+        decision.raw.as_mut().unwrap().labels.push(ComparedLabel {
+            role: LabelRole::Destination,
+            label: Label::default(),
+        });
+        for revision in [7, 8] {
+            assert_eq!(
+                records.decision(&decision, revision),
+                Err("AGENT-56: inconsistent recipient")
+            );
+        }
+        records.snapshot.schema.revision = 8;
+        records.decision(&decision, 7).unwrap();
+        decision.raw.as_mut().unwrap().labels[1].label = private;
+        assert_eq!(
+            records.decision(&decision, 7),
+            Err("AUD-21: verdict disagrees with basis")
+        );
+    }
+}

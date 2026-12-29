@@ -1644,6 +1644,21 @@ mod tests {
     }
 
     #[test]
+    fn a_service_failure_keeps_the_private_detail_out_of_the_reply() {
+        for failure in [
+            store_failed(StoreError::Failed("private detail".into())),
+            host_failed("private detail".into()),
+        ] {
+            assert_eq!(failure.boundary, Some(Boundary::Store));
+            assert!(
+                !serde_json::to_string(&failure)
+                    .unwrap()
+                    .contains("private detail")
+            );
+        }
+    }
+
+    #[test]
     fn a_working_directory_resolves_in_the_innermost_mount_that_holds_it() {
         let mounts = [
             mount("/host/all", "/"),

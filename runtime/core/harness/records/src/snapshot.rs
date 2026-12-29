@@ -350,3 +350,70 @@ impl Snapshot {
             })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Destination, Recipient};
+    use commonfabric_core_kernel::Recipient as KernelRecipient;
+    use serde_json::json;
+
+    const SESSION: &str = include_str!("../examples/Snapshot.session.json");
+
+    #[test]
+    fn forwarding_a_tool_input_outside_the_deployment_changes_its_recipient() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        assert!(session.loop_read("finish"));
+        assert!(!session.loop_read("save_note"));
+        assert!(session.command("finish").is_none());
+        assert_eq!(
+            session.command("save_note").unwrap().0.name.as_str(),
+            "save_note"
+        );
+        assert_eq!(session.profile.providers[0].recipient(), None);
+        let entry = &mut session.profile.providers[1];
+        for destination in [
+            Destination::ToolEndpoint {},
+            Destination::Site {
+                site: "https://example.com".into(),
+            },
+            Destination::OpenInternet {},
+        ] {
+            entry.destination = Some(destination);
+            assert_eq!(
+                entry.recipient().map(KernelRecipient::from),
+                Some(KernelRecipient::Everyone)
+            );
+        }
+        entry.destination = None;
+        assert_eq!(
+            entry.recipient().map(KernelRecipient::from),
+            Some(KernelRecipient::Service)
+        );
+    }
+
+    #[test]
+    fn an_old_snapshot_grants_no_private_access_even_to_a_future_child() {
+        let mut doc: Value = serde_json::from_str(SESSION).unwrap();
+        let endpoint = &mut doc["profile"]["providers"][1]["source"]["tool_endpoint"];
+        endpoint.as_object_mut().unwrap().remove("recipient");
+        endpoint["spaces"] = json!(["bakery"]);
+        doc["child_profiles"]["research"]["providers"] = doc["profile"]["providers"].clone();
+        assert!(!Snapshot::normalize_endpoints(&mut doc));
+        assert!(serde_json::from_value::<Snapshot>(doc.clone()).is_err());
+
+        doc["schema"]["revision"] = json!(8);
+        let mut malformed = doc.clone();
+        malformed["profile"]["providers"][1]["source"]["tool_endpoint"]["spaces"] = json!([42]);
+        assert!(Snapshot::normalize_endpoints(&mut malformed));
+        assert!(serde_json::from_value::<Snapshot>(malformed).is_err());
+
+        assert!(Snapshot::normalize_endpoints(&mut doc));
+        let snapshot: Snapshot = serde_json::from_value(doc).unwrap();
+        for profile in std::iter::once(&snapshot.profile).chain(snapshot.child_profiles.values()) {
+            let mut entry = profile.providers[1].clone();
+            entry.destination = None;
+            assert_eq!(entry.recipient(), Some(Recipient::Everyone));
+        }
+    }
+}

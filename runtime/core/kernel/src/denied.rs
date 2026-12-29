@@ -277,6 +277,19 @@ mod tests {
     }
 
     #[test]
+    fn a_delivered_value_can_go_to_a_service_but_keeps_its_readers_and_expiration() {
+        for restriction in [user("ada"), Atom::Expires(20)] {
+            let note = Label {
+                confidentiality: vec![vec![restriction]],
+                ..Label::default()
+            };
+            assert!(Recipient::Service.may_send(&note));
+            assert!(!Recipient::Everyone.may_send(&note));
+        }
+        assert!(Recipient::Everyone.may_send(&Label::default()));
+    }
+
+    #[test]
     fn a_rule_of_the_label_decides_for_the_person_and_for_everyone() {
         let reference = PolicyRef {
             module: [1; 32],
