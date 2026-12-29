@@ -448,7 +448,10 @@ export class RowMountVfs {
     }
     this.#opening ??= this.#options.reopen().then((peer) =>
       this.reconnect(peer)
-    ).finally(() => {
+    ).catch((error) => {
+      if (error instanceof MountError) this.#session.refuse(error);
+      throw error;
+    }).finally(() => {
       this.#opening = undefined;
     });
     await this.#opening;
