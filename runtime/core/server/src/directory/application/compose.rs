@@ -19,6 +19,8 @@ use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
 use commonfabric_core_kernel::Label;
+#[cfg(test)]
+use commonfabric_core_kernel::Recipient;
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -569,7 +571,7 @@ impl commonfabric_core_exec::eval::member::SourcePlan for QueryPlan {
 }
 
 impl Program {
-    pub(super) fn query_plan(
+    pub(crate) fn query_plan(
         &self,
         identity: Option<&Arc<SpaceIdentity>>,
     ) -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan> {
@@ -1396,7 +1398,7 @@ impl Live {
             reader,
             &mut host.world,
             &host.session,
-            (handle, interface, known),
+            (address.space, handle, interface, known),
             labels,
         )?;
         Some(projected.map(|()| ProviderExpiry(None)))
@@ -3200,7 +3202,15 @@ impl Live {
         if targets.is_empty() && !has_wishes {
             return Some(());
         }
-        let program = Program::load(self, installed)?;
+        let program = if let Some(read) = &mut current.publication {
+            Program::installed(
+                read.imports(self, installed.hash)?,
+                installed.hash,
+                installed.lock.as_deref()?,
+            )?
+        } else {
+            Program::load(self, installed)?
+        };
         let d = program.declaration();
         let person = self.path_reader(peer, None);
         let mut host = current.frame(installed.hash)?;
@@ -3922,6 +3932,16 @@ pub(super) struct Effects {
     pub destination: Option<([u8; 32], InstancePlan)>,
     /// The other instances whose lists this event changes, with their plans.
     pub lenders: Vec<([u8; 32], InstancePlan)>,
+
+    /// How many requests the event makes for a person, by the limit that they
+    /// count against.
+    pub asked: BTreeMap<
+        (
+            crate::connectors::Counted,
+            commonfabric_core_exec::roles::Payer,
+        ),
+        u32,
+    >,
     /// A call into another space, which is the event's only change.
     pub call: Option<super::event::calls::Outgoing>,
     /// The call whose outcome this event's batch records.
@@ -4981,8 +5001,13 @@ export const Note=pattern((s:PatternState<State>)=>{
 }
 
 #[cfg(test)]
-async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
-    foreign_windows(&private_note(scope), Check::Private { viewer, admitted }).await
+async fn private_generation(scope: &str, viewer: u8, recipient: Recipient) -> HostResult<()> {
+    let check = Check::Private {
+        viewer,
+        recipient,
+        reader: None,
+    };
+    foreign_windows(&private_note(scope), check).await
 }
 
 #[tokio::test]
@@ -4993,15 +5018,48 @@ async fn changing_a_window_activates_a_newly_eligible_request() -> HostResult<()
 #[tokio::test]
 async fn private_generation_uses_the_request_class() -> HostResult<()> {
     for scope in ["PerSpace", "PerUser"] {
-        private_generation(scope, 1, true).await?;
+        private_generation(scope, 1, Recipient::Service).await?;
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn private_generation_requires_both_sink_and_installer_clearance() -> HostResult<()> {
-    private_generation("PerSpace", 1, false).await?;
-    private_generation("PerUser", 2, true).await
+#[test]
+fn the_service_and_the_viewer_decide_about_private_generation() {
+    crate::directory::on_directory_stack(async || {
+        private_generation("PerSpace", 1, Recipient::Everyone).await?;
+        // Only this reader can see the note. The person who made the page cannot.
+        private_generation("PerUser", 2, Recipient::Service).await
+    });
+}
+
+/// A session can read for somebody else. The request then has the access of that
+/// person, also if the session may read the space itself.
+#[test]
+fn a_session_that_reads_for_a_person_asks_with_their_access() {
+    // Membership can make the delegate the current person. The note belongs
+    // to the issuer in both cases.
+    let note = r#"
+import {pattern,generateText,type PatternState,type Default,type Confidential,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={
+    authors:Principal[];
+    name:Confidential<Default<string,"Note">,readonly [UserRole<"authors">]>;
+};
+export const Note=pattern((s:PatternState<State>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??answer.error??"accepted"};
+});
+"#;
+    crate::directory::on_directory_stack(async || {
+        for member in [false, true] {
+            let check = Check::Private {
+                viewer: 1,
+                recipient: Recipient::Service,
+                reader: Some(member),
+            };
+            foreign_windows(note, check).await?;
+        }
+        Ok(())
+    });
 }
 
 #[tokio::test]
@@ -5024,9 +5082,7 @@ export const Note=pattern((s:PatternState<State>)=>{
 
 /// A model service that takes the prompts of these tests and nothing else.
 #[cfg(test)]
-pub(super) fn model_registry(
-    ceiling: commonfabric_core_kernel::Confidentiality,
-) -> HostResult<crate::connectors::Registry> {
+pub(super) fn model_registry(recipient: Recipient) -> HostResult<crate::connectors::Registry> {
     use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
     use commonfabric_core_exec::outbox::SinkSpec;
 
@@ -5060,7 +5116,7 @@ pub(super) fn model_registry(
     }
     let mut registry = Registry::default();
     let spec = SinkSpec {
-        ceiling,
+        recipient,
         ..test_service(7, true)
     };
     registry.register("model", std::time::Duration::from_secs(60), spec, Model(0))?;
@@ -5173,13 +5229,66 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
     foreign_windows(SHELF, Check::Triangle).await
 }
 
+/// Lets `delegate` read `space` for the issuer.
+#[cfg(test)]
+fn read_grant(issuer: u8, delegate: u8, space: Space) -> Vec<u8> {
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+    use socket::key;
+
+    let start = crate::lifecycle::now() / 1000 * 1000;
+    let scope = Scope {
+        spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+        role: Role::Reader,
+        further: false,
+        verbs: Covered::Only(vec![]),
+        reads: None,
+    };
+    let grant = ReadDelegation::issue(
+        &key(issuer),
+        key(delegate).did().clone(),
+        Some(key(99).did().clone()),
+        ReadsFor,
+        scope,
+        start,
+        Some(start + 60_000),
+    );
+    grant.unwrap().encode().unwrap()
+}
+
+/// A deployment in which nobody took a delegation back.
+#[cfg(test)]
+struct NoneRevoked;
+
+#[cfg(test)]
+impl crate::lifecycle::chain::Revocations for NoneRevoked {
+    fn revoked(
+        &self,
+        _: &commonfabric_core_identity::MlDsa65Did,
+        _: commonfabric_core_identity::DelegationId,
+        _: &commonfabric_core_identity::MlDsa65Did,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    fn record(
+        &self,
+        _: &commonfabric_core_identity::MlDsa65Did,
+        _: &commonfabric_core_identity::Target,
+    ) -> HostResult<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 enum Check {
     Intersecting,
     WindowDemand,
     Private {
         viewer: u8,
-        admitted: bool,
+        recipient: Recipient,
+        /// Whether the second person opens the page for the viewer, and whether
+        /// they are a reader of the space.
+        reader: Option<bool>,
     },
     Sender,
     Wave,
@@ -5215,6 +5324,9 @@ enum Check {
     Home {
         verb: &'static str,
     },
+    /// Opens a root and a page with a text editor while the space of the title
+    /// that they show is in use.
+    Queued,
     /// Two people see an instance that shows each of them the name in their own
     /// profile, and the space of one profile moves away.
     Profiles,
@@ -5334,6 +5446,18 @@ async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<(
     foreign_windows(page, Check::Home { verb: "sign" }).await
 }
 
+/// CLIENT-25. The browser asks for such a page again. A refusal would be final.
+#[test]
+fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() {
+    let marked = r#"
+import {pattern, handler, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">;mine:PerUser<Default<string,"nothing">>};
+const mark=handler<{text:string},State>(({text},s)=>{s.mine=text;});
+export const Note=pattern((s:PatternState<State>)=>({mark:mark(s),title:s.name+" "+s.mine}));
+"#;
+    crate::directory::on_directory_stack(|| foreign_windows(marked, Check::Queued));
+}
+
 #[tokio::test]
 async fn a_profile_that_cannot_be_read_puts_off_only_the_view_of_its_person() -> HostResult<()> {
     let instance = include_str!("../../../tests/fixtures/profile-title.tsx");
@@ -5395,6 +5519,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         auth::Auth,
         compile::{CompileConfig, CompileMode},
         directory::Directory,
+        lifecycle::{SessionConfig, chain::Policy},
         protocol::{
             ClientMessage, FrameMessage, Outcome, ReadOptions, Refusal, ServerMessage,
             SubscribeMessage, ViewWindow, WindowMessage,
@@ -5412,7 +5537,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use tokio_tungstenite::tungstenite::Message;
 
     async fn install(client: &mut Client, n: u8, text: &str) -> HostResult<Address> {
-        install_with_bindings(client, n, text, false).await
+        install_with_bindings(client, n, text, None).await
     }
 
     // Saves a source in a space of its own, or as the root of the person's
@@ -5514,10 +5639,19 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         client: &mut Client,
         n: u8,
         text: &str,
-        intersecting: bool,
+        check: Option<&Check>,
     ) -> HostResult<Address> {
         let (verb, saved) = save_source(client, false, n, text).await?;
-        let bindings = if intersecting {
+        let bindings = if let Some(Check::Private {
+            viewer,
+            reader: Some(_),
+            ..
+        }) = check
+        {
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let authors = lock.exports.active["input:entry#Note.authors"].to_string();
+            json!({(authors): [key(*viewer).did().to_string()]})
+        } else if matches!(check, Some(Check::Intersecting)) {
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
             let input =
                 |name: &str| lock.exports.active[&format!("input:entry#Note.{name}")].to_string();
@@ -5547,6 +5681,152 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
     }
 
+    /// Waits for a change of an open page that `shows` accepts.
+    async fn follow(tab: &mut socket::Socket, shows: impl Fn(&[u8]) -> bool) {
+        let shown = async {
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+                    panic!("the page ended")
+                };
+                if frame.deltas.iter().any(|d| shows(&d.delta)) {
+                    return;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, shown)
+            .await
+            .expect("the page did not follow");
+    }
+
+    /// Opens pages that the queue delivers while the space of `note` is in use.
+    async fn open_queued(
+        client: &mut Client,
+        shared: &crate::directory::create::Shared,
+        endpoint: &str,
+        note: &Address,
+    ) -> HostResult<()> {
+        const SHOWING: &str = r#"
+import {pattern, handler, UI, type Default, type InstanceRef, type PatternState, type Text, type Wish} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={card?:Card;body:Default<Text,"">};
+const show=handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]:<main>EXTRA<p>{s.card===undefined?"none":s.card.title}</p></main>
+}));
+"#;
+        const EDITOR: &str = "<cf-code-editor $value={s.body}/>";
+        let wishing = SHOWING
+            .replace(
+                "type State={",
+                r#"type State={name:Wish<string,"space","title">;"#,
+            )
+            .replace("EXTRA", &format!("{EDITOR}<i>{{s.name}}</i>"));
+        // The first page is the root of the person's home. The space of the last
+        // page has no root, so nothing answers its wish, whichever space is in use.
+        // A page that tests the title opens at once and shows it later.
+        let testing = |extra: &str| {
+            SHOWING
+                .replace("EXTRA", extra)
+                .replace("import {", "import {isUnavailable, ")
+                .replace(
+                    ":s.card.title}",
+                    r#":isUnavailable(s.card.title)?"gone":s.card.title}"#,
+                )
+        };
+        let shows = |bytes: &[u8], title: &str| {
+            let title: Vec<_> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes.windows(title.len()).any(|bytes| bytes == title)
+        };
+        let mut current = "Before nothing".to_string();
+        for (n, root, wishes, tests, source) in [
+            (20, true, false, false, SHOWING.replace("EXTRA", "")),
+            (30, false, false, false, SHOWING.replace("EXTRA", EDITOR)),
+            (40, false, true, false, wishing),
+            (50, false, false, true, testing(EDITOR)),
+        ] {
+            let (create, saved) = save_source(client, root, n, &source).await?;
+            let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
+            let made = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(made["status"], "committed", "{made}");
+            let page = parse_lenient(made["instance"].as_str().unwrap(), None)?;
+            let show = parse_lenient(&format!("{page}/show"), None)?;
+            let args = json!({"card":note.to_string()});
+            let shown = client
+                .call(&show, args, [n + 3; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(shown["status"], "committed", "{shown}");
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let subscribe = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions::default())
+            .unwrap();
+            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let held = shared.turn(space(note)?).await?;
+            let reply = exchange(&mut tab, subscribe.clone()).await;
+            if tests {
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, "gone")),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+                follow(&mut tab, |delta| shows(delta, &current)).await;
+            } else {
+                let ServerMessage::Refusal(refusal) = &reply else {
+                    panic!("page {n}: {reply:?}")
+                };
+                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
+                if wishes {
+                    assert_eq!(refusal.reason, Refusal::Refused);
+                    continue;
+                }
+                assert!(
+                    matches!(refusal.reason, Refusal::Busy { .. }),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+
+                // The same request succeeds on the same connection.
+                let reply = exchange(&mut tab, subscribe).await;
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, &current)),
+                    "page {n}: {reply:?}"
+                );
+            }
+
+            // From then on, the page follows what its reader stores there.
+            let mark = parse_lenient(&format!("{note}/mark"), None)?;
+            let args = json!({"text":format!("mark{n}")});
+            let marked = client
+                .call(&mark, args, [n + 4; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(marked["status"], "committed", "{marked}");
+            current = format!("Before mark{n}");
+            follow(&mut tab, |delta| shows(delta, &current)).await;
+        }
+        Ok(())
+    }
+
     let root = tempfile::tempdir()?;
     let gate =
         matches!(check, Check::Diamond | Check::Profiles).then(|| Arc::new(Served::default()));
@@ -5568,7 +5848,18 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     let server = tokio::spawn(crate::http::serve(
         listener,
         public.path().into(),
-        Auth::new(key(99), Default::default())?,
+        Auth::new(
+            key(99),
+            SessionConfig {
+                delegations: Some(Policy {
+                    represents_ms: 0,
+                    acts_for_ms: 0,
+                    reads_for_ms: 60_000,
+                    revocations: Arc::new(NoneRevoked),
+                }),
+                ..Default::default()
+            },
+        )?,
         directory,
         CompileConfig {
             mode: CompileMode::InProcess,
@@ -5591,7 +5882,13 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     };
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
-    let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    let mut note = install_with_bindings(&mut client, 10, provider, Some(&check)).await?;
+    if matches!(check, Check::Queued) {
+        Box::pin(open_queued(&mut client, &shared, &endpoint, &note)).await?;
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
@@ -5814,11 +6111,15 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         return Ok(());
     }
     let private = match check {
-        Check::Private { viewer, admitted } => Some((viewer, admitted)),
-        Check::Intersecting | Check::WindowDemand => Some((1, true)),
+        Check::Private {
+            viewer,
+            recipient,
+            reader,
+        } => Some((viewer, recipient, reader)),
+        Check::Intersecting | Check::WindowDemand => Some((1, Recipient::Service, None)),
         _ => None,
     };
-    if let Some((viewer, admitted)) = private {
+    if let Some((viewer, recipient, reader)) = private {
         use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
@@ -5827,11 +6128,6 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         };
         let space = space(&note)?;
         let who = Atom::User(key(viewer).did().to_string());
-        let ceiling = if admitted {
-            vec![vec![who.clone()]]
-        } else {
-            vec![]
-        };
         let pair = |n| vec![who.clone(), Atom::User(key(n).did().to_string())];
         let joined = commonfabric_core_kernel::FactoredLabel::try_from(Label {
             confidentiality: vec![pair(2), pair(3)],
@@ -5840,10 +6136,10 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         let mut turn = shared.turn(space).await.unwrap();
         turn.slot.update(|mut live| {
             if !matches!(check, Check::WindowDemand) {
-                live.application.effects = Arc::new(model_registry(ceiling.clone())?);
+                live.application.effects = Arc::new(model_registry(recipient)?);
             }
             let mut store = live.core.into_store()?;
-            if viewer != 1 || intersecting {
+            if viewer != 1 || intersecting || reader == Some(true) {
                 store.set_member(
                     Subject::Principal(PrincipalId(key(2).did().digest())),
                     Some(Role::Reader),
@@ -5871,9 +6167,14 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
             .store()
             .read(|s| s.image_positions())?;
         drop(turn);
-        let mut socket = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
-            .await
-            .0;
+        let grant = reader.map(|_| read_grant(viewer, 2, space));
+        let opener = if reader.is_some() { 2 } else { viewer };
+        let open = || async {
+            let url = format!("{endpoint}/ws");
+            let opened = socket::open_with_reader(url, opener, ClientKind::Row, grant.as_deref());
+            opened.await.0
+        };
+        let mut socket = open().await;
         let request = SubscribeMessage {
             sub_id: 1,
             request_id: 41,
@@ -5892,7 +6193,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         }
         .encode_read(&ReadOptions::default())
         .unwrap();
-        let issued = viewer == 1 && admitted;
+        let issued = recipient == Recipient::Service;
         let initial = titles(exchange(&mut socket, request.clone()).await);
         if matches!(check, Check::WindowDemand) {
             // Introduce a missing response between reads without waiting for
@@ -5900,7 +6201,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
             assert_eq!(initial, ["MissingService"]);
             let mut turn = shared.turn(space).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
-            live.application.effects = Arc::new(model_registry(ceiling)?);
+            live.application.effects = Arc::new(model_registry(recipient)?);
             drop(turn);
             let window = ClientMessage::Window(WindowMessage {
                 sub_id: 1,
@@ -5952,6 +6253,23 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
                     Some(row.labels.existence)
                 );
             }
+            if reader.is_some() {
+                super::demand::check_recomputed_sender(
+                    live,
+                    *id,
+                    *rule,
+                    row.id,
+                    PrincipalId(key(viewer).did().digest()),
+                )?;
+                let audience = commonfabric_core_kernel::FactoredLabel::try_from(Label {
+                    confidentiality: vec![vec![Atom::User(key(viewer).did().to_string())]],
+                    ..Default::default()
+                })?;
+                assert_eq!(
+                    LabelStore::open(live.core.store())?.find_class(&audience),
+                    Some(row.labels.existence)
+                );
+            }
             assert_ne!(row.partition, 0);
             assert_eq!(row.issuer, Some(key(viewer).did().digest()));
             let after = live.core.store().read(|s| s.image_positions())?;
@@ -5960,9 +6278,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         }
         drop(turn);
         if issued {
-            let mut reader = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
-                .await
-                .0;
+            let mut reader = open().await;
             assert_eq!(
                 titles(exchange(&mut reader, request.clone()).await),
                 ["done"]
@@ -6120,10 +6436,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 panic!()
             };
             let hash = client.describe_labeled(&page).await?.plan_hash;
-            let reader = commonfabric_core_kernel::Atom::User(key(1).did().to_string());
-            let ceiling = match private && admitted {
-                true => vec![vec![reader]],
-                false => vec![],
+            let recipient = match admitted {
+                true => Recipient::Service,
+                false => Recipient::Everyone,
             };
             shared.turn(space(&page)?).await?.slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
@@ -6131,7 +6446,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 live.core =
                     commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
                 if reads {
-                    live.application.effects = Arc::new(model_registry(ceiling)?);
+                    live.application.effects = Arc::new(model_registry(recipient)?);
                 }
                 Ok(live)
             })?;
@@ -6242,7 +6557,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             consumer.slot.update(|mut live| {
                 live.application.sources.get_mut().insert(leaf, source);
                 if !reads {
-                    live.application.effects = Arc::new(model_registry(vec![])?);
+                    live.application.effects = Arc::new(model_registry(recipient)?);
                 }
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
                 held = live.application.sources.get_mut().remove(&leaf);
@@ -6623,7 +6938,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
     if matches!(check, Check::Freshness { .. }) {
         let mut turn = shared.turn(space(&note)?).await.unwrap();
         let live = turn.slot.live.as_mut().unwrap();
-        live.application.effects = Arc::new(model_registry(vec![])?);
+        live.application.effects = Arc::new(model_registry(Recipient::Service)?);
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);

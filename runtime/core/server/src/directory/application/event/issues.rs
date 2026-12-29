@@ -1376,7 +1376,7 @@ impl Live {
         &self,
         verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
-        actor: PrincipalId,
+        (actor, payer, unattended): (PrincipalId, PrincipalId, bool),
         (instance, installed): ([u8; 32], &InstancePlan),
         (rule, turn): (RuleId, Turn),
         whole: bool,
@@ -1384,19 +1384,20 @@ impl Live {
         let named = (!whole)
             .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
             .flatten();
-        let mut projected = match peer {
-            Some(peer) => {
-                let windows = Default::default();
-                self.projection_of(
-                    peer, instance, installed, false, named, &windows, None, true,
-                )
-            }
-            None => {
-                let labels = &mut LabelDictionary::new();
-                let execution = self.execution();
-                execution.project_with(actor, None, instance, installed, false, labels, named)
-            }
-        }?;
+        let windows = Default::default();
+        let mut execution = self.execution();
+        execution.windows = peer.map(|_| &windows);
+        // What the rule reads counts for the chain that led to it.
+        execution.began = Some(payer);
+        execution.unattended = unattended;
+        let actor = peer.map_or(actor, |peer| peer.session.principal);
+        let labels = &mut LabelDictionary::new();
+        let mut projected =
+            execution.project_with(actor, peer, instance, installed, false, labels, named)?;
+        if let Some(peer) = peer {
+            let trail = Trail::new(instance);
+            projected = self.compose_projection(peer, installed, false, projected, &trail)?;
+        }
         let session = projected
             .policy
             .session(&projected.session, 0, &projected.labels);
@@ -1426,7 +1427,7 @@ impl Live {
         &self,
         verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
-        actor: PrincipalId,
+        billing @ (actor, _, _): (PrincipalId, PrincipalId, bool),
         place @ (instance, _): ([u8; 32], &InstancePlan),
         rule: RuleId,
         (due, listed): (&Due, &Listed),
@@ -1444,7 +1445,7 @@ impl Live {
         };
         let mut turn = Turn::default();
         while !turn.is_over() {
-            let rows = self.rule_events(verified, peer, actor, place, (rule, turn), true);
+            let rows = self.rule_events(verified, peer, billing, place, (rule, turn), true);
             let Some((_, Ok(sent))) = rows else {
                 return Ok(());
             };
@@ -1502,6 +1503,9 @@ impl Live {
         let cause = remote.as_ref().map(|remote| remote.cause.id);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.cause.writer.clone()));
+        // Requests count for this person also after their session has ended.
+        let payer = causer.as_ref().map_or(began, |writer| writer.actor);
+        let unattended = began == NOBODY;
         // When to try again, and when to because of a Home alone.
         let mut retry = None;
         let mut opens = None;
@@ -1617,9 +1621,10 @@ impl Live {
                         scan.failed.insert(id.0);
                     }
                 };
+                let billing = (actor, payer, unattended);
                 let checks = crate::exec_core::cursor::check_loads();
                 if checks && let Some(listed) = listed.as_ref() {
-                    self.check_rows(&verified, peer, actor, place, id, (&due, listed))?;
+                    self.check_rows(&verified, peer, billing, place, id, (&due, listed))?;
                 }
                 let is_settled = matches!(due, Due::Nothing(_));
                 let (turn, state) = match due {
@@ -1661,7 +1666,7 @@ impl Live {
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let compare = check.then(|| turn.clone());
                     let evaluate = |turn, whole| {
-                        self.rule_events(&verified, peer, actor, place, (id, turn), whole)
+                        self.rule_events(&verified, peer, billing, place, (id, turn), whole)
                     };
                     let start = std::time::Instant::now();
                     let rows = evaluate(turn, false);
@@ -1784,8 +1789,6 @@ impl Live {
                 // What a row costs stays the same until its rows change.
                 let settles = (rows.iter()).all(|(_, why)| matches!(why, Failure::Bound(..)));
                 // A row that failed says nothing about the events of the others.
-                // The bound of a row changes with the length of the list, which
-                // is no new cause.
                 let failures = rows.iter().map(|(_, failure)| failure);
                 let failures = failures.filter(|failure| **failure != Failure::Waiting);
                 let causes = failures.map(|failure| match failure {
@@ -1851,6 +1854,8 @@ impl Live {
                         peer,
                         consumer: Consumer::Rule(id.0.into()),
                         cause: Some(began),
+                        payer: Some(payer),
+                        unattended,
                     };
                     let (sent, held);
                     (self, sent, held) =
@@ -2072,6 +2077,7 @@ impl Live {
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
                         let before = self.application.busy_sources.take();
+                        let mut over_rate = None;
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -2084,7 +2090,9 @@ impl Live {
                         } else if depth > HOP_LIMIT {
                             Err(ReasonClass::Budget)
                         } else {
-                            let execution = self.execution();
+                            let mut execution = self.execution();
+                            execution.began = Some(payer);
+                            execution.unattended = unattended;
                             let prepared = execution.run(
                                 Input::Issue(peer, id, marker, &arg, &projected.labels),
                                 installed,
@@ -2094,6 +2102,7 @@ impl Live {
                                 &self.application.effects,
                             );
                             observed = execution.used.refusal(&shape, user.clone())?;
+                            over_rate = execution.over_rate.get();
                             prepared
                         };
                         let busy = self.application.busy_sources.replace(before);
@@ -2110,6 +2119,20 @@ impl Live {
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);
+                        // Like an event over the rate of its rule, this one is
+                        // kept for a later interval.
+                        if let Some(at) = over_rate {
+                            self.application.reserved()?.release(&entry);
+                            *used -= 1;
+                            if let Some(scan) = local.as_mut() {
+                                scan.deferred.insert(target.encode());
+                            }
+                            if let Some(listed) = listed {
+                                listed.held.extend(row_owner);
+                            }
+                            retry = retry.into_iter().chain([at]).min();
+                            break;
+                        }
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;

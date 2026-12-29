@@ -12,7 +12,7 @@ pub(crate) use compose::{
 pub use inputs::attach;
 mod context;
 mod demand;
-pub(crate) use demand::{Missing, Requests};
+pub(crate) use demand::{Askers, Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
@@ -97,6 +97,8 @@ pub(super) type RuleRun = (
 type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
 
 pub(super) struct Worker {
+    /// The revision of each lineage whose source was last looked at.
+    pub compared: BTreeMap<LineageId, u64>,
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
     pub(super) journal: Option<super::restore::Journal>,
@@ -155,8 +157,6 @@ pub(super) struct Worker {
     /// The commits of this turn that pages do not show yet.
     pub(super) unpublished: Option<event::Unpublished>,
     pub(super) supplied: Arc<super::system::Supplied>,
-    /// The exported verbs that need a reviewed press in this deployment.
-    pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     pub(super) plans: SpacePlans,
@@ -685,14 +685,12 @@ impl Worker {
         Ok(None)
     }
 
-    pub(super) fn engine(policy: &CreationPolicy) -> ExecSpaceCore {
-        let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
-        core.require_reviews(policy.reviewed_verbs());
-        core
+    pub(super) fn engine() -> ExecSpaceCore {
+        ExecSpaceCore::new(Default::default(), vec![], Default::default())
     }
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
-        let core = Self::engine(policy);
+        let core = Self::engine();
         store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
@@ -707,6 +705,7 @@ impl Worker {
         Ok(Self {
             journal: None,
             next_sweep: None,
+            compared: Default::default(),
             space_id: Default::default(),
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
@@ -714,7 +713,6 @@ impl Worker {
             unpublished: None,
             response_turns: Default::default(),
             supplied: policy.supplied.clone(),
-            reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
@@ -875,6 +873,7 @@ struct HistoricalRender {
 }
 
 struct Projection {
+    head: commonfabric_core_store::image::Positions,
     /// Collects the requests that views of this projection compute.
     requests: Option<std::rc::Rc<Requests>>,
     page: Option<crate::exec_core::window::Inputs>,
@@ -941,6 +940,21 @@ struct Execution<'a> {
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
     /// What the handler of a rule's event used, for the label of its refusal.
     used: commonfabric_core_exec::firing::Used,
+
+    /// The person whose event began the chain in which a rule sends this one.
+    /// The requests of the event count for this person.
+    began: Option<commonfabric_core_store::events::PrincipalId>,
+
+    /// Whether nobody started the chain, or too many answers in a row lie between
+    /// the person and this event (EFFECT-87).
+    unattended: bool,
+
+    /// When a rule's event can be tried again, if it asks for more requests than
+    /// its person has left in this interval.
+    over_rate: std::cell::Cell<Option<u64>>,
+
+    /// The daily number of the space, if the event would exceed it.
+    over_day: std::cell::Cell<Option<u32>>,
     render_positions: Option<Positions>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
@@ -1191,6 +1205,10 @@ impl Live {
             applied: None,
             render_slice: Default::default(),
             used: Default::default(),
+            began: None,
+            unattended: false,
+            over_rate: Default::default(),
+            over_day: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
@@ -1219,8 +1237,10 @@ impl Live {
         windows: &std::collections::BTreeSet<RelationId>,
         capture: Option<Capture>,
         wishes: bool,
+        began: Option<commonfabric_core_store::events::PrincipalId>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
+        execution.began = began;
         execution.capture = capture;
         execution.windows = Some(windows);
         let mut current = execution.project_with(
@@ -1450,8 +1470,11 @@ impl Execution<'_> {
         let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
         let selected = Selected {
             plan,
-            instance,
-            principal,
+            answers: crate::exec_core::AnswerReaders {
+                instance,
+                actor,
+                delegated,
+            },
             partition,
         };
         let belongs = |key: RelationKey,
@@ -2760,16 +2783,18 @@ impl Execution<'_> {
                     &store,
                     &caller,
                     &self.application.effects,
-                    self.core.and_then(|core| {
-                        let creator = core.instance_creator(Id::from_bytes(policy.instance))?;
-                        Some((
-                            core.space_id(),
-                            SpaceRoles::new(core.store().members()),
-                            creator,
-                        ))
+                    self.core.map(|core| {
+                        let roles = SpaceRoles::new(core.store().members());
+                        let session = peer
+                            .filter(|peer| peer.session.principal == actor)
+                            .map(|peer| &peer.verified);
+                        let mut askers =
+                            Askers::of(actor, session, core.space_id(), roles, self.began);
+                        askers.payer.unattended = self.unattended;
+                        askers
                     }),
                 ));
-                provider_expiry.include(host.expiry(&world));
+                provider_expiry.include(host.expiry());
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.
@@ -2902,6 +2927,7 @@ impl Execution<'_> {
             mounted.classes = classes;
         }
         Some(Projection {
+            head,
             requests,
             page,
             mount_members,
@@ -3042,7 +3068,11 @@ pub(crate) fn input_columns(
 /// Labels each required field without a value that has its value `elsewhere`,
 /// and removes the label of the others. The store takes a row without a
 /// required value only if it has a label for it (STORE-23).
-pub(crate) fn label_absent(def: &RelationDef, row: &mut Row, elsewhere: impl Fn(FieldId) -> bool) {
+pub fn label_absent(
+    def: &RelationDef,
+    row: &mut commonfabric_core_store::binding::Row,
+    elsewhere: impl Fn(FieldId) -> bool,
+) {
     for (field, column) in &def.fields {
         if column.ty.optional || row.fields.contains_key(&field.0) {
             continue;
@@ -3058,7 +3088,7 @@ pub(crate) fn label_absent(def: &RelationDef, row: &mut Row, elsewhere: impl Fn(
 
 /// The columns of the inputs that a wish supplies. [`input_columns`] leaves
 /// them out.
-pub(crate) fn wish_columns(
+pub fn wish_columns(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
 ) -> std::collections::BTreeSet<FieldUse> {

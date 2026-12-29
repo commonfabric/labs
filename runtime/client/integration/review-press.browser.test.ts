@@ -181,6 +181,39 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({ pressed: ["to Ana"] });
   },
 
+  async "paint containment clips a control even with visible overflow"(
+    press,
+    page,
+  ) {
+    for (const contain of ["paint", "content", "strict"]) {
+      await press.style(
+        "section",
+        "height:1px;overflow:visible;contain:" + contain,
+      );
+      await page.locator(share).press("Enter");
+      await press.expect(covered);
+    }
+    await press.style("section", "height:1px;contain:layout");
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+  },
+
+  async "paint containment clips a descendant shadow"(press, page) {
+    await press.cover(
+      "p",
+      "pointer-events:none;height:0;box-shadow:0 0 0 400px #ffffff",
+    );
+    await page.locator("#cover").evaluate((cover) => {
+      const parent = document.createElement("div");
+      parent.style.cssText =
+        "position:absolute;left:0;top:0;width:1px;height:1px;contain:paint";
+      document.body.append(parent);
+      parent.append(cover);
+    });
+    await press.click(share);
+    await press.expect(sent);
+  },
+
   async "a shadow over the control"(press, page) {
     await press.cover(
       "p",

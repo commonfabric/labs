@@ -616,7 +616,13 @@ impl<'a> Lower<'a, '_> {
                     .map(|(&id, &input)| (id, Capture::Input { input }))
                     .collect();
                 bindings.insert(input, Capture::Verb { handler, state });
+                let local = self.entry
+                    && commonfabric_core_verify::predictable(&self.plan, handler, |_| true);
+                *self.local_verbs.entry(input).or_insert(true) &= local;
                 continue;
+            }
+            if matches!(field.ty, Ty::Verb(_)) {
+                self.local_verbs.insert(input, false);
             }
             if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
                 && let ArgumentValue::Expression(e) = arg
@@ -710,6 +716,21 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
+                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                        let made = match call.callee.get_inner_expression() {
+                            Expression::Identifier(id) => Some(id.name.as_str()),
+                            other => other
+                                .as_member_expression()
+                                .and_then(|m| m.static_property_name()),
+                        };
+                        let pattern = made
+                            .map_or_else(|| "the pattern".to_owned(), |name| format!("`{name}`"));
+                        let message = format!(
+                            "A server cannot open a page that passes on `{}` yet, because nothing stores that instance. Make it in a handler and store it, or render {pattern} directly on the page with its required inputs.",
+                            child.name
+                        );
+                        self.notice(&f.file, child.span, "LANG-59", &message);
+                    }
                     let (v, outputs) = self.provider(f, call, ty)?;
                     for (label, value) in outputs {
                         let id = InputId(

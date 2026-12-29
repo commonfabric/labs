@@ -1,5 +1,5 @@
 //! Which rules take the rows of a list one at a time.
-use super::reads::{computes, markers, reachable, shared_nodes};
+use super::reads::{computes, markers, shared_nodes};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use std::collections::BTreeSet;
 
@@ -86,8 +86,8 @@ pub struct RowSteps {
 
 impl RowSteps {
     /// Returns `None` where the event of one row can depend on another row:
-    /// a step looks at several rows, a callback reads a list or anything else
-    /// than single rows for each row, or two rows can send under the same key.
+    /// a step combines rows, a callback reads a list in a way that depends on
+    /// its row, or two rows can send under the same key.
     pub fn new(plan: &ExecutablePlan, rule: RuleId) -> Option<Self> {
         let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
         let end = query.output.node.0 as usize;
@@ -214,7 +214,7 @@ fn reads_single_rows(plan: &ExecutablePlan, function: FunctionId) -> Option<bool
                 if sources.is_empty()
         )
     };
-    for id in reachable(plan, [function])? {
+    for id in plan.reachable([function])? {
         let function = plan.functions.get(id.0 as usize)?;
         for query in &function.effects.reads.queries {
             if sources(plan.queries.get(query)?) {

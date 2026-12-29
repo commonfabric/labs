@@ -61,6 +61,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | Change | What it needs | What is rewritten |
 | --- | --- | --- |
 | A new field that is optional or has a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
+| A new wish for a list of records | Nothing | Nothing. Its field is optional in the store. |
 | A renamed field or relation | The lock entry | Nothing |
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
@@ -458,17 +459,8 @@ source with the plan.
   this build, an unfixed plan of a followed lineage stays, and the next
   release brings the fix.
 
-  Until LABEL-126 is built, what names the old plan by its hash does not
-  cover the plan that the server made from the same source. The server
-  therefore keeps a plan of any of the three kinds in these cases. Its log
-  names the plan and the reason, except for an unfixed plan, which can stay
-  for good:
-
-  - A setting of the operator names plans by their hashes: `reviewed_actions`
-    or `require_plan_endorsement` (CLIENT-70). The server then replaces no plan
-    that such a setting could name.
-  - The plan is a release of the Proposals pattern, to which the server applies
-    rules of its own (EFFECT-54).
+  The server keeps a release of the Proposals pattern, to which it applies
+  rules of its own by plan hash (EFFECT-54).
 
   A person who may only read a published pattern can create a room from it
   while the publisher's space runs the plan of a release. The server
@@ -480,9 +472,11 @@ source with the plan.
 
   The first two cases end with changes 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
-  the rules. One loss is left. The replacement map of a deprecated lineage
-  names the release's plan (FOLLOW-57), so a space whose plan the server has
-  replaced does not take the lineage that the map names.
+  the rules.
+
+  The replacement map of a deprecated lineage names the release's plan
+  (FOLLOW-57). It also takes effect where the server has compiled that release
+  again.
 
   In this build, writer lists and stored values lose nothing. A writer list
   names only handlers of its own plan, by numbers that the lock keeps, and the
@@ -528,8 +522,8 @@ source with the plan.
   installed and the upgrade record of
   [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
   The `bundle` message does not carry yet what admitted an upgrade.
-  The record says which plan replaced which. A source edit that changes
-  the plan hash needs its own endorsement where CLIENT-70 requires one.
+  The record says which plan replaced which. A signed gesture for one plan
+  cannot confirm an action on its replacement (CLIENT-70).
   LABEL-126 specifies a separate rule for recompiling the same bundle
   that the runtime does not yet implement.
 
@@ -603,8 +597,9 @@ that space's queue.
   and each read adds the readers that the plan declares for the field. An event
   that would add a row without a value for a required field is refused with
   `unsupported`. A field that the save removed has the default of the earlier
-  plan in every row. What the instance writes there is dropped, and the
-  server's log names the field. A removed field without such a default is
+  plan in every row. What the instance writes there is dropped. The reply
+  to the event says that a value is not kept (CALL-31), and the server's log
+  names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
   that the earlier plan declares, the instance reads the rows without it. The
@@ -918,9 +913,9 @@ and a case that shows it:
   and the hop limit of [VIEW-69 and
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
   held until a wait reaches the time at which it may be sent, and is then sent
-  as the same principal. Each principal of the test may send to the harness's
-  sink. The runner grants a sink a public ceiling, so a test does not show that
-  a deployment's sink refuses a request's label. A request of `agent` is
+  as the same principal. The recipient of each sink is the service of the
+  deployment, so a principal may send what they may read (EFFECT-2). A test does
+  not show what a sink whose recipient is everyone refuses. A request of `agent` is
   pending until a wait, which gives it the next reply queued for the harness's
   sink, and it stays pending where none is queued. Requests that one step
   causes are given replies in the order of their rows. The runner reads nothing
@@ -939,7 +934,7 @@ and a case that shows it:
   | `owner(name)`, `writer(name)`, `reader(name)`, `sender(name)`, `stranger(name)` | A principal and the role it holds in the test's space. A stranger holds none |
   | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
   | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
-  | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
+  | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control. `p.presses(control, { at: [x, y] })` presses at a place in the control, each coordinate from 0 to 1 |
   | `p.lacks(control)` | That the principal is shown no such control. The test draws the view of one instance without the patterns that the view applies. If one of these can show a control with this role and a fixed name, the expectation fails and names the pattern. It passes if such a pattern computes the name, or if the view selects the pattern from a value |
   | `wait(duration)` | A wait |
   | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
@@ -1390,9 +1385,8 @@ an outcome, a retry key, and a place in the batch log
   the compile stays, and a save on the revision before the server's version
   is accepted. A page that reads a response through an input opens before and
   after its plan is replaced, and an owner who goes back to the old plan
-  keeps it. A server whose settings name plans by their hashes replaces none,
-  and the next server without them does. A server also keeps a plan of the
-  Proposals pattern and an outdated or unfixed plan of which the space
+  keeps it. The server keeps the plans it recognizes as supplied releases of
+  the Proposals pattern and an outdated or unfixed plan of which the space
   offers a release. A plan from before a fix for installed patterns is
   compiled once when a page uses it, and runs until then. If the result is
   the same plan, or one that the space refuses, the plan goes on running,
