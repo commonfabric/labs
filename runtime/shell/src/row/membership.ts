@@ -169,6 +169,11 @@ export async function openDirectory(
         { instance: view.origin?.instance ?? instance },
         description,
       ),
+    follow: (view, signal) =>
+      driver.follow(view.origin?.instance ?? instance, view.id, {
+        signal,
+        wholeList: true,
+      }),
     invoke(name, args, eventId) {
       const verb = description.exports.find((e) =>
         e.kind === "verb" && e.name === name

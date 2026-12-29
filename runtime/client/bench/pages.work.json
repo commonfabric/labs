@@ -157,7 +157,7 @@
   "budget-tracker": {
     "load": {
       "bytes": 158354,
-      "rows": 200,
+      "rows": 157,
       "syncs": 0,
       "transactions": 0
     },
@@ -172,7 +172,7 @@
       "Remove expense 41": {
         "local": false,
         "bytes": 6273,
-        "rows": 27,
+        "rows": 22,
         "syncs": 1,
         "transactions": 1
       }
