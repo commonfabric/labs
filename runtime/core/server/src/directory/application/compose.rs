@@ -3202,7 +3202,15 @@ impl Live {
         if targets.is_empty() && !has_wishes {
             return Some(());
         }
-        let program = Program::load(self, installed)?;
+        let program = if let Some(read) = &mut current.publication {
+            Program::installed(
+                read.imports(self, installed.hash)?,
+                installed.hash,
+                installed.lock.as_deref()?,
+            )?
+        } else {
+            Program::load(self, installed)?
+        };
         let d = program.declaration();
         let person = self.path_reader(peer, None);
         let mut host = current.frame(installed.hash)?;

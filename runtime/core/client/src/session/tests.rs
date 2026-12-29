@@ -933,6 +933,7 @@ async fn receipt_integers_bytes_and_rows_survive_native_json_and_typed_conversio
             event: None,
             request: None,
             generation: 1,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Positions::default(),
@@ -1333,6 +1334,7 @@ async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result
         generation: 1,
         disposition,
         observation: None,
+        not_kept: Default::default(),
     };
     let respond = async {
         describe_target(&mut peer, space).await?;
@@ -1416,6 +1418,7 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
             minted: vec![],
         },
         observation: None,
+        not_kept: Default::default(),
     };
     let respond = async {
         let mut peer = accept_with_writer(&listener, &server, &person).await?;
@@ -1727,6 +1730,7 @@ fn committed() -> commonfabric_core_protocol::protocol::Outcome {
             result: Shown::Value(Value::Unit),
             minted: vec![],
         },
+        not_kept: vec![],
         observation: None,
     }))
 }
