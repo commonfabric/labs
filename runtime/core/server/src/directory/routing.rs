@@ -25623,6 +25623,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Independent,
         Deferred,
         Restart,
+        NarrowCounts,
         DamagedSource,
         DamagedConsumer,
         FencedAfterReservation,
@@ -25699,6 +25700,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn startup_fires_a_parked_rule_without_a_new_write() -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::Restart).await
+    }
+
+    #[tokio::test]
+    async fn startup_checks_a_queued_rule_before_its_parked_source_widens_blob_counts()
+    -> HostResult<()> {
+        check_rule_delivery(false, Role::Writer, AuthorityCase::NarrowCounts).await
     }
 
     #[tokio::test]
@@ -25923,6 +25930,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             || matches!(
                 case,
                 AuthorityCase::Restart
+                    | AuthorityCase::NarrowCounts
                     | AuthorityCase::QueueFailure
                     | AuthorityCase::DamagedSource
                     | AuthorityCase::DamagedConsumer
@@ -26648,11 +26656,37 @@ export const Work=pattern((s:PatternState<State>)=>{
                 store.set_member(Subject::Principal(first), Some(Role::Reader))?;
                 store.park()?;
             }
+            if matches!(case, AuthorityCase::NarrowCounts) {
+                let db = rusqlite::Connection::open(path(source))?;
+                db.execute_batch(
+                    "DROP INDEX blobs_unheld;
+                     DELETE FROM blobs WHERE refs = 1 << 60;
+                     UPDATE blobs SET refs = refs - (1 << 60) WHERE refs > 1 << 60;
+                     DELETE FROM meta WHERE k = 'wide_blob_counts';",
+                )?;
+            }
             if let Some((damaged, _, _)) = damage {
                 std::fs::write(path(damaged), b"damaged")?;
             }
             let reopened =
                 super::super::Directory::with_effects(dir.path(), Default::default(), effects)?;
+            if matches!(case, AuthorityCase::NarrowCounts) {
+                // Check the first attempt before a writer can migrate the source.
+                let shared = &reopened.shared;
+                let _permit = shared.admit_local(source)?;
+                assert!(shared.heads.get(source).is_none());
+                let pending = shared.catalog.pending_rules(None)?;
+                let [rule] = pending.as_slice() else {
+                    panic!("Expected one queued rule")
+                };
+                assert_eq!(rule.cut.source, source);
+                assert_eq!(shared.current_cut(rule.cut)?, Some(true));
+                let stale = RuleCut {
+                    position: rule.cut.position + 1,
+                    ..rule.cut
+                };
+                assert_eq!(shared.current_cut(stale)?, Some(false));
+            }
             if engine_write {
                 reopened.bind_cold_projection(
                     consumer,

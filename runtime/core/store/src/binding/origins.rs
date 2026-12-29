@@ -124,17 +124,16 @@ impl Store {
     /// press no later than that of the answers which followed it.
     pub fn chain_presses(&self, batch: u64) -> Result<Vec<u64>> {
         // The first press and the first request create their tables.
-        let tables: Vec<String> = self.db.query(
-            "SELECT name FROM sqlite_schema WHERE type='table'
-             AND name IN ('reviewed_origins','outbox_responses')",
-            [],
-            |r| r.get(0),
-        )?;
-        let has = |name: &str| tables.iter().any(|table| table == name);
-        if !has("reviewed_origins") {
+        // Look up each name instead of reading the schema on every rule scan.
+        let has = |name: &str| -> Result<bool> {
+            let table = "SELECT 1 FROM temp.pragma_table_list(?1)
+                         WHERE schema='main' AND type='table' AND name=?1";
+            Ok(!self.db.query(table, [name], |_| Ok(()))?.is_empty())
+        };
+        if !has("reviewed_origins")? {
             return Ok(vec![]);
         }
-        let answered = if has("outbox_responses") {
+        let answered = if has("outbox_responses")? {
             "EXISTS(SELECT 1 FROM events e JOIN outbox_responses r USING(ingress)
                WHERE e.batch=c.batch AND e.outcome IS NOT NULL)"
         } else {
@@ -363,6 +362,25 @@ mod tests {
             .unwrap();
         assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
+    }
+
+    #[test]
+    fn a_scan_before_the_first_press_skips_the_schema_and_ignores_a_view() -> Result<()> {
+        let mut store = Store::open_in_memory()?;
+        store.install_origins()?;
+        store.take_work();
+        assert!(store.chain_presses(10)?.is_empty());
+        let work = store.take_work();
+        assert!(work.read_steps <= 64, "{work:?}");
+
+        store.write(|writer| {
+            writer
+                .db()
+                .batch("CREATE VIEW reviewed_origins AS SELECT 1")?;
+            Ok(())
+        })?;
+        assert!(store.chain_presses(10)?.is_empty());
+        Ok(())
     }
 
     /// Batch 10 has a press and another event. Its rules commit batch 11, whose

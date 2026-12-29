@@ -248,6 +248,7 @@ impl Machine<'_, '_, '_> {
             for entry in entries {
                 // A failed property leaves the others available (VIEW-79).
                 let value = vm.datum(frame.slot(entry.value)?)?;
+                let value = vm.held(value)?;
                 fields.push((entry.field, vm.record_field(ty, entry.field, value)?));
             }
             Ok(())
@@ -500,6 +501,8 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
+            let left = self.freeze(left.into_owned(), 0)?;
+            let right = self.freeze(right.into_owned(), 0)?;
             self.inspect(&left, false)?;
             self.inspect(&right, false)?;
             if let Distance { metric, .. } = op {
@@ -1061,7 +1064,7 @@ impl Machine<'_, '_, '_> {
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
-                let payload = self.members(|vm| vm.arg(frame, *value))?;
+                let payload = self.members(|vm| vm.part(frame, *value))?;
                 match instruction.operation {
                     UnionNew { tag, .. } => Value::Union { tag, payload },
                     _ => Value::Some(payload),
@@ -1306,7 +1309,8 @@ impl Machine<'_, '_, '_> {
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
             }
             SearchRanks { keys, target, spec } => {
-                let (keys, target) = self.pair(frame, *keys, *target)?;
+                let keys = self.frozen_arg(frame, *keys)?;
+                let target = self.arg(frame, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonOf { .. } => return Err(Failure::invalid_plan()),
@@ -1685,6 +1689,17 @@ impl Machine<'_, '_, '_> {
         Ok(reply.record(self.plan, output, &label))
     }
 
+    /// The reference keeps the label of what the argument holds now, even
+    /// when the array it points to changes before the instance is made.
+    fn inspect_binding(&mut self, value: &Datum) -> Step<()> {
+        if value.has_aliases() {
+            let snapshot = self.freeze(value.clone(), 0)?;
+            self.inspect(&snapshot, false)
+        } else {
+            self.inspect(value, false)
+        }
+    }
+
     /// Adds arguments to a pattern. With `freeze`, a later change of an array no
     /// longer reaches them.
     fn pattern_bind(
@@ -1697,7 +1712,7 @@ impl Machine<'_, '_, '_> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(Failure::invalid_value());
         };
-        self.inspect(reference, false)?;
+        self.inspect_binding(reference)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
             let value = if freeze {
@@ -1705,7 +1720,7 @@ impl Machine<'_, '_, '_> {
             } else {
                 self.arg(frame, *value)?
             };
-            self.inspect(&value, false)?;
+            self.inspect_binding(&value)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(Failure::invalid_value());
             }
