@@ -2166,32 +2166,35 @@ It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
 
-No server can run an agent for a pattern yet. On a server, an `agent` call gets
-the `error` `unsupported` at once. In `cf test`, a mock answers it.
-
 An `agent` call works for the person whose change made it due, with that
-person's access, and storing its result needs somebody who may write. If the
-person may only send events, the call therefore waits. The next change by
-somebody who may write starts it, and it works for whoever made that change.
+person's access. A reader's change starts no request. The call gets the error
+`budget`, and the reader's own change stays saved. If the person may only send
+events, the call waits for the next change by a writer and runs for that
+writer. A server without a harness returns `unsupported` for a run. In
+`cf test`, a mock answers it.
 
-Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
-themselves, such as filling in a page that they open for the first time. It is
-sent the first time that the person opens a page that reads the call, or changes
-something themselves, while `event` has a value. It runs as that person, and the
-event may read fields in `PerUser`. Nothing is sent for a person who may only
-read the space. Opening a page sends the calls of the page's own pattern. The
-calls of an instance that is embedded in the page are sent when the person opens
-that instance's own page or changes something in it.
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes
+for themselves. The call runs as that person when their own change commits
+and `event` has a value for them. For example, a reader can select an item
+and have the call save a note in their own `PerUser` list. Each write needs
+the role for its scope or the role the handler declares. An ordinary handler
+needs a writer to change the shared list.
 
-A creator who can no longer write to the space, or read the instance, stops, for
-everyone, the calls that run as the creator. An event that becomes due then is
-not sent. If it is still due at the next change by somebody who may write, its
-call gets the `error` `creator-lost-access`. It keeps the error, because an
-event that was refused is not tried again. Other events are sent once the
-creator has access. A creator who can no longer write to the space also stops
-the `agent` calls of the instance and the calls in the scope of a person, with
-the error `role`. To go on without the creator, another person makes a new
-instance.
+Opening a page can also send the call if the person may write to the space
+and the page reads the call. Opening it as a reader leaves the call pending.
+A page sends the calls of its own pattern. For an embedded instance, open
+that instance's own page or change something in it.
+
+A call that runs as the creator stays pending if the creator belongs to the
+space and can read the instance but lacks the role for a write. A grant of
+a higher role makes the server try again. For example, a creator promoted
+from sender to reader can save a personal copy. A shared edit by an ordinary
+handler waits until the creator becomes a writer.
+
+If the creator loses membership or access to the instance, the next person
+who can read the instance and makes a change can see a due call fail with
+`creator-lost-access`. That key keeps the error. Other keys can run once
+the creator has access again.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
@@ -2560,10 +2563,10 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The person who presses needs their own access to the board. They need only to
-read your view's space if the handler can write nothing there except
-`PerSession` state. The board's space checks the access as for a call made
-there. If it refuses, the person sees the kind of refusal. The text of an error
+The person who presses needs their own access to the board. A reader of
+your view's space can call the board from an ordinary handler. Keep the call
+separate from local stored writes. The board's space checks access as for a
+call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
 
 Data keeps its label when a call takes it to the board. If the handler uses
