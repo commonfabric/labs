@@ -606,8 +606,9 @@ that space's queue.
   and each read adds the readers that the plan declares for the field. An event
   that would add a row without a value for a required field is refused with
   `unsupported`. A field that the save removed has the default of the earlier
-  plan in every row. What the instance writes there is dropped, and the
-  server's log names the field. A removed field without such a default is
+  plan in every row. What the instance writes there is dropped. The reply
+  to the event says that a value is not kept (CALL-31), and the server's log
+  names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
   that the earlier plan declares, the instance reads the rows without it. The
