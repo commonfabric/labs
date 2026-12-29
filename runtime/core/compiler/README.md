@@ -30,9 +30,10 @@ that reads every row, and is not part of the count. Append a plan's debug frame
 to its executable to decode it with `decode_plan`.
 
 A change after which the compiler can give another plan for the same source or
-refuse it, or the verifier can refuse an installed plan, adds a line to the list
-in `src/version.rs`. The length of that list is the compiler's version, which
-each plan's source record names.
+refuse it, or the verifier can refuse an installed plan, adds a file to
+[`plan-changes/`](plan-changes/README.md). The number of these files, plus the
+changes listed in `src/version.rs`, is the compiler's version, which each plan's
+source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -224,9 +225,11 @@ A native `input`, `textarea` or `select` supplies the event's `type` on its own
 `onInput` or `onChange`. A literal checkbox or radio input supplies `checked`.
 Other literal input types, inputs with no type, textareas and selects supply
 `value`. A dynamic input type guarantees only the event's `type`. Native
-`onPointerMove` supplies `x` and `y`. Other native events, including clicks and
-form submissions, supply no fields. A component supplies only the fields of its
-own declared gesture. The
+`onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` supply `fractionX`
+and `fractionY`, the place in the element. An activation with the keyboard has
+no place, so a handler takes them in optional fields. Other native events,
+including form submissions, supply no fields. A component supplies only the
+fields of its own declared gesture. The
 [host's event contract](../../client/README.md#event-arguments) also applies to
 optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.
@@ -252,9 +255,9 @@ and `repeat`, but not its own `name`, and a collapsible sends `open`. A panel
 group's `cf-resize` carries an array of sizes, which an event cannot, so no
 handler binds it.
 
-The component table accepts `cf-empty-state`, `cf-link-preview`,
-`cf-message-input` and `cf-image-input`. Each takes its values as properties. A
-property takes public data only, unless `viewer_property` in the
+The component table accepts `cf-empty-state`, `cf-message-input` and
+`cf-image-input`. Each takes its values as properties. A property takes public
+data only, unless `viewer_property` in the
 [verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
 viewer's page. The compiler refuses a `Confidential` value for any other
 property, even where the page shows it only under a condition or for some rows.
@@ -269,9 +272,8 @@ compiler leaves a case to the server when it cannot be sure, such as:
 - a part of a record or list that the pattern makes from public and private
   values, and a result of a pattern called with both.
 
-A preview URL must also pass the HTTP or HTTPS destination check. Component
-registration does not add a browser control implementation or extend the event
-payload types the verifier accepts.
+Component registration does not add a browser control implementation or extend
+the event payload types the verifier accepts.
 
 The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
 `cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
@@ -311,8 +313,8 @@ from `@commonfabric/pattern-language/test`. A named control selects an
 accessible role and name. An empty name also matches a tag, including
 components.
 
-- `ada.sees(control("cf-link-preview", "").count, 2)` counts matching nodes.
-- `ada.sees(control("cf-link-preview", "").all.url, urls)` checks the entire
+- `ada.sees(control("cf-badge", "").count, 2)` counts matching nodes.
+- `ada.sees(control("cf-badge", "").all.textContent, names)` checks the entire
   sequence in the delivered view's order.
 - `ada.sees(button("Done").style.backgroundColor, "blue")` reads the inline
   declaration. A single read requires exactly one visible match. Use
@@ -322,8 +324,8 @@ Tests read the actor's delivered projection, including active branches and list
 windows. They cannot observe styles from a stylesheet or browser layout. For
 `cf-message-input`, fill the field and then press it. The compiled `cf-send`
 binding receives that session's draft as `message`. A successful send consumes
-the draft. The binding can forward the event with
-`oncf-send={(event) => submit(event.detail)}`.
+the draft. An arrow can add a value of the view with
+`oncf-send={(e) => submit({ round: state.round, message: e.message })}`.
 
 An interactive `cf-chip` and every `cf-list-item` are buttons named by their
 label, or by their default-slot text where they have some. A removable chip adds

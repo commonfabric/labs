@@ -93,6 +93,18 @@ pub fn fails(class: Class, retry: bool) -> Reply {
     })
 }
 
+/// A failure of the gateway after which the request may be sent again once
+/// `wait` milliseconds have passed.
+pub fn fails_for(wait: u64) -> Reply {
+    let Reply::Fail(failure) = fails(Class::gateway(), true) else {
+        unreachable!()
+    };
+    Reply::Fail(GatewayFailure {
+        retry_after_ms: Some(wait),
+        ..failure
+    })
+}
+
 /// One attempt the scripted gateway received.
 #[derive(Clone, Debug)]
 pub struct Seen {
@@ -297,6 +309,7 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
         referents: Vec::new(),
         usage: None,
         resources: Vec::new(),
+        sources: Vec::new(),
         origin: None,
         receipts: Vec::new(),
         described: Vec::new(),
@@ -367,7 +380,10 @@ pub struct Kit {
     pub broken: Mutex<bool>,
     /// Whether the provider, once open, says it is not reachable.
     pub unreachable: Mutex<bool>,
+    /// What happens each time a session opens the provider.
+    pub on_open: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub instances: AtomicUsize,
+    pub closed: AtomicUsize,
     in_flight: AtomicUsize,
     order: AtomicUsize,
     changed: Notify,
@@ -419,6 +435,9 @@ impl Provider for KitInstance {
                     message: "The kit's provider does not open.".into(),
                     detail: Some("the operator's detail of the provider".into()),
                 });
+            }
+            if let Some(happens) = &*self.0.on_open.lock().unwrap() {
+                happens();
             }
             self.0.openings.lock().unwrap().push((
                 opening.session.clone(),
@@ -596,7 +615,9 @@ impl Provider for KitInstance {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            self.0.closed.fetch_add(1, Ordering::SeqCst);
+        })
     }
 }
 
@@ -800,6 +821,7 @@ pub fn profile() -> Profile {
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        child_runs_at_once: None,
     }
 }
 
@@ -945,6 +967,32 @@ pub async fn until<S: std::fmt::Debug>(state: impl Fn() -> S, done: impl Fn(&S) 
 }
 
 impl World {
+    /// Waits for the first failed attempt of the session that `session`
+    /// returns, and lets the time of a whole run pass if the request is to be
+    /// sent again. A run that waits then reaches its limit, and the test ends.
+    pub async fn time_passes_in_a_wait(&self, session: impl Fn() -> Option<SessionId>) {
+        let retried = until(
+            || {
+                let events = session().map(|session| self.events(&session));
+                events
+                    .into_iter()
+                    .flatten()
+                    .find_map(|event| match event.body {
+                        EventBody::ModelAttempt(attempt) => match attempt.result {
+                            harness_records::AttemptResult::Failed { retried, .. } => Some(retried),
+                            harness_records::AttemptResult::Responded { .. } => None,
+                        },
+                        _ => None,
+                    })
+            },
+            Option::is_some,
+        )
+        .await;
+        if retried == Some(true) {
+            self.clock.advance(profile().limits.elapsed_ms);
+        }
+    }
+
     /// Waits until the run in flight of `session` awaits a call.
     pub async fn awaiting(&self, session: &SessionId) {
         until(

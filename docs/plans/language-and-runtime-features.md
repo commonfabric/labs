@@ -132,10 +132,20 @@ the same pull request.
    defines. Other forms give the notice of SEARCH-40.
 8. [ ] **Search across instances of different patterns.** VIEW-77, VIEW-78 and
    VIEW-85 define the relation that holds one row per instance. The engine
-   library implements it, and the server does not use it.
-   _Done when_ a served pattern searches a collection of instances of three
-   patterns, and one instance's change updates only its own row. Measure the
-   cost at 10,000 instances. _Needs_ step 7.
+   library implements it. The server reads its rows for a page and never writes
+   them, so only tests have collections with members. A row names the plan of
+   its member, and an update of that member leaves the old plan there.
+   _Done when_ all of these hold:
+   - A served pattern searches a collection of instances of three patterns, and
+     one instance's change updates only its own row.
+   - An update of a member's pattern writes the member's row again in the same
+     transaction, with the new plan and the values that it supplies (VIEW-77).
+   - If the new plan no longer provides the interface, only that member is
+     unavailable, with the reason `error` (VIEW-80). The page and the other
+     members stay. This replaces the refusal `Incompatible member interface` in
+     `load_members`, which refuses the whole page.
+
+   Measure the cost at 10,000 instances. _Needs_ step 7.
 
 ## Patterns as tools
 
@@ -197,10 +207,13 @@ bytes from outside keep the label they arrived with.
     scripts, styles and comments. It does not guess which part of a page is the
     main content. Tools differ in that, so it stays a choice of the author. Only
     a handler can call it.
-16. [ ] **Parse a mail message.** One built-in function splits a MIME message
-    into decoded headers, addresses, date, text, HTML and attachments, and
-    handles character sets and nested parts. A malformed message gives the parts
-    that could be read and a list of problems. _Needs_ step 12.
+16. [x] **Parse a mail message.** `parseMail` splits a MIME message into decoded
+    headers, addresses, date, text, HTML and attachments, and handles character
+    sets and nested parts
+    ([LANG-148](../specs/compiled-row-runtime/02-pattern-language.md)). A
+    malformed message gives the parts that could be read and a list of problems.
+    Only a handler that runs on the server and leaves the tab’s `PerSession`
+    state unchanged can call it.
 
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with
@@ -261,7 +274,7 @@ result on every target
 
 ## Failed values
 
-19. [ ] **A failed value stays local.** When a derived value of a view throws,
+19. [x] **A failed value stays local.** When a derived value of a view throws,
     the whole view becomes unavailable. VIEW-79 and VIEW-80 say that only that
     value and the values computed from it do, with the reason `error`, and that
     an expression can guard it (VIEW-81). A reason is delivered as VIEW-83 says.
@@ -372,9 +385,11 @@ and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-Continuous integration enforces a size limit for the browser module, 655,360
-gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
-these steps together, and CORE-17 does not allow a raise for a single change.
+Continuous integration enforces a size limit for the browser module, 1,048,576
+gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner authorized this
+temporary headroom for the planned runtime and performance work before a later
+shrink, and CORE-17 does not allow a single change to raise the ceiling on its
+own.
 Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
 Every step keeps code that only the server runs out of the browser build,
 measures what it adds, and states the size before and after in its pull
@@ -414,8 +429,12 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
-  that waits for a generated answer. LABEL-84 wants a record that is written with
-  the read.
+  that waits for a generated answer. An input hold can also end because
+  the viewer loses access to a field that the view never uses. Record the
+  skips for the whole collection even if the visible window stays the same
+  (REPLICA-10). LABEL-84 requires a durable record written with the read and
+  readable only by the audience the policy names. The count must stay out of
+  ordinary process logs (LABEL-41).
 - **Held events after a failed retry.** The server tries an event that the rate
   limit held again after the interval (VIEW-69). If the whole trigger query
   fails in that retry, an event that runs as a person stays held and is never

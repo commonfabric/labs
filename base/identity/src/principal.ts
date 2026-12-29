@@ -107,6 +107,18 @@ export function didFromPublicKey(publicKey: Uint8Array): DIDPeer {
 }
 
 /**
+ * Computes the identifier of the signing key that `seed` expands to. The
+ * signing key is overwritten before this returns, and `seed` is unchanged.
+ */
+export function didFromSeed(seed: Uint8Array): DIDPeer {
+  const xi = deriveXi(seed);
+  const { secretKey, publicKey } = ml_dsa65.keygen(xi);
+  xi.fill(0);
+  secretKey.fill(0);
+  return didFromPublicKey(publicKey);
+}
+
+/**
  * Returns the thumbprint of `publicKey` (RFC 9679): the SHA-256 digest of its
  * `COSE_Key` with the required members alone. It names a key where a message
  * refers to one without carrying it. A principal's identifier is a different
@@ -122,6 +134,22 @@ export function keyThumbprint(publicKey: Uint8Array): Uint8Array<ArrayBuffer> {
 /** Whether `payload` begins with the reserved `commonfabric/identity/`. */
 function isStatement(payload: Uint8Array) {
   return reserved.every((byte, index) => payload[index] === byte);
+}
+
+/**
+ * Returns the bytes a `COSE_Sign1` signature over `statement` covers.
+ *
+ * @throws {Error} For a statement in the reserved namespace. The
+ *   `Sig_structure` around the statement would otherwise hide its first bytes
+ *   from the check a signer makes.
+ */
+export function coseSigningInput(
+  statement: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  if (isStatement(statement)) {
+    throw new Error("Unsupported identity statement");
+  }
+  return coseToBeSigned(statement);
 }
 
 /**
@@ -177,17 +205,13 @@ export class SigningKey {
    * it or not.
    *
    * @throws {Error} For a statement in the reserved namespace, as `sign()`
-   *   does. The `Sig_structure` around the statement would otherwise hide
-   *   its first bytes from that check.
+   *   does.
    */
   signCose(
     statement: Uint8Array,
     deterministic = false,
   ): Uint8Array<ArrayBuffer> {
-    if (isStatement(statement)) {
-      throw new Error("Unsupported identity statement");
-    }
-    return this.sign(coseToBeSigned(statement), deterministic);
+    return this.sign(coseSigningInput(statement), deterministic);
   }
 
   /**

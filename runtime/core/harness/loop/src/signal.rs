@@ -169,6 +169,21 @@ pub(crate) async fn try_join_all<T, E>(
     .await
 }
 
+/// Polls `futures` together until one returns, and gives its place among
+/// them with what it returned. The caller takes that future out before it
+/// waits for the next.
+pub(crate) async fn first<T>(futures: &mut [BoxFuture<'_, T>]) -> (usize, T) {
+    std::future::poll_fn(|context| {
+        for (place, future) in futures.iter_mut().enumerate() {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(context) {
+                return std::task::Poll::Ready((place, value));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

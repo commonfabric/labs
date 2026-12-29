@@ -614,6 +614,7 @@ impl Client {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         }
     }
 
@@ -1250,6 +1251,41 @@ fn a_damaged_journal_does_not_keep_the_data_of_a_deleted_space() {
     }
 }
 
+/// The stop came after the data of a deleted space moved away and before its
+/// files were gone. An earlier version of the server can have started since, so
+/// that the catalog does not mark the space.
+#[test]
+fn a_start_removes_the_moved_files_of_a_deleted_space() {
+    for marked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let space = genesis(10, 1, 7).genesis;
+        let directory = Directory::open(root, policy()).unwrap();
+        directory.create(PrincipalId(id(1)), &space).unwrap();
+        drop(directory);
+        let [records, data] =
+            ["records", "data"].map(|tree| sharded_path(&root.join(tree), space.space_id));
+        let moved = root
+            .join("data")
+            .join(format!(".tmp-{}", hex(&space.space_id)));
+        fs::write(&records, br#""Deleted""#).unwrap();
+        fs::rename(&data, &moved).unwrap();
+        let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+        catalog.execute("DELETE FROM active", []).unwrap();
+        if marked {
+            catalog
+                .execute(
+                    "INSERT INTO active(space_id,owner) VALUES(?,?)",
+                    [space.space_id, id(1)],
+                )
+                .unwrap();
+        }
+        drop(catalog);
+        drop(Directory::open(root, policy()).unwrap());
+        assert!(!moved.exists(), "marked {marked}");
+    }
+}
+
 /// Creates the journal's entries. A new space has none before it needs them.
 fn write_entries(path: &Path) -> rusqlite::Connection {
     let log = rusqlite::Connection::open(path).unwrap();
@@ -1417,15 +1453,17 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
             let mut registry = Registry::default();
             let spec = SinkSpec {
                 sink_id: [3; 32],
-                ceiling: vec![],
                 integrity: vec![],
-                response_confidentiality: vec![],
                 repeatable: false,
                 idempotent: false,
                 max_retries: 0,
+                max_requests: 64,
                 max_response_bytes: 100,
+                recipient: commonfabric_core_kernel::Recipient::Service,
             };
-            registry.register(spec, Silent, vec![]).unwrap();
+            registry
+                .register("silent", Duration::from_secs(60), spec, Silent)
+                .unwrap();
             let policy = CreationPolicy {
                 journal_retention_ms,
                 ..policy()
@@ -1441,7 +1479,6 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
         let journal = || drop(OutboxDispatcher::open(open(), Default::default()).unwrap());
         journal();
         let binding = Binding {
-            grant: [3; 32],
             idempotent: false,
             response_label: Default::default(),
             instance: [22; 32],

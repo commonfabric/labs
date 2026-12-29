@@ -72,6 +72,33 @@ pub struct MemberSelection {
     pub queries: BTreeSet<ExportQueryId>,
 }
 
+/// Admits a session to read one space. There is one only for a session that may read
+/// there, with its own role or for a person who lets it read as the person (IDENT-24).
+#[derive(Clone, Copy)]
+pub struct SpaceAccess {
+    role: Option<Role>,
+}
+
+impl SpaceAccess {
+    /// `role` is the session's own. `for_person` tells that it reads the space for
+    /// somebody who may.
+    pub fn new(role: Option<Role>, for_person: bool) -> Option<Self> {
+        (for_person || role.is_some_and(Role::can_read)).then_some(Self { role })
+    }
+
+    /// Limits the displayed role after establishing access to the space.
+    pub(crate) fn with_role(self, role: Option<Role>) -> Self {
+        Self {
+            role: self.role.min(role),
+        }
+    }
+
+    /// The role that a pattern shows its reader. Reading for a person gives none.
+    pub fn role(self) -> Option<Role> {
+        self.role
+    }
+}
+
 /// What a reader projects of one instance. Several values can name the same
 /// instance, so nothing here depends on the label of one of them. Each read
 /// adds the label of the handle that it used.
@@ -80,7 +107,7 @@ pub struct ReferenceSite {
     /// Fields from one declaring plan, or the whole local interface.
     pub selected: Option<MemberSelection>,
     pub interface: InterfaceId,
-    pub role: commonfabric_core_exec::roles::Role,
+    pub access: SpaceAccess,
     /// The readers of the instance's space, or the label of its existence in the
     /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
@@ -90,6 +117,11 @@ pub struct ReferenceSite {
 }
 
 impl ReferenceSite {
+    /// Whether a later read can ask the provider.
+    pub(crate) fn asks(&self, reader: &VerifiedPlan) -> bool {
+        self.methods(reader).next().is_some() || self.windows(reader).next().is_some()
+    }
+
     pub(crate) fn windows<'a>(
         &'a self,
         reader: &'a VerifiedPlan<'_>,
@@ -127,6 +159,32 @@ impl ReferenceSite {
             })
     }
 }
+
+/// The provider lacks something that its reader requires, or has it with
+/// another type. It is then unavailable to that reader (VIEW-80), with the
+/// reason `error`: no label decides it, and waiting does not change it.
+#[derive(Debug)]
+pub(crate) struct Unfit {
+    pub reader: PlanHash,
+    pub provider: PlanHash,
+}
+
+impl Unfit {
+    pub fn new(reader: &VerifiedPlan, provider: &VerifiedPlan) -> Self {
+        Self {
+            reader: reader.hash(),
+            provider: provider.hash(),
+        }
+    }
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider does not fit its reader")
+    }
+}
+
+impl std::error::Error for Unfit {}
 
 impl Declaration<'_> {
     /// Match a stored occurrence against the provider's current or former
@@ -313,13 +371,13 @@ impl Frame {
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err("Mismatched provider query".into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
             if reader.array_result(field, &provider.plan).is_none() {
-                return Err("Mismatched window source".into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Window(id));
         }
@@ -365,7 +423,7 @@ impl Frame {
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
-                sources.insert(id, source.clone());
+                sources.insert(id, Ok(source.clone()));
             }
         }
         Ok(())
@@ -396,17 +454,14 @@ impl Frame {
             selected,
             handle,
             interface,
-            role,
+            access,
             audience: known,
             path,
         } = site;
         let direct = path == Label::default();
         let audience = passed_on(labels, &known, path)?;
         if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err("Mismatched instance".into());
-        }
-        if !role.can_read() {
-            return Err("Unavailable instance".into());
+            return Err(Unfit::new(reader, provider).into());
         }
         let mut projected = Vec::new();
         let mut windows = Vec::new();
@@ -499,15 +554,13 @@ impl Frame {
                     })
                 } else if is_optional {
                     Ok(Datum::new(Value::Undefined, audience.clone()))
-                } else if column.is_none() {
-                    return Err("Missing export field".into());
                 } else {
-                    return Err("Mismatched export".into());
+                    return Err(Unfit::new(reader, provider).into());
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, audience.clone()))
             } else {
-                return Err("Missing required export".into());
+                return Err(Unfit::new(reader, provider).into());
             };
             let value = match value {
                 Ok(datum)
@@ -533,7 +586,7 @@ impl Frame {
         // fields have been checked.
         world
             .instance_roles
-            .insert(handle, (principal.into(), role, known));
+            .insert(handle, (principal.into(), access.role(), known));
         if selected.is_none() {
             Self::project_view(
                 world,
@@ -901,14 +954,17 @@ impl Frame {
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    /// A verified listing asks to skip withheld values. The provider must
+    /// also allow each omission, including one for missing evidence.
+    /// `resolve` gives nothing for an instance whose value is unavailable.
     pub fn listing<'a>(
         &mut self,
         reader: &Declaration,
         query: QueryId,
         via: FieldId,
         labels: &mut LabelDictionary,
-        options: &mut Listing<'_>,
-        mut resolve: impl FnMut(Id) -> HostResult<(&'a Declaration<'a>, &'a Projection)>,
+        audit: &mut Audit<'_>,
+        mut resolve: impl FnMut(Id) -> HostResult<Option<(&'a Declaration<'a>, &'a Projection)>>,
     ) -> HostResult<()> {
         let plan = &reader.plan;
         let node = plan
@@ -957,26 +1013,26 @@ impl Frame {
             let Value::Reference(Reference::Handle(id)) = *source.value else {
                 return Err("Expected member".into());
             };
-            let (provider, projected) = resolve(id)?;
+            let Some((provider, projected)) = resolve(id)? else {
+                continue;
+            };
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
-            let mut sufficient = true;
-            // A row shows that its value failed. No other value has evidence.
-            let failed = projected.datum.reason().is_some();
-            for policy in policies.iter().filter(|_| !failed) {
+            // A refused field withholds its row. Other reasons stay with the
+            // row and have no value to check for evidence (VIEW-79, VIEW-82).
+            let reason = projected.datum.reason();
+            let mut withheld = !readable || reason == Some(UnavailableReason::Refused);
+            for policy in policies.iter().filter(|_| reason.is_none()) {
                 let floor = self
                     .world
                     .integrity
                     .get(policy)
                     .ok_or("Missing integrity requirement")?;
-                sufficient &= labels.satisfies_integrity_id(floor, &projected.datum.label)?;
+                withheld |= !labels.satisfies_integrity_id(floor, &projected.datum.label)?;
             }
-            if !sufficient && !options.skip_for_integrity {
-                return Err("Integrity required".into());
-            }
-            if !readable || !sufficient {
+            if withheld {
                 let omission = ListingOmission::authorized(&provider.plan, projected.view)
                     .ok_or("Strict provider")?;
-                (options.audit)(query, &key, omission.source())?;
+                audit(query, &key, omission.source())?;
                 self.world.listing_omissions.insert((query, key), omission);
             }
         }
@@ -1016,7 +1072,7 @@ impl Frame {
 /// Whether a reader finds an export unavailable. `value` is absent if the
 /// reader may not read it. The computation of a value that the reader may read
 /// could have failed or not, so either answer has the label of the value.
-fn unavailable(
+pub(crate) fn unavailable(
     value: Option<&Datum>,
     label: &TimedLabel,
     labels: &mut LabelDictionary,
@@ -1031,10 +1087,6 @@ fn unavailable(
 }
 
 pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;
-pub struct Listing<'a> {
-    pub skip_for_integrity: bool,
-    pub audit: &'a mut Audit<'a>,
-}
 
 fn contract(
     reader: &Declaration,

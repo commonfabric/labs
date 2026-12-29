@@ -232,20 +232,43 @@ enum Shown<T> { Value(T), Withheld }
   | Class | Stated when | Detail | Response or outcome |
   | --- | --- | --- | --- |
   | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
-  | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
+  | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one and one the principal may not read are the same (DATA-61). A session that may not read the space also gets it for every verb that it may not send | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
-  | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
+  | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
-  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
+  | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
-  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), or the event creates an instance of a pattern whose tables the space holds in an earlier layout | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
+  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
+  | `role` | The act needs a role that the person does not have, and the session may read the space | The role | `rejected`, and Refused for a verb of the space instance or a role lost before the commit |
+  | `session` | The session or a delegation that it uses ended, or the access that the session was given does not cover the act (IDENT-20) | `ended` or `scope` | `rejected`, and Refused if the session ended after the admission |
+  | `unsupported` | No rule forbids the act, and the runtime cannot do it yet | An entry of the list below | `rejected` or Refused |
 
-  A detail is an observation and is delivered as CALL-15 says. A client
-  shows a class it does not know as a refusal with no detail.
+  A detail is an observation and is delivered as CALL-15 says. The details
+  of `role`, `session` and `unsupported` follow from the plan, the session
+  and the server's build, so they are delivered without a label. A client
+  shows a class it does not know as a refusal with no detail, and `session`
+  or `unsupported` with an entry it does not know as that class. The log keeps
+  `policy` without a detail in place of these three classes, because the
+  release before does not open a space whose log has a class that it does
+  not know. An event that is sent again gets its answer from the log.
+
+  | Entry of `unsupported` | What the runtime cannot do yet |
+  | --- | --- |
+  | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
+  | `call` | Call another instance from a rule, a response, a branch, an agent's session or a called handler, or together with other changes |
+  | `argument` | Send a reference, a file or a vector to another space |
+  | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
+  | `file` | Store a file that belongs to another space |
+  | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
+  | `instance` | Create an instance from a rule or a response, or more than one in an event |
+  | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout, or write a row that does not fit its table (STORE-23) |
+  | `service` | Send a request to a service that the server does not offer |
+  | `agent-queue` | Send this event to the queue of agent requests |
+  | `proposal` | Send this event to the pattern for proposals |
 - **CALL-29.** A bound of the server that an event reaches refuses that
   event and nothing else. The detail of a `budget` reason names the bound
   from a closed list and states its value, so that a caller can send a
@@ -257,7 +280,7 @@ enum Shown<T> { Value(T), Withheld }
 
   | Bound | Reached when |
   | --- | --- |
-  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event. The event is `rejected`, because it cannot be recorded whole |
+  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event, or its session-scope values are larger than the server takes (CLIENT-53), or the limits that it states (CLIENT-140) take more than 1 MiB when each value has its own copy. The event is `rejected`, because it cannot be recorded whole |
   | `fuel` | A handler or a read used its fuel |
   | `commit-pages` | The commit of one event would change more pages of the store than one commit may. The commit is undone whole and the event is recorded as refused |
   | `elements` | An array value would hold more elements than a value may |
@@ -266,6 +289,7 @@ enum Shown<T> { Value(T), Withheld }
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
+  | `daily-calls` | The space has sent its number of paid requests for the day (EFFECT-87) |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and
@@ -411,6 +435,33 @@ event settles when its batch is durable. The request leaves afterward
   detail. Each carries a nonzero session label identifier (u32) followed
   by its length-delimited kernel label (CLIENT-20). A lookup can thus
   be read without a subscription.
+- **CALL-31.** An event can write a value that the installed version has no
+  field for, because its instance runs an earlier version (LIFE-15). The
+  event commits without that value. The reply to it then carries tag 4. The
+  sender gets the tag only where the event itself wrote the value, the
+  value is not the default that the instance reads there, and the sender
+  may read the value's label and the row. A value whose label has a time
+  limit is not reported, because the time can pass before the reply is
+  delivered. A person with the role `sender`
+  may read a row only if its label names them (SHARE-15). A reply that is
+  not `committed` has no such tag, and no other session is told. Where a
+  handler calls a verb of such an instance, the call can lose a value too.
+  Then neither the handler nor the sender is told, and only the log of the
+  server names the field.
+
+  The tag names the lost fields for a session that may fetch the source of
+  the instance's plan at that moment (LABEL-96), which contains the names.
+  That is a page that shows the instance to a person who may read the space.
+  An agent, a session with a limited delegation, and a program without a
+  page, such as `cf call`, get the tag without a name. The content is then
+  empty. Otherwise it is a flag for a lost value that has no name here, and
+  one to 8 names, each of one to 128 UTF-8 bytes. A decoder refuses any
+  other content. The tag never holds the value.
+
+  The recorded outcome does not hold the tag, so a repeated event and a
+  lookup answer without it. A client that does not know the tag skips it.
+  The page shows a message where it shows a refusal and inserts the names
+  as text. The command line prints `not_kept`.
 
 ### Four callers
 
@@ -521,7 +572,7 @@ identifier and the step, and it keeps no journal.
   bound to the handler commits as the handler's exported verb does. The
   called verb runs as the person who pressed, and the rows that it creates
   belong to the called instance. A person who may not call that verb gets
-  `policy`, and it writes nothing.
+  `role`, and it writes nothing.
 - **T-CALL-2. A lost response.** The connection is cut after a batch is
   durable and before its frame is sent. The client sends the event again
   on a new session: it receives the recorded outcome, and the handler ran
@@ -637,10 +688,15 @@ identifier and the step, and it keeps no journal.
   from a server that does not respond is refused with the class
   `unavailable`. The refusal is recorded, a redelivery returns it, and a
   new event sent after the server responds commits.
-- **T-CALL-15. Labels on outcomes.** Round-trip both tagged fields across
+- **T-CALL-15. Labels on outcomes.** Round-trip the tagged fields across
   clients. Resolve a committed result and a refusal detail in one
   session, repeat the lookup, and verify that a session below the
-  detail's clearance receives neither the detail nor its label atoms.
+  detail's clearance receives neither the detail nor its label atoms. An
+  instance on an earlier version writes to a field that a save removed. Only
+  the reply to that event says that a value is not kept (CALL-31). It names
+  the field for a page that shows the instance, and not for a program or a
+  session with a limited delegation. A `sender` whose row does not name them
+  gets no such notice. Refuse too many names and names that are too long.
 
 ## Interfaces to other modules
 

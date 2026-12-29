@@ -142,6 +142,7 @@ export type Profile = {
   "attachments"?: AttachmentBounds | null;
   "ceiling": Label;
   "child_profiles"?: Array<ProfileName>;
+  "child_runs_at_once"?: number | null;
   "context_replacement": ContextReplacement;
   "enforcement": EnforcementMode;
   "idle_ms"?: number | null;

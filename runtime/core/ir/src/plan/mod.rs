@@ -6,8 +6,8 @@ pub use commonfabric_core_oplib::text::Text;
 
 pub use crate::identity::SiteId;
 pub use codec::{
-    Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
-    decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
+    Bytes, CodecError, Component, DecodeError, FlowCheckLimits, MAX_HEADER_BYTES, Number,
+    decode_executable, decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
     executable_hash, executable_lineage, plan_hash, template_hash, transformation_binding,
 };
@@ -142,6 +142,7 @@ macro_rules! identifiers {
     )+};
 }
 
+mod changes;
 mod codec;
 mod exchange;
 mod function;
@@ -152,7 +153,9 @@ mod query;
 #[cfg(not(target_arch = "wasm32"))]
 mod search;
 mod template;
+mod writes;
 
+pub use changes::{Changes, MAX_CALLS, MAX_CHANGE_STEPS};
 pub use exchange::*;
 pub use function::*;
 pub use json::JsonError;
@@ -162,6 +165,7 @@ pub use query::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use search::{ComputedTextSearch, StoredTextSearch};
 pub use template::*;
+pub use writes::{MAX_WRITE_STEPS, Writes};
 
 identifiers!(u32;
     TypeId, RelationId, FieldId, InputId, QueryId, ViewId, ConstantId, FunctionId,
@@ -173,6 +177,10 @@ identifiers!([u8; 32];
     /// SHA-256 digest of the canonical executable frame.
     PlanHash, LineageId, ProfileHash,
 );
+
+/// The fields of a selection that a text editor sends, in the order in which a
+/// record holds them.
+pub const SELECTION: [&str; 4] = ["from", "hasUnconfirmedBefore", "to", "version"];
 
 /// SHA-256 of the versioned profile name `commonfabric.compiled-row.bootstrap.v1`.
 pub const BOOTSTRAP_EXECUTION_PROFILE: ProfileHash = ProfileHash([
@@ -889,6 +897,9 @@ pub struct InterfaceDef {
     /// The text fields in which a press on a control leaves its evidence
     /// (LABEL-129).
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
+    /// The source states that a runtime update never loosens this pattern
+    /// (LIFE-91).
+    pub never_relax: bool,
 }
 
 impl MinimumInterface {
@@ -944,6 +955,17 @@ impl ExecutablePlan {
         relation: RelationId,
         field: Option<FieldId>,
     ) -> impl Iterator<Item = PolicyId> + '_ {
+        self.readers_for_write(relation, field, true)
+    }
+
+    /// The declarations that a write binds to its author. A row that already
+    /// carries its collection's readers keeps them when another person edits it.
+    pub fn readers_for_write(
+        &self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        bind_collection: bool,
+    ) -> impl Iterator<Item = PolicyId> + '_ {
         let shared = |field| {
             let column = FieldUse { relation, field };
             let scope = self.interface.field_scopes.get(&column);
@@ -955,7 +977,10 @@ impl ExecutablePlan {
             .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
             .map(|definition| match field {
                 Some(field) => [
-                    definition.policies.declared_floor,
+                    definition
+                        .policies
+                        .declared_floor
+                        .filter(|_| bind_collection),
                     definition.fields.get(&field).and_then(|field| field.floor),
                 ],
                 None => [definition.policies.existence, None],
@@ -975,6 +1000,31 @@ impl ExecutablePlan {
         let column = definition.and_then(|definition| definition.fields.get(&field));
         column.is_some_and(|column| column.storage != StorageClass::CollaborativeText)
             && self.stored_readers(relation, Some(field)).next().is_some()
+    }
+
+    /// Every shared editor, by the template and the hole of its value, with the
+    /// input that it edits.
+    pub fn shared_editors(&self) -> impl Iterator<Item = (TemplateId, HoleId, InputId)> {
+        let main = (self.interface.text_editors.iter())
+            .filter_map(|(view, holes)| Some((self.views.get(view)?.template?, holes)));
+        let parts = self.interface.region_editors.iter();
+        main.chain(parts.map(|(&template, holes)| (template, holes)))
+            .flat_map(|(template, holes)| holes.iter().map(move |(&h, &i)| (template, h, i)))
+    }
+
+    /// The input that the shared editor at one hole of a template edits.
+    pub fn shared_editor(&self, template: TemplateId, hole: HoleId) -> Option<InputId> {
+        let holes = match self.interface.region_editors.get(&template) {
+            Some(holes) => holes,
+            None => {
+                let view = self.templates.get(&template)?.view;
+                if self.views.get(&view)?.template != Some(template) {
+                    return None;
+                }
+                self.interface.text_editors.get(&view)?
+            }
+        };
+        holes.get(&hole).copied()
     }
 
     /// Whether a value of the type can itself be a text.
@@ -1208,6 +1258,9 @@ impl Wire for InterfaceDef {
             self.verb_arguments.write(writer)?;
             self.member_arguments.write(writer)?;
         }
+        if self.never_relax {
+            writer.tag(0xee)?;
+        }
         Ok(())
     }
 
@@ -1370,6 +1423,10 @@ impl Wire for InterfaceDef {
             if interface.verb_arguments.is_empty() && interface.member_arguments.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xee) {
+            reader.tag()?;
+            interface.never_relax = true;
         }
         Ok(interface)
     }
@@ -1592,35 +1649,6 @@ tagged! {
         0 => Value,
         1 => Destination,
         2 => Branch,
-    }
-}
-
-record! {
-    /// RULING-PENDING(LABEL-97). A principal's claim about one LIFE-62 upgrade.
-    /// A present bundle hash identifies the bundle shared by both plans.
-    Succession {
-        lineage: LineageId,
-        predecessor_plan_hash: PlanHash,
-        successor_plan_hash: PlanHash,
-        bundle_hash: Option<[u8; 32]>,
-        signer: [u8; 32],
-    }
-}
-
-/// An ML-DSA-65 signature, alone, on the portable succession wire.
-pub type SuccessionSignature = [u8; commonfabric_core_cose::SIGNATURE_BYTES];
-
-/// The ML-DSA-65 public key of the signer of a succession statement.
-pub type SuccessionKey = [u8; commonfabric_core_cose::KEY_BYTES];
-
-record! {
-    /// RULING-PENDING(LABEL-97). The signature covers the `Sig_structure` of
-    /// the canonical claim including its domain, and the signer's key
-    /// follows the `COSE_Sign1`. Decoding alone establishes no trust.
-    SuccessionStatement {
-        claim: Succession,
-        signature: SuccessionSignature,
-        key: SuccessionKey,
     }
 }
 

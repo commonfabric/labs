@@ -5,11 +5,11 @@ use super::{Peer, application::inputs as arguments, create::Live};
 use crate::{
     lifecycle::now,
     plans::ReviewCrypto,
-    protocol::{EventMessage, ReasonClass},
+    protocol::{EventMessage, ReasonClass, Unsupported},
 };
 use commonfabric_core_abi::space::{decode_evidence, read_arguments};
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay};
+use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay, Role};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{ExecutablePlan, InputId, LineageId},
@@ -72,7 +72,7 @@ impl Live {
             Source::Value(v) => &mut v.label,
             Source::Reference(r) => &mut r.label,
             Source::Instance(edge) => &mut edge.label,
-            _ => return Err(ReasonClass::Policy.into()),
+            _ => return Err(ReasonClass::Unsupported(Unsupported::Argument).into()),
         };
         let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
             .map_err(|_| invalid())?;
@@ -94,6 +94,7 @@ impl Live {
         bindings: &mut BTreeMap<InputId, Binding>,
         input: InputId,
         actor: PrincipalId,
+        owner: Option<Id>,
     ) -> Result<()> {
         let value = matches!(
             bindings.get(&input).map(|binding| &binding.source),
@@ -120,23 +121,40 @@ impl Live {
         let (relation, field) = (place.relation, Some(place.field));
         let label = arguments::stored_readers(plan, space, relation, field, actor, || {
             // A role can name the person that a field of another instance holds.
-            let mut references = arguments::References::new();
-            let read = self.core.store().read(|snapshot| {
-                let declared = |hash| {
-                    let bytes = snapshot.plan_bytes(hash)?;
-                    let plans = &self.application.plans;
-                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
-                };
-                let live = |id| self.core.live_instance(id);
-                for (&id, binding) in bindings.iter() {
-                    let found =
-                        arguments::reference(snapshot, &mut classes, binding, declared, live)?;
-                    references.extend(found.map(|found| (id, found)));
-                }
-                Ok(())
-            });
-            read.ok()?;
-            arguments::roles_with_references(plan, bindings, &references, Some(&classes))
+            self.core
+                .store()
+                .read(|snapshot| {
+                    let present = if let Some(owner) = owner {
+                        let lenders = arguments::lenders(plan, bindings);
+                        arguments::Present::stored(
+                            snapshot,
+                            plan,
+                            Some(&lock),
+                            owner,
+                            bindings,
+                            &lenders,
+                        )?
+                    } else {
+                        arguments::Present::default()
+                    };
+                    let declared = |hash| {
+                        let bytes = snapshot.plan_bytes(hash)?;
+                        let plans = &self.application.plans;
+                        Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                    };
+                    let policies = plan.policies.values().collect::<Vec<_>>();
+                    let roles = arguments::policy_roles(
+                        snapshot,
+                        &mut classes,
+                        &policies,
+                        bindings,
+                        &present,
+                        declared,
+                        |_| {},
+                    )?;
+                    Ok(arguments::people(roles))
+                })
+                .ok()
         })?;
         if label.confidentiality.is_empty() {
             return Ok(());
@@ -186,10 +204,13 @@ impl Live {
                         field: commonfabric_core_ir::plan::FieldId(field),
                     };
                     let interface = &installed.plan.interface;
-                    if !installed.plan.relations.contains_key(&key.relation)
-                        || interface.field_scopes.contains_key(&column)
-                    {
+                    if !installed.plan.relations.contains_key(&key.relation) {
                         return Err(ReasonClass::NotFound.into());
+                    }
+                    // A link has one value for every reader. Each person or
+                    // session has its own value of such a field.
+                    if interface.field_scopes.contains_key(&column) {
+                        return Err(ReasonClass::Unsupported(Unsupported::Linked).into());
                     }
                     let stored = self
                         .reader
@@ -285,7 +306,7 @@ impl Live {
             // Rehearse removal as a private instance tombstone. Only merge
             // can re-admit that input to the main instance journal.
             if m.handler != 11 || args.len() != 1 || m.evidence.is_some() {
-                return Err(ReasonClass::Policy.into());
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
             }
             let instance = Id::from_bytes(fixed(first)?);
             let image = super::branch::Image::load(self, view)?;
@@ -313,6 +334,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed: [0; 32],
+                provenance: None,
             };
             self.core.branch_event(
                 session,
@@ -321,6 +343,7 @@ impl Live {
                 EventOverlay::new(EventOutcome::Invocation {
                     applied: true,
                     receipt: Box::new(crate::protocol::call::Outcome {
+                        not_kept: vec![],
                         observation: None,
                         generation: self.generation,
                         event: Some(m.client_event_id.clone()),
@@ -347,7 +370,7 @@ impl Live {
                     && v.instance_id.as_bytes().as_slice() == bytes(first).unwrap_or_default()
             })
         {
-            return Err(ReasonClass::Policy.into());
+            return Err(peer.missing_role(self, Role::Owner).into());
         }
         match (m.handler, args.len()) {
             (6, 1) => {
@@ -366,7 +389,10 @@ impl Live {
                 let Value::Bool(root) = arg(3)? else {
                     return Err(invalid());
                 };
-                if *root && (floor.is_some() || !peer.access(self).is_some_and(|r| r.is_owner())) {
+                if *root && !peer.access(self).is_some_and(|r| r.is_owner()) {
+                    return Err(peer.missing_role(self, Role::Owner).into());
+                }
+                if *root && floor.is_some() {
                     return Err(ReasonClass::Policy.into());
                 }
                 let lineage = LineageId(fixed(first)?);
@@ -413,6 +439,7 @@ impl Live {
                         &mut resolved.bindings,
                         input,
                         actor,
+                        None,
                     )?;
                 }
                 // RULING-PENDING(IDENT-26) A non-root creation has no
@@ -428,12 +455,11 @@ impl Live {
                 };
                 let bindings = &resolved.bindings;
                 let initial = if args.len() == 4 {
-                    if !*root
-                        || actor.0 != self.core.space_id()
-                        || session.acts_for
-                        || !peer.verified.unrestricted()
-                    {
-                        return Err(ReasonClass::Policy.into());
+                    if !*root || actor.0 != self.core.space_id() {
+                        return Err(invalid());
+                    }
+                    if session.acts_for || !peer.verified.unrestricted() {
+                        return Err(ReasonClass::SCOPE.into());
                     }
                     Some(bytes(arg(4)?)?)
                 } else {
@@ -513,7 +539,14 @@ impl Live {
                     let mut bindings = self.core.store().read(|s| s.bindings(owner))?;
                     bindings.insert(input, binding);
                     let lock = installed.lock.as_deref();
-                    self.keep_readers(&installed.plan, lock, &mut bindings, input, actor)?;
+                    self.keep_readers(
+                        &installed.plan,
+                        lock,
+                        &mut bindings,
+                        input,
+                        actor,
+                        Some(owner),
+                    )?;
                     bindings.remove(&input).ok_or_else(invalid)?
                 };
                 if let Some(floor) = &floor {
@@ -545,6 +578,14 @@ impl Live {
                 .core
                 .remove(session, Id::from_bytes(fixed(first)?), time)?,
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
+            (34, 2) => {
+                let Value::Bool(never_relax) = arg(2)? else {
+                    return Err(invalid());
+                };
+                let lineage = LineageId(fixed(first)?);
+                self.core
+                    .set_runtime_updates(session, lineage, *never_relax, time)?;
+            }
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;
                 let id = self.core.fork(
@@ -558,7 +599,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
-                if compiled.branch_len != Some(view.event_count) {
+                if compiled.branch_len != Some(view.event_count)
+                    || compiled.needs_retry(self.core.runtime_update_statements(actor)?)
+                {
                     return Err(ReasonClass::Guard.into());
                 }
                 super::branch::Image::load(self, view)?;
@@ -587,7 +630,9 @@ impl Live {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }
                         Replay::Event(store, e) => {
-                            self.application.replay(store, peer, e, id, self.generation)
+                            let policy = &directory.policy;
+                            self.application
+                                .replay(store, peer, e, id, self.generation, policy)
                         }
                     },
                 );
@@ -609,7 +654,7 @@ impl Live {
                     actor
                 };
                 if sender != actor && !peer.access(self).is_some_and(|r| r.is_owner()) {
-                    return Err(ReasonClass::Policy.into());
+                    return Err(peer.missing_role(self, Role::Owner).into());
                 }
                 let mut text = crate::exec_core::PublishedText::default();
                 let report = self
@@ -648,7 +693,7 @@ fn merge_outcome(ingress: u64, outcome: &EventOutcome) -> Value {
         (2, Value::text(&status.into())),
     ]);
     if let Some(class) = reason {
-        fields.insert(3, Value::Enum(class as u32));
+        fields.insert(3, Value::Enum(class.code().into()));
     }
     Value::Record(fields)
 }

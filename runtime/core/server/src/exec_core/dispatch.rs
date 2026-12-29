@@ -75,10 +75,10 @@ pub(super) fn edit_text(
         .text
         .get(address)
         .ok_or("Missing text state")?;
-    if version != state.version() + 1 || base < state.floor {
+    if version != state.version() + 1 {
         return Err("Text version mismatch".into());
     }
-    let prior = &state.edits[(base - state.floor) as usize..];
+    let prior = state.since(base).map_err(|_| "Text version mismatch")?;
     let Value::Text(previous) = &*evaluator.world.rows[&address.0].fields[&address.1].value else {
         return Err("Expected text field".into());
     };
@@ -276,6 +276,7 @@ impl Edits {
             let before = overlay.get(k, &id)?;
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
+                // The directory takes the events that write to such a list.
                 if directory.borrowed.contains_key(&r) {
                     return Err("Borrowed collection is read-only".into());
                 }
@@ -434,6 +435,24 @@ impl Edits {
             if session_only {
                 continue;
             }
+            let def = &plan.relations[&r];
+            let lacks = |(id, column): (&FieldId, &FieldDef)| {
+                !column.ty.optional
+                    && !row.fields.contains_key(&id.0)
+                    && !row.field_labels.contains_key(&id.0)
+            };
+            if def.fields.iter().any(lacks) {
+                let lock = state.selection.directory.as_ref();
+                let lock = lock.and_then(|directory| directory.lock.as_deref());
+                let wished = crate::directory::application::wish_columns(plan, lock);
+                let labeled: BTreeSet<_> = row.field_labels.keys().copied().collect();
+                crate::directory::application::label_absent(def, &mut row, |field| {
+                    let column = FieldUse { relation: r, field };
+                    labeled.contains(&field.0)
+                        || wished.contains(&column)
+                        || state.external(r, field)
+                });
+            }
             index_classes(&mut row, &plan.relations[&r], labels)?;
             result.upserts.push((k, row));
         }
@@ -565,8 +584,8 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses because a called verb needs a
-    /// reviewed press, or for a file of another space.
+    /// disposition if a called verb needs an owner or sends a file of another
+    /// space. The evaluator checks each write without a gesture (T-LABEL-38).
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -637,14 +656,11 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
-            if definition.interface.owner_handlers.contains(&handler)
-                && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
+            let person = role(actor.principal, &host.roots.roles);
+            if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
-                return Err("Member verb requires an owner".into());
-            }
-            let verb = definition.handlers[&handler].exported_verb;
-            if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
-                return Ok(Some(refused(ReasonClass::Evidence)));
+                let class = ReasonClass::missing_role(person, Role::Owner);
+                return Ok(Some(refused(class)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -659,7 +675,7 @@ impl Transaction<'_, '_> {
                 ))?
             };
             let (mut session, display) =
-                checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+                checked(policy.session(&host.browser(actor), 0, dictionary))?;
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -694,11 +710,7 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if next
-                .observations
-                .fields
-                .keys()
-                .any(|(k, _)| definition.relations[&k.relation].scope == Scope::PerSession)
+            if !client::tab_lists::knew_reads(definition, &next, &Default::default())
                 || next.changes.iter().any(|entry| match &entry.change {
                     Change::Set(k, ..)
                     | Change::Remove(k)
@@ -850,6 +862,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 evidence: None,
                 admitted_at_ms: 0,
                 random_seed: [0; 32],
+                provenance: None,
             })
             .collect();
         let mut target = None;
@@ -896,9 +909,8 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     target = Some(collaborative::field(plan, address));
                     assert_eq!(world.text[address].version(), event.ingress - 1);
                     let dictionary = &mut projection.dictionary;
-                    let (session, viewer) = policy
-                        .session(&browser(&host.connections, actor), 0, dictionary)
-                        .unwrap();
+                    let (session, viewer) =
+                        policy.session(&host.browser(actor), 0, dictionary).unwrap();
                     let bindings = Default::default();
                     let authority = Default::default();
                     let evaluator = Evaluator::new(
@@ -1012,7 +1024,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         store
             .reader()
             .unwrap()
-            .read(|s| projection.restore_text(plan, &labels, s))
+            .read(|s| projection.restore_text(plan, &labels, s, true))
             .unwrap();
         let text = &projection.world.text[&projection.world.inputs[&input]];
         assert_eq!(text.version(), 3);
@@ -1024,6 +1036,18 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             [4, 5]
         );
 
+        // A page gets the same version and positions without the edits.
+        let whole = text.clone();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| projection.restore_text(plan, &labels, s, false))
+            .unwrap();
+        let text = &projection.world.text[&projection.world.inputs[&input]];
+        assert_eq!((whole.edits.len(), text.edits.len()), (3, 0));
+        assert_eq!(text.version(), whole.version());
+        assert_eq!(text.anchors, whole.anchors);
+
         drop(projection);
         let query = projection::Read {
             host,
@@ -1032,7 +1056,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             assets: &host.assets,
             root: reopened.sequenced(),
             actor,
-            session: &browser(&host.connections, actor),
+            session: &host.browser(actor),
             labels: &labels,
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),

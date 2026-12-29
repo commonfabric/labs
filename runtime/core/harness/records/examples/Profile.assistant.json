@@ -171,5 +171,6 @@
     "max_bytes": 5242880
   },
   "idle_ms": 600000,
-  "pending_ms": 86400000
+  "pending_ms": 86400000,
+  "child_runs_at_once": 4
 }

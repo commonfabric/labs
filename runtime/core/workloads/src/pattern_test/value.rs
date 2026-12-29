@@ -7,6 +7,28 @@ fn null() -> Json {
     json!({ "\0null": null })
 }
 
+/// Gives a value, and all that it holds, one label. The arguments of an event
+/// of a person limit nobody, also for a value that the page showed under
+/// another label.
+pub(super) fn relabel(datum: &mut Datum, label: &TimedLabel) {
+    let each = |child: &mut Datum| relabel(child, label);
+    match std::rc::Rc::make_mut(&mut datum.value) {
+        Value::Record(fields) => fields.values_mut().for_each(each),
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, value)| each(value)),
+        Value::Array(items) | Value::Set(items) => items.iter_mut().for_each(each),
+        Value::Map(entries) => entries.iter_mut().for_each(|(key, value)| {
+            each(key);
+            each(value);
+        }),
+        Value::Some(inner) | Value::Union { payload: inner, .. } => each(inner),
+        Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }) => {
+            bindings.values_mut().for_each(each);
+        }
+        _ => {}
+    }
+    datum.label = label.clone();
+}
+
 pub(super) fn evaluate(
     e: &Expr,
     space: &[u8; 32],
@@ -334,6 +356,48 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
     })
 }
 
+/// Finds the variant of a tagged union that a record belongs to. The plan can
+/// number the cases in another order than the type of the export lists them.
+fn tagged_variant<'a>(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    v: &Datum,
+    variants: &'a [Shape],
+) -> Option<&'a Shape> {
+    let (TypeDef::Record { fields }, Value::Record(values)) =
+        (&plan.types[ty.0 as usize], &*v.value)
+    else {
+        return None;
+    };
+    let holds =
+        |slot: &u32, field: &FieldType, want: &str| match values.get(slot).map(|v| &*v.value) {
+            Some(Value::Text(value)) => text(value) == want,
+            Some(Value::Enum(tag)) => match &plan.types[field.ty.0 as usize] {
+                TypeDef::Enum { cases } => cases.get(tag).is_some_and(|name| text(name) == want),
+                _ => false,
+            },
+            _ => false,
+        };
+    variants.iter().find(|variant| {
+        let Shape::Record(names) = variant else {
+            return false;
+        };
+        let shapes: Vec<_> = names
+            .values()
+            .filter(|shape| !matches!(shape, Shape::Undefined))
+            .collect();
+        let mut tags = shapes
+            .iter()
+            .zip(fields.iter())
+            .filter_map(|(shape, (slot, field))| match shape {
+                Shape::Literal(want) => Some(holds(slot, field, want)),
+                _ => None,
+            })
+            .peekable();
+        shapes.len() == fields.len() && tags.peek().is_some() && tags.all(|holds| holds)
+    })
+}
+
 /// Walks the full export shape with the actor's row resolver at every depth.
 pub(super) fn project_with(
     plan: &ExecutablePlan,
@@ -375,16 +439,11 @@ pub(super) fn project_with(
             let (TypeDef::Union { cases }, Shape::Union(variants)) = (def, shape) else {
                 return Err("expected a union export".into());
             };
-            project_with(
-                plan,
-                *cases.get(tag).ok_or("unknown union case")?,
-                payload,
-                variants
-                    .get(*tag as usize)
-                    .ok_or("missing union case shape")?,
-                budget,
-                resolve,
-            )?
+            let ty = *cases.get(tag).ok_or("unknown union case")?;
+            let variant = tagged_variant(plan, ty, payload, variants)
+                .or_else(|| variants.get(*tag as usize))
+                .ok_or("missing union case shape")?;
+            project_with(plan, ty, payload, variant, budget, resolve)?
         }
         Value::Reference(commonfabric_core_exec::Reference::Row(key)) => {
             let TypeDef::Reference {

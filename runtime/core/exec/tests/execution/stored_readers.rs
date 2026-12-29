@@ -11,9 +11,11 @@ use commonfabric_core_kernel::TimedLabel;
 
 const ACTOR: &str = "alice";
 
-const SOURCE: &str = r#"import {handler, pattern, type Confidential, type CurrentPrincipal,
+const SOURCE: &str = r#"import {handler, pattern, type AnyOf, type Confidential, type CurrentPrincipal,
   type Default, type PatternState, type PerUser, type Text} from "@commonfabric/pattern-language";
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type Pair = readonly [AnyOf<readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal},
+  {type: "https://commonfabric.org/cfc/atom/User"; subject: "bob"}]>];
 type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
 interface Entry { size: number; done: Default<boolean, false>; hint?: Confidential<number, Own> }
 type State = {
@@ -23,6 +25,7 @@ type State = {
   team: Confidential<number, Team>;
   mine: PerUser<Confidential<number, Own>>;
   list: Confidential<Default<Entry[], []>, Own>;
+  pair: Confidential<Default<Entry[], []>, Pair>;
   shared: Default<Entry[], []>;
 };
 const run = handler<{value: number}, State>(({value}, s) => { BODY });
@@ -62,6 +65,11 @@ fn store(body: &str, earlier: Label) -> Stored {
 
 /// Runs `body` as Alice in both machines. Returns nothing if both refuse it.
 fn run(body: &str, earlier: Label) -> Option<Stored> {
+    run_with_rows(body, earlier, None)
+}
+
+/// Runs `body` where each list holds a row with the label `row`.
+fn run_with_rows(body: &str, earlier: Label, row: Option<Label>) -> Option<Stored> {
     let compiled = compile_pattern(&SOURCE.replace("BODY", body));
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
@@ -70,30 +78,24 @@ fn run(body: &str, earlier: Label) -> Option<Stored> {
     let public = labels.public();
     let previous = labels.intern(earlier).unwrap();
 
+    let listed = row.map(|label| labels.intern(label).unwrap());
+
     // The host binds each policy that names the acting person.
-    let classes = [(1, labels.intern(user(ACTOR)).unwrap())].into();
-    let named = |policy: &PolicyDef| {
-        let mut atoms = policy
-            .confidentiality
-            .clauses
-            .iter()
-            .flat_map(|clause| &clause.alternatives);
-        atoms.any(|atom| {
-            let person = AtomParameter::Context {
-                value: ContextValue::Principal,
+    let mut policy = BrowserPolicy::default();
+    let mut classes = PlanTable::new();
+    for (&id, declaration) in &plan.policies {
+        let readers = &declaration.confidentiality;
+        if readers.names_actor() {
+            let confidentiality = cfc::resolve_readers(readers, ACTOR, &PlanTable::new()).unwrap();
+            let label = Label {
+                confidentiality,
+                ..Default::default()
             };
-            atom.parameters == [person]
-        })
-    };
-    let policy = BrowserPolicy {
-        bindings: plan
-            .policies
-            .iter()
-            .filter(|(_, policy)| named(policy))
-            .map(|(&id, _)| (id, 1))
-            .collect(),
-        ..Default::default()
-    };
+            let class = classes.len() as u32 + 1;
+            classes.insert(class, labels.intern(label).unwrap());
+            policy.bindings.insert(id, class);
+        }
+    }
     let mut world = World::default();
     cfc::resolve(&plan, &policy, &classes, &mut labels, &mut world).unwrap();
     for (&relation, names) in &lock.fields {
@@ -126,6 +128,19 @@ fn run(body: &str, earlier: Label) -> Option<Stored> {
                     .inputs
                     .insert(InputId(*id), (row.clone(), FieldId(field)));
             }
+        }
+        if let Some(existence) = &listed
+            && let Some(&size) = names.active.get("size")
+        {
+            let value = |value| Datum::new(value, public.clone());
+            let fields = [
+                (FieldId(size), value(Value::Number(Number::new(1.)))),
+                (FieldId(names.active["done"]), value(Value::Bool(false))),
+            ];
+            let (existence, fields) = (existence.clone(), fields.into());
+            world.row_order.insert(row.clone(), (0, public.clone()));
+            world.rows.insert(row, Row { existence, fields });
+            continue;
         }
         if plan.relations[&relation].scope != Scope::PerSpace {
             // The row of the person whom `session` below names.
@@ -247,6 +262,80 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     assert_eq!(*existence, everyone());
     assert_eq!(fields["size"], everyone());
     assert_eq!(fields["hint"], only(ACTOR));
+}
+
+/// A row keeps the readers that it got when it was added, also for what others
+/// write into it later. A field with readers of its own limits them further.
+#[test]
+fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
+    let both = Label {
+        confidentiality: vec![vec![Atom::User(ACTOR.into()), Atom::User("bob".into())]],
+        ..Default::default()
+    };
+    let write = |body: &str, row: &Label| {
+        let stored = run_with_rows(body, Label::default(), Some(row.clone()));
+        stored.map(|stored| stored.fields)
+    };
+    let body = "for (const item of s.pair) { item.size = value; item.hint = value; }";
+    let fields = write(body, &both).unwrap();
+    assert_eq!(fields["size"], both.confidentiality);
+    // A clause for Alice alone absorbs one for Alice or Bob (§3.1.8).
+    assert_eq!(fields["hint"], only(ACTOR));
+
+    // A row that was stored before rows kept readers names nobody, or people
+    // who come from the data that it was made from.
+    let body = "for (const item of s.list) { item.size = value; item.hint = value; }";
+    for row in [Label::default(), both.clone()] {
+        let fields = write(body, &row).unwrap();
+        assert_eq!(fields["size"], only(ACTOR));
+    }
+    // If the list is also for Bob, he reads the value, and nobody else does,
+    // although everybody may know the row.
+    let body = "for (const item of s.pair) { item.size = value; }";
+    let fields = write(body, &Label::default()).unwrap();
+    assert_eq!(fields["size"], both.confidentiality);
+    let label = Label {
+        confidentiality: fields["size"].clone(),
+        ..Default::default()
+    };
+    for (name, reads) in [(ACTOR, true), ("bob", true), ("carol", false)] {
+        let facts = [Atom::User(name.into())];
+        let person = commonfabric_core_kernel::make_principal(0, &facts);
+        let allowed = commonfabric_core_kernel::can_access(&person, &label);
+        assert_eq!(allowed, reads, "{name}");
+    }
+    // Whoever may not know the row cannot write into it.
+    assert_eq!(write(body, &user("bob")), None);
+
+    let body = "for (const item of s.shared) { item.hint = value; item.size = value; }";
+    let fields = write(body, &Label::default()).unwrap();
+    assert_eq!(fields["hint"], only(ACTOR));
+    assert_eq!(fields["size"], everyone());
+}
+
+/// A copy belongs to whoever writes it, and keeps the readers of the original
+/// as a further limit. A value without readers, as one stored before places kept
+/// them, gives its copy no other limit.
+#[test]
+fn a_copy_belongs_to_whoever_writes_it_and_keeps_the_limits_of_the_original() {
+    let pair = vec![Atom::User(ACTOR.into()), Atom::User("bob".into())];
+    let shared = Label {
+        confidentiality: vec![pair],
+        ..Default::default()
+    };
+
+    let copies = [
+        "s.list.push({size: s.own});",
+        "for (const size of [s.own].map(size => size)) s.list.push({size});",
+    ];
+    for body in copies {
+        for original in [shared.clone(), Label::default()] {
+            let stored = store(body, original);
+            assert_eq!(stored.rows[0].1["size"], only(ACTOR), "{body}");
+        }
+        // Whoever may not read the original cannot copy it.
+        assert!(run(body, user("bob")).is_none(), "{body}");
+    }
 }
 
 /// Each read adds a reader who is a constant. In a place of one person, whoever

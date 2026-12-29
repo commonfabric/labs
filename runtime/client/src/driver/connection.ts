@@ -343,10 +343,15 @@ export class Connection {
     this.#socket.send(bytes);
   }
 
+  /** Settles when the shared transport has closed. */
+  get closed() {
+    return this.#closed.promise;
+  }
+
   /** Ends the shared transport and waits for the close event. */
   close() {
     this.#socket.close();
-    return this.#closed.promise;
+    return this.closed;
   }
 
   #control(bytes: Bytes) {

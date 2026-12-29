@@ -478,9 +478,7 @@ pub(super) fn open<'a>(
         Setup::Standalone(space) => space.into_store().map_err(debug)?,
         Setup::Sequenced(store) => *store,
     };
-    let principals: Vec<_> = actors.iter().map(|a| a.session.principal).collect();
-    let (store, effects) =
-        effects::open(store, &instances, founder.session.principal, &principals)?;
+    let (store, effects) = effects::open(store, &instances, founder.session.principal)?;
     Ok(Runner {
         space_id,
         effects,
@@ -656,7 +654,7 @@ fn save(
             })
         })
         .map_err(|e| format!("save: {e:?}"))?;
-    if !matches!(result, SaveResult::Saved(_)) {
+    if !matches!(result, SaveResult::Saved(..)) {
         return Err(format!("save: {result:?}"));
     }
     Ok(())

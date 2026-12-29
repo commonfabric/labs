@@ -56,8 +56,10 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-5.** The grant is evaluated at each read against the granting
   space's current durable state
   ([LABEL-52](08-labels-and-policy.md#grants-and-revocation)).
-- **XSPACE-6.** Every row that leaves a space passes the grant check and the
-  delivery check for the requesting viewer. This holds on every path: the
+- **XSPACE-6.** The source space checks the requesting viewer's role
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)) even when
+  the viewer reads through a reference on a page elsewhere. Each row also
+  passes the grant and delivery checks for that viewer. This covers the
   first rows, the target rows of a join, and the changes sent after a
   cursor.
 - **XSPACE-7.** The part of a query that runs against another space is a
@@ -121,8 +123,26 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. A reference or a wish that closes a
-  cycle inside one space is unavailable to its reader in the same way.
+  once, without recursion or waiting. The same number limits how many
+  instances and sub-patterns one read has open inside each other, below its
+  page or below an instance that its event names. Each of them counts as one,
+  whether the read draws it or takes a value from it, and whether it is in the
+  same space, in another space or on another server. A sub-pattern that the
+  browser draws from the rows of its page opens no read. The limit protects the
+  stack of the thread that evaluates, because every level uses part of it. A
+  reference, a wish or a part that closes a cycle or goes past the limit is
+  unavailable to its reader in the same way, and what surrounds it stays. Where
+  an instance takes some of its fields from another one that the limit leaves
+  out, only these fields are unavailable.
+  A read can use the result for an instance again on every path that would
+  give the same result. A cycle or the number of levels that are left can make
+  results differ. A read does not follow the references of an instance to
+  others in its space if the values that its reader takes do not depend on
+  them. A read follows at most 16,384 references of instances other than its
+  page, also counting those that lead to a result it uses again. A reference
+  beyond that is unavailable with reason `Error`. A read that uses results
+  again shows at least what it would show without that, with the same values.
+  How much more it shows is not promised.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -150,7 +170,9 @@ cross-space queries (D51).
      past `watermark.source_batch`).
   3. If `durable_row_changed` holds and `watermark.source_batch <
      source.history_floor` (STORE-64, STORE-67, checked independently of
-     `upstream_transient_dirty`), if an upstream `TransientExportDelta`
+     `upstream_transient_dirty`), if `durable_row_changed` holds and a bound
+     index was named only after the watermark or not at all (STORE-95), if an
+     upstream `TransientExportDelta`
      carries a full export refresh, or if `clock_changed` crosses a date- or
      time-bucket boundary (VIEW-31) that the `expiry` index alone does not
      enumerate, refresh the export from the source's complete current wave
@@ -315,10 +337,12 @@ over authenticated peer connections as follows:
   that space wait behind it and keep their order. When an answer arrives,
   the event is admitted again and runs from the start under the same event
   identifier. An event asks at most three times and waits at most five
-  seconds in all. A session has at most eight such events in a space, and a
-  space has at most sixty-four. Past any of these bounds, or when the peer
-  cannot be reached, the event is refused as unavailable with nothing
-  recorded, and the client can send the same event again. A refusal by the
+  seconds in all. Past these bounds, or when the peer cannot be reached, the
+  event is refused as unavailable with nothing recorded, and the client can
+  send the same event again. Both bounds begin again after a wait for the log
+  (STORE-94), because a copy can expire meanwhile. A session has at most eight
+  events that wait in a space, and a space has at most sixty-four. The next one
+  is answered `busy` (SERVER-21). A refusal by the
   other server reads as `NotFound` (XSPACE-56). A handler can store, pass,
   and compare a reference to the instance. It is refused as unavailable,
   again with nothing recorded, when it reads a value of the instance,
@@ -445,11 +469,18 @@ over authenticated peer connections as follows:
   the person is shown: one from a rule, a response, a branch or a replayed
   event, or from an event with a paired edit; one that is not its handler's
   only change; an argument that holds a reference, a file, an opaque value, a
-  vector, or reviewed text; a verb that needs a reviewed gesture, or that
-  calls another instance or reads its exports; and a space that this server
-  does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded. A
-  call to an instance whose plan the core cannot run does not wait (LIFE-98).
+  vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
+  into a further space; and a space that this server does not hold. A called
+  verb can send one event to another instance of its space, if that is its only
+  change and the receiver has no effects. The runtime does not pass on a label
+  with such an event yet, so it refuses the call if its argument, or what decided
+  it, is not public. For example, data that the calling space has stored has the
+  readers of that space. As after a direct call, a called verb can read the
+  exports of other instances, create an instance, and store a pattern with
+  arguments.
+  A call waits without an outcome while the called space cannot run it, or if
+  that space leaves this server after the call is recorded. A call to an
+  instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
@@ -633,12 +664,24 @@ being current, such as a grant not having been revoked.
 
 An exported view has a _contract_: its fields by permanent identifier, with
 their types and whether each may be empty; what identifies a row; its
-parameters and their types; its order; its row mode; and the labels its
-fields may carry.
+parameters and their types; its row mode; and the labels its fields may
+carry. A row has the identity of the stored row that it comes from, or a key
+that an operator computes. An upgrade keeps which of the two it is, and for
+a key also the operator, its site and the type of the key. How the key is
+computed and the order of the rows are not part of the contract. The label
+of each column is. Where it names the stored fields that the column is read
+from, a list that reads other fields does not fit. An element of a computed
+list is a value. A consumer that keeps one keeps a copy. At the
+same site a group or distinct value keeps its identity if its key stays the
+same, even if the calculation changes (DATA-41). A new key gives a new
+element. A union can also give a row a new identity for each occurrence
+after the first ([VIEW-87](07-queries-views-and-rules.md)).
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding. If a provider passes on the
+  consumer's plan expects fails the binding. The order of an exported list
+  is not part of the contract. An upgrade may change it, and a consumer that
+  needs an order sorts the rows itself. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
   is checked against what the provider declares for that input. A verb whose
@@ -651,6 +694,10 @@ fields may carry.
   a check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
   another space, for a reference in a row, or for a save on a branch.
+  A binding stays stored after one of its two instances is removed, because a
+  branch from before the removal still shows that instance. An upgrade does
+  not check the binding of a removed consumer. For a removed provider, it
+  checks only that a consumer that is left keeps the input.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -793,8 +840,10 @@ Label identifiers are local to a space
   or changes what identifies a row, fails the binding. Replacing a field
   of an exported record with another of the same type and position fails
   it too, and a save that would do so is refused with the name of a consumer
-  bound in the provider's space. A foreign left join distinguishes no match
-  from a match whose field is empty.
+  bound in the provider's space. An upgrade that changes the order of a view
+  is installed, and an open page of a consumer then shows each row once, in
+  the new order. A foreign left join distinguishes no match from a match
+  whose field is empty.
 - **T-XSPACE-3. Field labels.** A row with one field written by one author
   with verified integrity and another field written by a second author
   without it is read through a companion. The first field is shown and the

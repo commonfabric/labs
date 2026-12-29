@@ -2,7 +2,7 @@
 //! belongs to that person, also when their agent stores it.
 
 use super::cross_space_verbs::holds;
-use super::instance_bindings::{bind_input, instance, pattern, text};
+use super::instance_bindings::{bind_input, instance, open_view, pattern, text};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 
@@ -94,11 +94,23 @@ async fn found<const N: usize>(
     export: &str,
     words: [&str; N],
 ) -> [bool; N] {
-    let mut socket = session(server, who).await;
     let view = lock.views.active[&format!("entry#Page.{export}")];
-    let reply = read_bytes(&mut socket, app, view, vec![], None).await;
+    // The list is part of the page. Only a browser subscription receives
+    // its rendered rows along with the page.
+    let reply = if export == "[UI]" {
+        let url = format!("ws://{}/ws", server.addr);
+        let mut tab = socket::authenticate_url(url, who).await;
+        open_view(&mut tab, subscription(app.0, app.1, view))
+            .await
+            .encode()
+            .unwrap()
+    } else {
+        let mut socket = session(server, who).await;
+        read_bytes(&mut socket, app, view, vec![], None).await
+    };
     match ServerMessage::decode(&reply).unwrap() {
-        ServerMessage::First(_) | ServerMessage::Refusal(_) => {}
+        ServerMessage::First(_) => {}
+        ServerMessage::Refusal(_) if export == "wish" => {}
         reply => panic!("{who} {export}: {reply:?}"),
     }
     words.map(|word| holds(&reply, word))
@@ -137,11 +149,14 @@ async fn a_value_in_a_private_place_belongs_to_the_person_who_stored_it() {
         for (who, expected) in [
             (BAKER, [true, true, true]),
             (ADA, [true, true, false]),
-            (AGENT, [true, true, false]),
             (BEN, [false, false, true]),
         ] {
-            let reviews = found(&server, page, who, "[UI]/list/0", words).await;
+            let reviews = found(&server, page, who, "[UI]", words).await;
             assert_eq!(reviews, expected, "{who}");
+        }
+        // An agent reads exports. Ada's page above also shows the row
+        // that the agent added for her, and no row of Ben's.
+        for who in [BAKER, ADA, AGENT, BEN] {
             let wish = found(&server, page, who, "wish", ["Spelt bread"]).await;
             assert_eq!(wish, [matches!(who, ADA | AGENT)], "{who}");
         }
@@ -180,13 +195,17 @@ async fn a_value_given_at_the_installation_belongs_to_the_installer() {
             bind_input(&mut baker, space, app.1, input, 22, text(words)).await;
         }
         for (who, expected) in [(BAKER, true), (BEN, false)] {
-            let wish = found(&server, page, who, "wish", [words]).await;
-            assert_eq!(wish, [expected], "{who} {words}");
+            let wish = found(&server, page, who, "wish", ["A new oven", "A larger oven"]).await;
+            assert_eq!(
+                wish,
+                [expected && n == 0, expected && n == 1],
+                "{who} {words}"
+            );
         }
         // The wish withholds only itself. Ben uses the rest of the instance.
         let review = ["Very stale", "Still stale"][n];
         send(&server, app, BEN, "add", review, 30 + n as u8).await;
-        let reviews = found(&server, page, BEN, "[UI]/list/0", [review]).await;
+        let reviews = found(&server, page, BEN, "[UI]", [review]).await;
         assert_eq!(reviews, [true], "{review}");
     }
     server.stop().await;

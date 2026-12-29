@@ -49,7 +49,7 @@ fn whisper(
         .unwrap();
     let mut dest = space.read(d, lunch, "Ada");
     let (handler, event) = dest
-        .receive(source, d, delivery, &mut space.labels)
+        .receive(source, d, delivery, &mut space.labels, |site, _, _, _| site)
         .unwrap();
     dest.protect_occurrence(
         d,
@@ -678,8 +678,7 @@ pub(super) fn ordered_windows() {
     );
 }
 
-pub(super) fn mixed_labels(enabled: bool) {
-    use commonfabric_core_server::exec_core::composition::Listing;
+pub(super) fn mixed_labels() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
     let mut s = Space::new(&store);
@@ -704,6 +703,7 @@ pub(super) fn mixed_labels(enabled: bool) {
     let via = d.field(d.relation("messages").unwrap(), "body").unwrap();
     let mut projections = BTreeMap::new();
 
+    let mut announcement = None;
     for index in 0..44 {
         let slot = match index {
             0 => 2,
@@ -733,6 +733,9 @@ pub(super) fn mixed_labels(enabled: bool) {
             .unwrap();
         projections.insert(body.id, (provider, item));
 
+        if index == 22 {
+            announcement = Some(key.clone());
+        }
         if index == 22 || index == 23 {
             let mut f = s.read(&d, &lunch, "Bea");
             assert!(
@@ -771,64 +774,119 @@ pub(super) fn mixed_labels(enabled: bool) {
             continue;
         }
         for viewer in ["Ada", "Cy"] {
-            {
-                for line in [false, true] {
-                    let mut f = s.read(&d, &lunch, viewer);
-                    let list = if line { 3 } else { 2 };
-                    let view = ViewId(d.lock.views.active[&format!("{}.[UI]/list/{list}", d.name)]);
-                    let query = d.plan.views[&view].query;
-                    let mut audit = vec![];
-                    let result = f.listing(
+            // Active orders every message. It declares no permission to omit.
+            let active = ViewId(d.lock.views.active[&format!("{}.[UI]/list/1", d.name)]);
+            let strict = d.plan.views[&active].query;
+            let error = s
+                .read(&d, &lunch, viewer)
+                .listing(
+                    &d,
+                    strict,
+                    via,
+                    &mut s.labels,
+                    &mut |_, _, _| panic!("A strict list cannot omit a row"),
+                    |_| panic!("A strict list cannot request an omission"),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Unbound listing");
+            for line in [false, true] {
+                let mut f = s.read(&d, &lunch, viewer);
+                let list = if line { 3 } else { 2 };
+                let view = ViewId(d.lock.views.active[&format!("{}.[UI]/list/{list}", d.name)]);
+                let query = d.plan.views[&view].query;
+                let mut audit = vec![];
+                let result = f.listing(
+                    &d,
+                    query,
+                    via,
+                    &mut s.labels,
+                    &mut |_, key, source| {
+                        audit.push((key.clone(), source));
+                        Ok(())
+                    },
+                    |id| {
+                        let (provider, value) = &projections[&id];
+                        Ok(Some((*provider, value)))
+                    },
+                );
+                // Ada can read the restricted poll. Its summary lacks
+                // moderator evidence and its provider forbids omission.
+                if index == 19 && (line || viewer == "Cy") {
+                    assert_eq!(result.unwrap_err().to_string(), "Strict provider");
+                    println!(
+                        "{}",
+                        json!({"stage":"listing","latest":index,"line":line,"viewer":viewer,"refused":true})
+                    );
+                    continue;
+                }
+                result.unwrap();
+                let mut counters = Default::default();
+                let rows = f
+                    .read_view(&d, &s.identity, &mut s.labels, view, &mut counters)
+                    .unwrap()
+                    .rows;
+                let omitted = if line {
+                    if index == 43 { 0 } else { 19 }
+                } else if viewer == "Cy" && index == 23 {
+                    1
+                } else {
+                    0
+                };
+                if line && index == 23 {
+                    let signed = announcement.as_ref().unwrap();
+                    assert!(audit.iter().all(|(row, _)| row != signed));
+                    assert!(audit.iter().any(|(row, _)| row == &key));
+                }
+                assert_eq!(audit.len(), omitted);
+                assert_eq!(rows.len(), if line { 1 } else { 20 - omitted });
+                println!(
+                    "{}",
+                    json!({"stage":"listing","latest":index,"line":line,"viewer":viewer,"queries":counters.query_evaluations,"vm_rows":counters.rows_scanned,"result_rows":rows.len(),"audited":audit.len()})
+                );
+            }
+        }
+        // A refusal at the provider and missing evidence at the reader
+        // withhold the same occurrence. A reason that may be shown stays.
+        if index == 23 {
+            let view = ViewId(d.lock.views.active[&format!("{}.[UI]/list/3", d.name)]);
+            let query = d.plan.views[&view].query;
+            let original = projections[&body.id].1.datum.clone();
+            for reason in [
+                UnavailableReason::Refused,
+                UnavailableReason::Error,
+                UnavailableReason::Pending,
+                UnavailableReason::Syncing,
+            ] {
+                projections.get_mut(&body.id).unwrap().1.datum =
+                    Datum::new(Value::Reason(reason), original.label.clone());
+                let mut omitted = false;
+                let mut frame = s.read(&d, &lunch, "Ada");
+                frame
+                    .listing(
                         &d,
                         query,
                         via,
                         &mut s.labels,
-                        &mut Listing {
-                            skip_for_integrity: enabled,
-                            audit: &mut |_, key, source| {
-                                audit.push((key.clone(), source));
-                                Ok(())
-                            },
+                        &mut |_, row, _| {
+                            omitted |= row == &key;
+                            Ok(())
                         },
                         |id| {
                             let (provider, value) = &projections[&id];
-                            Ok((provider, value))
+                            Ok(Some((*provider, value)))
                         },
-                    );
-                    let refuse = if line {
-                        index == 19 || (!enabled && index != 43)
-                    } else {
-                        viewer == "Cy" && index == 19
-                    };
-                    if refuse {
-                        assert!(result.is_err(), "{index} {viewer} {enabled} {line}");
-                        println!(
-                            "{}",
-                            json!({"stage":"listing","latest":index,"line":line,"skip_for_integrity":enabled,"viewer":viewer,"refused":true})
-                        );
-                        continue;
-                    }
-                    result.unwrap();
-                    let mut counters = Default::default();
-                    let rows = f
-                        .read_view(&d, &s.identity, &mut s.labels, view, &mut counters)
-                        .unwrap()
-                        .rows;
-                    let omitted = if line {
-                        if index == 43 { 0 } else { 19 }
-                    } else if viewer == "Cy" && index == 23 {
-                        1
-                    } else {
-                        0
-                    };
-                    assert_eq!(audit.len(), omitted);
-                    assert_eq!(rows.len(), if line { 1 } else { 20 - omitted });
-                    println!(
-                        "{}",
-                        json!({"stage":"listing","latest":index,"line":line,"skip_for_integrity":enabled,"viewer":viewer,"queries":counters.query_evaluations,"vm_rows":counters.rows_scanned,"result_rows":rows.len(),"audited":audit.len()})
-                    );
-                }
+                    )
+                    .unwrap();
+                assert_eq!(omitted, reason == UnavailableReason::Refused);
+                assert_eq!(
+                    frame
+                        .world
+                        .listing_omissions
+                        .contains_key(&(query, key.clone())),
+                    omitted
+                );
             }
+            projections.get_mut(&body.id).unwrap().1.datum = original;
         }
     }
 }

@@ -14,6 +14,12 @@ The WASM startup check fails above 150 ms locally. On shared GitHub Actions
 runners (`GITHUB_ACTIONS=true`) it allows five times that limit, 750 ms, to
 catch large regressions under load. Use local runs for performance measurements.
 
+The first page that Chrome opens on a machine can start several times slower
+than the next ones. The check therefore opens the page once before the launch
+that it measures, in a separate browser process with its own profile, and prints
+the times of that first launch after the words `first launch`. Only the second
+launch has to meet the limits.
+
 The cold profile measures three intervals from the first response byte.
 `startMs` ends when the dedicated worker first calls the WASM bridge
 (T-CLIENT-15). This is the startup gate. `deliveryMs` includes that call and the
@@ -295,16 +301,17 @@ every event at once. When the page closes, `RowSession` sends more of the
 waiting events first. `boot/browser.ts` sends the events it saved before a
 reload without this limit.
 
-Queued deliveries and deferred frames share a limit of 256 messages and a
-default byte budget of two maximum-size CRAB frames. Set
-`maxQueuedDeliveryBytes` to change the byte budget. Overflow closes the session
-and reports the error through `onError`. When using `openWorkerCore()`, pass its
-`close` callback as `releaseCore`. The host terminates an owned worker
-immediately if a core call is outstanding. When the core is idle, it gives the
-session unsubscribe up to `shutdownTimeoutMs` (5 seconds by default) before
-terminating the worker. For a caller-owned core with a call still running, the
-host closes the transport and disposes the renderer immediately, then calls
-session unsubscribe when that call settles.
+Queued deliveries and deferred frames share a default byte budget of two
+maximum-size CRAB frames. They also share a limit of 256 messages. Editor
+packets count only toward the byte budget. Set `maxQueuedDeliveryBytes` to
+change the byte budget. Overflow closes the session and reports the error
+through `onError`. When using `openWorkerCore()`, pass its `close` callback as
+`releaseCore`. The host terminates an owned worker immediately if a core call is
+outstanding. When the core is idle, it gives the session unsubscribe up to
+`shutdownTimeoutMs` (5 seconds by default) before terminating the worker. For a
+caller-owned core with a call still running, the host closes the transport and
+disposes the renderer immediately, then calls session unsubscribe when that call
+settles.
 
 ## Renderer
 
@@ -401,8 +408,11 @@ requests it.
 - A native `input`, `textarea` or `select` supplies the event's `type` on its
   own `input` and `change` events. Checkbox and radio inputs supply only
   `checked` and `type`. Other inputs, textareas and selects supply `value` and
-  `type`. Native pointer movement supplies `x` and `y` for presence. Clicking or
-  focusing a control supplies none of its contents.
+  `type`. A click and a pointer's press, release and move on a native element
+  supply `fractionX` and `fractionY`, the place in that element. An activation
+  with the keyboard, by a screen reader or through a label has no place. An
+  optional field of the handler is then absent. Clicking or focusing a control
+  supplies none of its contents.
 - A component supplies only its own event's fields listed in `EVENT_DATA` in
   [the renderer](src/render/renderer.ts). Other tags, events and fields supply
   no scalar detail. The renderer ignores a nested control's edits and custom
@@ -424,7 +434,8 @@ from the authenticated session. It records the class on the submitted argument
 row and on captured session inputs for replay. The protocol carries values, so
 the supplier identifies who submitted the bytes. It proves neither a human
 gesture nor the origin of each byte. A reviewed action requires independent
-evidence and the server reconstructs its template captures
+evidence and the server reconstructs its template captures, which have to equal
+the values that the page sent
 ([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
 [CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
 [LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).
@@ -449,11 +460,19 @@ authenticated input before retaining its authorship
 ### File controls
 
 For file controls, pass `fileSession(base, token, space, instance)` as the
-renderer's `files` option. The base URL and hex token come from the
-authenticated deployment and its welcome. A `cf-file` picker uploads the
-selection in order. One `cf-files` gesture carries the admitted entries and
-their receipts. The control shows progress and each refusal locally. A fully
-refused selection produces no gesture.
+renderer's `files` option. The base URL comes from the authenticated deployment.
+`token` is a function that returns the hex token of the current session's
+welcome, and each request calls it. A `cf-file` picker uploads the selection in
+order. One `cf-files` gesture carries the admitted entries and their receipts.
+The control shows progress and each refusal locally. A fully refused selection
+produces no gesture.
+
+The picker also draws a field for the web address of a picture. `bindPicker`
+sets the picker's `addPicture` property, and the field passes the address to it.
+The session then has the server download and store the picture, and the renderer
+sends the same `cf-files` gesture. The address is in no attribute or DOM event,
+so a pattern cannot supply it or read it. Without `files`, the picker has no
+such field.
 
 A `BlobSource` hole targets `src` on `img`, `audio`, `video`, or a `cf-file`
 download button. The host asks for the current field by instance, view, list row

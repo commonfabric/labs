@@ -9,15 +9,17 @@ pub mod following;
 mod invitations;
 mod projection;
 mod published;
+mod recompile;
 pub use published::PublishedRoles;
+pub mod requests;
 mod sender;
 mod transaction;
 mod verbs;
 mod views;
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-use commonfabric_core_ir::plan::LineageId;
+use commonfabric_core_ir::plan::{LineageId, PlanHash};
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
     schema::outcome::ReasonClass,
@@ -30,6 +32,7 @@ pub use commonfabric_core_store::{
 };
 pub use evidence::*;
 pub use invitations::*;
+pub use recompile::*;
 pub use sender::*;
 pub use transaction::Call;
 pub use verbs::*;
@@ -37,6 +40,9 @@ pub use views::*;
 
 /// Reserved entity selected before any plan lookup (SPACE-16, SPACE-21).
 pub const SPACE_INSTANCE: &str = "~space";
+
+/// Owner statements visible to every reader of the space (LIFE-91).
+pub const RUNTIME_UPDATE_STATEMENTS: (u32, &str) = (19, "runtimeUpdateStatements");
 
 /// Fixed views exposed by the reserved entity.
 pub const SPACE_VIEWS: [&str; 14] = [
@@ -81,11 +87,13 @@ pub struct SpaceInstance {
     metadata: Space,
     founder: PrincipalId,
     journal: Option<transaction::IngressJournal>,
-    sender_role_enabled: bool,
     position: u64,
     admin: admin::Administration,
     settings: InvitationSettings,
     changes: OnceLock<Vec<MembershipChange>>,
+    /// For each plan that a followed release brought, the plan of the last such
+    /// release.
+    releases: OnceLock<BTreeMap<PlanHash, PlanHash>>,
     last_change: Option<MembershipChange>,
     call: Option<Call>,
     signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
@@ -108,7 +116,7 @@ impl SpaceInstance {
     }
 
     /// Rebuilds only derived indexes on wake. SQLite owns all retry decisions.
-    pub fn open(store: Store, sender_role_enabled: bool) -> Result<Self> {
+    pub fn open(store: Store, _sender_role_enabled: bool) -> Result<Self> {
         let genesis = store
             .space_genesis()?
             .ok_or(Error::Format("Missing space genesis"))?;
@@ -125,12 +133,12 @@ impl SpaceInstance {
                 deleted: false,
             },
             store,
-            sender_role_enabled,
             position: 0,
             admin: Default::default(),
             settings: Default::default(),
             last_change: None,
             changes: OnceLock::new(),
+            releases: OnceLock::new(),
             call: None,
             signer: None,
             fenced: false,
@@ -225,11 +233,24 @@ impl SpaceInstance {
         if self.metadata.deleted || self.fenced {
             return None;
         }
-        role(self.store.members(), principal, self.sender_role_enabled)
+        role(self.store.members(), principal)
     }
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
         self.role(principal).ok_or(ReasonClass::NotFound)
+    }
+
+    /// The role of `principal`, if it is `needed` or a higher one.
+    fn require(
+        &self,
+        principal: PrincipalId,
+        needed: Role,
+    ) -> std::result::Result<Role, ReasonClass> {
+        let role = self.require_role(principal)?;
+        if role < needed {
+            return Err(ReasonClass::missing_role(Some(role), needed));
+        }
+        Ok(role)
     }
 }
 
