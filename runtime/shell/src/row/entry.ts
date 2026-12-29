@@ -22,6 +22,7 @@ import {
   type RowSession,
   ServerUnavailable,
   spaceDigest,
+  type UnconfirmedAction,
   verifiedBuild,
   whenAvailable,
 } from "@commonfabric/lib-shell/row";
@@ -417,12 +418,13 @@ async function browserRuntime(
   // The root session can be needed to select a separate persona.
   const firstView = (active: { principal: string }) =>
     openingAddress(route, active.principal);
+  let enrolledSocket: WebSocket | undefined;
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
       await statements.write(statementKey, bytes);
     },
-    end,
+    (message) => end(message, enrolledSocket),
     requestedPersona ? undefined : firstView,
   );
   const wanted = () => !stopped && !ending;
@@ -438,10 +440,22 @@ async function browserRuntime(
     did: string,
     address?: string,
   ): Promise<DeviceConnection> => {
-    const connect = () => connectDevice(server, as, did, end, address);
+    const connect = async () => {
+      let socket: WebSocket | undefined;
+      const connection = await connectDevice(
+        server,
+        as,
+        did,
+        (message) => end(message, socket),
+        address,
+      );
+      socket = connection.socket;
+      return connection;
+    };
     return route ? connect() : opened(connect);
   };
   let initial = enrolled;
+  enrolledSocket = enrolled?.socket;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
@@ -525,7 +539,8 @@ async function browserRuntime(
       }
     });
   }
-  async function end(message: EndSession) {
+  /** Handles the end of the session that `socket` carried. */
+  async function end(message: EndSession, socket?: WebSocket) {
     if (ending || stopped) return;
     if (
       route && message.kind === "closing" &&
@@ -558,7 +573,9 @@ async function browserRuntime(
       if (!await session.end(message)) {
         showEnd(
           "Session ended (" + message.reason + ").",
-          message.reason === "protocol",
+          message.reason === "protocol" && socket === primary?.socket
+            ? session.unread
+            : [],
         );
       }
     } catch {
@@ -576,20 +593,19 @@ async function browserRuntime(
   }
 
   /**
-   * Replaces the page with why it ended and how to open it again. `unreadable`
-   * says that the server could not read a message, which can be an action that
-   * waits. The person can then go on without the waiting actions.
+   * Replaces the page with why it ended and how to open it again. If the server
+   * could not read a message, `suspects` are the waiting actions that can be
+   * the cause. The person can then go on without them.
    */
-  function showEnd(why: string, unreadable = false) {
+  function showEnd(why: string, suspects: readonly UnconfirmedAction[] = []) {
     document.body.replaceChildren(element("p", why));
     // The tab keeps an open invitation, so a join page shows it again.
     if (current || hasPendingInvitation()) {
       action(document.body, "Reconnect", reopen);
-      if (unreadable && current && session.pending.length) {
+      if (current && suspects.length) {
         action(document.body, "Reconnect without these changes", async () => {
-          const { pending } = session;
-          if (!await choosesToForget(pending)) return;
-          await session.forget(new Set(pending.map((a) => a.clientEventId)));
+          if (!await choosesToForget(suspects)) return;
+          await session.forget(new Set(suspects.map((a) => a.clientEventId)));
           await reopen();
         });
       }

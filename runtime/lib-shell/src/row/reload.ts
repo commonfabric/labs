@@ -269,6 +269,19 @@ export class RowSession {
     return this.#store.actions;
   }
 
+  /**
+   * The waiting actions that the server may not have read on the connection
+   * that the view uses, and the later ones that depend on them.
+   */
+  get unread() {
+    return this.#store.unread;
+  }
+
+  /** The waiting actions that are lost with this page. */
+  get unsaved() {
+    return this.#store.unsaved;
+  }
+
   /** The actions without a final answer, grouped by space, oldest first. */
   get waiting() {
     return this.#store.waiting;
