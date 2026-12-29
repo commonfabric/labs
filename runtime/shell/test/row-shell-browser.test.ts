@@ -888,6 +888,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
 
       spoiled = false;
       await page.getByRole("button", { name: "Reconnect" }).click();
+      await page.getByRole("button", { name: "Reload without saving" }).click();
       await answered.promise;
       expect(connections).toBe(2);
       expect(reasons).toEqual([4]);
