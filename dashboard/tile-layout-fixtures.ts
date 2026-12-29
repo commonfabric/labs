@@ -316,7 +316,7 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
     },
   },
   {
-    label: "router usage",
+    label: "usage",
     view: {
       status: "good",
       value: "23 clients",

@@ -133,11 +133,12 @@ export const ONBOARDING_STUCK_HOURS = 24;
 // hour, so a wait can look an hour longer than it is.
 export const ONBOARDING_APP_STUCK_HOURS = 3;
 
-// How many hours of the routers' usage reports the router usage tile reads, and
-// what share of a ceiling the busiest client can use before the tile turns
-// orange.
+// How many hours of the routers' usage reports the usage tile reads in full, how
+// many days its history goes back, which is how long the reports are kept, and
+// what share of a limit can be used before the tile turns orange.
 export const ROUTER_USAGE_HOURS = 72;
-export const ROUTER_USAGE_NEAR = 0.8;
+export const USAGE_HISTORY_DAYS = 90;
+export const USAGE_NEAR = 0.8;
 
 // Tile display windows and status thresholds (tune here).
 export const TRUST_GOOD = 90, TRUST_WARN = 75; // first-try-green %

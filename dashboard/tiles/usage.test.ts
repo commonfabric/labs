@@ -13,27 +13,35 @@ import {
   queryResult,
   report,
 } from "../test/router-usage-reports.ts";
+import { reachedLine, soFarLine } from "../test/ai-usage-lines.ts";
 import type { Ctx, Tile } from "../types.ts";
-import { createRouterUsage } from "./router-usage.ts";
+import { createUsage } from "./usage.ts";
 
 const HOUR = Date.parse("2026-12-22T05:00:00Z");
 const NOW = HOUR + HOUR_MS + 26 * 60_000;
 const HOST = "memory-router-x-aaaa";
 const TABLES = "p.x_usage.reports,p.y_usage.reports";
 
-const context = (tables?: string): Ctx => ({
+const DAY_ENDS = Date.parse("2026-12-23T00:00:00Z");
+
+const context = (tables?: string, ai?: string): Ctx => ({
   runs: () => Promise.resolve([]),
   runsFor: () => Promise.resolve([]),
-  env: (key) => key === "ROUTER_USAGE_TABLES" ? tables : undefined,
+  env: (key) =>
+    ({ ROUTER_USAGE_TABLES: tables, AI_USAGE_TABLE: ai } as Record<
+      string,
+      string | undefined
+    >)[key],
 });
 
-const pageOf = async (tile: Tile) => {
-  const url = new URL("http://dashboard/router-usage");
-  const response = await tile.routes![0].handler(new Request(url), url);
+const pageOf = async (tile: Tile, address = "/router-usage") => {
+  const url = new URL(address, "http://dashboard");
+  const route = tile.routes!.find(({ path }) => path === url.pathname)!;
+  const response = await route.handler(new Request(url), url);
   return { status: response.status, html: await response.text() };
 };
 
-describe("router usage tile", () => {
+describe("usage tile", () => {
   const realFetch = globalThis.fetch;
   let queries: { url: string; query: string }[];
   let answers: Record<string, () => Response>;
@@ -60,7 +68,7 @@ describe("router usage tile", () => {
   });
 
   it("is gray without tables, and asks for nothing", async () => {
-    expect(await createRouterUsage(() => NOW).collect(context())).toEqual({
+    expect(await createUsage(() => NOW).collect(context())).toEqual({
       status: "unknown",
       value: "—",
       sub: "set ROUTER_USAGE_TABLES",
@@ -69,13 +77,13 @@ describe("router usage tile", () => {
   });
 
   it("is gray while no report has come", async () => {
-    const tile = createRouterUsage(() => NOW);
-    expect(tile.routes![0].live).toBe(true);
+    const tile = createUsage(() => NOW);
+    expect(tile.routes!.map(({ live }) => live)).toEqual([true, true]);
     expect((await pageOf(tile)).html).toContain("has not read any usage");
     expect(await tile.collect(context(TABLES))).toMatchObject({
       status: "unknown",
       sub: "no report in 72 hours",
-      href: "/router-usage",
+      href: "/usage",
     });
     expect((await pageOf(tile)).html).toContain(
       "no report in 72 hours in p.x_usage.reports",
@@ -84,7 +92,7 @@ describe("router usage tile", () => {
 
   it("fails when a table cannot be read, and its page says so", async () => {
     let now = NOW;
-    const tile = createRouterUsage(() => now);
+    const tile = createUsage(() => now);
     answers.x_usage = () =>
       queryResult([report(HOST, HOUR, "space", "requests")]);
     answers.y_usage = answers.x_usage;
@@ -106,7 +114,7 @@ describe("router usage tile", () => {
 
   it("does not take a missing access token for a missing table", async () => {
     globalThis.fetch = () => Promise.resolve(new Response("", { status: 404 }));
-    await expect(createRouterUsage(() => NOW).collect(context(TABLES)))
+    await expect(createUsage(() => NOW).collect(context(TABLES)))
       .rejects.toThrow("metadata token failed");
   });
 
@@ -126,7 +134,7 @@ describe("router usage tile", () => {
       ]
     ) {
       answers.y_usage = answer;
-      const tile = createRouterUsage(() => NOW);
+      const tile = createUsage(() => NOW);
       expect(await tile.collect(context(TABLES))).toMatchObject(missing);
       expect((await pageOf(tile)).html).toContain("in p.y_usage.reports");
     }
@@ -136,14 +144,14 @@ describe("router usage tile", () => {
     answers.x_usage = () =>
       queryResult([report(HOST, HOUR, "space", "requests")]);
     const tables = `${TABLES},p.z_usage.reports`;
-    expect(await createRouterUsage(() => NOW).collect(context(tables)))
+    expect(await createUsage(() => NOW).collect(context(tables)))
       .toMatchObject({ sub: "2 without one in 72 hours" });
   });
 
   it("is red for a passed ceiling before the first report", async () => {
     answers.x_usage = () =>
       queryResult([ceilingLine(HOST, HOUR + HOUR_MS, NOW)]);
-    expect(await createRouterUsage(() => NOW).collect(context(TABLES)))
+    expect(await createUsage(() => NOW).collect(context(TABLES)))
       .toMatchObject({
         status: "bad",
         value: "past a limit",
@@ -165,13 +173,13 @@ describe("router usage tile", () => {
         }),
         report("memory-router-y-bbbb", HOUR, "principal", "requests"),
       ]);
-    const tile = createRouterUsage(() => NOW);
+    const tile = createUsage(() => NOW);
     const view = await tile.collect(context(TABLES));
     expect(view).toMatchObject({
       status: "good",
       value: "12 clients",
       sub: "3.1 GB an hour · report 25m ago",
-      href: "/router-usage",
+      href: "/usage",
     });
     expect(view.extra).toContain("<svg");
     expect(queries.map(({ url }) => url)).toEqual([
@@ -205,7 +213,7 @@ describe("router usage tile", () => {
           report(HOST, HOUR - HOUR_MS, "everything", "bytes-to-client"),
           report(HOST, HOUR, "everything", "bytes-to-client", { max }),
         ]);
-      const tile = createRouterUsage(() => NOW);
+      const tile = createUsage(() => NOW);
       return (await tile.collect(context(TABLES))).extra;
     };
     expect(await drawn(9)).not.toBe(await drawn(1));
@@ -218,7 +226,7 @@ describe("router usage tile", () => {
         report(HOST, HOUR, "principal", "requests", { scopes: 5 }),
         [String(NOW), part[1], part[2]],
       ]);
-    expect(await createRouterUsage(() => NOW).collect(context(TABLES)))
+    expect(await createUsage(() => NOW).collect(context(TABLES)))
       .toMatchObject({ value: "10 clients" });
   });
 
@@ -228,7 +236,7 @@ describe("router usage tile", () => {
     const view = (numbers: Record<string, unknown>) => {
       answers.x_usage = () =>
         queryResult([report(HOST, HOUR, "principal", "requests", numbers)]);
-      return createRouterUsage(() => NOW).collect(context(TABLES));
+      return createUsage(() => NOW).collect(context(TABLES));
     };
     expect(await view({ max: 90, ceiling: 100 })).toMatchObject({
       status: "warn",
@@ -248,6 +256,78 @@ describe("router usage tile", () => {
     expect(await view({ max: 1 })).toMatchObject({
       status: "good",
       value: "1 client",
+    });
+  });
+
+  describe("with the AI counter's lines", () => {
+    const AI = "p.ai_usage.stdout";
+    const soFar = (tokens: number) =>
+      soFarLine(NOW - 60_000, 0, DAY_ENDS, "(everything)", tokens, 1000);
+
+    beforeEach(() => {
+      answers.x_usage = answers.y_usage = () =>
+        queryResult([report(HOST, HOUR, "principal", "requests")]);
+    });
+
+    it("says how much of the ceiling on all services is used", async () => {
+      answers.ai_usage = () => queryResult([soFar(120)]);
+      const tile = createUsage(() => NOW);
+      expect(await tile.collect(context(TABLES, AI))).toMatchObject({
+        status: "good",
+        sub: "0 B an hour · report 25m ago · AI 12%",
+      });
+      expect((await pageOf(tile, "/usage")).html).toContain("120 of 1,000");
+    });
+
+    it("is orange near an AI ceiling and red past one", async () => {
+      answers.ai_usage = () => queryResult([soFar(800)]);
+      const view = () => createUsage(() => NOW).collect(context(TABLES, AI));
+      expect(await view()).toMatchObject({
+        status: "warn",
+        value: "near a limit",
+      });
+      answers.ai_usage = () =>
+        queryResult([reachedLine(NOW - 60_000, 0, "loom", 7, 5)]);
+      expect(await view()).toMatchObject({
+        status: "bad",
+        value: "past a limit",
+      });
+    });
+
+    it("works before Cloud Logging has made the table", async () => {
+      const tile = createUsage(() => NOW);
+      expect(await tile.collect(context(TABLES, AI))).toMatchObject({
+        status: "good",
+      });
+      expect((await pageOf(tile, "/usage")).html).toContain(
+        "Today's number is not reported yet.",
+      );
+    });
+
+    it("shows the routers when the AI lines cannot be read, and the reverse", async () => {
+      const tile = createUsage(() => NOW);
+      answers.ai_usage = () => queryResult([soFar(120)]);
+      await tile.collect(context(TABLES, AI));
+      answers.ai_usage = () => new Response("", { status: 403 });
+      await expect(tile.collect(context(TABLES, AI))).rejects.toThrow("403");
+      const first = await pageOf(tile, "/usage");
+      expect(first.html).toContain("The AI counter's lines cannot be read since");
+      expect(first.html).toContain("120 of 1,000");
+      expect((await pageOf(tile)).html).not.toContain("cannot be read");
+
+      answers.ai_usage = () => queryResult([soFar(130)]);
+      answers.x_usage = () => new Response("", { status: 403 });
+      await expect(tile.collect(context(TABLES, AI))).rejects.toThrow("403");
+      const { html } = await pageOf(tile, "/usage");
+      expect(html).toContain("The routers' reports cannot be read since");
+      expect(html).toContain("130 of 1,000");
+    });
+
+    it("refuses a name that is no table", async () => {
+      await expect(
+        createUsage(() => NOW).collect(context(TABLES, "x; DROP")),
+      ).rejects.toThrow("AI_USAGE_TABLE");
+      expect(queries).toEqual([]);
     });
   });
 });

@@ -1,5 +1,5 @@
 /**
- * The page behind the router usage tile: for each deployment, and for each of
+ * The hourly charts behind the usage tile: for each deployment, and for each of
  * its routers, a chart of every hour the tile last read (`router-usage.ts`).
  *
  * The reports name nobody, so the page cannot either. It says where an
@@ -11,13 +11,13 @@ import { maxOf } from "@commonfabric/collections/math";
 import { ROUTER_USAGE_HOURS } from "./config.ts";
 import type { LivePageContent } from "./live-page.ts";
 import {
-  type AllUsage,
   type Deployment,
   type Finding,
   FINDING_STATUS,
   findings,
   humanBytes,
   lastWritten,
+  type RecentUsage,
   type Router,
   type Totals,
   totals,
@@ -33,7 +33,7 @@ import {
 import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
 
-/** Where the page lives, and what the tile links to. */
+/** Where the page lives. */
 export const ROUTER_USAGE_PATH = "/router-usage";
 
 const HOUR_MS = 3_600_000;
@@ -191,7 +191,7 @@ function deployment(one: Deployment, now: number, end: number): string {
   );
   const note = ceilings
     ? ""
-    : `<p class="note">No report of these routers gives a ceiling, so nothing here says what is near one.</p>`;
+    : `<p class="note">No report of these routers gives an hourly limit, so nothing here says what is near one.</p>`;
   return `<section><h2>${escapeHtml(one.name)}</h2>${note}
     <h3>all routers<small>bytes, requests, clients, keys and addresses are added up; the other numbers are the highest of any router</small></h3>
     ${charts(one.routers, end)}
@@ -219,8 +219,8 @@ const STYLES = `
   code{font-size:11px}`;
 
 const WHO = `<div class="note">The reports name nobody. The journal of the
-  router's host does (<code>journalctl -u memory-router-link</code>). For a
-  ceiling, look for <code>memory-router-usage-ceiling</code> with the same
+  router's host does (<code>journalctl -u memory-router-link</code>). For an
+  hourly limit, look for <code>memory-router-usage-ceiling</code> with the same
   hour, scope and resource. For a limit on connections, look for
   <code>memory-router-client</code> with the reason
   <code>key-connection-rate</code> or <code>key-connections-open</code>. The
@@ -245,7 +245,7 @@ const itemFor = ({ kind, what, router, hour }: Finding) => {
 
 /** The page for `usage`, or for no reading yet, as it stands at `now`. */
 export function routerUsagePage(
-  usage: AllUsage | undefined,
+  usage: RecentUsage | undefined,
   now: number,
   failure?: ReadFailure,
 ): LivePageContent {
