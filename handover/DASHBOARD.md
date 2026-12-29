@@ -1,16 +1,16 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-29 02:47 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `e9b2b0ff99` (**117 PRs landed!! — Embedding `12.4` + `11.5a` + `11.6a` + `6.2a` + Battleship `-47.4%` + Lunch Poll `-98.1%` total!!**) · **Live on Watershed (`toolshed`):** `755e267925`
+> **Last updated:** 2026-12-29 07:16 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `1d0193114d` (**124 PRs landed!! — 27/27 cold opens & 27/27 reloads `< 300 ms` [84 ms median!], Instant Clicks Steps 1–4 ALL merged, Embedding `12.4` 2,275× fewer opening rows merged!!**) · **Live on Watershed (`toolshed`):** `755e267925`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Landed on `main` (117 PRs!!):**
->   - *Security, Upgrades & Layers:* `#11483` (Q1), `#11434`, `#11535`, `#11511`, **`#11237`** (LIFE-99 recompile), **`#11226`** (stricter labels on upgrades), **`#11560`** (FOLLOW-24 `COMPARISON=3`), **`#11552`**, **`#11553`**, **`#11551`** (`14.5`), **`#11558`** (`15.8`), **`#11571`** (`15.7`), **`#11572`** (`11.2`), **`#11296`** (`12.7a`), **`#11576`** (`11.3`), **`#11573`** (`7.5`), **`#11248`** (`3.1`), **`#11451`** (`2.5a`), **`#11559`** (`12.3` Step 1), **`#11582`** (`12.1`), **`#11595`** (**Embedding `12.3`**), **`#11630`** (`cdfa139612`, **EMBEDDING `12.4`: Home renders `{chosen.target}`, `cf-inline-space`/`watchInlineSpaces` deleted!**), **`#11592`** (`16.1`) + **`#11593`** (`16.2`), **`#11577`** (`b9a2271f33`, **Runtime-Layers `11.6a`**), **`#11575`** (`e9b2b0ff99`, **Runtime-Layers `11.5a`**), **`#11362`** (Q6), **`#11513`** (Q8 + **Runtime-Layers `6.2a`** — `#11270` superseded & closed!), **`#11283`**, **`#11326`**, & **`#11547`** (SIDE-443 1–3), **`#11257`**, **`#11047`**, **`#11441`**, `#11548`.
->   - *Speed & Instant Clicks:* `#11398`, `#11400`, `#11402`, **`#11534`** (2,001→1 row), **`#11538`** (20,004→10,004 rows/keystroke), `#11490`, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`**, `#11512`, **`#11541`** (`lunch-poll` 10-visitor -72.9%), **`#11540`** (Instant Clicks Step 1), **`#11557`** (**Instant Clicks Step 2**), **`#11597`** (**Instant Clicks Step 3**), **`#11373`** (Q7: ~71% smaller reloads!), **`#10976`**, **`#11448`**, **`#11266`**, **`#11549`** (-15.1 KB WASM), **`#11545`** (text-edit -97%), **`#11389`**, **`#11348`**, **`#11387`**, **`#11554`**, **`#11393`**, **`#11555`** (-98% append pages), **`#11556`** (60k→10k records), **`#11294`** (-98.7% card reads), **`#11408`**, **`#11561`**, **`#11519`** (-99% multi-field filter), **`#11342`**, **`#11543`** (6,153 vs 17,567 rows, -65.0%), **`#11217`** + **`#11497`** + **`#11494`** (slow-reads stack), **`#11295`**, **`#11289`**, **`#11602`** (`long-list` 10-visitor 484→284), **`#11612`** (ALL 27 reloads 4,168→3,844, median 118→96 ms), **`#11615`** (Counter `text_sites` 871→315 VM steps), **`#11616`** (`long-list` 10-visitor 284→75 rows [-84.5% total!], 64,603→8,974 VM steps), **`#11618`** (`6025b26d8a`, **W58: Battleship Reset 213→112 rows [-47.4%], 10,095→6,162 VM steps [-39.0%]!**), **`#11623`** (`75d43f6c2c`, **W58: Lunch Poll 10-visitor vote 64→33 rows [-48.4%; -98.1% vs original 1,731!], 2,167→1,210 VM steps [-44.2%]!**).
->   - *Core Language, Testing & Showcase:* **`#11343`**, **`#11236`**, **`#11281`**, **`#11542`** (FabriChat), **`#11432`**, **`#11468`**, **`#11374`**, **`#11474`**, **`#11477`**, **`#11456`**, **`#11243`** (+`#11470`+`#11480`), **`#11301`** (+`#11187`), **`#11481`**, **`#11322`**, **`#11311`**, **`#11453`**, **`#11192`**, **`#11492`**, **`#11318`**, **`#11325`**, **`#11443`**, **`#11251`**, **`#11254`**, **`#11140`** (Q5), **`#11242`**, **`#11371`**, **`#11298`**, **`#10952`** (Q3), **`#11291`** (Q2), **`#11383`** (Q4), **`#11596`**, **`#11611`**, **`#11614`**, **`#11321`** (`96270b10af`, unblocks `#11316`!), **`#11314`** (`a0b264549d`), **`#11405`** (`9411094bc4`).
-> - **Running (5 slots):** **W62** (fix `#11617` `5.1` 4 Rust failures + build `10.2` & `7.1`), **W63** (sync & green `#11347` event-turn perf, `#11479` SIDE-185, `#11300`, `#11337`, `#11249` Row 18 base, `#11320`), **W64** (**optimize Embedding `12.4` opening & 100-viewer cross-space perf to unlock `12.5`** + build `11.11`), **W65** (sync & fix Step-1 Runtime-Layers keystones `#11312` `13.9`, `#11426` `4.1`, `#11212` `4.6`, `#11263` `13.1`, `#11303` `8.1`), **W66** (fix `#11604` Instant Clicks Step 4's 1 `browser 2/2` failure + build `11.4` & `11.7`).
-> - **Queued complete run (`69c9abf59c`):** **`#11628`** (**Runtime-Layers `1.2`**) + **`#11625`** (mail parsing) — separated cleanly from `#11629` (`6.7`), which hit 2 real failures (`an_agent_call_fails_at_once` + `Home.agentNotices` `[PLAN-11]` on `previous deployment`) saved for the next free worker slot.
-> - **Ready & green for next complete runs:** **`#11599`** -> **`#11610`** (W50), **`#11204`** (unblocks `#11260`), **`#11150`** (`8.5`, unblocks `#11482`+`#11517`), **`#11506`**, **`#11317`**, **`#11309`** -> **`#11316`** (after `#11249`).
-> - **Next up as slots open:** Fix **`#11629`** (`6.7`, 2 complete-run failures), **fresh 27-page `bench-pages` validation** once `#11604` (Instant Clicks Step 4) lands, **Embedding `12.5`** once W64's `12.4` perf fix beats inline!
+> - **Landed on `main` (124 PRs!!):**
+>   - *Security, Upgrades & Layers:* `#11483` (Q1), `#11434`, `#11535`, `#11511`, **`#11237`**, **`#11226`**, **`#11560`**, **`#11552`**, **`#11553`**, **`#11551`** (`14.5`), **`#11558`** (`15.8`), **`#11571`** (`15.7`), **`#11572`** (`11.2`), **`#11296`** (`12.7a`), **`#11576`** (`11.3`), **`#11573`** (`7.5`), **`#11248`** (`3.1`), **`#11451`** (`2.5a`), **`#11559`** (`12.3` Step 1), **`#11582`** (`12.1`), **`#11595`** (**Embedding `12.3`**), **`#11630`** (**Embedding `12.4`**), **`#11640`** (`b7e40d3688`, relayed Home `mount-reuse` fix), **`#11592`** (`16.1`) + **`#11593`** (`16.2`), **`#11577`** (`11.6a`), **`#11575`** (`11.5a`), **`#11631`** (`9f0ddba279`, **Runtime-Layers `11.11`**), **`#11635`** (`6539f355bf`, **Runtime-Layers `11.4`**), **`#11628`** (`4579c3369d`, **Runtime-Layers `1.2`**), **`#11362`** (Q6), **`#11513`** (Q8 + **`6.2a`**), **`#11283`**, **`#11326`**, **`#11547`**, **`#11257`**, **`#11047`**, **`#11441`**, `#11548`.
+>   - *Speed & Instant Clicks:* `#11398`, `#11400`, `#11402`, **`#11534`**, **`#11538`**, `#11490`, **`#11509`**, **`#11351`**, `#11512`, **`#11541`**, **`#11540`** (Step 1), **`#11557`** (Step 2), **`#11597`** (Step 3), **`#11604`** (`8a707c4643`, **INSTANT CLICKS STEP 4!!**), **`#11373`** (Q7: reload wire bytes `-34.7%`!), **`#10976`**, **`#11448`**, **`#11266`**, **`#11549`**, **`#11545`**, **`#11389`**, **`#11348`**, **`#11387`**, **`#11554`**, **`#11393`**, **`#11555`**, **`#11556`**, **`#11294`**, **`#11408`**, **`#11561`**, **`#11519`**, **`#11342`**, **`#11543`**, **`#11217`** + **`#11497`** + **`#11494`**, **`#11295`**, **`#11289`**, **`#11602`**, **`#11612`**, **`#11615`**, **`#11616`**, **`#11618`** (Battleship Reset `-47.4%`), **`#11623`** (Lunch Poll `-48.4%` / `-98.1%` total!), **`#11632`** (`beddaa85d1`, **Embedding `12.4` 200-space × 100-viewer: 1,399,253 → 615 opening rows [-99.96%, 2,275×], 10,042 → 226 ms open [44×], 1,336 → 28 ms CPU [48×]!!**).
+>   - *Core Language, Testing & Showcase:* **`#11343`**, **`#11236`**, **`#11281`**, **`#11542`** (FabriChat), **`#11432`**, **`#11468`**, **`#11374`**, **`#11474`**, **`#11477`**, **`#11456`**, **`#11243`** (+`#11470`+`#11480`), **`#11301`** (+`#11187`), **`#11481`**, **`#11322`**, **`#11311`**, **`#11453`**, **`#11192`**, **`#11492`**, **`#11318`**, **`#11325`**, **`#11443`**, **`#11251`**, **`#11254`**, **`#11140`** (Q5), **`#11242`**, **`#11371`**, **`#11298`**, **`#10952`** (Q3), **`#11291`** (Q2), **`#11383`** (Q4), **`#11596`**, **`#11611`**, **`#11614`**, **`#11321`**, **`#11314`**, **`#11405`**, **`#11625`** (`1d0193114d`, parse mail message).
+> - **Running (5 slots):** **W65** (Step-1 Runtime-Layers keystones `#11426` `4.1`, `#11212` `4.6`, `#11263` `13.1`, `#11303` `8.1`), **W67** (fixing `#11629` `6.7` after shipping `#11640`!), **W68** (Runtime-Layers `8.11`, `12.7b`, `6.5`), **W69** (Runtime-Layers `10.1` `cf-access` + sync `#11150` `8.5`, `#11506`, `#11317`), **W70** (**Perf Wave 5**: finished fresh 27-page benchmark, now implementing top 2 fixes — subscription reads [56.6% of reload rows] & `long-list` hydration/count!).
+> - **Queued complete run (`8c890e2a72`):** **Batch #4** — **`#11638`** (**Runtime-Layers `7.1`**) + **`#11347`** (**event-turn perf**) + **`#11312`** (**Runtime-Layers `13.9`**).
+> - **Ready & green for next complete runs:** **`#11637`** (`11.7`), **`#11599`** -> **`#11610`** (W50), **`#11479`** (SIDE-185), **`#11300`** (drop row), **`#11337`** (model key), **`#11249`** (Row 18 base -> unblocks `#11280` & `#11309` -> `#11316`), **`#11320`**, **`#11204`** (unblocks `#11260`).
+> - **Needs 1 quick fix in next slot:** **`#11617`** (`5.1` — `rust 1/2`, `rust 2/2`, `previous deployment`, `clippy` ALL passed; 2 `row-shell-live` `checkSender` failures in `servers`) and **`#11633`** (`10.2` — small merge conflict on `main`).
 
 ---
 
@@ -374,57 +374,29 @@ const clearOld = handler<{}, State>((_, s) => {
 
 > **Goals:** Page load `< 300 ms` · In-pattern clicks **instant (a few frames, `local: true`)** · Minimal server rows read (`rows` is the primary hardware-independent signal).
 
-### 2.1 Fresh 27-Page `bench-pages` Baseline on `main` (W54 at `7a06ff3c95`, Dec 28)
+### 2.1 Fresh 27-Page `bench-pages` Baseline on `main` (W70 at `6539f355bf`, Dec 29 — Post-Instant-Clicks Step 4!)
 
-> **Milestone:** **27 / 27 page reloads are now under 300 ms** (medians **74–192 ms**; median across all 27 pages **118 ms → 96 ms** with merged `#11612`!). Combined 27-page rows dropped from **17,567** (`f5e9057905`) → **15,518** (`9e4f623be3`) → **6,153** (`#11543`) → **<5,300** after merged `#11602`, `#11612`, `#11615`, `#11616`, `#11618`, and `#11623` (**>-70% total!**). A fresh post-Instant-Clicks-Steps-2/3/4 27-page `bench-pages` run is queued right after `#11604` merges.
+> **HISTORIC MILESTONE:** **27 / 27 cold first opens AND 27 / 27 reloads are now under 300 ms!!**
+> - **Cold opens `< 300 ms`:** `12 / 27` (W54) → **`27 / 27` (100%!!)**
+> - **Median reload shown:** `118 ms` (W54) → **`84 ms` (-28.8%!!)**
+> - **Combined Reload + Press SQLite rows:** `17,567` (`f5e9057905`) → `6,153` (W54) → **`5,204` (-70.4% total!!)**
+> - **Press SQLite rows:** `7,854` (`f5e9057905`) → `1,985` (W54) → **`1,385` (-82.4% vs original, -30.2% vs W54!!)**
+> - **Press SQLite VM steps:** `136,471` (W54) → **`58,310` (-57.3%!!)**
+> - **Reload wire bytes:** `8.39 MB` (W54) → **`5.48 MB` (-2.91 MB, -34.7%!!)**
+> - **Local instant actions (`local: true`):** `25 / 59` → **`28 / 59`** (`habit-tracker` 1/1 & `budget-tracker` 2/2 now instant!)
+> - **Embedding `12.4` 200-space × 100-viewer (`#11632`, merged right after W70 snapshot!):** opening rows **1,399,253 → 615 (-99.96%, 2,275×)**, opening **10,042 → 226 ms (44×)**, server CPU/press **1,336 → 28 ms (48×)**!
 >
-> **Latest Perf Wins Merged on `main` (Dec 28–29):**
-> - **`#11616` + `#11602`:** `long-list` 10-visitor shared mark **484 → 284 → 75 SQLite rows (-84.5%!)**, **64,603 → 8,974 VM steps (-86.1%)**, reload **180 → 159 rows**!
-> - **`#11623`:** `lunch-poll` 10-visitor vote **64 → 33 SQLite rows (-48.4%; -98.1% vs original 1,731!)**, **2,167 → 1,210 VM steps (-44.2%)**!
-> - **`#11618`:** `battleship` Reset **213 → 112 SQLite rows (-47.4%)**, **10,095 → 6,162 VM steps (-39.0%)**!
-> - **`#11615`:** `counter` `text_sites` existence scan **871 → 315 SQLite VM steps (-63.8%)**!
-> - **`#11612`:** ALL 27 reloads **4,168 → 3,844 (-7.77%)**, first-open **10,138 → 9,465 (-6.64%)**, median reload **118 → 96 ms (-18.6%)**!
-> - **`#11373` (Q7):** Browser-cached plan text (**~71% smaller reloads**)!
-> - **`#11557` + `#11597`:** Instant Clicks Steps 2 & 3 merged on `main` (Step 4 `#11604` fixing its 1 `browser 2/2` failure in W66)!
-> - **`#11630` (Embedding `12.4` measurements):** Same-space delivery traffic dropped **724 → 289 B** (1 card) and **2,092 → 289 B** (20 cards), while same-space opening rose slightly (`252.7 → 282.2 ms` / `253.2 → 306.6 ms`) and 20–200 cards across many spaces x 100 viewers took **31–35 s** full open (`4.3–7.9 s` CPU/press) — **W64 is optimizing this right now to unlock `12.5`!**
+> Full report: [bench-27-pages-w70.md](file:///Users/berni/.gemini/antigravity-cli/brain/41640c1e-79be-4220-9525-1f7277028523/scratch/out/bench-27-pages-w70.md) · Raw JSON: [bench-27-pages-w70.json](file:///Users/berni/.gemini/antigravity-cli/brain/41640c1e-79be-4220-9525-1f7277028523/scratch/out/bench-27-pages-w70.json)
 
-All 27 benchmark pages (release build, Apple M5 Max, Chrome, 5 iterations; load = median reload; max press includes 10-visitor cases; raw data in [bench-27-pages-w54.json](file:///Users/berni/.gemini/antigravity-cli/brain/41640c1e-79be-4220-9525-1f7277028523/scratch/out/bench-27-pages-w54.json)):
+### 2.2 Top 5 Remaining Bottlenecks Found by W70 (Wave 5 Active Now!)
 
-| Page | Load Rows (was) | Load Bytes | Max Press Rows (was) | Local Presses | Primary Remaining Bottleneck |
-|---|---:|---:|---:|:---:|---|
-| **long-list** | **180** *(387)* | 81 KB | **484 → 284** *(via `#11602`!)* | 0 / 4 | 10 `collection-length` scans (60k/70k VM steps); first mark promotes relation (2,036 rows); Step 2/4 local clicks |
-| **battleship** | **136** *(322)* | 290 KB | **213** *(223)* | 0 / 3 | Reset reads 202 rows; non-local presses (Step 2 `#11557` in complete run!) |
-| **lunch-poll** | **141** *(460)* | 148 KB | **68** *(was **1,731**, -96.1%!)* | 4 / 4 | 40 rows of repeated 10-visitor metadata (20 snapshot versions, 10 image + 10 plan pos) |
-| **many-spaces** | **163** *(391)* | 95 KB | **52** *(171)* | 0 / 4 | Cross-space event latency |
-| **laundry-room** | **150** *(363)* | 433 KB | **34** *(107)* | 2 / 2 | 200–206 ms to settle |
-| **cuttings** | **154** *(356)* | 474 KB | **32** *(102)* | 0 / 2 | Large reload (`#11373` cuts ~71%), non-local selection |
-| **mikas-shop** | **157** *(370)* | 791 KB | **29** *(99)* | 0 / 2 | 8 cold syncs; large reload (`#11373`) |
-| **budget-tracker** | **230** *(416)* | 160 KB | **27** *(35)* | 0 / 2 | Highest reload row count |
-| **bar-42** | **159** *(372)* | 559 KB | **27** *(95)* | 0 / 4 | 67–78 KiB per press |
-| **shadow-line** | **147** *(347)* | 165 KB | **27** *(96)* | 0 / 2 | Non-local `time` changes (**Step 3 `#11597` in complete run!**) |
-| **nine-part-machine** | **144** *(341)* | 156 KB | **26** *(92)* | 2 / 2 | Server confirmation |
-| **topics** | **152** *(333)* | 139 KB | **20** *(28)* | 0 / 4 | Non-local navigation (Step 2 `#11557`!) |
-| **shared-note** | **147** *(391)* | 160 KB | **17** *(90)* | 2 / 4 | Server-dependent resolve/reopen |
-| **line-4-is-bruno** | **163** *(365)* | 1,112 KB | **16** *(51)* | 4 / 4 | First paint now **34 ms** (was ~200 ms); 42 KB view patches + policy |
-| **two-sleeves** | **160** *(362)* | 1,196 KB | **16** *(51)* | 0 / 2 | First paint now **44 ms** (was ~125 ms); 36.5 KB policy/envelope vs 3.3 KB view diff |
-| **line-4-blank-network** | **162** *(364)* | 434 KB | **16** *(51)* | 2 / 2 | Reload payload (`#11373`) |
-| **snowed-at-christmas** | **157** *(359)* | 382 KB | **16** *(51)* | 5 / 5 | Per-session updates |
-| **habit-tracker** | **144** *(326)* | 108 KB | **13** *(23)* | 0 / 1 | Cold open, non-local toggle (Step 2 `#11557`!) |
-| **project-list** | **136** *(322)* | 146 KB | **13** *(23)* | 2 / 2 | 502 first-open rows |
-| **counter** | **136 → 126** *(322)* | 70 KB | **12** *(22)* | **2 / 2** | `text_sites` existence check burns 571/871 VM steps returning 0 rows |
-| **do-you-know-anyone-notebook** | **139** *(325)* | 117 KB | **10** *(18)* | 0 / 2 | Cold open, non-local selection |
-| *6 zero-press pages* (`oven-2-is-lying`, `nine-assumptions`, `oat-milk-court`, `one-paragraph`, `do-you-know-anyone`, `nine-part-machine-box-office`) | **141–169** *(339–371)* | 80–283 KB | 0 | — | All cut ~55–60% vs `f5e9057905` (and another -10 to -13 rows each with `#11612`!) |
-| **27-Page Total** | **4,168 → 3,844** *(9,713)* | **8.39 MB** | **1,985 → 1,785** *(7,854)* | **25 / 59** | **Combined 17,567 → 6,153 → 5,629 (-68.0%!)** |
-
-### 2.2 Top Remaining Bottlenecks Found by W54 (Next Perf Wave Candidates)
-
-| Priority | Bottleneck | Measured Cost on `main` | Fix Status |
+| Priority | Bottleneck | Measured Cost on `main` (`6539f355bf`) | Fix Status |
 |---|---|---|---|
-| **1** | **Non-local clicks (34/59 presses wait for server)** | `habit-tracker`, `topics`, `two-sleeves`, `long-list`, `battleship`, `shadow-line` | **In complete run (`31605903c8`):** **`#11557` (Step 2)** + **`#11597` (Step 3 `time`)**; Step 4 (`#11604` whole-list) in W52! |
-| **2** | **Reload wire bytes (8.39 MB across 27 pages) & `two-sleeves` 36.5 KB policy resend** | `two-sleeves` 1.2 MB reload & 39.8 KB/press (only 3.3 KB view diff); `line-4-is-bruno` 1.1 MB reload & 42 KB view diff | **In complete run (`31605903c8`):** **`#11373`** (-71% reload bytes!); policy-envelope trim queued next |
-| **3** | **Repeated subscription snapshot reads across all 27 pages** | 46 snapshot-version rows on `counter` reload (90/136 rows across 5 subscriptions) | **PR Ready & Green (`#11612`):** cuts ALL 27 reloads **4,168 → 3,844 (-7.77%)**, first-open **10,138 → 9,465 (-6.64%)**, median reload **118 → 96 ms (-18.6%)**! |
-| **4** | **Cold opens (>300 ms on 15/27 pages) & `long-list` first mark (2,036 rows)** | First solo mark promotes relation (2,036 rows); 10 `collection-length` queries burn **60,110/70,203 VM steps**; `text_sites` check burns **571/871 VM steps** per press | **Next perf wave** (after `#11612` lands) |
-| **5** | **Displayed cards with numbers (SIDE-426)** | 1 projection + 2 reader + 1 writer row per card on hit/note/like (+4 reader / +3 writer on add); title-only already 0 slope | **Next perf wave** |
+| **1** | **Repeated subscription reads across all 27 pages** | 5 subscriptions × 16 rows = **2,160 / 3,819 reload rows (56.6% of all reload work!!)**; `budget-tracker` peaks at 220 rows (99 writer rows) | **W70 Wave 5 Target #1 (in progress!)** |
+| **2** | **`long-list` first solo mark hydration & 10-visitor count** | First solo mark reads **2,035 rows / 42,594 VM steps** (2,000 hydration rows); 10-visitor mark = 74 rows / 8,349 VM steps | **W70 Wave 5 Target #2 (in progress!)** |
+| **3** | **Large reloads (`two-sleeves`, `line-4-is-bruno`, `mikas-shop`)** | Together **2.29 MB (41.9% of all reload bytes)**; `line-4` selections send 55–66 KB even with local feedback | Next perf wave |
+| **4** | **`bar-42` nonlocal press payload** | 4 actions transfer **293.6 KB (29.6% of all press bytes; 68–80 KB each)** | Next perf wave |
+| **5** | **Battleship & Embedding `12.4` same-space open (`+19 ms` vs inline)** | Battleship `Ready` = 97 KB (largest single press), 0/3 local; `12.4` same-space 201.8 ms vs 182.6 ms inline (blocks `12.5`) | Next perf wave |
 
 ### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
 
