@@ -47,7 +47,7 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 1.5, 4.6, 11.4, 5.1, 12.1, 6.7. Then 12.3, 2.1, 3.1 and
+In this order: 1.5, 4.6, 11.4, 5.1, 12.1. Then 12.3, 2.1, 3.1 and
 3.2. None of them waits for a specification: code that carries out a ruling
 lands with a marker ([plan 15](15-specification-and-cleanup.md)).
 
@@ -60,7 +60,6 @@ These give people the most:
 | 5.1 | Unfolding and filtering work in a list that they may only read | nothing |
 | 12.1 | A trusted button in a sub-pattern works. Today it is refused | nothing |
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
-| 6.7 | `agent()` works in every space | nothing |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
@@ -128,7 +127,6 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 6.2c | A search by meaning works on a server |  |  | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
-| 6.7 | The agent queue is the outbox |  |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
@@ -231,7 +229,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 5.8 | One function for the inputs | 5.7, [labs#11056](https://github.com/commonfabric/labs/pull/11056) |  |  |
 | 5.9 | Parts of pages, files and branches | 5.8 |  | Not beside 12.5 |
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran. Removes the case of this pattern in `follow/recompile.rs` (LIFE-99) |
-| 7.4 | Remove the rest of the recognition | 7.3, 6.7 | specs#158 |  |
+| 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
 | 8.8 | Standing instructions | 8.6, 8.7, 7.2 | specs#169 |  |

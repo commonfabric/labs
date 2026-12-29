@@ -395,7 +395,6 @@ function cargoChecks(built: Built): Check[] {
         "patterns/apps/lunch-poll/",
         "patterns/system/fabrichat/",
         "patterns/system/fabrifile/",
-        "patterns/system/harness-requests/",
         "patterns/system/home/",
         "patterns/system/profile/",
         "patterns/system/proposals/",

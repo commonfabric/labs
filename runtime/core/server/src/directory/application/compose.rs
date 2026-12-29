@@ -3903,8 +3903,6 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `child` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
-    /// Only the durable request binding may name this private response row.
-    pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,

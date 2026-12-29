@@ -38,6 +38,17 @@ pub struct Read {
     pub parameters: Vec<u8>,
 }
 
+impl Read {
+    /// Lists only the caller's request identifiers, spaces and states on this server.
+    pub fn all_requests() -> Self {
+        use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+        Self {
+            parameters: encode_parameters(&[Argument::Bool(true)]).expect("one boolean"),
+            ..Self::default()
+        }
+    }
+}
+
 /// One baseline or delta. `Edit::Existence` labels the view. Each
 /// `Edit::Update` carries the row existence label and each field's labels.
 /// An omitted row label on a delta leaves the prior label in force.
@@ -699,7 +710,7 @@ impl FollowHandle {
     }
 
     /// Also reports whether the view has rows after the window.
-    pub(crate) async fn next_window(&mut self) -> ClientResult<(TypedDelivery, bool)> {
+    pub async fn next_window(&mut self) -> ClientResult<(TypedDelivery, bool)> {
         let packet = self.packet().await.map_err(ClientError::classify)?;
         let more = packet.binding.is_some_and(|binding| binding.has_more);
         let export = self.packet_export(&packet)?;

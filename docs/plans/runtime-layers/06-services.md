@@ -46,10 +46,6 @@ writes can lose the count for that commit.
 **A press still needs the role `writer`** to send a request
 (`Senders::admits`), wherever its answer is written.
 
-**No request of `agent()` is stored.** The call fails at once with
-`unsupported` (`Execution::service` in `event.rs`), because nothing could take
-the request. Only tests call `register_harness`.
-
 **No server can ask for an embedding.** Nothing in `server/src` fills
 `World::embeddings`, and nothing there answers `Read::Embedding`.
 
@@ -126,37 +122,6 @@ summary; the two-person test of plan 7, change 2. _A person notices:_ an agent
 can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
 2, change 2, and plan 3, change 5, which puts the limit on what is stored.
 
-**7. The agent queue is the outbox.** Five steps:
-
-- The view (`exec/src/space_instance/mod.rs`), the verbs
-  (`store/src/schema/admin.rs`), a table `outbox_leases`
-  (`store/src/outbox.rs`), and for `all` an index in the catalog, filled as
-  `replace_follows` does. `settle-request` joins the limits that the event
-  states (before plan 3, `write_bound`) to the label of the request. It and
-  `claim-request` go through `restore::mirror`, as attempts do.
-- The worker and `cf agent` use them. The worker follows one list for each
-  server and records a run in Home by an ordinary verb.
-- `cf agent` accepts a session that acts for a person. EFFECT-85 already says
-  so, "because an agent has the access of its person", and the server admits the
-  verbs that the delegation names. Only the client refuses such a session
-  (`cf/src/agent.rs`), and `docs/development/cf.md` and `skills/cf/SKILL.md`
-  describe that. A session without these verbs in its delegation gets the
-  refusal of the server.
-- A run that fails or is canceled records why, with the label of the request.
-  Today it says "Agent request failed", and a request without a type records
-  nothing (`harness/cf-harness/src/worker.rs`).
-- The connector stops writing pattern rows. `progress_marker` and `finish_agent`
-  in `event/issues.rs` read the outbox. _Removed:_ `Harness`,
-  `register_harness`, `open_request`, `announce`, `stage_notice`,
-  `patterns/system/harness-requests/`, Home's `agentNotices`.
-
-_Tests:_ `server/tests/support/request_queue.rs` and `harness_delivery.rs` with
-the new verbs; `cf/tests/agent.rs` with two spaces; another member sees no
-request, and their worker claims none; two workers of one person run a request
-once; after `remove-request` the prompt is not in the store. _A person notices:_
-`agent()` works in every space, and the page says if no harness takes the
-request within a day. +900 −1,900.
-
 ## Later
 
 **3. An answer survives an update.** Do this when a person reports a summary
@@ -188,8 +153,7 @@ and tool endpoints too.
   connectors. The field `sinks` goes with change 2c.
 - For 5 to 7, whoever runs a harness changes `configuration.json` and
   `profiles.json`. Startup names the fields. A stored request with a grant can
-  still be read. No deployed `HarnessRequests` instance should have requests;
-  look before 7.
+  still be read.
 
 ## Cost
 

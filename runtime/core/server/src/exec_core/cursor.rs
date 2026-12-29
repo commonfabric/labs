@@ -186,14 +186,9 @@ impl Named {
 }
 
 /// The live space and the session of an event that reads the current rows. A
-/// branch and a queued request read rows that a handler's effects do not name.
-pub(crate) fn direct<L, P>(
-    live: Option<L>,
-    peer: Option<P>,
-    branch: bool,
-    queued: bool,
-) -> Option<(L, P)> {
-    live.zip(peer).filter(|_| !branch && !queued)
+/// branch reads rows that a handler's effects do not name.
+pub(crate) fn direct<L, P>(live: Option<L>, peer: Option<P>, branch: bool) -> Option<(L, P)> {
+    live.zip(peer).filter(|_| !branch)
 }
 
 /// A grant can supply a second clearance at the row check.

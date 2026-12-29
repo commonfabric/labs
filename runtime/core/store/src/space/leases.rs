@@ -120,7 +120,7 @@ impl Lease {
     }
 
     /// The lease after `step`, or nothing if its state does not admit the step.
-    fn after(mut self, step: &Step, now_ms: i64) -> Option<Self> {
+    pub fn after(mut self, step: &Step, now_ms: i64) -> Option<Self> {
         match step {
             Step::Claim { by, for_ms } => {
                 let free = self.phase == Phase::Waiting
@@ -381,6 +381,18 @@ impl Snapshot<'_> {
         }
         let found = read(&self.db().read_only(), id)?;
         Ok(found.and_then(|(owner, lease)| (owner == person).then_some(lease)))
+    }
+
+    /// The people who have at least one request in this space.
+    pub fn requesters(&self) -> Result<Vec<PrincipalId>> {
+        if !self.has_table("outbox_leases")? {
+            return Ok(vec![]);
+        }
+        self.db().read_only().query(
+            "SELECT DISTINCT principal FROM outbox_leases WHERE phase<>4 ORDER BY principal",
+            [],
+            |r| Ok(PrincipalId(r.get(0)?)),
+        )
     }
 
     /// The leases of the requests that `person` made and has not removed.

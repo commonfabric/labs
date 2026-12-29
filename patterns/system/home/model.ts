@@ -88,12 +88,6 @@ export interface Persona {
   label: string;
 }
 
-interface AgentNotice {
-  requestId: string;
-  space: string;
-  queue: string;
-}
-
 /** One agent request. `title` is its identifier. */
 interface Run {
   title: string;
@@ -135,7 +129,6 @@ interface HomeInput extends InboxState {
   personas: PerSpace<Private<Default<Persona[], []>>>;
 
   journal: PerSpace<Private<Default<Journal[], []>>>;
-  agentNotices: PerSpace<Private<Default<AgentNotice[], []>>>;
   runs: PerSpace<Private<Default<Run[], []>>>;
   refusals: PerSpace<Private<Default<Refusal[], []>>>;
   membership: PerSession<Private<Default<string, "saved">>>;
@@ -179,21 +172,16 @@ interface SpaceAct {
   complete: boolean;
 }
 
-/**
- * Follows one request. The notice lasts while the request is active, and the
- * run stays listed with its queue until the requester removes the request.
- */
+/** A worker records a run without copying its prompt or result into Home. */
 const announceAgent = handler<
   RequiresOwner<
     { requestId: string; space: string; queue: string; status: string }
   >,
-  Pick<HomeInput, "owner" | "agentNotices" | "runs">
+  Pick<HomeInput, "owner" | "runs">
 >(({ requestId, space, queue, status }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const run = state.runs.find((r) => r.title === requestId);
-  const notice = state.agentNotices.find((r) => r.requestId === requestId);
   if (status === "removed") {
-    if (notice !== undefined) state.agentNotices.remove(notice);
     if (run !== undefined) state.runs.remove(run);
     return;
   }
@@ -201,11 +189,6 @@ const announceAgent = handler<
     run !== undefined &&
     (run.status === "Completed" || run.status === "Canceled")
   ) return;
-  if (status === "completed" || status === "canceled") {
-    if (notice !== undefined) state.agentNotices.remove(notice);
-  } else if (notice === undefined) {
-    state.agentNotices.push({ requestId, space, queue });
-  }
   const label = status === "completed"
     ? "Completed"
     : status === "canceled"

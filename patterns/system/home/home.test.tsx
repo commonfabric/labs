@@ -6,7 +6,7 @@ import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { Home } from "./main.tsx";
 
 export const agentRequests =
-  test("shows the owner one active notice until completion", (t) => {
+  test("shows only the owner the progress of a run", (t) => {
     const owner = t.owner("Owner");
     const visitor = t.writer("Visitor");
     const home = Home({ owner });
@@ -24,11 +24,7 @@ export const agentRequests =
         status: "pending",
       }),
       owner.presses(control("tab", "Agent runs", home)),
-      owner.sees(home.agentNotices, [{
-        queue: "queue",
-        space: "origin",
-        requestId: "job",
-      }]),
+      owner.sees(home.agentRuns, [{ requestId: "job", status: "pending" }]),
       visitor.lacks(control("tab", "Agent runs", home)),
       owner.sends(home.announceAgent, {
         queue: "queue",
@@ -36,14 +32,13 @@ export const agentRequests =
         requestId: "job",
         status: "claimed",
       }),
-      owner.sees(home.agentNotices, [{ requestId: "job" }]),
+      owner.sees(home.agentRuns, [{ requestId: "job", status: "claimed" }]),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
         requestId: "job",
         status: "completed",
       }),
-      owner.sees(home.agentNotices, []),
       owner.sees(home.agentRuns, [{
         queue: "queue",
         space: "origin",
@@ -73,7 +68,6 @@ export const agentRemoval =
         requestId: "job",
         status: "canceled",
       }),
-      owner.sees(home.agentNotices, []),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",

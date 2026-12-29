@@ -379,6 +379,9 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         // Everybody has their own requests here, and only those.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
+        if let Type::Record(params) = fields(&[("all?", "bool")]) {
+            view.parameters = params;
+        }
         view.rows = Some(fields(cols));
         exports.push(view);
         for &(name, verb, cols) in requests::VERBS {
@@ -1226,7 +1229,8 @@ impl Demand {
             None
         };
         let width = columns(m.view)?.len() as u32;
-        if (!matches!(m.view, 5 | 13 | 16) && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
+        if (!matches!(m.view, 5 | 13 | 16 | 18)
+            && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
             || (matches!(m.view, 5 | 13) && !options.once)
             || options
                 .projection
@@ -1391,7 +1395,20 @@ impl Demand {
                 }
             }
             18 if branch.is_none() => {
-                for row in super::requests::shown(live, peer).ok()? {
+                let rows = match self.parameters.as_slice() {
+                    [] | [0, 0, 0, 0] => super::requests::shown(live, peer),
+                    args => {
+                        use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+                        if args == encode_parameters(&[Argument::Bool(true)])? {
+                            super::requests::all(live, peer)
+                        } else if args == encode_parameters(&[Argument::Bool(false)])? {
+                            super::requests::shown(live, peer)
+                        } else {
+                            return None;
+                        }
+                    }
+                };
+                for row in rows.ok()? {
                     let (values, labels) = row.fields.into_iter().unzip();
                     add(row.id, values);
                     existence.insert(row.id, row.existence);

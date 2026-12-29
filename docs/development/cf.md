@@ -888,28 +888,31 @@ can be sent back unchanged. The Rust client returns such text as
 
 ## Agent requests
 
-A pattern can ask the caller's agent harness for a run. Each such request is a
-row in the queue of the space where it was made, and the caller's home lists it
-with the queue's address. These commands show only the caller's own requests.
-No server has such a queue yet, so a call of `agent` fails and the list stays
-empty.
+A pattern can ask your harness for a run. The space that asked holds the
+prompt, progress and result in its outbox. The request waits up to a day for
+your harness. A failed run records its reason.
 
-- `cf agent ls` prints every request the home lists as `id`, `queue` and
-  `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
+- `cf agent ls` lists your requests in the spaces of this server that your
+  session covers. Each has an `id`, a `queue` (the address of the space
+  instance) and a `status` of `pending`, `claimed`, `completed`, `canceled` or
+  `expired`. A label can hide the status.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
-- `cf agent cancel ID` stops a pending or claimed request for good. A worker
-  that runs it stops when it reads the change. The pattern that asked receives
-  a `canceled` error. A request that has already ended is rejected (exit 24).
-- `cf agent remove ID` deletes a completed or canceled request with its prompt,
-  progress and result. Cancel an active request first.
+- `cf agent cancel ID` stops a waiting or running request. A worker stops
+  when it reads the change. Of a cancellation and an answer, the first to
+  commit stands. An ended request refuses cancellation (exit 24).
+- `cf agent remove ID` deletes the prompt, progress and result once the pattern
+  has received its answer. Cancel an active request first.
 
-Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
-there is no home. `cancel` and `remove` print the receipt of the call with a
-`request` object that gives the status afterwards, `removed` once the row is
-gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
-requester can cancel or remove: another member and an owner of the space are
-refused. The person's own devices can use these commands. A session with an
-acts-for delegation cannot use any of them (exit 2).
+Pass `--queue SPACE` to any of them to use a single space, for example when
+your session does not cover your home. Both `cancel` and `remove` print the
+receipt with a `request` object that gives the status afterwards, `removed`
+once the row is gone. An unknown request returns `not-found` (exit 11).
+
+A session acting for you has your requests within the spaces and read bound
+of its delegation. It can cancel or remove one if the delegation names
+`cancel-request` or `remove-request` respectively. The server gives the same
+refusal for a missing verb as for a missing request. Another member, even an
+owner of the space, has only their own requests.
 
 ## Complete commands in a shell
 

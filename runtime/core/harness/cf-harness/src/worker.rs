@@ -1,4 +1,4 @@
-//! The worker follows the engine's HarnessRequests projection (EFFECT-55).
+//! A worker follows the requests of the person it acts for (EFFECT-85).
 //! A subscription supplies both the initial state after restart and changes
 //! to live leases. Only the engine's guarded verbs decide ownership.
 
@@ -33,7 +33,7 @@ use crate::{
     wiring::SystemClock,
 };
 
-/// One configured request pattern and a chain to its worker's key.
+/// A server or a single queue and the chain to the worker's key.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Queue {
@@ -132,9 +132,8 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
-    /// Whether `plan` is the server's own request pattern. The server's
-    /// connector stores the requests there, and no handler of the pattern
-    /// does. So the worker believes what they say about who wrote their texts.
+    /// Whether the server vouches for who wrote the prompt parts. It does
+    /// for its outbox and a queue it signs, but not for an arbitrary pattern.
     connector: bool,
     /// The bound of what the worker reads: every ceiling of the queue's
     /// profiles while it watches, and that of one run while it follows a
@@ -287,26 +286,27 @@ async fn unclaimed(updates: &mut Updates, wait: u64) -> bool {
     }
 }
 
-/// The conversation label belongs to the run even when the model
-/// supplied neither a structured result nor a final message.
-fn completed(
+/// Keep the conversation label even when the run ended without an answer.
+/// A typed answer is JSON, so every failure starts with words. Only the
+/// caller's message belongs here. The operator's detail stays in the log.
+fn terminal(
     outcome: RunOutcome,
     labels: Option<harness_records::EventLabels>,
     typed: bool,
-) -> Option<(Option<String>, Option<Label>)> {
-    let RunOutcome::Completed {
-        result, message, ..
-    } = outcome
-    else {
-        return None;
+) -> (String, Option<Label>) {
+    let text = match outcome {
+        RunOutcome::Failed { failure } => format!("The agent failed. {}", failure.message),
+        RunOutcome::Cancelled => "The agent run was canceled.".into(),
+        RunOutcome::Completed {
+            result, message, ..
+        } => match result {
+            Some(serde_json::Value::String(text)) if !typed => text,
+            Some(value) => value.to_string(),
+            None if typed => "The agent ended without the requested result.".into(),
+            None => message.unwrap_or_else(|| "The agent ended without an answer.".into()),
+        },
     };
-    let text = match result {
-        Some(serde_json::Value::String(text)) if !typed => Some(text),
-        Some(value) => Some(value.to_string()),
-        None if typed => None,
-        None => message,
-    };
-    Some((text, labels.map(|l| l.conversation)))
+    (text, labels.map(|l| l.conversation))
 }
 
 fn output_bound(response: &Label, conversation: &Label) -> Label {
@@ -352,6 +352,120 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
     }
     clauses.sort();
     result
+}
+
+/// Merge a partial update before reading the immutable prompt with a
+/// changed lease. Only a space instance speaks this interface.
+#[derive(Default)]
+struct Columns(std::collections::BTreeMap<u32, TypedField>);
+
+impl Columns {
+    fn update(&mut self, row: client::TypedRow) {
+        for id in row.removed {
+            self.0.remove(&id);
+        }
+        for field in row.fields {
+            self.0.insert(field.field_id, field);
+        }
+    }
+
+    fn value(&self, id: u32) -> Option<&Value> {
+        self.0.get(&id)?.value.as_ref()
+    }
+
+    fn text(&self, id: u32) -> Option<&str> {
+        match self.value(id)? {
+            Value::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> Option<Id> {
+        let Value::Bytes(id) = self.value(1)? else {
+            return None;
+        };
+        id.as_slice().try_into().ok()
+    }
+
+    fn request(&self, signer: &str) -> Option<Request> {
+        let status = match self.text(2)? {
+            "waiting" => "pending",
+            "settled" => "completed",
+            "expired" => "canceled",
+            status => status,
+        };
+        let parts: Vec<(String, Label)> = serde_json::from_str(self.text(6)?).ok()?;
+        let (prompt, label) = parts.first()?.clone();
+        let ceiling: Option<Label> = self.text(11).map(serde_json::from_str).transpose().ok()?;
+        let mut response = match &ceiling {
+            Some(label) => label.clone(),
+            None => Label(self.0.get(&1)?.labels.first()?.clone()),
+        };
+        response.0.integrity.clear();
+        if parts
+            .iter()
+            .any(|(_, part)| !can_write(&part.0, &response.0))
+        {
+            return None;
+        }
+        // A collection reference can also name a private instance.
+        // The label on the handles must cover that observation.
+        let inputs = self.0.get(&7)?;
+        if !inputs
+            .labels
+            .iter()
+            .all(|label| can_write(label, &response.0))
+        {
+            return None;
+        }
+        let inputs: serde_json::Value = serde_json::from_str(self.text(7)?).ok()?;
+        let tools: Vec<String> = serde_json::from_str(self.text(8)?).ok()?;
+        let task = match self.text(10) {
+            Some(schema) => Some(Task {
+                parts,
+                quoted: false,
+                inputs,
+                tools,
+                schema: serde_json::from_str(schema).ok()?,
+                profile: self.text(9).unwrap_or_default().into(),
+                ceiling,
+            }),
+            None if tools.is_empty()
+                && inputs.as_object()?.is_empty()
+                && self.text(9).is_none() =>
+            {
+                None
+            }
+            None => return None,
+        };
+        let ours = match self.value(14) {
+            Some(Value::Bytes(id)) => {
+                commonfabric_core_identity::parse_mldsa65_did(signer)
+                    .ok()?
+                    .as_slice()
+                    == id
+            }
+            _ => false,
+        };
+        let Value::Int(claims) = self.value(13)? else {
+            return None;
+        };
+        Some(Request {
+            id: hex::encode(self.id()?),
+            prompt,
+            label,
+            response,
+            claims: usize::try_from(*claims).ok()?,
+            status: status.into(),
+            ours,
+            until: match self.value(16) {
+                Some(Value::Int(until)) => (*until).try_into().ok()?,
+                _ => 0,
+            },
+            progress: matches!(self.value(12), Some(Value::Bool(true))),
+            task,
+        })
+    }
 }
 
 /// Decode the stock projection separately from the direct queue protocol.
@@ -555,7 +669,40 @@ fn role(label: &Label, subject: &str) -> PromptRole {
 // its senders without making any assertion about ownership.
 type Updates = watch::Receiver<Option<Request>>;
 
-/// What a watch for one request that Home lists still has to learn.
+/// Each window keeps its own order. A row too large for the remaining
+/// bytes can change only the continuation bit of an otherwise full window.
+#[derive(Default)]
+struct Window {
+    order: Vec<Id>,
+    placed: HashSet<Id>,
+}
+
+impl Window {
+    fn after(&mut self, delivery: &client::TypedDelivery, more: bool) -> Option<Id> {
+        if !delivery.delta {
+            self.order.clear();
+            self.placed.clear();
+        }
+        for edit in delivery.changes.values().flatten() {
+            match *edit {
+                TypedEdit::Place { id, at } => {
+                    if !self.placed.insert(id) {
+                        self.order.retain(|key| *key != id);
+                    }
+                    self.order.insert((at as usize).min(self.order.len()), id);
+                }
+                TypedEdit::Remove(id) => {
+                    self.placed.remove(&id);
+                    self.order.retain(|key| *key != id);
+                }
+                _ => {}
+            }
+        }
+        self.order.last().copied().filter(|_| more)
+    }
+}
+
+/// What a watch for one request on the server list still has to learn.
 struct Listing {
     /// Home no longer lists the request.
     dropped: bool,
@@ -652,8 +799,12 @@ impl Worker {
 
     /// A request key is local to the authenticated queue and requester.
     fn key(&self, row: &Request) -> IdempotencyKey {
-        let namespace = format!("{}:{}", self.engine.target, self.engine.issuer);
-        format!("{PREFIX}{}:{}", Digest::of(namespace.as_bytes()), row.id).into()
+        self.request_key(&self.engine.target, &row.id)
+    }
+
+    fn request_key(&self, target: &Address, id: &str) -> IdempotencyKey {
+        let namespace = format!("{target}:{}", self.engine.issuer);
+        format!("{PREFIX}{}:{id}", Digest::of(namespace.as_bytes())).into()
     }
 
     /// The parts of the request's prompt, each with its own label. None holds
@@ -716,6 +867,17 @@ impl Worker {
         id: Id,
         limits: &[Clause],
     ) -> Result<bool> {
+        let name = if self.engine.target.entity() == Some(&client::Entity::SpaceInstance) {
+            match name {
+                "claim" => "claim-request",
+                "renew" => "renew-request",
+                "recordProgress" | "reportProgress" => "report-request",
+                "recordResult" => "settle-request",
+                _ => name,
+            }
+        } else {
+            name
+        };
         let mut client = self.engine.client.clone();
         let reply = if let Some((_, verb, stored)) = client.journaled(id)? {
             if verb != name || stored != args {
@@ -1193,12 +1355,8 @@ impl Worker {
             () = progress => unreachable!(),
         };
         self.service.close(&session).await.map_err(problem)?;
-        // Empty text is outside every JSON result schema. This distinguishes
-        // a failed typed run from a successful JSON string, including "".
-        if let Some(result) = text.or_else(|| row.task.is_some().then(String::new))
-            && !lease.signal.is_canceled()
-        {
-            self.record(row, result, conversation).await?;
+        if !lease.signal.is_canceled() {
+            self.record(row, text, conversation).await?;
         }
         Ok(())
     }
@@ -1272,7 +1430,7 @@ impl Worker {
         session: &SessionId,
         durable: &mut watch::Receiver<u64>,
         typed: bool,
-    ) -> Result<(Option<String>, Option<Label>)> {
+    ) -> Result<(String, Option<Label>)> {
         let mut from = 0;
         loop {
             let end = *durable.borrow_and_update();
@@ -1287,15 +1445,10 @@ impl Worker {
                 from += page.len() as u64;
                 for event in page {
                     match event.body {
-                        EventBody::RunCompleted(ended) => {
-                            if let Some(answer) =
-                                completed(ended.report.outcome, event.labels, typed)
-                            {
-                                return Ok(answer);
-                            }
-                        }
-                        EventBody::RunFailed(_) | EventBody::RunCancelled(_) => {
-                            return Ok((None, event.labels.map(|l| l.conversation)));
+                        EventBody::RunCompleted(ended)
+                        | EventBody::RunFailed(ended)
+                        | EventBody::RunCancelled(ended) => {
+                            return Ok(terminal(ended.report.outcome, event.labels, typed));
                         }
                         _ => {}
                     }
@@ -1338,21 +1491,19 @@ impl Worker {
         }
     }
 
-    /// Home carries only a queue locator. Verify the signed deployment's
-    /// stock plan before interpreting prompt labels from the source space.
-    async fn announced(
-        &self,
-        space: String,
-        queue: Id,
-        id: Id,
-        listed: watch::Receiver<()>,
-    ) -> Result<()> {
-        let target = Address::new(
+    /// Each locator leads to a session on the space that asked. Only that
+    /// session reads the prompt and sends the request verbs.
+    fn source_space(&self, space: String) -> Result<Address> {
+        Ok(Address::new(
             self.engine.target.authority().clone(),
             Some(space),
-            Some(client::Entity::Row(queue)),
+            Some(client::Entity::SpaceInstance),
             vec![],
-        )?;
+        )?)
+    }
+
+    async fn announced(&self, space: String, id: Id, listed: watch::Receiver<()>) -> Result<()> {
+        let target = self.source_space(space)?;
         let journal = format!("requests:{target}:{}:{id:?}", self.engine.issuer);
         let (mut engine, governed) = self
             .queue
@@ -1362,10 +1513,11 @@ impl Worker {
         if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
             return Err("Request identity changed".into());
         }
-        let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
-        if !is_request_pattern(&engine, plan) {
-            return Err("Unrecognized request queue".into());
+        let description = engine.client.describe_labeled(&target).await?;
+        if description.lineage.0 != *b"commonfabric-space-instance-v001" {
+            return Err("Unexpected space interface".into());
         }
+        let plan = description.plan_hash.0;
         Self {
             permits: self.permits.clone(),
             engine,
@@ -1382,64 +1534,154 @@ impl Worker {
         .await
     }
 
+    /// A person's Home can keep a history. Its absence or refusal cannot
+    /// prevent the worker from answering the request in the source space.
+    async fn history(&self, space: String, id: Id, status: String) -> Result<()> {
+        let mut client = self.engine.client.clone();
+        let home = client.requester_home()?;
+        let address = client::at(&home, client::Entity::Root, vec!["announceAgent".into()])?;
+        let base = Address::new(
+            home.authority().clone(),
+            Some(space.clone()),
+            Some(client::Entity::SpaceInstance),
+            vec![],
+        )?;
+        let status = match status.as_str() {
+            "settled" => "completed",
+            "expired" => "canceled",
+            "waiting" => "pending",
+            status => status,
+        };
+        let args = json!({"space":space,"requestId":hex::encode(id),"queue":base.to_string(),"status":status});
+        let plan = client
+            .describe_labeled(&client::at(&home, client::Entity::Root, vec![])?)
+            .await?
+            .plan_hash
+            .0;
+        let event = Digest::of(format!("history:{}:{args}", self.engine.issuer).as_bytes());
+        client
+            .call_pinned(&address, args, event.to_bytes(), plan, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// One list per server. Only a waiting or claimed request needs a
+    /// follower. Keep its subscription until it observes a cancellation.
     async fn home(&self) -> Result<()> {
         let client = &self.engine.client;
         let address = client::at(
-            &Address::new(
-                self.engine.target.authority().clone(),
-                Some(self.engine.issuer.to_string()),
-                None,
-                vec![],
-            )?,
-            client::Entity::Root,
-            vec!["agentNotices".into()],
+            &client.requester_home()?,
+            client::Entity::SpaceInstance,
+            vec!["requests".into()],
         )?;
-        let mut list = client.follow_list(&address).await?;
-        // Reconcile by request, keeping existing followers alive when
-        // another notice arrives or settles.
+        let count = client.limits.window;
+        let address = &address;
+        let read = |after, page: Option<(client::FollowHandle, Window)>| async move {
+            let (stream, window) = page.unzip();
+            let mut window = window.unwrap_or_default();
+            let mut stream = match stream {
+                Some(stream) => stream,
+                None => {
+                    client
+                        .follow_handle(
+                            address,
+                            Read {
+                                count: Some(count),
+                                after,
+                                ..Read::all_requests()
+                            },
+                        )
+                        .await?
+                }
+            };
+            let (delivery, more) = stream.next_window().await?;
+            let next = window.after(&delivery, more);
+            Ok::<_, client::ClientError>(((stream, window), delivery, next))
+        };
+        let mut pages = FuturesUnordered::new();
+        pages.push(read(None, None));
+        let mut cursors = HashSet::new();
+        let mut fields = HashMap::<Id, Columns>::new();
         let mut watching = HashMap::new();
         let mut active = FuturesUnordered::new();
+        // Serialize history writes without blocking lease renewals on Home.
+        let mut history = std::collections::VecDeque::new();
+        let mut writing = FuturesUnordered::new();
         loop {
-            let notices = tokio::select! {
-                Some(_) = active.next(), if !active.is_empty() => continue,
-                // An unavailable list says nothing about its notices.
-                notices = list.next() => match notices {
-                    Err(client::ClientError::Unavailable(_)) => continue,
-                    notices => notices?,
-                },
-            };
-            let mut seen = HashSet::new();
-            for value in notices.into_iter().flatten() {
-                let Value::Record(record) = value else {
-                    continue;
-                };
-                let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
-                    (record.get(&0), record.get(&1), record.get(&2))
-                else {
-                    continue;
-                };
-                let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
-                    continue;
-                };
-                let key = (space.clone(), queue, id);
-                seen.insert(key.clone());
-                watching.entry(key).or_insert_with(|| {
-                    let space = space.clone();
-                    let (listing, listed) = watch::channel(());
-                    active.push(notice_loop(listed.clone(), move || {
-                        self.announced(space.clone(), queue, id, listed.clone())
-                    }));
-                    listing
-                });
+            if writing.is_empty()
+                && let Some((space, id, status)) = history.pop_front()
+            {
+                writing.push(self.history(space, id, status));
             }
-            // Home can report the end of a request before the queue
-            // does. Its follower still has to stop a canceled run.
-            watching.retain(|key, _| seen.contains(key));
+            let (stream, delivery, next) = tokio::select! {
+                Some(_) = writing.next(), if !writing.is_empty() => continue,
+                Some(_) = active.next(), if !active.is_empty() => continue,
+                Some(page) = pages.next() => page?,
+                else => return Err("The list of requests ended".into()),
+            };
+            pages.push(read(None, Some(stream)));
+            for edit in delivery.changes.into_values().flatten() {
+                match edit {
+                    TypedEdit::Remove(id) => {
+                        fields.remove(&id);
+                        watching.remove(&id);
+                    }
+                    TypedEdit::Update(row) if row.support.is_none() => {
+                        let key = row.id;
+                        let values = fields.entry(key).or_default();
+                        let previous = values.text(2).map(str::to_owned);
+                        values.update(row);
+                        if let (Some(space), Some(id), Some(status)) =
+                            (values.text(21), values.id(), values.text(2))
+                            && previous.as_deref() != Some(status)
+                        {
+                            history.push_back((space.to_owned(), id, status.to_owned()));
+                        }
+                        let (Some(space), Some(id), Some(status)) =
+                            (values.text(21), values.id(), values.text(2))
+                        else {
+                            watching.remove(&key);
+                            continue;
+                        };
+                        let ended = !matches!(status, "waiting" | "claimed");
+                        if ended {
+                            // An active follower observes the end in its own
+                            // space. After restart, resume only a stored run
+                            // that missed the cancellation or lost its lease.
+                            if watching.remove(&key).is_some() {
+                                continue;
+                            }
+                            let target = self.source_space(space.to_owned())?;
+                            let run = self.request_key(&target, &hex::encode(id));
+                            if !self.service.request_in_flight(&run).map_err(problem)? {
+                                continue;
+                            }
+                        }
+                        watching.entry(key).or_insert_with(|| {
+                            let space = space.to_owned();
+                            let (listing, listed) = watch::channel(());
+                            active.push(notice_loop(listed.clone(), move || {
+                                self.announced(space.clone(), id, listed.clone())
+                            }));
+                            listing
+                        });
+                        if ended {
+                            watching.remove(&key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(id) = next
+                && cursors.insert(id)
+            {
+                pages.push(read(Some(id), None));
+            }
         }
     }
 
-    /// Follows every request of the queue, or `only` one that Home lists.
-    /// The latter returns once Home drops it, every page has been read and
+    /// Follows every request of the queue or a single request on the server
+    /// list. The latter returns once it ends, every page has been read and
     /// its follower has ended.
     async fn watch(&self, only: Option<(Id, watch::Receiver<()>)>) -> Result<()> {
         let (only, mut listed) = only.unzip();
@@ -1460,18 +1702,22 @@ impl Worker {
                 },
             )
         };
-        let read = |after, stream: Option<client::FollowHandle>| async move {
+        let read = |after, page: Option<(client::FollowHandle, Window)>| async move {
+            let (stream, window) = page.unzip();
+            let mut window = window.unwrap_or_default();
             let opened = stream.is_none();
             let mut stream = match stream {
                 Some(stream) => stream,
                 None => open(after).await?,
             };
-            let delivery = stream.next().await?;
-            Ok::<_, client::ClientError>((stream, delivery, opened))
+            let (delivery, more) = stream.next_window().await?;
+            let next = window.after(&delivery, more);
+            Ok::<_, client::ClientError>(((stream, window), delivery, next, opened))
         };
         let mut pages = FuturesUnordered::new();
         pages.push(read(None, None));
         let mut cursors = HashSet::new();
+        let mut fields = HashMap::<Id, Columns>::new();
         let mut rows = Rows::default();
         let mut followers = FuturesUnordered::new();
         loop {
@@ -1495,10 +1741,10 @@ impl Worker {
                 Some(page) = pages.next() => page,
                 else => return Err("Request subscription ended".into()),
             };
-            let (stream, delivery, opened) = page?;
+            let (stream, delivery, next, opened) = page?;
             if opened {
                 // The instance can get another plan after it was described.
-                if stream.plan() != Some(self.plan) {
+                if stream.0.plan() != Some(self.plan) {
                     return Err("The request queue has another plan".into());
                 }
                 listing.unread -= 1;
@@ -1506,24 +1752,22 @@ impl Worker {
             pages.push(read(None, Some(stream)));
             for edit in delivery.changes.into_values().flatten() {
                 match edit {
-                    // Requests append in admission order. Keep earlier pages
-                    // live for lease changes while following new requests.
-                    TypedEdit::Place { id, at }
-                        if at.checked_add(1) == Some(count) && cursors.insert(id) =>
-                    {
-                        listing.unread += 1;
-                        pages.push(read(Some(id), None));
-                    }
                     TypedEdit::Remove(id) => {
+                        fields.remove(&id);
                         rows.remove(&id);
                     }
                     TypedEdit::Update(update)
                         if update.support.is_none() && only.is_none_or(|id| update.id == id) =>
                     {
-                        let Some(row) = update
-                            .fields
-                            .iter()
-                            .find_map(|f| {
+                        let id = update.id;
+                        let row = if self.engine.target.entity()
+                            == Some(&client::Entity::SpaceInstance)
+                        {
+                            let values = fields.entry(id).or_default();
+                            values.update(update);
+                            values.request(&self.engine.signer)
+                        } else {
+                            update.fields.iter().find_map(|f| {
                                 request(
                                     f,
                                     self.engine.issuer.as_str(),
@@ -1531,9 +1775,10 @@ impl Worker {
                                     self.connector,
                                 )
                             })
-                            .filter(|r| client::fixed::<32>(&r.id).ok() == Some(update.id))
+                        };
+                        let Some(row) = row.filter(|r| client::fixed::<32>(&r.id).ok() == Some(id))
                         else {
-                            rows.remove(&update.id);
+                            rows.remove(&id);
                             continue;
                         };
                         let in_flight = row.ended()
@@ -1541,7 +1786,6 @@ impl Worker {
                                 .service
                                 .request_in_flight(&self.key(&row))
                                 .map_err(problem)?;
-                        let id = update.id;
                         if let Some(rx) = rows.update(id, row, in_flight) {
                             followers.push(async move {
                                 if let Err(error) = self.bounded(rx).await {
@@ -1553,6 +1797,12 @@ impl Worker {
                     }
                     _ => {}
                 }
+            }
+            if let Some(id) = next
+                && cursors.insert(id)
+            {
+                listing.unread += 1;
+                pages.push(read(Some(id), None));
             }
         }
     }
@@ -1696,6 +1946,13 @@ pub(crate) fn serve(
             .fabric
             .request_queue(&ceiling)
             .map_err(|e| e.to_string())?;
+        if queue.lease_ms > 300_000
+            && (queue.home
+                || client::parse_lenient(&identity.0, None)
+                    .is_ok_and(|a| a.entity() == Some(&client::Entity::SpaceInstance)))
+        {
+            return Err("Set lease_ms to at most 300000 for space requests.".into());
+        }
         if !subscriptions.insert(identity.clone()) {
             return Err("Duplicate request queue for one person.".into());
         }
@@ -1735,6 +1992,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_window_that_fills_before_its_row_limit_continues_on_a_delta_without_edits() {
+        let mut window = Window::default();
+        let id = [7; 32];
+        let mut page = client::TypedDelivery {
+            delta: false,
+            position: 1,
+            user_position: None,
+            generation: None,
+            changes: [((18, 0), vec![TypedEdit::Place { id, at: 0 }])].into(),
+        };
+        assert_eq!(window.after(&page, false), None);
+        page.delta = true;
+        page.changes.clear();
+        assert_eq!(window.after(&page, true), Some(id));
+        page.changes
+            .insert((18, 0), vec![TypedEdit::Place { id: [8; 32], at: 0 }]);
+        assert_eq!(window.after(&page, true), Some(id));
+        page.changes.insert((18, 0), vec![TypedEdit::Remove(id)]);
+        assert_eq!(window.after(&page, true), Some([8; 32]));
+    }
+
+    #[test]
     fn a_completed_run_keeps_its_label_without_report_fields() {
         let conversation = Label(commonfabric_core_kernel::Label {
             confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
@@ -1751,12 +2030,55 @@ mod tests {
                 event: None,
                 conversation: conversation.clone(),
             };
-            let (text, bound) = completed(outcome, Some(labels), false).unwrap();
-            assert_eq!(text, message);
+            let (text, bound) = terminal(outcome, Some(labels), false);
+            assert_eq!(
+                text,
+                message
+                    .as_deref()
+                    .unwrap_or("The agent ended without an answer.")
+            );
             assert_eq!(
                 output_bound(&Label::default(), &bound.unwrap()),
                 conversation
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_or_canceled_run_tells_the_caller_why_under_its_conversation_label() {
+        use harness_records::{Boundary, Class, EventLabels, Failure};
+        let failure = Failure {
+            class: Class::fault(),
+            boundary: Boundary::Gateway,
+            message: "The model did not answer.".into(),
+            detail: Some("operator detail".into()),
+            limit: None,
+            owed: vec![],
+            field: None,
+        };
+        let conversation = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        for typed in [true, false] {
+            for (outcome, expected) in [
+                (
+                    RunOutcome::Failed {
+                        failure: failure.clone(),
+                    },
+                    "The agent failed. The model did not answer.",
+                ),
+                (RunOutcome::Cancelled, "The agent run was canceled."),
+            ] {
+                let labels = EventLabels {
+                    label_assumed: false,
+                    event: None,
+                    conversation: conversation.clone(),
+                };
+                let (text, actual) = terminal(outcome, Some(labels), typed);
+                assert_eq!(text, expected);
+                assert_eq!(actual, Some(conversation.clone()));
+            }
         }
     }
 

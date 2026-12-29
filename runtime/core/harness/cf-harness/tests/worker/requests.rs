@@ -2,8 +2,8 @@
 //! of a harness that acts for them (EFFECT-84, EFFECT-85).
 
 use super::stock::{
-    Deployment, address, call, connect, installed, instantiate, make_home, request_queue::*,
-    scoped, serve_work, writes_openly,
+    Deployment, call, connect, installed, instantiate, make_home, request_queue::*, request_row,
+    request_view, scoped, serve_work, waiting, writes_openly,
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at};
 use commonfabric_core_identity::{Covered, Scope};
@@ -11,7 +11,6 @@ use commonfabric_core_server::directory::{CreationPolicy, system::HOME_ROOT};
 use commonfabric_core_store::{
     binding::Store,
     members::{Role, Subject},
-    outbox::OutboxResponse,
 };
 use serde_json::{Value as Json, json};
 use tokio::time::{Duration, sleep};
@@ -33,7 +32,6 @@ export const Work = pattern((s: PatternState<State>) => {
 /// A served shop that asked its owner's harness for one thing.
 struct Asked {
     dir: tempfile::TempDir,
-    queue: [u8; 32],
     serving: Deployment,
     requests: Address,
     /// The request in the form of an argument.
@@ -60,38 +58,25 @@ impl Asked {
                 .set_member(Subject::Everyone, Some(Role::Reader))
                 .unwrap();
         }
-        let queue = install_queue(root);
+        installed::writer(root, 10, 4);
         home(root);
         installed::create(root, 4, &key(4), &HOME_ROOT.plan);
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, queue, policy).await;
+        let serving = serve_work(root, policy).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
-        let requests = address(serving.addr, queue, "requests");
+        let requests = request_view(serving.addr, "requests");
         make_home(&mut owner).await;
         instantiate(&mut owner, &requests, &lineage, json!({}), 29).await;
         let ask = at(&requests, Entity::Root, vec!["ask".into()]).unwrap();
         let reply = call(&mut owner, ask, json!({"text": "Order bread"}), 30).await;
         assert_eq!(reply["status"], "committed", "{reply}");
+        let id = waiting(&owner, &requests).await;
         drop(owner);
-        stop(serving).await;
-
-        // The connector opens no lease yet, so the test does.
-        let file = installed::path(root, 10);
-        let outbox = rusqlite::Connection::open(&file).unwrap();
-        let request = "SELECT idempotency_key FROM outbox";
-        let id: [u8; 32] = outbox.query_row(request, [], |r| r.get(0)).unwrap();
-        drop(outbox);
-        let mut store = Store::open(&file).unwrap();
-        assert!(store.write(|w| w.open_lease(id)).unwrap());
-        drop(store);
-        let policy = CreationPolicy::default();
-        let serving = serve_work(root, queue, policy).await;
         Self {
-            requests: address(serving.addr, queue, "requests"),
+            requests,
             serving,
             dir,
-            queue,
-            id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
+            id,
             event: 50,
         }
     }
@@ -105,9 +90,9 @@ impl Asked {
         store.execute_batch(sql).unwrap();
         drop(store);
         let policy = CreationPolicy::default();
-        let serving = serve_work(self.dir.path(), self.queue, policy).await;
+        let serving = serve_work(self.dir.path(), policy).await;
         Self {
-            requests: address(serving.addr, self.queue, "requests"),
+            requests: request_view(serving.addr, "requests"),
             serving,
             ..self
         }
@@ -121,7 +106,7 @@ impl Asked {
             vec!["requests".into()],
         );
         let read = client.read_named(&view.unwrap(), Read::default()).await;
-        row(&read.unwrap()).cloned()
+        request_row(&read.unwrap()).cloned()
     }
 
     /// Sends a verb as a new event and returns the class of a refusal, or the
@@ -150,16 +135,6 @@ impl Asked {
 async fn stop(serving: Deployment) {
     serving.stop.send(()).unwrap();
     serving.task.await.unwrap().unwrap();
-}
-
-/// Finds the first record that has the column `requestId`.
-fn row(json: &Json) -> Option<&Json> {
-    match json {
-        Json::Object(fields) if fields.contains_key("requestId") => Some(json),
-        Json::Object(fields) => fields.values().find_map(row),
-        Json::Array(items) => items.iter().find_map(row),
-        _ => None,
-    }
 }
 
 #[tokio::test]
@@ -225,8 +200,12 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     assert_eq!(claimed["milestone"], "half", "{claimed}");
     assert_eq!(claimed["milestoneNumber"], 2, "{claimed}");
 
-    // The sink of the request takes 4,096 bytes.
-    let long = json!({"result": "a".repeat(4097)});
+    let view = at(&asked.requests, Entity::Root, vec!["run".into()]).unwrap();
+    let progress = owner.read(&view, Read::default()).await.unwrap();
+    assert!(progress.to_string().contains("half"), "{progress}");
+
+    // The sink of the request takes 256 KiB.
+    let long = json!({"result": "a".repeat(256 * 1024 + 1)});
     let settled = asked.send(&mut second, "settle-request", long).await;
     assert_eq!(settled, "budget");
     let result = r#"{"answer":"done"}"#;
@@ -238,22 +217,31 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     assert_eq!(settled["result"], result, "{settled}");
     let canceled = asked.send(&mut owner, "cancel-request", json!({})).await;
     assert_eq!(canceled, "guard");
-    // The pattern does not have its answer.
-    let removed = asked.send(&mut owner, "remove-request", json!({})).await;
-    assert_eq!(removed, "guard");
-    drop((owner, other, theirs, private, first, second));
-
-    // Once it has, an agent of the person can remove the request. Another one
-    // still learns the outcome of that event.
-    let answer = rmp_serde::to_vec_named(&OutboxResponse::Ok(result.into())).unwrap();
-    let answer: String = answer.iter().map(|byte| format!("{byte:02x}")).collect();
-    let answered = format!(
-        "INSERT INTO outbox_responses SELECT idempotency_key,900000,x'{answer}',label FROM outbox;
-         UPDATE outbox SET state=3;"
-    );
-    let mut asked = asked.change(&answered).await;
-    let mut first = asked.worker(2, 1, &[]).await;
-    let mut second = asked.worker(3, 1, &[]).await;
+    // Wait for the receiving pattern to apply the answer before removal.
+    let mut run = owner.follow_handle(&view, Read::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        use commonfabric_core_client::{TypedEdit, TypedValue as V};
+        loop {
+            let changes = run.next().await.unwrap().changes;
+            for edit in changes.into_values().flatten() {
+                let TypedEdit::Update(row) = edit else {
+                    continue;
+                };
+                for field in row.fields {
+                    if let Some(V::Record(run)) = field.value
+                        && run.get(&1) == Some(&V::Bool(false))
+                        && let Some(V::Record(result)) = run.get(&3)
+                        && result.get(&0) == Some(&V::Text("done".into()))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop((run, owner, other, theirs, private));
     let removed = asked.send(&mut first, "remove-request", json!({})).await;
     assert_eq!(removed, "committed");
     let removed = asked.repeat(&mut second, "remove-request", json!({}));
@@ -400,8 +388,8 @@ async fn t_ident_8_a_public_session_answers_a_request_that_it_cannot_see() {
     let seen = asked.seen(&worker).await.unwrap();
     assert_eq!(seen["state"], "claimed", "{seen}");
 
-    // The sink takes 4,096 bytes, which the writing session may not know.
-    let long = json!({"result": "a".repeat(4097)});
+    // The sink takes 256 KiB, which the writing session may not know.
+    let long = json!({"result": "a".repeat(256 * 1024 + 1)});
     let settled = asked.send(&mut worker, "settle-request", long).await;
     assert_eq!(settled, "not-found");
     let result = r#"{"answer":"done"}"#;
