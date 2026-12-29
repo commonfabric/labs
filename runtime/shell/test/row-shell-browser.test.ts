@@ -444,6 +444,8 @@ async function exerciseInstance(
     page: Page,
     key: string,
     update: (edit: (text: string) => string) => Promise<void>,
+    call: (verb: string) => Promise<void>,
+    disconnects: () => number,
   ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
@@ -454,7 +456,7 @@ async function exerciseInstance(
     owner.key,
     owner.key.did,
     async (deployment, _, assets) => {
-      const { route, file, update } = await placeInstance(
+      const { route, file, space, instance, update } = await placeInstance(
         source,
         deployment,
         dirname(assets),
@@ -465,7 +467,9 @@ async function exerciseInstance(
       await chrome(async (page) => {
         const closed: number[] = [];
         let admitted = false;
+        let disconnects = 0;
         page.on("websocket", (socket) => {
+          socket.on("close", () => disconnects++);
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
             const message = decodeServerMessage(new Uint8Array(payload));
@@ -482,7 +486,25 @@ async function exerciseInstance(
         });
         await page.goto(route.href);
         await page.getByLabel("Identity key file").setInputFiles(file);
-        await visit(page, file, update);
+        await visit(page, file, update, async (verb) => {
+          const driver = await RowDriver.connectDirectory(
+            deployment.url,
+            owner.key,
+            deployment.identity,
+            space,
+          );
+          try {
+            const target = await driver.describe(instance);
+            const { id } = target.exports.find((e) => e.name === verb)!;
+            const outcome = await driver.call(id, spaceArguments(new Map()), {
+              instance,
+              planHash: target.planHash,
+            });
+            expect(outcome.kind).toBe("committed");
+          } finally {
+            await driver.close();
+          }
+        }, () => disconnects);
         expect(closed).toEqual([]);
         if (await page.locator("cf-code-editor").count()) {
           expect(admitted).toBe(true);
@@ -1593,6 +1615,25 @@ describe("directory instances", { ignore: unavailable }, () => {
     });
   });
 
+  it("shows a page that reached a limit again without a reload", async () => {
+    await exerciseInstance(
+      new URL("./large-page.fixture.tsx", import.meta.url),
+      async (page, _key, _update, call, disconnects) => {
+        await page.locator('p:text-is("size 3")').waitFor();
+        const initial = disconnects();
+        const limit = page.getByText("because it reached the limit");
+        for (let round = 0; round < 2; round++) {
+          await call("grow");
+          await limit.waitFor();
+          expect(await page.getByText("size").count()).toBe(0);
+          await call("shrink");
+          await page.locator('p:text-is("size 4")').waitFor();
+          expect(await limit.count()).toBe(0);
+        }
+        expect(disconnects()).toBe(initial);
+      },
+    );
+  });
   it("keeps a change while its space cannot be opened, and asks before it is lost", async () => {
     const owner = ownerWithSeed();
     await chrome((page) =>
