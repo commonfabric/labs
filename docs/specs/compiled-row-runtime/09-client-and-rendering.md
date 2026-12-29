@@ -808,6 +808,10 @@ the only source of confirmed state.
   is sent. If the prediction read the event time before failing, the
   client sends the event and waits for the server without showing the
   failure or applying any writes. The server time can decide the result.
+  The same holds if a label refused a prediction that writes more than the
+  tab's own values. The server decides with the labels that it gives the
+  arguments. The event still names the earlier events that the prediction
+  read from (CLIENT-44).
   A local refusal has the class `handler` and carries the message if
   the clearances of the session and of the display both admit the label of
   the failure and that of the branch it is in. Otherwise it has the class

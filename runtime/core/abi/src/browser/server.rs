@@ -532,6 +532,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,

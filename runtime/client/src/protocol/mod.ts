@@ -64,6 +64,7 @@ export type {
   Bound,
   Disposition,
   Minted,
+  NotKept,
   ObservationLabel,
   Outcome,
   Reason,
