@@ -5,17 +5,27 @@
 
 use commonfabric_core_abi::{Core, describe::Describe};
 use commonfabric_core_client::{
-    Address, Client, ClientConfig, ClientError, Condition, Credentials, Described, Entity, Journal,
-    Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient,
-    space,
+    Address, Client, ClientConfig, ClientError, Condition, Credentials, Described, Entity, Failure,
+    Journal, Read, Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at,
+    parse_lenient, space,
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
+use commonfabric_core_server::{
+    auth::Auth,
+    protocol::{ClientMessage, EventMessage, Outcome, ServerMessage},
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, time::timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::{
+    join,
+    net::TcpListener,
+    time::{Instant, sleep, timeout},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 
 const SOURCE: &str = r#"
 import { BlobRef, Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
@@ -729,6 +739,72 @@ async fn stalled_discovery_obeys_the_connect_timeout() {
     )
     .await;
     assert!(matches!(result, Err(ClientError::Timeout)));
+}
+
+/// Upgrades to the session protocol, and reads the server's challenge.
+async fn opening(server: &Server) -> impl Sized + use<> {
+    let mut request = format!("ws://{}/ws", server.addr)
+        .into_client_request()
+        .unwrap();
+    let protocol = "cf-row-v1".parse().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", protocol);
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(Message::Binary(_)))));
+    socket
+}
+
+#[tokio::test]
+async fn t_conn_18_a_first_connection_waits_while_the_server_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    const PLACES: usize = 4;
+    let auth = Auth::new(key(99), Default::default())
+        .unwrap()
+        .with_challenge_limits(Duration::from_secs(30), PLACES);
+    let server = Server::start_with(dir.path(), None, 99, auth).await;
+    let mut handshakes = Vec::new();
+    for _ in 0..PLACES {
+        handshakes.push(opening(&server).await);
+    }
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = |connect_timeout| {
+        Client::connect_waiting(
+            &endpoint,
+            credentials(1, 99),
+            Journal(dir.path().join("journal")),
+            None,
+            ClientConfig {
+                connect_timeout,
+                ..Default::default()
+            },
+        )
+    };
+    // The server asks for a longer wait than this program allows.
+    let error = connect(Duration::from_millis(900)).await.err().unwrap();
+    let reply = &error.downcast_ref::<Failure>().unwrap().0;
+    assert_eq!(reply["reason"], "unavailable");
+
+    let start = Instant::now();
+    let free = async {
+        sleep(Duration::from_millis(500)).await;
+        handshakes.clear();
+    };
+    let (client, ()) = join!(connect(Duration::from_secs(60)), free);
+    assert!(client.unwrap().is_connected());
+    assert!(start.elapsed() >= Duration::from_secs(1));
+
+    server.stop().await;
+    let gone = Client::connect_waiting(
+        &endpoint,
+        credentials(1, 99),
+        Journal(dir.path().join("journal")),
+        None,
+        ClientConfig::default(),
+    );
+    let start = Instant::now();
+    assert!(gone.await.is_err());
+    assert!(start.elapsed() < Duration::from_millis(250));
 }
 
 #[tokio::test]

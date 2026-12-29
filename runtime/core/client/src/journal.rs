@@ -577,11 +577,18 @@ fn lost(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
 /// The wait that the server asks for before a new connection, if `error` is an
 /// end or a refusal after which a client connects again by itself (CONN-11,
 /// CONN-17). A `restart` without a time answers a release and asks for none.
-fn asked_to_return(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<u32> {
+/// After a reason that it does not know, a client does so if a time is stated
+/// (CONN-27).
+pub(crate) fn asked_to_return(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<u32> {
     let reply = &error.downcast_ref::<Failure>()?.0;
     match (reply["status"].as_str()?, reply["reason"].as_str()?) {
         ("closing", "restart") if reply["retry_after_ms"].is_null() => None,
         ("closing", "restart" | "expired") | ("refused", "unavailable") => Some(retry_after(reply)),
+        ("closing" | "refused", "unknown") if !reply["retry_after_ms"].is_null() => {
+            Some(retry_after(reply))
+        }
         _ => None,
     }
 }

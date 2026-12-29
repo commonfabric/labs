@@ -19,11 +19,11 @@ use crate::{Client, ClientError, Failure, Result};
 
 /// A client's own wait before it connects again: the first, and the longest
 /// that it grows to (CONN-27).
-const CONNECT_WAIT_MS: u32 = 250;
-const MAX_CONNECT_WAIT_MS: u32 = 10_000;
+pub(crate) const CONNECT_WAIT_MS: u32 = 250;
+pub(crate) const MAX_CONNECT_WAIT_MS: u32 = 10_000;
 
 /// The longest random time that a client adds before it connects again.
-const MAX_CONNECT_JITTER: Duration = Duration::from_secs(60);
+pub(crate) const MAX_CONNECT_JITTER: Duration = Duration::from_secs(60);
 
 /// How a [`Client`] retries a request the deployment answers `busy`, and how
 /// long a write goes on waiting for a server that ended its session.
