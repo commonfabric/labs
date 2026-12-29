@@ -117,12 +117,7 @@ pub(crate) fn parse(args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
             message = &message[end..];
         }
     }
-    let (headers, mut body) = reader.headers(message)?;
-    // A message without headers can start with the word From and have no
-    // empty line before the text. Keep that line along with the rest.
-    if headers.is_empty() && message.starts_with(b"From ") {
-        body = message;
-    }
+    let (headers, body) = reader.headers(message)?;
     reader.envelope(&headers);
     let place = Place {
         depth: 0,
@@ -213,6 +208,7 @@ impl Reader<'_> {
         // Whether a line that continues a header belongs to the last one kept.
         let mut open = true;
         let mut header_bytes = 0;
+        let mut saw_header = false;
         let mut rest = raw;
         while !rest.is_empty() {
             let end = line_end(rest);
@@ -238,7 +234,9 @@ impl Reader<'_> {
                 continue;
             }
             open = false;
-            match header_line(line) {
+            let header = header_line(line);
+            saw_header |= header.is_some();
+            match header {
                 None => self.problem("A line among the headers is not a header."),
                 Some(_) if headers.len() == ITEMS => {
                     self.problem(format!("Only the first {ITEMS} headers were read."));
@@ -253,6 +251,11 @@ impl Reader<'_> {
                     });
                 }
             }
+        }
+        // A sender can omit both the headers and the empty line before
+        // the text. A header too long to keep still counts as a header.
+        if !saw_header && !raw.starts_with(b"\n") && !raw.starts_with(b"\r\n") {
+            rest = raw;
         }
         Ok((headers, rest))
     }
@@ -1270,6 +1273,30 @@ mod tests {
     }
 
     #[test]
+    fn a_message_without_headers_keeps_text_after_an_optional_mbox_line() {
+        for start in ["From ann@example.com Tue Dec  1 10:00:00 2026\r\n", ""] {
+            for text in [
+                "Hello",
+                "Hello\nworld\n",
+                "First\r\n\r\nSecond",
+                "  indented",
+            ] {
+                let mail = read(format!("{start}{text}").as_bytes());
+                assert_eq!(mail["text"], text.replace("\r\n", "\n"));
+                assert!(!mail["problems"].as_array().unwrap().is_empty());
+            }
+            for separator in ["\n", "\r\n"] {
+                let mail = read(format!("{start}{separator}Hello").as_bytes());
+                assert_eq!(mail["text"], "Hello");
+                assert_eq!(mail["problems"], json!([]));
+            }
+            let mail = read(format!("{start}Subject: Test\r\n").as_bytes());
+            assert_eq!(mail["subject"], "Test");
+            assert_eq!(mail["text"], "");
+        }
+    }
+
+    #[test]
     fn only_the_last_group_of_base64_can_have_padding() {
         for (body, expected, damaged) in [
             ("YQ==", "a", false),
@@ -1555,6 +1582,7 @@ mod tests {
             let mail = read(raw.as_bytes());
             assert_eq!(mail["subject"].as_str(), subject);
             assert_eq!(mail["problems"], json!([LONG_HEADER]));
+            assert_eq!(mail["text"], "");
         }
         let many = format!("{}B: c\n d\n\n", "A: b\n".repeat(ITEMS));
         let mail = read(many.as_bytes());
