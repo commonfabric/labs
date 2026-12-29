@@ -644,7 +644,6 @@ fn recovery_and_restore_preserve_receipts_uses_grants_and_withdrawals() {
         ingress,
         now_ms: 10,
         plan_hash: [0; 32],
-        author: None,
     };
     assert_eq!(recover(&mut store, 0, input(1)).unwrap().batch, 1);
     drop(store);

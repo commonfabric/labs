@@ -1487,7 +1487,6 @@ export const Work=pattern((s:PatternState<State>)=>{
             ingress: next.ingress(),
             now_ms: commonfabric_core_client::now() as i64,
             plan_hash: executable_hash(&plan).unwrap().0,
-            author: None,
         },
     )
     .unwrap();

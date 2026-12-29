@@ -3365,7 +3365,6 @@ impl SpaceInstance {
             ingress: self.admission(actor)?.ingress(),
             now_ms,
             plan_hash: [0; 32],
-            author: None,
         })
     }
 
@@ -3458,8 +3457,14 @@ pub fn undo_result(report: &UndoReport) -> Value {
             .iter()
             .map(|(l, reason)| {
                 let mut fields = BTreeMap::from([(1, location(l))]);
-                if let history::SkipReason::ModifiedSince { by_batch } = reason {
-                    fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                match reason {
+                    history::SkipReason::ModifiedSince { by_batch } => {
+                        fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                    }
+                    history::SkipReason::Policy => {
+                        fields.insert(3, Value::Bool(true));
+                    }
+                    history::SkipReason::LiveMismatch => {}
                 }
                 Some(Value::Record(fields))
             })
@@ -3475,7 +3480,7 @@ pub fn undo_result(report: &UndoReport) -> Value {
     )
 }
 
-/// Encodes the recovery counts and expired locations from the executor.
+/// The receipt records the requested point alongside the batch that restored it.
 pub fn recovery_result(report: &RecoveryReport) -> Value {
     Value::Record(
         [
@@ -3486,12 +3491,13 @@ pub fn recovery_result(report: &RecoveryReport) -> Value {
                 4,
                 Value::Array(report.expired.iter().map(|l| Some(location(l))).collect()),
             ),
+            (5, Value::Bytes(report.target.to_le_bytes().to_vec())),
         ]
         .into(),
     )
 }
 
-/// SPACE-25 event record with one bytes field. The fixed eight-byte
+/// LIFE-69 recovery record with one bytes field. The fixed eight-byte
 /// payload preserves the entire unsigned batch range in the ABI.
 pub fn recovery_digest(target: u64) -> Hash {
     let mut arguments = Vec::with_capacity(21);

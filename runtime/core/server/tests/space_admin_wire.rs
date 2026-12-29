@@ -1058,9 +1058,14 @@ async fn administration_branch_and_owner_recovery() {
     ));
     let recover = event(target, 6, SpaceVerbId::Recover, args, None);
     let recovered = invoke(&mut owner, recover.clone()).await;
-    assert!(
-        matches!(result(&recovered),Value::Record(fields) if matches!(fields[&1],Value::Bytes(_)) && fields[&2]==Value::Int(0) && fields[&3]==Value::Int(0) && fields[&4]==Value::Array(vec![]))
-    );
+    let Value::Record(fields) = result(&recovered) else {
+        panic!("Expected a recovery receipt")
+    };
+    assert!(matches!(fields[&1], Value::Bytes(_)));
+    assert_eq!(fields[&2], Value::Int(0));
+    assert_eq!(fields[&3], Value::Int(0));
+    assert_eq!(fields[&4], Value::Array(vec![]));
+    assert_eq!(fields[&5], Value::Bytes(2u64.to_le_bytes().to_vec()));
     assert_eq!(
         recovered.replies,
         invoke(&mut owner, recover.clone()).await.replies

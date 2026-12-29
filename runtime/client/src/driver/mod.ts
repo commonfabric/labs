@@ -57,6 +57,7 @@ import {
   type SubscribeMessage,
   type TextEdit,
   textHandler,
+  viewRefusalMessage,
   type ViewWindow,
   type Welcome,
 } from "../protocol/mod.ts";
@@ -116,13 +117,20 @@ export class DirectoryBusy extends Error {
 function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
     ? new DirectoryBusy(refusal.retryAfterMs)
-    : unavailable("View unavailable", refusal);
+    : unavailable(viewRefusalMessage(), refusal);
 }
 
 function unavailable(message: string, refusal: RefusalMessage) {
   const code = refusal.reason === "refused" ? refusal.code : undefined;
   return new RowUnavailable(
-    message,
+    code
+      ? viewRefusalMessage(
+        refusal.reason === "refused" && refusal.code === "budget"
+          ? refusal.bound
+          : undefined,
+        code,
+      )
+      : message,
     code === "unavailable" || code === "budget" ? code : undefined,
   );
 }

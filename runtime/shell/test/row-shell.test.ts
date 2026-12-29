@@ -822,6 +822,18 @@ describe("resolveOpening()", () => {
 });
 
 describe("describeRunnable()", () => {
+  it("preserves the same message for a missing or private page", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const message = "This page does not exist, or you cannot open it.";
+    await expect(describeRunnable(
+      panel as unknown as HTMLElement,
+      { describe: () => Promise.reject(new RowUnavailable(message)) },
+      "page",
+    )).rejects.toThrow(message);
+    expect(panel.children).toEqual([]);
+  });
+
   it("says so only for an instance that the server cannot run", async () => {
     using _browser = browser();
     const panel = new Control();

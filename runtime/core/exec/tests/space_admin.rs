@@ -1047,19 +1047,18 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         }
         change
     });
-    // The history refuses the row before the store checks its columns. The
-    // server would take an error of the store for a fault of the space.
-    let undone = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
-    let recovered = recover_first_edit(&mut s);
-    for result in [undone.map(|_| ()), recovered] {
-        assert!(
-            matches!(
-                &result,
-                Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
-            ),
-            "{result:?}"
-        );
-    }
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
+    assert!(report.restored.is_empty());
+    assert!(matches!(
+        report.skipped.as_slice(),
+        [(_, history::SkipReason::Policy)]
+    ));
+    assert!(matches!(
+        recover_first_edit(&mut s),
+        Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+    ));
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
     assert!(row.is_none());
 }
@@ -1794,6 +1793,12 @@ fn populated(f: &Fixture) -> SpaceInstance {
 }
 
 fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInstance {
+    let mut store = installed_for_edits(f);
+    submit(&mut store, edit);
+    SpaceInstance::open(store, false).unwrap()
+}
+
+fn installed_for_edits(f: &Fixture) -> Store {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
     grant(&mut s, READER, Role::Reader);
@@ -1811,9 +1816,7 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
     .unwrap();
     s.instantiate(agent, LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
-    let mut store = s.into_store().unwrap();
-    submit(&mut store, edit);
-    SpaceInstance::open(store, false).unwrap()
+    s.into_store().unwrap()
 }
 
 /// Commits the change that `edit` makes for 10, then the one for 20.
@@ -1865,6 +1868,60 @@ fn main_value(store: &Store) -> Value {
 }
 
 #[test]
+fn the_owner_recovers_a_writers_value_without_claiming_it() {
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_store::labels::LabelStore;
+
+    for recovery in [false, true] {
+        let f = Fixture::new("author");
+        let mut store = installed_for_edits(&f);
+        let claim = IntegrityAtom::AuthoredBy {
+            sender: "Ben".into(),
+            message_id: Some("message".into()),
+        };
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    integrity: vec![claim.clone()],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        submit(&mut store, |n| {
+            let mut change = edit(n);
+            if n == 10 {
+                change.upserts[0].1.field_labels.insert(F.0, class);
+            }
+            change
+        });
+        let mut s = SpaceInstance::open(store, false).unwrap();
+        if recovery {
+            needs(Role::Owner, s.recover(session(WRITER), 5, 110));
+            assert_eq!(s.history(OWNER).unwrap().len(), 6);
+            s.recover(session(OWNER), 5, 110).unwrap();
+        } else {
+            let report = s
+                .undo(session(OWNER), WRITER, &[20; 16], 120, None)
+                .unwrap();
+            assert_eq!(report.restored.len(), 1);
+        }
+        drop(s);
+        let store = f.store();
+        let row = store.read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(10));
+        let labels = LabelStore::open(&store).unwrap();
+        assert_eq!(
+            labels
+                .class_shape(row.field_labels[&F.0])
+                .unwrap()
+                .integrity(),
+            &[claim]
+        );
+    }
+}
+
+#[test]
 fn recovery_needs_the_owner_role_even_for_a_delegate() {
     let f = Fixture::new("recover");
     let mut s = populated(&f);
@@ -1883,6 +1940,11 @@ fn recovery_needs_the_owner_role_even_for_a_delegate() {
     assert_eq!(s.history(OWNER).unwrap().len(), 8);
     let report = s.recover(agent, 5, 110).unwrap();
     assert_eq!((report.batch, report.restored), (9, 1));
+    let Value::Record(receipt) = recovery_result(&report) else {
+        panic!()
+    };
+    assert_eq!(receipt[&1], Value::Bytes(9u64.to_le_bytes().to_vec()));
+    assert_eq!(receipt[&5], Value::Bytes(5u64.to_le_bytes().to_vec()));
     drop(s);
     let s = f.open();
     assert_eq!(main_value(&s.into_store().unwrap()), Value::Int(10));

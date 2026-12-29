@@ -1233,7 +1233,7 @@ fn distinct_signers() {
     );
 }
 
-pub(super) fn run(enabled: bool) {
+pub(super) fn run() {
     participant_events();
     planner_posts_one_poll_twice();
     installer_binds_before_open();
@@ -1244,6 +1244,6 @@ pub(super) fn run(enabled: bool) {
     windows::bound_and_redirected_summaries();
     windows::writable_providers();
     windows::task_orders();
-    windows::mixed_labels(enabled);
+    windows::mixed_labels();
     windows::ordered_windows();
 }

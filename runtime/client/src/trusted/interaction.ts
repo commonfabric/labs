@@ -385,6 +385,7 @@ export interface ReplayBurst extends Burst {
   target: Target;
   coalescedArgument: Bytes;
 }
+
 /** Canonical terms drawn by a trusted control, including the destination. */
 export interface Act {
   space: Bytes;
