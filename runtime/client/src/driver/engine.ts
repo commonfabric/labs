@@ -541,7 +541,9 @@ export class EngineView {
     for (const r of refusals ?? []) this.#requests.delete(r.requestId);
     for (const o of outcomes) this.#events.set(o.clientEventId, o);
     if (this.#opening && refusals?.length) {
-      this.#opening.reject(new Error(viewRefusalMessage()));
+      this.#opening.reject(
+        new Error(viewRefusalMessage(undefined, refusals[0].code)),
+      );
     }
     this.deliver(
       deltas.length === message.deltas.length &&
@@ -581,7 +583,9 @@ export class EngineView {
         const bound = message.reason === "refused" && message.code === "budget"
           ? message.bound
           : undefined;
-        this.#opening.reject(new Error(viewRefusalMessage(bound)));
+        this.#opening.reject(
+          new Error(viewRefusalMessage(bound, message.code)),
+        );
       } else if (message.kind === "first") {
         this.#opening.reject(new Error("Unexpected engine request"));
       }

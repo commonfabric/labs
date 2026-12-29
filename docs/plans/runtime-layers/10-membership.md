@@ -83,8 +83,8 @@ Home's page also lists offers and spaces, without buttons for them.
 `AdmitsSender<T>`, and the space needs an entry `everyone: sender`. No code in
 the shell or in `cf` adds that entry to a Home, so "Send offer" to a stranger
 fails. The role has its own read rule (`sender_may_read_row`, because a row of
-the space has an empty label today), its own write rule
-(`check_sender_write_owner_readable`), and tests in five more places. After
+the space has an empty label today). A sender's write follows the same label
+rules as a writer's. The space checks the sender's role again at commit. After
 change 1 of plan 5, two verbs need it: `offer` in Home, for strangers, and
 `join` in Loom, for readers.
 
