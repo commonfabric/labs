@@ -611,7 +611,9 @@ describe("held plans", () => {
     const device = await browser.link(new SigningKey());
     await browser.page(device, whole);
 
-    await expect(browser.visit(device)).rejects.toThrow("Address not found");
+    await expect(browser.visit(device)).rejects.toThrow(
+      "This page does not exist, or you cannot open it.",
+    );
     await turn();
 
     expect(await browser.records()).toEqual([]);

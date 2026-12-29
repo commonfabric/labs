@@ -1169,8 +1169,8 @@ fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
     })
 }
 
-const SERVER_ONLY: &str = "The browser computes what this event sends, and htmlToMarkdown runs \
-     only on the server. Send the HTML, and convert it in the handler.";
+const SERVER_ONLY: &str = "The browser computes what this event sends, and htmlToMarkdown and parseMail run \
+     only on the server. Send the source, and convert it in the handler.";
 
 fn has_field(ty: &Ty, name: &str) -> bool {
     ty.fields().is_some_and(|fields| fields.contains_key(name))

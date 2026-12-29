@@ -1,0 +1,1 @@
+A handler can read a mail message with `parseMail`.

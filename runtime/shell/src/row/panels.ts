@@ -20,6 +20,7 @@ import {
   type ResultValue,
   spaceArguments,
   spaceVerbs,
+  viewRefusalMessage,
 } from "@commonfabric/client/protocol";
 
 import { action, element } from "./controls.ts";
@@ -719,7 +720,7 @@ async function drawPanels(
     const reserved = await reservedInstance(connection, did);
     if (reserved && address === root(did)) {
       await empty(app, driver, reserved);
-    } else app.append(element("h2", "Address not found"));
+    } else app.append(element("h2", viewRefusalMessage()));
     return;
   }
   const instance = result.target.kind === "row" && result.target.instance ||

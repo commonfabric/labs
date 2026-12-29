@@ -364,7 +364,9 @@ describe("EngineSession", () => {
       reason: "refused",
       code: "not-found",
     }));
-    await expect(home.resolve(address)).rejects.toThrow("Request refused");
+    await expect(home.resolve(address)).rejects.toThrow(
+      "This page does not exist, or you cannot open it.",
+    );
     await expect(screen).rejects.toThrow("No opening view");
     expect(engine!.firstScreen).toBeUndefined();
     expect(sent).toHaveLength(0);
@@ -393,6 +395,11 @@ describe("EngineSession", () => {
         const error = await read.catch((error) => error);
         expect(error).toBeInstanceOf(RowUnavailable);
         expect(error.code).toBe(code === "unavailable" ? code : undefined);
+        expect(error.message).toBe(
+          code === "unavailable"
+            ? "This page is unavailable."
+            : "This page does not exist, or you cannot open it.",
+        );
       }
       await home.close();
     }
@@ -1396,11 +1403,12 @@ describe("RowDriver", () => {
     const { driver } = signedDirectory(socket, key);
     try {
       await driver.resolve("cf://example.org", { branch });
+      const missing = "This page does not exist, or you cannot open it.";
       await expect(driver.describe(instance, { branch })).rejects.toThrow(
-        "refused",
+        missing,
       );
       await expect(driver.read(4, { instance, branch })).rejects.toThrow(
-        "unavailable",
+        missing,
       );
       await driver.subscribe(1, undefined, { instance, branch, view: 4 });
       const event = driver.event(5, new Uint8Array(), undefined, {
