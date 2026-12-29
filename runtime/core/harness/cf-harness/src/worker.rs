@@ -25,7 +25,7 @@ use harness_records::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     configuration::Configuration,
@@ -1562,12 +1562,58 @@ impl Worker {
         Ok(())
     }
 
-    /// A person's Home can keep a history. Its absence or refusal cannot
-    /// prevent the worker from answering the request in the source space.
-    async fn history(&self, space: String, id: Id, status: String) -> Result<()> {
+    /// Recover an uncertain write through the journal. Only a settled
+    /// failure (CALL-8) allows another event for the same status.
+    async fn announce(&self, args: &serde_json::Value, event: &mut Id) -> Result<bool> {
+        fn committed(status: Option<&str>) -> Option<bool> {
+            match status {
+                Some("committed" | "withheld") => Some(true),
+                Some("refused" | "plan-changed" | "fault") => Some(false),
+                _ => None,
+            }
+        }
+
         let mut client = self.engine.client.clone();
-        let home = client.requester_home()?;
-        let address = client::at(&home, client::Entity::Root, vec!["announceAgent".into()])?;
+        let reply = loop {
+            let Some((_, verb, stored)) = client.journaled(*event)? else {
+                let home = client.requester_home()?;
+                let address =
+                    client::at(&home, client::Entity::Root, vec!["announceAgent".into()])?;
+                let plan = client
+                    .describe_labeled(&client::at(&home, client::Entity::Root, vec![])?)
+                    .await?
+                    .plan_hash
+                    .0;
+                break client
+                    .call_pinned(&address, args.clone(), *event, plan, &[])
+                    .await?
+                    .json;
+            };
+            if verb != "announceAgent" || stored != *args {
+                return Err("Inconsistent Home history event".into());
+            }
+            match committed(client.journaled_status(*event)?.as_deref()) {
+                Some(true) => return Ok(true),
+                // A reconnect must find the same sequence of attempts.
+                Some(false) => *event = Digest::of(event).to_bytes(),
+                None => break client.replay(*event).await?,
+            }
+        };
+        committed(reply["status"].as_str())
+            .ok_or_else(|| "The Home history event has no definitive receipt".into())
+    }
+
+    /// A person's Home can keep a history. A newer status replaces a
+    /// scheduled retry, but follows any write already in flight.
+    async fn history(
+        &self,
+        space: String,
+        id: Id,
+        status: String,
+        serial: &Mutex<()>,
+        mut current: watch::Receiver<()>,
+    ) -> Result<()> {
+        let home = self.engine.client.requester_home()?;
         let base = Address::new(
             home.authority().clone(),
             Some(space.clone()),
@@ -1581,19 +1627,43 @@ impl Worker {
             status => status,
         };
         let args = json!({"space":space,"requestId":hex::encode(id),"queue":base.to_string(),"status":status});
-        let plan = client
-            .describe_labeled(&client::at(&home, client::Entity::Root, vec![])?)
-            .await?
-            .plan_hash
-            .0;
         // A lease can expire and be claimed again. Each visit to a live
         // state is a new event. Reconnecting can replay the terminal states.
-        let event = match status {
+        let mut event = match status {
             "pending" | "claimed" => client::random()?,
             _ => Digest::of(format!("history:{}:{args}", self.engine.issuer).as_bytes()).to_bytes(),
         };
-        client.call_pinned(&address, args, event, plan, &[]).await?;
-        Ok(())
+        // With a prompt refusal every time, the seventh attempt comes
+        // after a minute. Outages do not consume these attempts.
+        const MAX_FAILURES: usize = 7;
+        let mut delay = Duration::from_secs(1);
+        let mut failures = 0;
+        loop {
+            let result = {
+                let _guard = serial.lock().await;
+                if current.has_changed().is_err() {
+                    return Ok(());
+                }
+                self.announce(&args, &mut event).await
+            };
+            match result {
+                Ok(true) => return Ok(()),
+                // A permanent refusal must not fill the journal with fresh
+                // events. A new subscription will reconcile this row again.
+                Ok(false) => {
+                    failures += 1;
+                    if failures == MAX_FAILURES {
+                        return Err("Home repeatedly failed to record the history update".into());
+                    }
+                }
+                Err(error) => eprintln!("cf-harness: Home history unavailable: {error}"),
+            }
+            tokio::select! {
+                _ = current.changed() => return Ok(()),
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(60));
+        }
     }
 
     /// One list per server. Only a waiting or claimed request needs a
@@ -1639,17 +1709,19 @@ impl Worker {
         // follower. Keep polling both until the follower releases it.
         let mut removing = HashSet::new();
         let mut removals = FuturesUnordered::new();
-        // Serialize history writes without blocking lease renewals on Home.
-        let mut history = std::collections::VecDeque::new();
+        // Serialize calls to Home. A retry waiting for its turn or its
+        // backoff must leave every other request and its lease live.
+        let serial = &Mutex::new(());
+        let mut history = HashMap::<Id, watch::Sender<()>>::new();
         let mut writing = FuturesUnordered::new();
         loop {
-            if writing.is_empty()
-                && let Some((space, id, status)) = history.pop_front()
-            {
-                writing.push(self.history(space, id, status));
-            }
             let (stream, delivery, next) = tokio::select! {
-                Some(_) = writing.next(), if !writing.is_empty() => continue,
+                Some(key) = writing.next(), if !writing.is_empty() => {
+                    if history.get(&key).is_some_and(watch::Sender::is_closed) {
+                        history.remove(&key);
+                    }
+                    continue;
+                }
                 Some(key) = removals.next(), if !removals.is_empty() => {
                     removing.remove(&key);
                     continue;
@@ -1665,6 +1737,7 @@ impl Worker {
                         // Leaving a window or losing access is not a removal.
                         // Only an explicit state advances the Home history.
                         fields.remove(&id);
+                        history.remove(&id);
                         watching.remove(&id);
                     }
                     TypedEdit::Update(row) if row.support.is_none() => {
@@ -1672,18 +1745,30 @@ impl Worker {
                         let values = fields.entry(key).or_default();
                         let previous = values.text(2).map(str::to_owned);
                         values.update(row);
-                        if let (Some(space), Some(id), Some(status)) =
-                            (values.text(21), values.id(), values.text(2))
-                            && previous.as_deref() != Some(status)
-                        {
-                            history.push_back((space.to_owned(), id, status.to_owned()));
-                        }
                         let (Some(space), Some(id), Some(status)) =
                             (values.text(21), values.id(), values.text(2))
                         else {
+                            history.remove(&key);
                             watching.remove(&key);
                             continue;
                         };
+                        if previous.as_deref() != Some(status) {
+                            let (latest, current) = watch::channel(());
+                            history.insert(key, latest);
+                            let write = self.history(
+                                space.to_owned(),
+                                id,
+                                status.to_owned(),
+                                serial,
+                                current,
+                            );
+                            writing.push(async move {
+                                if let Err(error) = write.await {
+                                    eprintln!("cf-harness: Home history unavailable: {error}");
+                                }
+                                key
+                            });
+                        }
                         let ended = !matches!(status, "waiting" | "claimed");
                         if ended {
                             // An active follower observes the end in its own

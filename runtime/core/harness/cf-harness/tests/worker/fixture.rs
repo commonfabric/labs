@@ -894,7 +894,6 @@ impl Worker {
         );
     }
     pub fn reply(&mut self, event: &EventMessage, accepted: bool) {
-        self.seq += 1;
         let disposition = if accepted {
             Disposition::Committed {
                 positions: Default::default(),
@@ -906,6 +905,11 @@ impl Worker {
                 reason: outcome::Reason::new(outcome::ReasonClass::Policy),
             }
         };
+        self.receipt(event, disposition);
+    }
+
+    pub fn receipt(&mut self, event: &EventMessage, disposition: Disposition) {
+        self.seq += 1;
         let kind = Outcome::Receipt(Box::new(outcome::Outcome {
             event: Some(event.client_event_id.clone()),
             request: None,
