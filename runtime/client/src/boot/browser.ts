@@ -4,7 +4,7 @@ import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
 import { querySocketOutcome } from "../host/transport.ts";
 import { PendingEventsStore } from "../host/pending-events.ts";
-import { decodeControl } from "../protocol/mod.ts";
+import { decodeControl, viewRefusalMessage } from "../protocol/mod.ts";
 import type { RenderEvent } from "../render/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
@@ -282,8 +282,8 @@ export const host = createHost({
   onLoadingChange(id, loading) {
     if (id === subscription) loaded = !loading;
   },
-  onSubscriptionRefused() {
-    baseline?.reject(new Error("View unavailable at this position"));
+  onSubscriptionRefused(_, _request, bound, code) {
+    baseline?.reject(new Error(viewRefusalMessage(bound, code)));
   },
   onTick(changes) {
     if (counts.tick !== 1) {

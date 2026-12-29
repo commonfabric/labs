@@ -684,7 +684,9 @@ describe("Shipped row shell", () => {
                   });
                 });
                 await page.goto(location);
-                await page.getByText("Address not found").waitFor();
+                await page.getByText(
+                  "This page does not exist, or you cannot open it.",
+                ).waitFor();
                 expect(
                   await page.getByRole("link", { name: "History" }).count(),
                 )

@@ -1481,7 +1481,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await approve(ada, peer.did);
         expect(await withStuckNet(revoked, "Room revocation")).toBe(space);
         await bea.reload();
-        await bea.getByText("Address not found", { exact: true }).waitFor();
+        await bea.getByText(
+          "This page does not exist, or you cannot open it.",
+          { exact: true },
+        ).waitFor();
         expect(await bea.locator("article").count()).toBe(0);
         await open(room);
         await ada.getByRole("heading", { name: group, exact: true }).waitFor();
@@ -1489,7 +1492,10 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await approve(ada, "Delete this space");
         expect(await withStuckNet(deleted, "Room deletion")).toBe(space);
         await ada.reload();
-        await ada.getByText("Address not found", { exact: true }).waitFor();
+        await ada.getByText(
+          "This page does not exist, or you cannot open it.",
+          { exact: true },
+        ).waitFor();
       } catch (error) {
         console.log("Ada", await ada.locator("body").innerText());
         console.log("Bea", await bea.locator("body").innerText());

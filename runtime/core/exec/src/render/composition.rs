@@ -104,7 +104,7 @@ pub struct ComposedBatch {
 
 /// Stands at the position of a child that cannot be drawn (CLIENT-41). The
 /// text is the same for every reason.
-pub(crate) const UNAVAILABLE: &str = "This item is not available.";
+pub(crate) const UNAVAILABLE: &str = "This page does not exist, or you cannot open it.";
 
 #[derive(Clone)]
 struct Child {

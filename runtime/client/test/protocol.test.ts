@@ -753,18 +753,26 @@ describe("browserCoreCodec.decodeChanges", () => {
   it("distinguishes lost text from a refusal of one view", () => {
     const write = new FrameWriter("payload");
     write.u32(0);
-    write.u32(2);
+    write.u32(4);
     write.u8(15);
     write.u8(16);
     write.u32(7);
+    write.u8(17);
+    write.u32(8);
+    write.u8(8);
+    write.bool(true);
+    write.identifier("ab");
+    write.u8(12);
+    write.blob(Uint8Array.of(0));
     const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
     expect(changes).toEqual([
       { kind: "Refused", event: undefined, reason: textLost },
+      { kind: "ViewRefused", subId: 7 },
+      { kind: "Ended", subId: 8 },
       {
         kind: "Refused",
-        subId: 7,
-        event: undefined,
-        reason: { class: "policy" },
+        event: "ab",
+        reason: { class: "session", case: "ended" },
       },
     ]);
   });

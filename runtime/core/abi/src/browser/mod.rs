@@ -117,9 +117,14 @@ impl Core {
                     Refusal::Refused | Refusal::Missing => {
                         let mut output = Writer::success();
                         let mut batch = commonfabric_core_exec::render::RenderBatch::default();
-                        batch
-                            .changes
-                            .push(commonfabric_core_exec::render::Change::Refused { event: None });
+                        batch.changes.push(Change::Refused {
+                            event: None,
+                            reason: outcome::Reason::new(if error == Refusal::Missing {
+                                outcome::ReasonClass::NotFound
+                            } else {
+                                outcome::ReasonClass::Policy
+                            }),
+                        });
                         render::plain(&mut output, &batch)?;
                         output.byte(0)?;
                         Ok(output)
@@ -450,7 +455,7 @@ impl Core {
                         Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
                     let outcome = match response {
                         Response::Busy { .. } => Outcome::Busy,
-                        Response::Rejected { .. } => Outcome::Refused,
+                        Response::Rejected { reason } => Outcome::Refused(reason),
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted
@@ -463,7 +468,7 @@ impl Core {
                                     .collect();
                                 Outcome::Committed
                             }
-                            Disposition::Refused { .. } => Outcome::Refused,
+                            Disposition::Refused { reason } => Outcome::Refused(reason),
                             Disposition::Fault => Outcome::Fault,
                             Disposition::PlanChanged => Outcome::PlanChanged,
                             Disposition::Undisclosed => Outcome::Undisclosed,
@@ -494,10 +499,17 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    0 | 5..=7 => {}
+                    1 => {
+                        read.u32()?;
+                    }
+                    4 => {
+                        read.byte()?;
+                        read.u64()?;
+                    }
+                    code if code == 2 + u8::from(sub != 0) => {}
+                    _ => return Err(Error::Encoding),
                 }
                 read.finish_message()?;
                 self.browser

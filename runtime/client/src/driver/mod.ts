@@ -57,6 +57,7 @@ import {
   type SubscribeMessage,
   type TextEdit,
   textHandler,
+  viewRefusalMessage,
   type ViewWindow,
   type Welcome,
 } from "../protocol/mod.ts";
@@ -122,7 +123,14 @@ function refusedView(refusal: RefusalMessage) {
 function unavailable(message: string, refusal: RefusalMessage) {
   const code = refusal.reason === "refused" ? refusal.code : undefined;
   return new RowUnavailable(
-    message,
+    code
+      ? viewRefusalMessage(
+        refusal.reason === "refused" && refusal.code === "budget"
+          ? refusal.bound
+          : undefined,
+        code,
+      )
+      : message,
     code === "unavailable" || code === "budget" ? code : undefined,
   );
 }

@@ -31,12 +31,19 @@ export class RefusalNotice {
   /**
    * Removes the message if an event committed that the person made after it
    * appeared. The answer to something that they did before does not take it
-   * away.
+   * away. A server fault has no detail to show. Report it only while the
+   * page still wants the result.
    */
-  settle(outcome: Pick<EventOutcome, "clientEventId" | "kind">): void {
+  settle(
+    outcome: Pick<EventOutcome, "clientEventId" | "kind">,
+    reportFault = true,
+  ): void {
     if (outcome.kind === "busy") return;
     const madeAt = this.#made.get(outcome.clientEventId);
     this.#made.delete(outcome.clientEventId);
+    if (outcome.kind === "fault" && reportFault) {
+      this.show("The action failed on the server.");
+    }
     if (outcome.kind !== "committed" || madeAt === undefined) return;
     if (madeAt > this.#shownAt) this.hide();
   }

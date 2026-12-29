@@ -24,6 +24,14 @@ describe("RefusalNotice", () => {
   });
 
   describe(".settle()", () => {
+    it("reports a server fault only for an action that the page still shows", () => {
+      const { notice, shown } = page();
+      notice.settle({ clientEventId: "discarded", kind: "fault" }, false);
+      expect(shown).toEqual([]);
+      notice.settle({ clientEventId: "active", kind: "fault" });
+      expect(shown).toEqual(["The action failed on the server."]);
+    });
+
     it("removes the message for an event made after it appeared", () => {
       using _time = new FakeTime(1_000);
       const { notice, shown } = page();

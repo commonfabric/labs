@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use crate::runtime::{Change as RowChange, HANDLER_BASE_FUEL, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_store::schema::outcome::{Reason, ReasonClass};
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
@@ -177,10 +178,10 @@ pub struct Allocation {
 }
 
 /// A delivery's effect on pending events.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Outcome {
     Committed,
-    Refused,
+    Refused(Reason),
     Fault,
     Busy,
     PlanChanged,
@@ -1225,7 +1226,7 @@ impl BrowserCore {
         if !changes.is_empty() {
             return Err(Refusal::InvalidInput);
         }
-        let mut rejected = PlanSet::new();
+        let mut rejected = PlanMap::new();
         let mut completed = PlanSet::new();
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
@@ -1347,8 +1348,14 @@ impl BrowserCore {
                     }
                     completed.insert(settlement.id);
                 }
-                Outcome::Refused | Outcome::Fault | Outcome::PlanChanged => {
-                    rejected.insert(settlement.id);
+                Outcome::Refused(reason) => {
+                    rejected.insert(settlement.id, reason);
+                }
+                Outcome::Fault => {
+                    rejected.insert(settlement.id, Reason::new(ReasonClass::Unavailable));
+                }
+                Outcome::PlanChanged => {
+                    rejected.insert(settlement.id, Reason::new(ReasonClass::StaleRender));
                 }
                 Outcome::Undisclosed => {
                     undisclosed.insert(settlement.id);
@@ -1376,10 +1383,15 @@ impl BrowserCore {
                 entry.edits.clear();
                 entry.allocations.clear();
             }
-            if rejected.contains(&entry.id)
-                || entry.dependencies.iter().any(|id| rejected.contains(id))
+            if rejected.contains_key(&entry.id) {
+                continue;
+            }
+            if entry
+                .dependencies
+                .iter()
+                .any(|id| rejected.contains_key(id))
             {
-                rejected.insert(entry.id);
+                rejected.insert(entry.id, Reason::new(ReasonClass::Dependency));
             } else if completed.contains(&entry.id) {
                 if let Some((key, field)) = &entry.remote_reset {
                     for overlay in &mut self.session_local {
@@ -1540,8 +1552,11 @@ impl BrowserCore {
                 }
             }
         }
-        for event in rejected {
-            self.staged.push(Change::Refused { event: Some(event) });
+        for (event, reason) in rejected {
+            self.staged.push(Change::Refused {
+                event: Some(event),
+                reason,
+            });
         }
         self.last_sequence = frame.sequence;
         self.rebase();
@@ -1590,8 +1605,8 @@ impl BrowserCore {
                 snapshot.latest_request_id = request;
             } else {
                 self.remove_subscription(sub);
+                self.staged.push(Change::Ended { subscription: sub });
             }
-            self.staged.push(Change::Refused { event: None });
         }
         self.last_sequence = sequence;
         Ok(())
@@ -2566,7 +2581,9 @@ impl BrowserCore {
     /// Cancellations to stop retransmitting before the next paint.
     pub fn cancellations(&self) -> impl Iterator<Item = &[u8]> {
         self.staged.iter().filter_map(|c| match c {
-            Change::Refused { event: Some(id) } => Some(id.as_slice()),
+            Change::Refused {
+                event: Some(id), ..
+            } => Some(id.as_slice()),
             _ => None,
         })
     }

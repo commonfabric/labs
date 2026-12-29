@@ -466,12 +466,13 @@ numbers, and 2 session local.
 | ListMove    | 5   | List reference, row identity, optional row identity before             |
 | ListRemove  | 6   | List reference, row identity                                           |
 | Rekey       | 7   | List reference, old row identity, new row identity                     |
-| Refused     | 8   | Optional event identifier                                              |
+| Refused     | 8   | Optional event identifier and the event reply reason                   |
 | Threw       | 11  | Text with the message of a handler that refused in the browser         |
 | Outdated    | 12  | Nothing. See below                                                     |
 | Baseline    | 13  | Nothing. The batch paints a new baseline of a view already on the page |
 | TextLost    | 15  | Nothing. See below                                                     |
 | ViewRefused | 16  | u32 subscription whose view is withheld                                |
+| Ended       | 17  | u32 subscription ended by the server                                   |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new
@@ -498,10 +499,11 @@ parent instance.
 | Slot                          | 2   | Instance reference, u32 slot                                   |
 | Slot with an application step | 3   | Instance reference, u32 slot, u32 owner template, row identity |
 
-A Refused command carries the uniform reason. Value tags are 0 undefined, 1
-Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a
-list of values, 9 a list of u32 field and value pairs, and 10 u32 relation and
-row identity.
+A Refused command carries the class and detail of an action. A window refusal
+keeps the current drawing and produces no action notice. Value tags are 0
+undefined, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob bytes, 6 null, 7
+u32 enum, 8 a list of values, 9 a list of u32 field and value pairs, and 10 u32
+relation and row identity.
 
 | Value tag | Payload                                                                    |
 | --------- | -------------------------------------------------------------------------- |

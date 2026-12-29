@@ -419,7 +419,7 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
 }
 
 /** Skips a future class's entire detail before returning a generic refusal. */
-function readReason(
+export function readReason(
   r: FrameReader,
 ): { reason: Reason; present: boolean } {
   const tag = r.u8();
