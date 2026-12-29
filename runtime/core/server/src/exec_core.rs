@@ -5305,6 +5305,11 @@ impl Receipts {
         always_shown(store, event)
     }
 
+    /// The calling space has already checked the target of the recorded call.
+    pub(crate) fn call_always_shown(&self, store: &Store, instance: [u8; 32]) -> HostResult<bool> {
+        instance_always_shown(store, Id::from_bytes(instance))
+    }
+
     pub(crate) fn deliver_in(
         &self,
         store: &Store,
@@ -5522,7 +5527,11 @@ impl RowAccess<'_> {
 /// delivered (CALL-16).
 fn always_shown(store: &Store, event: &EventMessage) -> HostResult<bool> {
     let instance = Id::from_bytes(event.instance.as_slice().try_into()?);
-    Ok(event.outcome_target().is_some() && store.read(|s| s.instance_label(instance))?.is_none())
+    Ok(event.outcome_target().is_some() && instance_always_shown(store, instance)?)
+}
+
+fn instance_always_shown(store: &Store, instance: Id) -> HostResult<bool> {
+    Ok(store.read(|s| s.instance_label(instance))?.is_none())
 }
 
 /// Applies the current instance and row ceilings to the observations that

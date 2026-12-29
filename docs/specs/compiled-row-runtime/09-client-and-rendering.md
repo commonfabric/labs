@@ -1185,10 +1185,13 @@ server's durable store (DATA-24).
   any other value of CLIENT-54. The server keeps the values for ten minutes at
   most, up to 1 MiB for each signing key and 16 MiB in all. It counts the
   packed changes, the labels kept on the server and the entry itself.
-  It drops the oldest ones first, and a restart drops all
-  of them. If a client had to ask for the outcome, gets it without the values, and
-  cannot tell itself what the event changed in the tab, it keeps what the tab
-  contains. This includes a press that read the clock or a handler that can
+  For a call into another space these limits apply from the time the call
+  starts. The values are available for recovery only after a visible commit.
+  A view that stays open gets its live answer even if the server has dropped
+  the recovery copy. The server drops the oldest entries first, and a restart
+  drops all of them. If a client had to ask for the outcome, gets it without
+  the values, and cannot tell itself what the event changed in the tab, it
+  keeps what the tab contains. This includes a press that read the clock or a handler that can
   draw random numbers, since the server supplies those values. The client says
   that the action was saved and that the page did not learn what it changed
   there, so the person does not repeat it. A client

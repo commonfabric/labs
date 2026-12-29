@@ -14,7 +14,10 @@ use crate::{
         routing::{RuleCause, RuleWriter},
         views::members_label,
     },
-    exec_core::{Retry, answers::Asked},
+    exec_core::{
+        Retry,
+        answers::{Asked, Pending},
+    },
     interconnect::GateRefusal,
     persistence,
 };
@@ -55,18 +58,74 @@ pub(in crate::directory) struct Calls {
     /// The sessions to answer, by the sequence of the call. They are not
     /// durable. A client that reconnects sends its event or a query again.
     callers: BTreeMap<u64, Vec<Caller>>,
+    /// Only the original sender can recover the answer after a disconnect.
+    recovery: BTreeMap<u64, Pending>,
     /// The sessions that made the calls, by the sequence of the call. A grant
     /// is not durable, so a call that it limits is refused if its session has
     /// ended or the server has restarted.
     makers: BTreeMap<u64, Weak<Peer>>,
 }
 
+/// Only the connection needs the event and live edits. A stalled destination
+/// cannot keep them alive after a disconnect. Recovery has its own limits.
+#[derive(Default)]
+pub(in crate::directory) struct SentCalls {
+    next: u64,
+    sent: BTreeMap<u64, (EventMessage, Option<Edits>)>,
+}
+
+impl Peer {
+    /// A rule can still hold the peer after the connection ends. Release live
+    /// edits on departure even in that case. A late caller checks the same
+    /// cancellation under this lock.
+    pub(in crate::directory) fn end_calls(&self) {
+        self.closed.cancel();
+        self.sent_calls.lock().expect("sent calls").sent.clear();
+    }
+}
+
 struct Caller {
     peer: Weak<Peer>,
-    message: EventMessage,
-    edits: Option<Edits>,
-    /// Only the original sender can recover the values when its page is gone.
-    asked: Option<Asked>,
+    number: u64,
+}
+
+impl Caller {
+    fn new(peer: &Arc<Peer>, message: &EventMessage, edits: Option<Edits>) -> Option<Self> {
+        let mut calls = peer.sent_calls.lock().expect("sent calls");
+        if peer.closed.is_cancelled() {
+            return None;
+        }
+        let number = calls.next;
+        calls.next += 1;
+        calls.sent.insert(number, (message.clone(), edits));
+        Some(Self {
+            peer: Arc::downgrade(peer),
+            number,
+        })
+    }
+
+    fn connected(&self) -> bool {
+        self.peer
+            .upgrade()
+            .is_some_and(|peer| !peer.closed.is_cancelled())
+    }
+
+    fn take(&mut self) -> Option<(Arc<Peer>, EventMessage, Option<Edits>)> {
+        let peer = std::mem::take(&mut self.peer).upgrade()?;
+        let (message, edits) = peer
+            .sent_calls
+            .lock()
+            .expect("sent calls")
+            .sent
+            .remove(&self.number)?;
+        Some((peer, message, edits))
+    }
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        self.take();
+    }
 }
 
 /// Changes to a view's session state by a handler that made a call. They
@@ -813,7 +872,7 @@ impl super::super::Worker {
     /// Whether a connected session waits for the outcome of a call.
     pub(in crate::directory) fn awaited(&self) -> bool {
         let mut callers = self.calls.callers.values().flatten();
-        callers.any(|caller| caller.peer.strong_count() != 0)
+        callers.any(Caller::connected)
     }
 
     /// Takes up the calls that waited when the space was last closed.
@@ -1062,17 +1121,14 @@ impl Live {
             return Ok(false);
         };
         let callers = self.application.calls.callers.entry(sequence).or_default();
-        callers.retain(|caller| caller.asked.is_some() || caller.peer.strong_count() != 0);
+        callers.retain(Caller::connected);
         if !callers
             .iter()
             .any(|caller| caller.peer.upgrade().is_some_and(|p| p.id == peer.id))
+            && let Some(writer) = self.application.writer.upgrade()
+            && let Some(caller) = Caller::new(&writer, message, None)
         {
-            callers.push(Caller {
-                peer: self.application.writer.clone(),
-                message: message.clone(),
-                edits: None,
-                asked: None,
-            });
+            callers.push(caller);
         }
         Ok(true)
     }
@@ -1163,19 +1219,18 @@ impl Live {
         calls
             .makers
             .insert(sequence, self.application.writer.clone());
-        let asked = edits
-            .as_ref()
-            .and_then(|edits| edits.returned.as_ref())
-            .and_then(|_| Asked::by(&peer.verified, peer.session.principal, message));
-        calls.callers.insert(
-            sequence,
-            vec![Caller {
-                peer: self.application.writer.clone(),
-                message: message.clone(),
-                edits,
-                asked,
-            }],
-        );
+        if let Some(kept) = edits.as_ref().and_then(|edits| edits.returned.as_ref())
+            && let Some(asked) = Asked::by(&peer.verified, peer.session.principal, message)
+            && let Some(directory) = self.application.directory.upgrade()
+            && let Some(pending) = directory.answers.pending(asked, kept.clone())
+        {
+            calls.recovery.insert(sequence, pending);
+        }
+        if let Some(writer) = self.application.writer.upgrade()
+            && let Some(sender) = Caller::new(&writer, message, edits)
+        {
+            calls.callers.insert(sequence, vec![sender]);
+        }
         Ok((self, None))
     }
 
@@ -1648,39 +1703,27 @@ impl Live {
             .ok_or("Missing ingress reservation")?;
         let mut callers = Vec::new();
         let mut author = None;
-        let mut recovery = None;
-        let mut waiting = self
+        let recovery = self.application.calls.recovery.remove(&sequence);
+        for mut caller in self
             .application
             .calls
             .callers
             .remove(&sequence)
-            .unwrap_or_default();
-        for caller in &mut waiting {
-            // A closed view receives no edits. Its tab can still ask for the
-            // answer with the original key after the call commits (CLIENT-144).
-            if let Some(asked) = caller.asked
-                && let Some(kept) = caller
-                    .edits
-                    .as_ref()
-                    .and_then(|edits| edits.returned.as_ref())
-            {
-                recovery = Some((asked, kept.clone(), &caller.message));
-            }
-            let Some(peer) = caller.peer.upgrade() else {
+            .unwrap_or_default()
+        {
+            let Some((peer, message, edits)) = caller.take() else {
                 continue;
             };
-            if let Some(edits) = caller
-                .edits
-                .take()
+            if let Some(edits) = edits
                 .and_then(|edits| edits.resume(self.engine.as_mut(), &peer, call.caller, sequence))
             {
                 author = Some(Author {
                     peer: peer.clone(),
-                    message: caller.message.clone(),
+                    message: message.clone(),
                     edits,
                 });
             }
-            callers.push((peer, &caller.message));
+            callers.push((peer, message));
         }
         let mut frames = BTreeMap::new();
         let outcome = match admission {
@@ -1744,14 +1787,13 @@ impl Live {
                 let outcome = report.outcomes.into_iter().last().map(|(_, o)| o);
                 if let Some(EventOutcome::Invocation { receipt, .. }) = &outcome
                     && matches!(receipt.disposition, Disposition::Committed { .. })
-                    && let Some((asked, kept, message)) = recovery
+                    && let Some(pending) = recovery
                     && self
                         .application
                         .receipts
-                        .always_shown(self.core.store(), message)?
-                    && let Some(directory) = self.application.directory.upgrade()
+                        .call_always_shown(self.core.store(), call.caller)?
                 {
-                    directory.answers.keep(asked, kept);
+                    pending.publish();
                 }
                 outcome
             }
@@ -1777,7 +1819,7 @@ impl Live {
         for (peer, message) in callers {
             let mut outcome = Outcome::Receipt(receipt.clone());
             self.application
-                .filter_receipt(self.core.store(), &peer, message, &mut outcome)?;
+                .filter_receipt(self.core.store(), &peer, &message, &mut outcome)?;
             let reply = crate::protocol::EventOutcome {
                 client_event_id: message.client_event_id.clone(),
                 kind: outcome,
@@ -1943,4 +1985,37 @@ impl Shared {
             Ok(Registration::Fenced) | Err(_) => Err(ReasonClass::Unavailable),
         }
     }
+}
+
+#[test]
+fn departure_releases_live_answers_even_while_a_rule_holds_the_peer() -> HostResult<()> {
+    use crate::{directory::routing::tests::connect, lifecycle::Deployment};
+    use commonfabric_core_identity::SigningKey;
+
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = connect(&host);
+    let message = EventMessage {
+        client_event_id: vec![1; 16],
+        space: vec![2; 32],
+        instance: vec![3; 32],
+        plan: None,
+        handler: 0,
+        created_at_ms: 0.0,
+        owning_row: None,
+        arguments: vec![],
+        session_values: vec![],
+        dependencies: vec![],
+        evidence: None,
+        statement: vec![],
+    };
+    let mut caller = Caller::new(&peer, &message, None).unwrap();
+    assert!(caller.connected());
+    let rule = peer.clone();
+    peer.end_calls();
+    drop(peer);
+    assert!(!caller.connected());
+    assert!(caller.take().is_none());
+    assert!(Caller::new(&rule, &message, None).is_none());
+    assert!(rule.sent_calls.lock().unwrap().sent.is_empty());
+    Ok(())
 }

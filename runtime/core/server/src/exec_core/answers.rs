@@ -8,8 +8,7 @@
 
 use super::*;
 use std::{
-    collections::VecDeque,
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -81,6 +80,8 @@ impl Kept {
 struct Entry {
     asked: Asked,
     kept: Kept,
+    /// A call has no outcome yet. No query may read these values.
+    pending: bool,
     bytes: usize,
     at: Instant,
 }
@@ -89,7 +90,7 @@ struct Entry {
 #[derive(Default)]
 struct Own {
     /// Their numbers, the oldest first.
-    entries: VecDeque<u64>,
+    entries: BTreeSet<u64>,
     bytes: usize,
 }
 
@@ -103,39 +104,72 @@ struct Entries {
 }
 
 impl Entries {
-    /// Removes the oldest entry of a session.
-    fn drop_first(&mut self, signer: &[u8; 32]) {
-        let Some(own) = self.sessions.get_mut(signer) else {
+    fn remove(&mut self, number: u64) {
+        let Some(entry) = self.entries.remove(&number) else {
             return;
         };
-        let first = own.entries.pop_front();
-        if let Some(entry) = first.and_then(|number| self.entries.remove(&number)) {
-            own.bytes -= entry.bytes;
-            self.bytes -= entry.bytes;
-        }
+        let signer = entry.asked.signer;
+        let own = self
+            .sessions
+            .get_mut(&signer)
+            .expect("session of an answer");
+        own.entries.remove(&number);
+        own.bytes -= entry.bytes;
+        self.bytes -= entry.bytes;
         if own.entries.is_empty() {
-            self.sessions.remove(signer);
+            self.sessions.remove(&signer);
         }
     }
 
     /// The oldest entry of the server is also the oldest one of its session.
-    fn oldest(&self) -> Option<([u8; 32], Instant)> {
-        let (_, entry) = self.entries.first_key_value()?;
-        Some((entry.asked.signer, entry.at))
+    fn oldest(&self) -> Option<(u64, Instant)> {
+        let (&number, entry) = self.entries.first_key_value()?;
+        Some((number, entry.at))
     }
 
     /// Removes entries, the oldest first, until the limits of the session and
     /// of the server admit `bytes` more.
     fn make_room(&mut self, signer: &[u8; 32], bytes: usize) {
         let full = |own: &Own| own.bytes + bytes > SESSION_BYTES;
-        while self.sessions.get(signer).is_some_and(full) {
-            self.drop_first(signer);
+        while let Some(own) = self.sessions.get(signer)
+            && full(own)
+            && let Some(&first) = own.entries.first()
+        {
+            self.remove(first);
         }
         while self.bytes + bytes > SERVER_BYTES
-            && let Some((signer, _)) = self.oldest()
+            && let Some((number, _)) = self.oldest()
         {
-            self.drop_first(&signer);
+            self.remove(number);
         }
+    }
+}
+
+/// A call has a place among the answers, subject to the same limits. The
+/// caller holds only its number, so eviction also frees a stalled call's data.
+pub(crate) struct Pending {
+    answers: Weak<Answers>,
+    number: u64,
+}
+
+impl Pending {
+    /// The committed receipt can be shown. Keep the original age and place.
+    pub(crate) fn publish(mut self) {
+        if let Some(answers) = std::mem::take(&mut self.answers).upgrade() {
+            let mut entries = answers.0.lock().expect("kept answers");
+            if let Some(entry) = entries.entries.get_mut(&self.number) {
+                entry.pending = false;
+            }
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let Some(answers) = self.answers.upgrade() else {
+            return;
+        };
+        answers.0.lock().expect("kept answers").remove(self.number);
     }
 }
 
@@ -145,7 +179,16 @@ pub(crate) struct Answers(Mutex<Entries>);
 
 impl Answers {
     pub(crate) fn keep(&self, asked: Asked, kept: Kept) {
-        self.keep_at(asked, kept, Instant::now());
+        self.keep_at(asked, kept, false, Instant::now());
+    }
+
+    /// Reserves space while a call waits for another space (CLIENT-144).
+    pub(crate) fn pending(self: &Arc<Self>, asked: Asked, kept: Kept) -> Option<Pending> {
+        let number = self.keep_at(asked, kept, true, Instant::now())?;
+        Some(Pending {
+            answers: Arc::downgrade(self),
+            number,
+        })
     }
 
     /// Finds what `asked` left. An answer can get lost again, so the values stay.
@@ -159,15 +202,13 @@ impl Answers {
         self.sweep_at(Instant::now());
     }
 
-    fn keep_at(&self, asked: Asked, kept: Kept, now: Instant) {
-        let Some(bytes) = commonfabric_core_abi::session_result_bytes(&kept.result) else {
-            return;
-        };
+    fn keep_at(&self, asked: Asked, kept: Kept, pending: bool, now: Instant) -> Option<u64> {
+        let bytes = commonfabric_core_abi::session_result_bytes(&kept.result)?;
         // The key and the entry take memory too, also for an event that left
         // nothing.
         let bytes = bytes + size_of::<Entry>();
         if bytes > SESSION_BYTES {
-            return;
+            return None;
         }
         let mut entries = self.0.lock().expect("kept answers");
         entries.make_room(&asked.signer, bytes);
@@ -175,15 +216,17 @@ impl Answers {
         entries.next += 1;
         entries.bytes += bytes;
         let own = entries.sessions.entry(asked.signer).or_default();
-        own.entries.push_back(number);
+        own.entries.insert(number);
         own.bytes += bytes;
         let entry = Entry {
             asked,
             kept,
+            pending,
             bytes,
             at: now,
         };
         entries.entries.insert(number, entry);
+        Some(number)
     }
 
     fn find_at(&self, asked: &Asked, now: Instant) -> Option<Kept> {
@@ -191,7 +234,8 @@ impl Answers {
         let own = entries.sessions.get(&asked.signer)?.entries.iter().rev();
         let entry = (own.filter_map(|number| entries.entries.get(number))).find(|entry| {
             let before = entry.asked;
-            before.space == asked.space
+            !entry.pending
+                && before.space == asked.space
                 && before.event == asked.event
                 && (before.told == asked.told
                     || before.told == client::Told::Nothing
@@ -202,10 +246,10 @@ impl Answers {
 
     fn sweep_at(&self, now: Instant) {
         let mut entries = self.0.lock().expect("kept answers");
-        while let Some((signer, at)) = entries.oldest()
+        while let Some((number, at)) = entries.oldest()
             && now.duration_since(at) > AGE
         {
-            entries.drop_first(&signer);
+            entries.remove(number);
         }
     }
 }
@@ -305,7 +349,12 @@ mod tests {
         let full = SERVER_BYTES / SESSION_BYTES;
         for signer in 0..=full {
             let at = now + Duration::from_millis(signer as u64);
-            answers.keep_at(asked(signer as u8, 1), kept(SESSION_BYTES - 1024), at);
+            answers.keep_at(
+                asked(signer as u8, 1),
+                kept(SESSION_BYTES - 1024),
+                false,
+                at,
+            );
         }
         assert!(answers.find(&asked(0, 1)).is_none());
         assert!(answers.find(&asked(1, 1)).is_some());
@@ -313,10 +362,43 @@ mod tests {
     }
 
     #[test]
+    fn a_call_returns_values_only_after_a_visible_commit() {
+        let answers = Arc::new(Answers::default());
+        let sent = asked(1, 1);
+        let first = answers.pending(sent, kept(8)).unwrap();
+        let refused = answers.pending(asked(1, 2), kept(8)).unwrap();
+        assert!(answers.find(&sent).is_none());
+        drop(refused);
+        first.publish();
+        assert!(answers.find(&sent).is_some());
+        assert!(answers.find(&asked(1, 2)).is_none());
+        assert_eq!(answers.0.lock().unwrap().entries.len(), 1);
+        drop(answers.pending(asked(2, 1), kept(8)));
+        assert_eq!(answers.0.lock().unwrap().sessions.len(), 1);
+    }
+
+    #[test]
+    fn stalled_calls_share_the_age_and_byte_limits_of_answers() {
+        let answers = Arc::new(Answers::default());
+        let sent = asked(1, 1);
+        assert!(answers.pending(sent, kept(SESSION_BYTES)).is_none());
+        let evicted = answers.pending(sent, kept(SESSION_BYTES - 1024)).unwrap();
+        let expired = answers.pending(asked(1, 2), kept(2048)).unwrap();
+        evicted.publish();
+        assert!(answers.find(&sent).is_none());
+        answers.sweep_at(Instant::now() + AGE + Duration::from_secs(1));
+        expired.publish();
+        assert!(answers.find(&asked(1, 2)).is_none());
+        let entries = answers.0.lock().unwrap();
+        assert!(entries.sessions.is_empty());
+        assert_eq!(entries.bytes, 0);
+    }
+
+    #[test]
     fn old_values_are_not_given_and_leave_the_memory() {
         let answers = Answers::default();
         let now = Instant::now();
-        answers.keep_at(asked(1, 1), kept(8), now);
+        answers.keep_at(asked(1, 1), kept(8), false, now);
         let later = now + AGE + Duration::from_secs(1);
         assert!(answers.find_at(&asked(1, 1), now + AGE).is_some());
         assert!(answers.find_at(&asked(1, 1), later).is_none());
