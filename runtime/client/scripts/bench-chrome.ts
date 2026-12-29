@@ -887,8 +887,10 @@ const QUIET_MS = 33_000;
  * Opens the Topics board in the web shell, as a person who has signed in on this
  * device. The first opening also fetches the pattern's code and starts the
  * server's work on the space. The second one finds both ready. The third one
- * comes after nobody has used the board for `QUIET_MS`. Before that wait, a
- * program without a page saves comments.
+ * comes after nobody has used the board for `QUIET_MS`. Before that wait, the
+ * person saves two comments, and then a program without a page saves some. The
+ * first save after a server starts also prepares the board for writing, so only
+ * the person's second one is timed.
  */
 export async function shellSample(
   browser: Browser,
@@ -946,6 +948,34 @@ export async function shellSample(
       [demo.key + ".shellFirst"]: await open(),
       [demo.key + ".shellOpen"]: await open(),
     };
+    stage = "a topic";
+    const topic = page.locator("aside li button").first();
+    const label = (await topic.textContent())?.trim().match(/^#\d+ /)?.[0];
+    if (!label) throw new Error("Missing topic number");
+    await page.evaluate(arm, { selector: "article h2", expected: label });
+    await topic.click();
+    await page.evaluate(() => document.rowBench.paint);
+    for (const text of ["First web comment", "Next web comment"]) {
+      stage = text;
+      await page.locator('cf-input[aria-label="Comment"] input').fill(text);
+      await page.evaluate(arm, {
+        selector: "article ol li:last-child p",
+        expected: text,
+        event: "click",
+      });
+      const before = { sent, incoming };
+      await page.getByRole("button", { name: "Post Comment", exact: true })
+        .click();
+      const ms = await page.evaluate(async () =>
+        await document.rowBench.paint - document.rowBench.start
+      );
+      const sentBytes = sent - before.sent;
+      samples[demo.key + ".shellSave"] = {
+        ms,
+        sentBytes,
+        payloadBytes: sentBytes + incoming - before.incoming,
+      };
+    }
     await page.goto("about:blank");
     stage = "saves without a page";
     Object.assign(samples, await saveSample(demo, url));

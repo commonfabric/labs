@@ -26,6 +26,7 @@ describe("add-topics-benchmarks", () => {
       [key + "switchCold"]: timing,
       [key + "switchNext"]: timing,
       [key + "search"]: timing,
+      [key + "shellSave"]: timing,
       [key + "commentNext.local"]: timing,
       [key + "saveAlone"]: timing,
     },
@@ -58,7 +59,7 @@ describe("add-topics-benchmarks", () => {
     it("names the simulated connection only for a timing that uses it", () => {
       const names = topicsBenches(record, 4800).map(({ name }) => name);
       expect(names).toContain(
-        "save a comment in the test page " +
+        "save a comment in the web page " +
           "(4800 topics like board-a, 28 ms round trip, 15 Mbit/s)",
       );
       expect(names).toContain(
@@ -75,7 +76,7 @@ describe("add-topics-benchmarks", () => {
       const { metrics } = parseBenchmarkReport(
         addTopicsBenches(history.join(""), report(readable), 4800),
       );
-      expect(metrics.size).toBe(readable.length + 11);
+      expect(metrics.size).toBe(readable.length + 12);
       expect(
         metrics.get(
           "runtime/client/scripts/bench-demos.ts > " +

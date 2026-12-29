@@ -180,28 +180,29 @@ results for 90 days.
   pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds eleven of its timings to the same
+  `tasks/add-topics-benchmarks.ts` adds twelve of its timings to the same
   report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. The
-  three times "in the web page" open the board in the web shell, as a person who
-  has already signed in there. Read these for what a person waits for. "Server
-  just started" is the first opening of the board on a new server, so it
-  includes the server's first read of the board. "Second visit" opens it again
-  in the same session. "Unused for 33 seconds" opens it after nobody has used
-  the board for that long. If the server unloaded the board in that time, this
-  includes loading it again. "Save a comment without a page" is what a program
-  waits for, such as the Topics command line: a new connection, the signed
-  comment and the server's receipt, with no simulated network. The other times
-  come from the test page, which is the demo client. It does not ask the server
-  for the drawing of the first screen, so opening and reloading the board there
-  leave out what that drawing saves. In the test page, "server just started" is
-  the first visit to a new server and also includes the first read of the board.
+  times "in the web page" come from the web shell, as used by one person who has
+  already signed in there. Read these for what a person waits for. "Server just
+  started" is the first opening of the board on a new server, so it includes the
+  server's first read of the board. "Second visit" opens it again in the same
+  session. "Unused for 33 seconds" opens it after nobody has used the board for
+  that long. If the server unloaded the board in that time, this includes
+  loading it again. "Save a comment without a page" is what a program waits for,
+  such as the Topics command line: a new connection, the signed comment and the
+  server's receipt, with no simulated network. The other times come from the
+  test page, which is the demo client. It does not ask the server for the
+  drawing of the first screen, so opening and reloading the board there leave
+  out what that drawing saves. In the test page, "server just started" is the
+  first visit to a new server and also includes the first read of the board.
   "Server already running" is a second person's visit, and is the one to compare
-  with a deployed server. "Save a comment in the test page" runs from the click
-  to the comment on that page, while a second person has the board open. Both
-  times of a save leave out the first save on a new server, which also prepares
-  the board for writing. The benchmark starts the server anew for each sample.
+  with a deployed server. The times of a save in a page run from the click to
+  the comment on that page. In the test page, a second person has the same topic
+  open. No time of a save includes the first save on a new server, which also
+  prepares the board for writing. The benchmark starts the server anew for each
+  sample.
 
 - The job then opens pattern pages in the web shell and presses their controls
   with `deno task bench-pages`, and `tasks/add-page-benchmarks.ts` adds the times
