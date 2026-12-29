@@ -857,8 +857,10 @@ can be sent back unchanged. The Rust client returns such text as
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
-    `question` whose `terms` are the exact action. Show them to the person,
-    outside any pattern's web view, and answer with their decision. The server
+    `question` whose `terms` are the exact action. Show them to the person
+    outside any pattern's web view and answer by `confirm_by_ms`. If confirmed,
+    the signed act expires at `expires_at_ms`, one day after `created_at_ms`.
+    All three times are Unix milliseconds. The server
     cannot check that a person decided. The evidence it receives states that they
     did, so use this flag only in a program that you trust with the key. One
     review is open at a time, and `call` still declines.

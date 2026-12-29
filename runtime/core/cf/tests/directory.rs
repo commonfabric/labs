@@ -3830,7 +3830,15 @@ fn a_reviewed_call_needs_the_flag_and_the_answer_to_its_own_question() {
         let asked = session.receive();
         assert_eq!(asked["id"], id, "{asked}");
         assert_eq!(asked["question"]["kind"], "review", "{asked}");
-        assert!(asked["question"]["terms"].is_object(), "{asked}");
+        let terms = &asked["question"]["terms"];
+        let created = terms["created_at_ms"].as_u64().unwrap();
+        let confirm = terms["confirm_by_ms"].as_u64().unwrap();
+        let expires = terms["expires_at_ms"].as_u64().unwrap();
+        assert!(created < confirm && confirm < expires, "{terms}");
+        assert_eq!(
+            expires - created,
+            commonfabric_core_protocol::interaction::ACT_LIFETIME_MS
+        );
         session.send(answer(&asked["question"]["challenge"]));
         session.receive()["reply"]["status"].clone()
     };

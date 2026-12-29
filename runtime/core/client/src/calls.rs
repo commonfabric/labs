@@ -411,19 +411,32 @@ impl Client {
             ACT_LIFETIME_MS, Act, Action, Authority, Body, Event, Invocation, Signed, SignedAct,
             Target,
         };
-        let expires = now().saturating_add(
-            binding
-                .welcome
-                .as_ref()
-                .ok_or("Missing signing limits")?
-                .render_validity_ms,
-        );
-        let terms = json!({"expires_at_ms":expires,"principal":self.principal.as_str(),"target":t.address.to_string(),"verb":t.export.name,"requirements":t.export.requirements,"arguments":terms});
-        if !confirm(&terms)? || now() > expires {
+        // The person has the render interval to decide. The act can then
+        // wait in a queue until its own deadline (SPACE-25).
+        let created_at_ms = now();
+        let expires_at_ms = created_at_ms
+            .checked_add(ACT_LIFETIME_MS)
+            .ok_or("Invalid action time")?;
+        let validity = binding
+            .welcome
+            .as_ref()
+            .ok_or("Missing signing limits")?
+            .render_validity_ms;
+        let confirm_by_ms = created_at_ms + validity.min(ACT_LIFETIME_MS);
+        let terms = json!({
+            "created_at_ms": created_at_ms,
+            "confirm_by_ms": confirm_by_ms,
+            "expires_at_ms": expires_at_ms,
+            "principal": self.principal.as_str(),
+            "target": t.address.to_string(),
+            "verb": t.export.name,
+            "requirements": t.export.requirements,
+            "arguments": terms,
+        });
+        if !confirm(&terms)? || now() > confirm_by_ms {
             return Err(Failure(json!({"status":"refused","class":"evidence"})).into());
         }
         let request_id = self.request_id()?;
-        let created_at_ms = now();
         let mut signed = Signed {
             request_id,
             session_slot: binding.session_slot,
@@ -448,7 +461,7 @@ impl Client {
                             terms: shown,
                         },
                         surface: surface as u8,
-                        until_ms: created_at_ms + ACT_LIFETIME_MS,
+                        until_ms: expires_at_ms,
                     })),
                     session_scope_values: vec![],
                     dependencies: vec![],
