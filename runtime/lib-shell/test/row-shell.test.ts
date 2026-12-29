@@ -1437,6 +1437,89 @@ describe("Compiled-row shell", () => {
     }
   });
 
+  for (const close of [false, true]) {
+    const what = close
+      ? "stops looking up actions if the session closes while a view joins"
+      : "gives a view that joins during recovery the earlier receipts too";
+    it(what, async () => {
+      const { original, peer, events } = run(disk());
+      const second = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const subscribed = Promise.withResolvers<void>();
+      const settled = Promise.withResolvers<void>();
+      let ready = false;
+      const asked: string[] = [];
+      peer.queryOutcome = async ({ clientEventId }) => {
+        if (clientEventId === "e3") expect(ready).toBe(true);
+        asked.push(clientEventId);
+        if (clientEventId === "e2") {
+          second.resolve();
+          await reply.promise;
+        }
+        return {
+          kind: "found",
+          outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+        };
+      };
+      try {
+        await original.boot();
+        original.submit(events[0], "Edit");
+        original.submit(events[1], "Edit", ["e1"]);
+        original.submit(events[2], "Edit", ["e1", "e2"]);
+        const detach = original.watch(() => {
+          if (original.pending.length === 1) settled.resolve();
+        });
+        const early: string[] = [];
+        const late: string[] = [];
+        const moving = original.reconnected((answer) => {
+          early.push(answer.clientEventId);
+        }, Promise.resolve());
+        await second.promise;
+        expect(original.awaitingOutcome("e1")).toBe(false);
+        expect(original.awaitingOutcome("e2")).toBe(true);
+        const joined = original.reconnected((answer) => {
+          late.push(answer.clientEventId);
+        }, subscribed.promise);
+        expect(joined).toBe(moving);
+        reply.resolve();
+        await settled.promise;
+        detach();
+        expect(asked).toEqual(["e1", "e2"]);
+        expect(late).toEqual([]);
+        if (close) original.close();
+        ready = true;
+        subscribed.resolve();
+        await joined;
+        expect(asked).toEqual(close ? ["e1", "e2"] : ["e1", "e2", "e3"]);
+        expect(early).toEqual(asked);
+        expect(late).toEqual(asked);
+        expect(original.awaitingOutcome("e2")).toBe(false);
+      } finally {
+        reply.resolve();
+        subscribed.resolve();
+        original.close();
+      }
+    });
+  }
+
+  it("keeps one waiter per action and releases it when the session closes", async () => {
+    const { original, events } = run(disk());
+    await original.boot();
+    expect(original.paused).toBe(false);
+    const seen: number[] = [];
+    const detach = original.watch(() => seen.push(original.pending.length));
+    const pending = original.invoke(events[0], "Edit");
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Duplicate submission",
+    );
+    detach();
+    original.submit(events[1], "Next edit");
+    expect(seen).toEqual([1]);
+    original.close();
+    await expect(pending).rejects.toThrow("Session closed");
+    expect(original.paused).toBe(true);
+  });
+
   it("does not restart recovery after the last view closes", async () => {
     const { original, peer, events } = run(disk());
     let asked = 0;

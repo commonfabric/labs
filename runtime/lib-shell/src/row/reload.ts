@@ -227,6 +227,8 @@ export class RowSession {
   /** One promise for each view that has to subscribe on the new connection. */
   readonly #subscribing = new Set<Promise<void>>();
   #joining?: Promise<void>;
+  /** Receipts that also belong to views joining during the check. */
+  #answers?: Parameters<Recovered>[];
 
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
@@ -379,32 +381,41 @@ export class RowSession {
   reconnected(recovered?: Recovered, subscribed?: Promise<void>) {
     if (recovered) this.#recovered.add(recovered);
     if (subscribed) this.#subscribing.add(subscribed);
-    if (this.#joining) return this.#joining;
-    if (!subscribed) return this.#resumeViews();
-    this.#joining = this.#resumeViews();
-    return this.#joining;
+    return this.#joining ??= this.#resumeViews();
   }
 
   async #resumeViews() {
     // A retry from the last connection must not ask while the views open.
     this.#store.stopRecovery();
     this.#connecting = true;
+    const answers: Parameters<Recovered>[] = [];
+    this.#answers = answers;
     try {
-      try {
-        while (this.#subscribing.size) {
-          const views = [...this.#subscribing];
-          this.#subscribing.clear();
-          await Promise.all(views);
-        }
-      } finally {
-        this.#joining = undefined;
-      }
+      do {
+        await this.#waitForViews();
+      } while (this.#subscribing.size);
       if (this.#paused) return;
       await this.#resume();
     } finally {
-      this.#connecting = false;
+      try {
+        // A view can join after the first receipt has left the journal.
+        while (this.#subscribing.size) await this.#waitForViews();
+        for (const answer of answers) {
+          for (const recovered of this.#recovered) recovered(...answer);
+        }
+      } finally {
+        this.#answers = undefined;
+        this.#joining = undefined;
+        this.#connecting = false;
+      }
     }
     this.flush();
+  }
+
+  #waitForViews() {
+    const views = [...this.#subscribing];
+    this.#subscribing.clear();
+    return Promise.all(views);
   }
 
   /** Stops forwarding recovered results to a view that has closed. */
@@ -706,11 +717,18 @@ export class RowSession {
           this.#notify(outcome, problem);
           this.#changed();
         } finally {
-          for (const recovered of this.#recovered) recovered(outcome, problem);
+          if (this.#answers) {
+            this.#answers.push([outcome, problem]);
+          } else {
+            for (const recovered of this.#recovered) {
+              recovered(outcome, problem);
+            }
+          }
         }
       },
       () => this.flush(),
       (error) => this.#report(error),
+      () => this.#subscribing.size ? this.#waitForViews() : undefined,
     );
   }
 }

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Limits count the bytes that the values take in a frame.
+/// Limits count the packed values, retained evidence and the entry itself.
 const SESSION_BYTES: usize = 1024 * 1024;
 const SERVER_BYTES: usize = 16 * 1024 * 1024;
 

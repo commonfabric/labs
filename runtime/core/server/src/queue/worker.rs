@@ -1146,6 +1146,8 @@ impl Subscriptions {
         if !events.is_empty() {
             self.note_directory_batch(origin);
         }
+        // The directory has already checked this receipt for this peer in
+        // lookup. It repeats that same answer in the same writer turn.
         self.again.retain(|(id, outcome)| {
             let frame = frames.get_mut(id);
             let waits = frame.is_none();

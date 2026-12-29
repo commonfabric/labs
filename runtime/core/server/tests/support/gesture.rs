@@ -1091,7 +1091,7 @@ impl Harness {
         };
         let query = Message::Binary(query.encode().unwrap().into());
         viewer.socket.send(query).await.unwrap();
-        let mut came = false;
+        let mut repeated = None;
         let receipt = loop {
             let bytes = timeout(LIMIT, viewer.socket.next()).await;
             let bytes = bytes.expect("Missing answer").unwrap().unwrap().into_data();
@@ -1107,12 +1107,21 @@ impl Harness {
                 panic!("Expected a frame, got {message:?}")
             };
             viewer.advance(&frame);
-            for outcome in &frame.outcomes {
+            for outcome in &frame.replies {
                 assert_eq!(&outcome.client_event_id, id);
-                came = true;
+                let Outcome::Receipt(checked) = &outcome.kind else {
+                    panic!("Expected the checked receipt, got {outcome:?}")
+                };
+                assert!(repeated.replace(checked.clone()).is_none());
             }
         };
-        if !came {
+        // Both answers must disclose the same result to the current session.
+        if let Some(checked) = &repeated {
+            assert_eq!(checked.disposition, receipt.disposition);
+            assert_eq!(checked.observation, receipt.observation);
+            assert_eq!(checked.generation, receipt.generation);
+        }
+        if repeated.is_none() {
             // The host hands the plain answer to its core as a frame.
             let outcome = EventOutcome {
                 client_event_id: id.clone(),
@@ -1135,7 +1144,7 @@ impl Harness {
                 self.subscribe(index, held, Some(tab), None, false).await;
             }
         }
-        came
+        repeated.is_some()
     }
 
     /// The same page continues with a session that cannot receive list changes.

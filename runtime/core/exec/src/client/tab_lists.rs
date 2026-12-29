@@ -330,6 +330,24 @@ pub fn leaves_row(plan: &ExecutablePlan, run: &Run) -> bool {
     })
 }
 
+/// The browser can keep the result of its run when the server's answer was
+/// lost (CLIENT-144) only if it knew the inputs. The server uses its own clock
+/// and draws random numbers with the identity of the space.
+pub(super) fn knows_result(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    run: &Run,
+    world: &World,
+) -> bool {
+    run.result.is_ok()
+        && !run.observations.time
+        && !plan.handlers[&handler]
+            .effects
+            .context
+            .contains(&ContextValue::Random)
+        && !reads_space(plan, run, world)
+}
+
 /// Whether a run in the browser read something that the space stores. `world`
 /// has empty rows for the stored fields that the handler can write.
 pub(super) fn reads_space(plan: &ExecutablePlan, run: &Run, world: &World) -> bool {

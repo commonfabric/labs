@@ -944,6 +944,7 @@ export class PendingEventsStore {
     settled: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
     flush: () => void,
     report: (error: unknown) => void,
+    subscribing?: () => Promise<unknown> | undefined,
   ) {
     this.stopRecovery();
     const epoch = this.#epoch;
@@ -955,6 +956,14 @@ export class PendingEventsStore {
     const check = async (ids: string[]) => {
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
+        // A later lookup can belong to a view that joined during this pass.
+        // While it subscribes, the connection can close or change again.
+        for (;;) {
+          const views = subscribing?.();
+          if (!views) break;
+          await views;
+          if (epoch !== this.#epoch) return;
+        }
         const space = this.#queue.spaceFor(id);
         const opens = space === undefined ? undefined : closed.get(space);
         if (opens !== undefined && opens > Date.now() && !unsent.has(id)) {

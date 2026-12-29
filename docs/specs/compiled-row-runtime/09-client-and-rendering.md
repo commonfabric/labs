@@ -1172,12 +1172,15 @@ server's durable store (DATA-24).
   does with the first answer. The server checks what the session may read when it
   sends the values. A right that the person lost meanwhile withholds them like
   any other value of CLIENT-54. The server keeps the values for ten minutes at
-  most, up to 1 MiB for each signing key and 16 MiB in all, counted in the form
-  in which they are sent. It drops the oldest ones first, and a restart drops all
+  most, up to 1 MiB for each signing key and 16 MiB in all. It counts the
+  packed changes, the labels kept on the server and the entry itself.
+  It drops the oldest ones first, and a restart drops all
   of them. If a client had to ask for the outcome, gets it without the values, and
   cannot tell itself what the event changed in the tab, it keeps what the tab
-  contains. It says that the action was saved and that the page did not learn
-  what it changed there, so that the person does not repeat the action. A client
+  contains. This includes a press that read the clock or a handler that can
+  draw random numbers, since the server supplies those values. The client says
+  that the action was saved and that the page did not learn what it changed
+  there, so the person does not repeat it. A client
   asks only after it subscribed again.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a

@@ -791,6 +791,11 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     };
     let bytes = encoded(&result);
     assert_eq!(decoded(&bytes).unwrap(), result);
+    // Two kept fields, one withheld field and one withheld list.
+    let mut label = Writer::payload();
+    evidence::encode(&mut label, &Label::default()).unwrap();
+    let kept = bytes.len() + 4 * label.finish().len();
+    assert_eq!(server::session_result_bytes(&result), Some(kept));
     assert!(decoded(&bytes[..bytes.len() - 1]).is_err());
     let mut turned = result.clone();
     turned.changes.lists.as_mut().unwrap().reverse();

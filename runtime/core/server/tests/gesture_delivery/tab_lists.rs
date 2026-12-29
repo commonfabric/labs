@@ -421,6 +421,35 @@ async fn a_tab_learns_that_the_values_of_a_lost_answer_are_gone() {
     }
 }
 
+/// The press reads no stored value, but only the server knows its time or draw.
+#[tokio::test]
+async fn a_tab_cannot_supply_the_server_clock_or_draw_of_a_lost_answer() {
+    for value in ["Date.now()", "ctx.random()"] {
+        let act = format!("s.count = 1; s.note = String({value});");
+        for page in pages(LIST, &act) {
+            let page = page.replace(
+                "const act = handler<void, State>((_, s)",
+                "const act = handler<void, State>((_, s, ctx)",
+            );
+            let mut app = Harness::install(compile(&page), &[2, 1]).await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let press = app.submit_at(1, click("Act"), now as f64 - 3_000.);
+            app.miss_reply(&press).await;
+            let offline = app.go_offline().await;
+            let mut app = app.restart(compile(&page), &[2]).await;
+            app.come_back(offline).await;
+            assert!(!app.ask(&press).await);
+            assert!(app.view(1).unreturned);
+            assert_eq!(texts(app.view(1), "p"), ["1", ""]);
+            assert_eq!(app.view(1).one("i").text, "none");
+            app.shutdown().await;
+        }
+    }
+}
+
 /// The same page reconnects without the ability to read list changes.
 #[tokio::test]
 async fn the_values_of_a_lost_answer_need_the_right_to_its_list_changes() {

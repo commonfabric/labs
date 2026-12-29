@@ -466,7 +466,7 @@ struct Pending {
     /// Whether the handler can change anything in the tab, also only its lists.
     changes_tab: bool,
     /// Whether this browser knows what the handler does to the tab. It ran the
-    /// handler to its end, and the run read nothing that the space stores.
+    /// handler to its end without needing a value only the server knows.
     known: bool,
     args: Vec<Datum>,
     session_values: SessionFields,
@@ -2173,8 +2173,7 @@ impl BrowserCore {
                         if run.result.is_ok()
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
-                        known = run.result.is_ok()
-                            && !tab_lists::reads_space(verified.executable(), &run, &world);
+                        known = tab_lists::knows_result(verified.executable(), *id, &run, &world);
                         observed.allocations = observed.extend_reads(run.observations);
                         edits = run.changes;
                     }
@@ -2892,7 +2891,12 @@ impl BrowserCore {
             &mut self.labels,
             HANDLER_BASE_FUEL,
         )?;
-        if (event.handler.is_none() || queried) && tab_lists::reads_space(&verified, &run, &world) {
+        let missing = if queried {
+            !tab_lists::knows_result(verified.executable(), handler, &run, &world)
+        } else {
+            event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world)
+        };
+        if missing {
             return Err(Refusal::Missing);
         }
         Ok(run)
@@ -3342,9 +3346,9 @@ impl Replay<'_> {
         {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
-                let known = matches!(&run,
-                    Some(prediction::Replayed::Applied(run)) if run.result.is_ok()
-                        && !tab_lists::reads_space(self.plan.executable(), run, world)
+                let known = matches!((event.handler, &run),
+                    (Some(id), Some(prediction::Replayed::Applied(run)))
+                        if tab_lists::knows_result(self.plan.executable(), id, run, world)
                 );
                 record(event, self.plan.executable(), run, known);
             }

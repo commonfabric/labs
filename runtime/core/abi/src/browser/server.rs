@@ -331,12 +331,18 @@ fn first(
     write.finish_message()
 }
 
-/// The bytes that a frame needs for what one event left in its tab.
+/// The packed changes of one event, including evidence kept only on the server.
 pub fn session_result_bytes(
     result: &commonfabric_core_exec::client::SessionResult,
 ) -> Option<usize> {
     let mut edits = Writer::payload();
     super::views::write_session(&mut edits, result, &Label::clone).ok()?;
+    if let Some(lists) = &result.changes.lists {
+        super::views::withheld_labels(&mut edits, lists).ok()?;
+    }
+    for (_, label) in &result.changes.kept {
+        binary(&mut edits, label).ok()?;
+    }
     Some(edits.finish().len())
 }
 
