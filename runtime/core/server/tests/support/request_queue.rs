@@ -28,14 +28,13 @@ pub fn principal() -> PrincipalId {
 pub fn spec() -> SinkSpec {
     SinkSpec {
         sink_id: SINK,
-        ceiling: vec![],
         integrity: vec![],
-        response_confidentiality: vec![],
         repeatable: false,
         idempotent: true,
         max_retries: 0,
+        max_requests: 64,
         max_response_bytes: 4096,
-        recipient: Default::default(),
+        recipient: commonfabric_core_kernel::Recipient::Service,
     }
 }
 

@@ -129,24 +129,48 @@ A request whose service has no entry is not sent, and the page reads an error.
 | `response_headers` | For `http`: the headers of a response that a pattern may read |
 | `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
 | `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
-| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144) and `max_retries` (0) |
+| `paid` | Requests to a `model` always count against the daily limits. For other services this defaults to `false`. Set it to `true` for a paid service such as one that computes embeddings |
+| `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
 To choose the `recipient`, ask two questions. Can anybody else see what
 arrives? Can a later request read back what an earlier one sent? If either
 answer is yes, write `everyone`. Such a service takes requests only from a
-space that everybody may read. A `deployment` service takes them from every
-space. A value whose label names its readers is sent to neither. A model at a
-provider that keeps no text for others, a map and a weather service are
-examples of `deployment`.
+space that everybody may read, and a value whose label names its readers is not
+sent to it. A `deployment` service takes requests from every space, and it
+receives what the person who asks may read, private notes too. Only the readers
+of a request read its answer. A model at a provider that keeps no text for
+others, a map and a weather service are examples of `deployment`.
 
 A pattern sends to a `post` service with the path `/`, as in
 `fetch({ sink: "board", method: "POST", url: "/", body })`. Only the entry holds
 the address. The service gets the `body` and the headers of the call.
 
 Everybody who can open a page can cause its requests, and a service can cost
-money. The viewers of one call share its limit, which is 64 requests a second
-unless its option `maxRequests` states another number. This limits the number of
-requests and not their price.
+money. A request counts for the person whose page or event caused it. A rule
+such as `once` reads and asks with the access of the creator, but its requests
+count for the person whose event started it, or for the creator if nobody's did.
+Each person can send up to `max_requests` requests per second to the service.
+Each request site in a pattern instance also has a limit per person for the
+interval the plan states. The default is 64 requests. The option `maxRequests`
+sets that limit. Visitors outside the member list of a space share these limits
+there. The limits count requests regardless of their price.
+
+Each space also has two numbers for a day, which starts at midnight UTC. They
+count the requests to services that are `paid` and the runs of agents.
+
+```json
+{ "daily_limits": { "people": 5000, "unattended": 1000 } }
+```
+
+`people` covers the requests that people cause, all of them together. A page or
+a press over it gets an error that states the number. `unattended` covers chains
+that nobody started. These wait for the next day, as does everything that a rule
+sends. The numbers above are the defaults. They are starting values that rest on
+examples and not on measured use. Zero allows no such request.
+
+The server saves the daily counts after committing the requests and reads them
+on restart. If it stops between the commit and the save, the last batch can be
+missing from the count and the space can exceed its limit by that many requests.
 
 A stored answer belongs to the name, the kind and the `response_headers` of its
 service. With a new address the server keeps the answers and repeats no paid

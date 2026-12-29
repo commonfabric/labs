@@ -84,6 +84,16 @@ impl Clearance {
         }
     }
 
+    /// A reader at the same time of whom only these facts are known.
+    pub fn knowing(&self, mut facts: Vec<Atom>) -> Self {
+        crate::sort_unique(&mut facts);
+        Self {
+            requirements: AccessRequirements::new(facts, &[]),
+            derivations: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Compares authenticated facts, floors and derivations only. Any
     /// decision still needs the current clock and dictionary position.
     #[cfg(not(target_arch = "wasm32"))]
