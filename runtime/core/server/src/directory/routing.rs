@@ -5427,54 +5427,13 @@ impl Shared {
             {
                 super::review::issue(&mut live.core, peer.session, m)?
             }
-            Request::Source(commonfabric_core_abi::source::SourceMessage::FetchSource {
-                request_id,
-                plan_hash,
-                ..
-            }) if !access.is_owner() && access.can_read() => {
-                let hash = commonfabric_core_ir::plan::PlanHash(*plan_hash);
-                if !super::plan_files::may_fetch_source(live, peer, hash) {
-                    peer.refuse(&request);
-                    return Ok(());
-                }
-                return slot.update(|mut live| {
-                    use crate::source::{
-                        SaveError,
-                        wire::{Fetched, fetched},
-                    };
-                    use commonfabric_core_abi::source::{SourceMessage, SourceResult};
-                    let store = live.core.into_store()?;
-                    let result = match Fetched::read(
-                        &store,
-                        commonfabric_core_ir::plan::PlanHash(*plan_hash),
-                    )
-                    .and_then(fetched)
-                    {
-                        Ok(found) => found,
-                        Err(SaveError::NoSource) => SourceResult::NoSource,
-                        Err(_) => SourceResult::Refused,
-                    };
-                    live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
-                        store,
-                        self.policy.sender_role,
-                    )?;
-                    self.policy.configure(&mut live.core);
-                    if let Some(bytes) = (SourceMessage::SourceReply {
-                        seq: 1,
-                        request_id: *request_id,
-                        plan_hash: *plan_hash,
-                        result,
-                    })
-                    .encode()
-                    {
-                        peer.send(bytes);
-                    } else {
-                        peer.refuse(&request);
-                    }
-                    Ok(live)
-                });
-            }
-            Request::Source(m) if access.is_owner() => {
+            Request::Source(m)
+                if access.is_owner()
+                    || matches!(
+                        m,
+                        commonfabric_core_abi::source::SourceMessage::FetchSource { .. }
+                    ) =>
+            {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled)?;
                 if changed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
                     return peer.refuse_permit(&request, refusal);
@@ -7555,6 +7514,7 @@ pub(super) mod tests {
         let delegated = matches!(
             case,
             AuthorityCase::Delegate
+                | AuthorityCase::UnboundedDelegate
                 | AuthorityCase::DelegateWriter
                 | AuthorityCase::DelegateVerbs(_)
                 | AuthorityCase::Revoked
@@ -7590,7 +7550,9 @@ pub(super) mod tests {
                 Some(start + 60000),
             )
             .unwrap();
-            (vec![grant], Some(scope.encode().unwrap()))
+            let scope = (!matches!(case, AuthorityCase::UnboundedDelegate))
+                .then(|| scope.encode().unwrap());
+            (vec![grant], scope)
         } else if let AuthorityCase::Verb(lineage, verb) = case {
             let scope = Scope {
                 verbs: Covered::Only(vec![(lineage, verb.into())]),
@@ -14284,12 +14246,12 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         )
     }
 
-    #[test]
-    fn directory_delivered_member_view_grants_fetch_source_while_subscribed() -> HostResult<()> {
+    #[tokio::test]
+    async fn a_reader_fetches_source_before_during_and_after_a_subscription() -> HostResult<()> {
         use commonfabric_core_abi::source::{SourceMessage, SourceResult};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_owner, owner, _) = connect(&host);
-        let (_lease, mut reader, mut output) = connect_as(&host, AuthorityCase::Direct, 4);
+        let (_lease, mut reader, mut output) = connect_as(&host, AuthorityCase::Direct, 5);
         Arc::get_mut(&mut reader).unwrap().engine = true;
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
@@ -14308,33 +14270,59 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         let (instance, _, _, hash) = install_setter(live, &owner, DIRECTORY_MEMBER_VIEW)?;
         let plan = live.instance_plan(&reader, instance, None).unwrap();
         let view = crate::http::root_view(&plan.plan).unwrap().0;
-        let fetch = |turn: &mut Turn,
-                     output: &mut DeliveryQueue,
-                     request_id: u32|
-         -> HostResult<SourceResult> {
+        let request = |turn: &mut Turn,
+                       peer: &Arc<Peer>,
+                       output: &mut DeliveryQueue,
+                       request_id,
+                       plan_hash|
+         -> HostResult<Vec<u8>> {
             shared.serve(
                 &mut turn.slot,
-                &reader,
+                peer,
                 Request::Source(SourceMessage::FetchSource {
                     request_id,
                     space: id.to_vec(),
-                    plan_hash: hash,
+                    plan_hash,
                 }),
                 Default::default(),
                 Default::default(),
                 Default::default(),
                 &mut false,
             )?;
-            let packet = output.try_recv()?;
-            let reply = SourceMessage::decode(&packet.0).ok_or("Expected source reply")?;
-            let SourceMessage::SourceReply { result, .. } = reply else {
-                panic!("unexpected source message: {reply:?}");
-            };
-            Ok(result)
+            Ok(output.try_recv()?.0)
         };
+        for (case, principal) in [
+            (AuthorityCase::UnboundedDelegate, 5),
+            (AuthorityCase::Bound(&[2]), 2),
+            (AuthorityCase::Direct, 6),
+        ] {
+            let (_lease, peer, mut denied) = connect_as(&host, case, principal);
+            for plan_hash in [hash, [0; 32]] {
+                assert_eq!(
+                    request(&mut turn, &peer, &mut denied, 8, plan_hash)?,
+                    SourceMessage::SourceReply {
+                        seq: 1,
+                        request_id: 8,
+                        plan_hash,
+                        result: SourceResult::Refused,
+                    }
+                    .encode()
+                    .unwrap()
+                );
+            }
+        }
+        let fetch =
+            |turn: &mut Turn, output: &mut DeliveryQueue, request_id| -> HostResult<SourceResult> {
+                let bytes = request(turn, &reader, output, request_id, hash)?;
+                let reply = SourceMessage::decode(&bytes).ok_or("Expected source reply")?;
+                let SourceMessage::SourceReply { result, .. } = reply else {
+                    panic!("unexpected source message: {reply:?}");
+                };
+                Ok(result)
+            };
         assert!(matches!(
             fetch(&mut turn, &mut output, 1)?,
-            SourceResult::Refused
+            SourceResult::Found { .. }
         ));
         subscribe_preview(shared, &mut turn, &reader, &mut output, instance, view, 1)?;
         assert!(matches!(
@@ -14355,7 +14343,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         )?;
         assert!(matches!(
             fetch(&mut turn, &mut output, 3)?,
-            SourceResult::Refused
+            SourceResult::Found { .. }
         ));
         Ok(())
     }
@@ -25538,6 +25526,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
+        UnboundedDelegate,
         DelegateWriter,
         /// A session that covers one verb.
         Verb([u8; 32], &'static str),

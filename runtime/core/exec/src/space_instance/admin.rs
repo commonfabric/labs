@@ -13,7 +13,7 @@ use commonfabric_core_ir::{
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
         SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
-        executable_hash,
+        executable_hash, executable_lineage,
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
@@ -1240,27 +1240,77 @@ impl SpaceInstance {
             .collect())
     }
 
-    /// RULING-PENDING(LIFE-72). The owner can read an uninstantiated lineage.
-    pub fn can_read_lineage_source(&self, role: Role, lineage: LineageId) -> bool {
-        !self.fenced
-            && !self.deleted()
-            && role.is_owner()
-            && self
-                .admin
-                .current(lineage)
-                .is_some_and(|s| s.bundle_id.is_some())
+    /// Finds the revision that supplies a plan or one of its imports.
+    /// The session provides its effective role and the visibility of each
+    /// instance, including its existence label (LABEL-96).
+    /// RULING-PENDING(LIFE-72). An owner can read an unused lineage.
+    pub fn readable_revision(
+        &self,
+        role: Role,
+        plan: PlanHash,
+        mut visible: impl FnMut(Id) -> Option<PlanHash>,
+    ) -> binding::Result<Option<Saved>> {
+        if self.fenced || self.deleted() || !role.can_read() {
+            return Ok(None);
+        }
+        let (saved, current) =
+            if let Some(saved) = self.admin.running().find(|s| s.plan_hash == plan) {
+                (saved, true)
+            } else {
+                let Some(bytes) = self.executable_bytes(plan)? else {
+                    return Ok(None);
+                };
+                if content_hash(&bytes) != plan.0 {
+                    return Err(INVALID);
+                }
+                let lineage = executable_lineage(&bytes)?;
+                let Some(head) = self.admin.current(lineage) else {
+                    return Ok(None);
+                };
+                // A handler-created instance keeps its plan across a save (LIFE-15).
+                // A linked declaration has its own hash in the root's installation.
+                let versions = || self.admin.newest_first(lineage);
+                let mut version = versions().find(|s| s.plan_hash == plan);
+                if version.is_none() {
+                    for candidate in versions() {
+                        let linked = if candidate.position == 0 {
+                            candidate.bundle_id.is_some()
+                                && candidate.bundle_id == self.store.source_bundle_hash(plan)?
+                        } else {
+                            self.lineage_imports(candidate)?.contains(&plan.0)
+                        };
+                        if linked {
+                            version = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+                let Some(saved) = version else {
+                    return Ok(None);
+                };
+                (saved, saved == head)
+            };
+        let readable = current && role.is_owner()
+            || self.admin.instances.values().any(|instance| {
+                instance.lineage == saved.lineage
+                    && visible(instance.instance_id)
+                        .is_some_and(|hash| hash == saved.plan_hash || hash == plan)
+            });
+        Ok(readable.then_some(saved))
     }
 
+    /// Reads the current bundle for an administrative operation on the lineage.
     pub fn source(
         &self,
         actor: PrincipalId,
         lineage: LineageId,
     ) -> Result<(Saved, StoredSourceBundle)> {
-        if !self.can_read_lineage_source(self.require_role(actor)?, lineage) {
-            return Err(ReasonClass::NotFound.into());
-        }
-        let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let role = self.require_role(actor)?;
+        let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
+        let saved = self
+            .readable_revision(role, saved.plan_hash, |_| None)?
+            .ok_or(ReasonClass::NotFound)?;
+        let bundle = saved.bundle_id.ok_or(ReasonClass::NotFound)?;
         let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
     }

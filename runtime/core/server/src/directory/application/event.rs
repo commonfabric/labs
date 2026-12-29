@@ -14,7 +14,6 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        plan_files::may_fetch_source,
         routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
@@ -1924,10 +1923,11 @@ impl Live {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let hash = PlanHash(plan);
-                        let bytes = if may_fetch_source(self, peer, hash) {
-                            self.core.store().read(|s| s.source_lock(hash))?
-                        } else {
-                            None
+                        let bytes = match self.source_revision(peer, hash)? {
+                            Some(saved) if saved.bundle_id.is_some() => {
+                                self.core.instance_lock(saved.lineage, hash)?
+                            }
+                            _ => None,
                         };
                         e.insert(bytes.and_then(|bytes| {
                             PlanLock::parse(std::str::from_utf8(&bytes).ok()?).ok()

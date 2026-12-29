@@ -507,15 +507,6 @@ impl Engine {
         })
     }
 
-    pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
-        use crate::queue::SpaceCore;
-        self.clients.get(&peer.id).is_some_and(|client| {
-            self.core.borrow().may_receive_plan(
-                client.session.acting,
-                commonfabric_core_ir::plan::PlanHash(hash),
-            )
-        })
-    }
     pub(super) fn watches(
         &self,
         leases: &BTreeMap<crate::exec_core::Target, SpaceId>,

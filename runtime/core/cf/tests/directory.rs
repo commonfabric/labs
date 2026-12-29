@@ -1203,6 +1203,16 @@ fn signed_directory_lifecycle() {
     let hash = saved["plan_hash"].as_str().unwrap();
     let lineage = saved["lineage"].as_str().unwrap();
     let source = s.ok(&["source", space, hash]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let refused = |plan: &str| {
+        let mut reply = s.run(2, &["source", space, plan], 3);
+        assert_eq!(reply["status"], "refused");
+        assert_eq!(reply["plan_hash"].take(), plan);
+        reply
+    };
+    let unused = refused(hash);
+    assert_eq!(unused, refused(&"00".repeat(32)));
+    s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     assert_eq!(source["lock"], saved["lock"]);
     assert_eq!(source["modules"].as_object().unwrap().len(), 3);
     for file in ["main.tsx", "api.ts", "language.ts"] {
@@ -1348,10 +1358,20 @@ fn signed_directory_lifecycle() {
     s.run(2, &["resolve", space], 11);
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);
-    s.run(2, &["source", space, hash], 3);
+    let read = s.run(2, &["source", space, hash], 0);
+    assert_eq!(read["modules"], source["modules"]);
+    assert_eq!(read["lock"], saved["lock"]);
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["debug"], source["debug"]);
+    assert!(
+        !hex::decode(read["debug"].as_str().unwrap())
+            .unwrap()
+            .is_empty()
+    );
     s.run(2, &["call", &verb, &args], 4);
     s.ok(&["revoke", space, &did(2), "--confirm-stdin"]);
     s.run(2, &["resolve", space], 11);
+    assert_eq!(refused(hash), unused);
     let invite = s.ok(&[
         "invite",
         space,

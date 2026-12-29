@@ -1522,7 +1522,18 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     let view = &s.lineages(OWNER).unwrap()[0];
     assert!(view.has_bundle);
     assert_eq!(view.bundle_id, original.bundle_id);
-    assert!(s.can_read_lineage_source(Role::Owner, LINEAGE));
+    assert_eq!(
+        s.readable_revision(Role::Owner, original.plan_hash, |_| None)
+            .unwrap(),
+        Some(original)
+    );
+    assert_eq!(
+        s.readable_revision(Role::Writer, original.plan_hash, |_| Some(
+            original.plan_hash
+        ))
+        .unwrap(),
+        None
+    );
     assert_eq!(
         s.source(OWNER, LINEAGE).unwrap().1.files.unwrap().modules["main.ts"],
         b"saved"
@@ -1531,8 +1542,31 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
         s.source(WRITER, LINEAGE),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
+    let instance = s
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    for visible in [false, true] {
+        let found = s
+            .readable_revision(Role::Reader, original.plan_hash, |id| {
+                assert_eq!(id, instance.instance_id);
+                visible.then_some(original.plan_hash)
+            })
+            .unwrap();
+        assert_eq!(found, visible.then_some(original));
+    }
     let next = install(&mut s, 99, &handler(1), "saved");
     assert_eq!((next.revision, next.bundle_id), (2, original.bundle_id));
+    let earlier = |_| Some(original.plan_hash);
+    assert_eq!(
+        s.readable_revision(Role::Reader, next.plan_hash, earlier)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.readable_revision(Role::Reader, original.plan_hash, earlier)
+            .unwrap(),
+        Some(original)
+    );
     let link = s.lineages(OWNER).unwrap()[0].succession[0];
     assert!(link.same_bundle && !link.by_host);
     assert_eq!(link.encode()[64], 1);

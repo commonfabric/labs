@@ -530,10 +530,12 @@ cf read "$app/count"
     --retire 'templates:entry#FabriChat.[UI]/region/27/0' \
     --retire 'templates:entry#FabriChat.[UI]/region/27/1'
   ```
-- `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
-  lock and compiler information directly, with the lineage's `revision`. It
-  needs no running instance or subscription. A plan without source returns
-  `no-source`.
+- `source SPACE PLAN_HASH` fetches the current entry, modules, lock, compiler
+  version, lineage revision and debug section (`debug`, in hexadecimal when
+  present). Readers and writers in their own unrestricted sessions can fetch
+  a pattern with an instance they can see. An owner can also fetch an unused
+  pattern. No subscription is needed. A session with a read bound cannot read
+  source. A readable plan without source returns `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
