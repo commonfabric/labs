@@ -20,8 +20,8 @@ const LASTED = 30_000;
 /**
  * Spaces out the attempts to connect again after a first one, which starts when
  * an instance is constructed (CONN-27). A connection that closes soon after it
- * opened counts as a failed attempt. Each interval is up to twice as long at random, so that clients that
- * lost one server return at different times.
+ * opened counts as a failed attempt. Each interval is up to twice as long at
+ * random, so that clients that lost one server return at different times.
  */
 export class Backoff {
   readonly #now: () => number;

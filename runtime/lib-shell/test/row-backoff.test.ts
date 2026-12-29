@@ -70,7 +70,7 @@ describe("Backoff", () => {
     }
   });
 
-  it("adds up to the length of an interval at random, and at most a minute (T-CONN-17)", () => {
+  it("adds up to the length of an interval at random, and at most a minute (T-CONN-18)", () => {
     for (
       const [least, random, wait] of [
         [1000, 0, 1000],

@@ -618,9 +618,8 @@ struct Welcome {
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
 `expired`. It keeps its views and their events while it does, and goes on after
-`unavailable`. Its own wait has the bounds above, but after a lost connection
-it makes the first attempt at once. Its random time is at most half of the
-wait, and is not held to a minute. Before it loads a newer build, it writes its
+`unavailable`. It waits before each attempt as above, but a person cannot ask
+for an attempt during a wait. Before it loads a newer build, it writes its
 events to storage, or tells the person which were not confirmed. After an end
 with a reason that it does not know, it connects by itself only if the server
 stated a time. The rest of CONN-27 is not built.
