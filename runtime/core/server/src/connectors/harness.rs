@@ -16,7 +16,8 @@ use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, can_write}
 use commonfabric_core_store::{
     binding::{Row, RowLabels},
     events::{
-        Admission, AdmittedEvent, EventTarget, InternalEvent, pending_internal, reserved_bound,
+        Admission, AdmittedEvent, EventTarget, InternalEvent, PrincipalId, pending_internal,
+        reserved_bound,
     },
     labels::LabelStore,
     log::{EventOutcome, LoggedArgument},

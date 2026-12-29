@@ -26,6 +26,17 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+/// Gives a message to a browser and returns what it paints.
+#[allow(dead_code)]
+pub(super) fn paint(browser: &mut Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
+}
+
 pub(super) struct Socket {
     pub(super) inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pub instance: [u8; 32],

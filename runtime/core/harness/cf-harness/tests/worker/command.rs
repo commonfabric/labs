@@ -639,7 +639,7 @@ async fn take_a_wish_from(n: u8, connected: bool) {
     }
     let queue = install_queue(root);
     home(root);
-    let serving = serve_work(root, queue, &[], CreationPolicy::default()).await;
+    let serving = serve_work(root, queue, CreationPolicy::default()).await;
     let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
     make_home(&mut owner).await;
 
@@ -775,7 +775,7 @@ impl Bench {
         }
         let queue = install_queue(root);
         home(root);
-        let serving = serve_work(root, queue, &[], CreationPolicy::default()).await;
+        let serving = serve_work(root, queue, CreationPolicy::default()).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -797,7 +797,7 @@ impl Bench {
         self.serving.task.await.unwrap().unwrap();
         let root = self.dir.path();
         let policy = CreationPolicy::default();
-        let serving = serve_work(root, self.queue, &[], policy).await;
+        let serving = serve_work(root, self.queue, policy).await;
         let owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, self.queue, "requests");
         Self {

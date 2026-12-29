@@ -162,46 +162,33 @@ impl Request {
         })
     }
 
-    /// HTTP requests require a public payload, including all nested fields.
-    pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
-        if !crate::cfc::is_public(payload, labels) || (demand && Self::idle(payload)) {
-            return None;
-        }
+    /// Encodes a request that a page makes, which can only read.
+    pub fn of_page(payload: &Datum) -> Option<Vec<u8>> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
-        if matches!(fields.len(), 3 | 4) {
-            let Value::Text(method) = &*fields.get(&1)?.value else {
-                return None;
-            };
-            if demand {
-                if method.index_key() != b"GET"
-                    || !matches!(&*fields.get(&2)?.value,Value::Text(t) if t.index_key().is_empty())
-                {
-                    return None;
-                }
-            } else if fields.len() != 3
-                || !matches!(method.index_key(), b"PUT" | b"PATCH" | b"POST" | b"DELETE")
-            {
-                return None;
-            }
-        } else if !demand {
+        let text = |i| match fields.get(&i).map(|field| &*field.value) {
+            Some(Value::Text(text)) => Some(text.index_key()),
+            _ => None,
+        };
+        let sends_nothing = || text(1) == Some(b"GET") && text(2) == Some(b"");
+        if Self::idle(payload) || matches!(fields.len(), 3 | 4) && !sends_nothing() {
             return None;
         }
-        Some(Self::encode_fields(fields, labels.public())?.bytes)
+        Some(Self::encode_fields(fields, payload.label.clone())?.bytes)
     }
 
-    pub fn is_generation(payload: &Datum) -> bool {
-        matches!(present(payload), Value::Record(fields) if matches!(fields.len(), 5 | 7))
-    }
-
-    /// Authenticated demand may carry a labeled model prompt. HTTP
-    /// requests continue to use the public method and path checks.
-    pub fn generation(payload: &Datum) -> Option<Vec<u8>> {
+    /// Encodes a web request that a handler or a rule makes to change something.
+    pub fn of_handler(payload: &Datum) -> Option<Vec<u8>> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
-        if !Self::is_generation(payload) || Self::idle(payload) {
+        let changes = |method: &Value| {
+            matches!(method, Value::Text(method) if matches!(
+                method.index_key(), b"PUT" | b"PATCH" | b"POST" | b"DELETE"
+            ))
+        };
+        if fields.len() != 3 || !changes(&fields.get(&1)?.value) {
             return None;
         }
         Some(Self::encode_fields(fields, payload.label.clone())?.bytes)
@@ -599,8 +586,10 @@ pub fn read_tool(
 }
 
 #[test]
-fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
-    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+fn everyone_can_read_a_request_with_a_typed_text_unless_it_has_readers() {
+    use commonfabric_core_kernel::{
+        Access, Atom, Clearance, IntegrityAtom, Label, MemoPosition, Recipient, make_principal,
+    };
     let mut labels = LabelDictionary::new();
     let public = labels.public();
     let sender = String::from("did:alice");
@@ -608,7 +597,10 @@ fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
         sender: sender.clone(),
         message_id: None,
     };
-    let private = vec![vec![Atom::User(sender.clone())]];
+    let reader = Atom::User(sender.clone());
+    let person = make_principal(0, std::slice::from_ref(&reader));
+    let asking = Clearance::new(&person, &[], MemoPosition::default());
+    let private = vec![vec![reader.clone()]];
     for (integrity, confidentiality, sent) in [
         (vec![], vec![], true),
         (vec![authored.clone()], vec![], true),
@@ -628,8 +620,10 @@ fn a_request_with_a_typed_text_is_public_unless_somebody_may_not_read_it() {
             (2, field("", &public)),
         ];
         let payload = Datum::new(Value::Record(fields.into()), public.clone());
-        let request = Request::public(&payload, &labels, true);
-        assert_eq!(request.is_some(), sent, "{label:?}");
+        assert!(Request::of_page(&payload).is_some());
+        let label = disclosure(&payload, &mut labels).unwrap();
+        let access = labels.may_send(&asking, &label, Recipient::Everyone);
+        assert_eq!(access == Ok(Access::Allowed), sent, "{label:?}");
     }
 }
 

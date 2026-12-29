@@ -1,0 +1,1 @@
+The plans of a source declare the same indexes for a list they share.

@@ -361,7 +361,6 @@ pub(super) struct Deployment {
 pub(super) async fn serve_work(
     dir: &Path,
     instance: [u8; 32],
-    readers: &[u8],
     policy: commonfabric_core_server::directory::CreationPolicy,
 ) -> Deployment {
     let spec = SinkSpec {
@@ -369,10 +368,6 @@ pub(super) async fn serve_work(
             policy_id: "harness".into(),
             enforcer: None,
         }],
-        ceiling: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         ..spec()
     };
     let queue = Harness {
@@ -606,7 +601,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         }],
         ..policy
     };
-    let Deployment { addr, stop, task } = serve_work(dir, instance, readers, policy).await;
+    let Deployment { addr, stop, task } = serve_work(dir, instance, policy).await;
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
     // The space's readers are persons 1 and 4, so its queue is read as one.

@@ -270,15 +270,15 @@ export function showWaiting(
  * It listens only while changes wait. The returned function ends this.
  */
 export function askBeforeLeaving(
-  session: Pick<RowSession, "waiting" | "watch" | "hasUnsent" | "paused">,
+  session: Pick<RowSession, "waiting" | "watch" | "hasUnsent" | "leaving">,
   received: () => boolean,
   page: Pick<EventTarget, "addEventListener" | "removeEventListener"> =
     globalThis,
 ) {
   function ask(event: Event) {
-    // An update of the page stores the changes before it loads the page again,
-    // and the session is paused then. The server runs what it has received.
-    if (session.paused) return;
+    // The page is being replaced. Its changes are stored, or the person chose
+    // to go on without them.
+    if (session.leaving) return;
     if (session.hasUnsent || !received()) event.preventDefault();
   }
 
