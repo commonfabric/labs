@@ -423,6 +423,14 @@ impl Fixture {
                 LibraryOpId(Profile::StringTrim as u32),
                 LibraryOp::String("trim"),
             ),
+            (
+                LibraryOpId(Profile::StringSplit as u32),
+                LibraryOp::String("split"),
+            ),
+            (
+                LibraryOpId(Profile::StringCharacters as u32),
+                LibraryOp::String("characters"),
+            ),
         ]);
         let environment = Environment {
             delegate: self.delegate,
@@ -2641,8 +2649,14 @@ fn a_stored_text_keeps_the_mark_that_a_person_entered_it() {
             integrity: mark.clone(),
             ..Label::default()
         });
+        let url = "https://example.org/";
+        let input = if trim {
+            "  https://example.org/  "
+        } else {
+            url
+        };
         let [typed, plain] = [marked.unwrap(), fixture.public.clone()]
-            .map(|label| Datum::new(Value::Text(text("https://example.org/")), label));
+            .map(|label| Datum::new(Value::Text(text(input)), label));
         let (previous, next) = if entered {
             (plain, typed)
         } else {
@@ -2681,9 +2695,60 @@ fn a_stored_text_keeps_the_mark_that_a_person_entered_it() {
         let Change::Set(_, _, stored) = &run.changes[0].change else {
             panic!()
         };
+        assert_eq!(*stored.value, Value::Text(text(url)));
         let expected = if entered { mark.as_slice() } else { &[] };
         let label = fixture.labels.resolve(&stored.label).unwrap();
         assert_eq!(label.integrity(), expected);
+    }
+}
+
+/// Selecting a piece of entered text does not give that piece the entry
+/// mark, even when it has the same characters as the input.
+#[test]
+fn a_piece_of_a_typed_text_is_computed() {
+    for op in [Profile::StringSplit, Profile::StringCharacters] {
+        let mut fixture = Fixture::new();
+        let marked = fixture
+            .labels
+            .intern(Label {
+                integrity: vec![direct_event("did:alice".into())],
+                ..Label::default()
+            })
+            .unwrap();
+        let mut plan = plan();
+        let mut body = Body::new(&[TEXT, INT]);
+        let array = body.add(
+            Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments: vec![v(0)],
+                regex: None,
+            },
+            Some(OTHER),
+        );
+        let item = body.add(
+            Operation::ArrayGet {
+                array,
+                index: v(1),
+                out_of_range: OutOfRange::Fault,
+            },
+            Some(TEXT),
+        );
+        let main = handler(&mut plan, body.finish(ret(item.0)), &[]);
+        let args = vec![
+            Datum::new(Value::Text(text("a")), marked),
+            fixture.public(Value::Int(0)),
+        ];
+        let run = fixture.run(&plan, main, args, 512);
+        let value = run.result.unwrap();
+        assert_eq!(*value.value, Value::Text(text("a")));
+        assert!(
+            fixture
+                .labels
+                .resolve(&value.label)
+                .unwrap()
+                .integrity()
+                .is_empty()
+        );
     }
 }
 

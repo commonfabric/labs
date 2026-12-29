@@ -172,6 +172,7 @@ function replay() {
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
+let mountReuse = config.mountReuse === true;
 const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
@@ -193,8 +194,9 @@ export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
-  // The relay opens its session with every feature of the browser core.
-  mountReuse: true,
+  get mountReuse() {
+    return mountReuse;
+  },
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
@@ -340,7 +342,12 @@ export const host = createHost({
     };
     live.onmessage = async (event) => {
       if (typeof event.data === "string") {
-        if (JSON.parse(event.data).reset) {
+        const control = JSON.parse(event.data);
+        // Both a reset and a history switch can replace the signed session.
+        if (typeof control.mountReuse === "boolean") {
+          mountReuse = control.mountReuse;
+        }
+        if (control.reset) {
           listener.connected(false);
           listener.connected(true);
         } else toolbar?.receive(event.data);

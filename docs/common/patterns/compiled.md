@@ -2545,8 +2545,10 @@ is shown at its position. A list of texts counts as one value, so
 A list that the view makes does not have it, even if each text in it does. Where
 the input requires an author, the compiler refuses such a list. Show one pattern
 for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
-then decides about its own text. A text that the view computes, such as
-`text.trim()`, has no author, so nothing is shown for it.
+then decides about its own text. A slice of a text has no author, so nothing
+is shown for it. On a single text, `trim`, `trimStart` and `trimEnd` keep its
+author and the mark that a person entered it. Mapping `trim` over a list
+does not give the resulting list an author.
 
 For a list of stored rows, require the claim on a field of the `interface`, as
 in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
@@ -2657,10 +2659,16 @@ times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.
 A handler that uses `ctx.random()` waits for the server.
 
-The browser shows the result of some events before the server answers. For each
-event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
-notice, and the page shows the result only when the answer arrives. The notice
-is for information. It remains when the control shows a pending action.
+Counting a shared list, finding an item by a field and removing completed
+items can show at once when the page holds the complete list. A complete
+empty list counts as zero. With only a finished view, even an empty one,
+the page waits for the server. It also waits for personal lists and for
+writes to shared rows that depend on a list of this tab.
+
+`cf check` and `cf save` give a `CLIENT-50` notice for a binding that cannot
+run on the page. A binding that can run may still wait for a missing row or
+list. The notice is for information. It remains when the control shows a
+pending action.
 
 A pressed control that still waits for the server's answer after 150 ms, and
 whose result the page does not show yet, pulses slowly between 90 and 70 percent
@@ -2712,11 +2720,14 @@ confirmed result separate.
   person typed opens for each person whom its limits name, except in the
   arguments and first rows of a [new
   instance](#create-an-instance-in-a-handler). It counts as typed if a handler
-  takes it from the event of a text control, as with `e.value`, and it reaches
-  the link unchanged. A check, a loop, a helper or a choice between two typed
-  URLs does not change it, and neither do `trim`, `trimStart` and `trimEnd`. A
-  draft that waits in `PerSession` state until a button stores it does not
-  count: let the control's own event, such as `oncf-submit`, store the address.
+  takes it from the event of a text control, as with `e.value`, and the text
+  keeps its entry mark on the way to the link. A check, a loop or a helper
+  that passes the text through keeps its mark. A choice between two typed
+  URLs keeps the chosen text's mark and adds the limits of what decided the
+  choice. `trim`, `trimStart` and `trimEnd` may remove whitespace and keep the
+  mark. A helper that slices the text or builds a new URL loses it. A draft
+  that waits in `PerSession` state until a button stores it does not count.
+  Let the control's own event, such as `oncf-submit`, store the address.
   If the pattern also exports the handler, an address that a caller passes to it
   does not count either. Any other URL is composed by code, and its link does
   not open. That includes a slice, a template, a literal that code chooses, and

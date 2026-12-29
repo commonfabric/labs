@@ -679,7 +679,12 @@ export default pattern((s: PatternState<State>) => {
         ),
         ("s.items.push({count: item.count});", true),
         ("if (s.items.includes(item)) s.items.remove(item);", true),
-        ("item.count = s.items.length;", false),
+        ("item.count = s.items.length;", true),
+        ("for (const row of s.items) row.count += 1;", true),
+        (
+            "for (const row of s.items.filter(r => r.count === 1)) s.items.remove(row);",
+            true,
+        ),
         ("item.count = ctx.time;", true),
         ("s.items.push({count: Date.now()});", true),
         ("item.count = ctx.utcDay;", true),
@@ -695,6 +700,15 @@ export default pattern((s: PatternState<State>) => {
             "{change}"
         );
     }
+    let personal = source
+        .replace("type Default,", "type Default, type PerUser,")
+        .replace(
+            "items: Default<Item[], []>",
+            "items: PerUser<Default<Item[], []>>",
+        )
+        .replace("CHANGE", "item.count = s.items.length;");
+    let (_, plan) = accepted(&request(&personal));
+    assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly]);
 }
 
 #[test]
@@ -1518,10 +1532,9 @@ export const App=pattern((s:PatternState<State&{lamp:InstanceRef<Lamp>}>)=>({[UI
 <Controls lamp={s.lamp} add={add(s)}/>
 </div>}));"#;
     assert_eq!(notices(source), [at(7), at(8)]);
-    // The same handler, passed to a child and bound directly, now reads
-    // the whole list. Both buttons wait for the server.
+    // A scan can run from the page's list in either binding.
     let counted = source.replace("s.items.push", "if(s.items.length===0)s.items.push");
-    assert_eq!(notices(&counted), [at(6), at(7), at(8), at(11)]);
+    assert_eq!(notices(&counted), [at(7), at(8)]);
 
     // Only a direct child can use the root's handler for a verb with no data.
     let direct = r#"import {UI,pattern,handler,type PatternState,type Default,type Verb} from '@commonfabric/pattern-language';

@@ -1165,15 +1165,18 @@ impl BrowserBindings {
     /// Whether a page of this session shows `instance` through plan `hash`.
     fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
         self.peers.get(&id).is_some_and(|peer| {
-            peer.demand.values().any(|d| {
-                d.subscription.instance == instance && d.subscription.plan == hash
-                    || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
-                    || d.children.contains(&hash)
-                        && self.assets.installed_plan(hash).is_some_and(|asset| {
-                            self.configured_state(asset.installed.verified().header.lineage)
-                                .is_some_and(|state| state.owner == instance)
-                        })
-            })
+            peer.demand
+                .values()
+                .filter(|d| d.withdrawn.is_none())
+                .any(|d| {
+                    d.subscription.instance == instance && d.subscription.plan == hash
+                        || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
+                        || d.children.contains(&hash)
+                            && self.assets.installed_plan(hash).is_some_and(|asset| {
+                                self.configured_state(asset.installed.verified().header.lineage)
+                                    .is_some_and(|state| state.owner == instance)
+                            })
+                })
         })
     }
 

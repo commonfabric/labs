@@ -3625,12 +3625,9 @@ impl Execution<'_> {
             } else {
                 EventOrigin::Session
             };
-            evaluator.from_view = match origin {
-                // The page that the server gave this session declares the control.
-                Origin::Live(_) => installed.ui.is_some(),
-                // A branch does not record how the event selected the verb.
-                Origin::Replay { .. } => plan.handlers[&handler].exported_verb.is_none(),
-            };
+            // Replay restores the page from the branch's session captures.
+            // The same handler can also be called through its exported verb.
+            evaluator.from_view = installed.ui.is_some();
             delegate
         } else {
             None

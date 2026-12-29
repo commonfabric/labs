@@ -253,6 +253,7 @@ async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_clas
         let Value::Bytes(branch) = result(&fork) else {
             panic!("{fork:?}")
         };
+        let forked = branch.clone();
         let branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
 
         let (mut page, _) = open.show_on(1, branch).await;
@@ -264,6 +265,14 @@ async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_clas
         assert_eq!(shows(first, url), (true, known));
         let (_reader, first) = open.show(1).await;
         assert_eq!(shows(first, url), (false, false));
+        // The same handler is an exported verb. The recorded page press
+        // still counts as typed when the branch runs again on the main page.
+        if known {
+            let merge = event(space, 10, SpaceVerbId::Merge, one(forked), None);
+            let merged = invoke(&mut owner, merge).await;
+            assert_merge(result(&merged), &[None]);
+            open.check(1, url, true).await;
+        }
         drop((page, owner));
         server.stop().await;
     }

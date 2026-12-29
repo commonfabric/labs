@@ -103,7 +103,6 @@ only a part of the change needs it.
 | 11.4 | `skip` decides |  | E, only if CFC §8.17.2 does not cover a row without a certificate |  |
 | 11.5a | Links and senders without a switch |  |  | A sender may write a row that no owner may read |
 | 11.6a | No endorsed plans, no reviewed actions |  | specs#158 | `Supplied::proposals` stays until 7.3. Removes `CreationPolicy::names_plans` and its use in `follow/recompile.rs` (LIFE-99) |
-| 11.11 | A restored value keeps its author |  | D |  |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 14.5 | A link to a page on another server can be pressed |  |  |  |

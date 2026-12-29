@@ -417,6 +417,7 @@ fn fits(plan: &ExecutablePlan, edit: &Staged) -> bool {
 }
 
 struct Snapshot {
+    held_lists: Rc<PlanKeys<RelationId>>,
     views: views::Image,
     // Decoded rows share this core's label dictionary. Each paint still
     // applies overlays and checks the current session and display clearance.
@@ -1036,6 +1037,7 @@ impl BrowserCore {
             self.snapshot_labels(&decoded.index, &first.policy, &views, None, &plans)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
+            held_lists: views::held_lists(plan.executable(), &first.policy, request.view, &views),
             views,
             delivered,
             policy: first.policy,
@@ -1490,6 +1492,10 @@ impl BrowserCore {
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
             snapshot.decoded = decoded;
+            let refresh_lists = views.is_some()
+                || policy
+                    .as_ref()
+                    .is_some_and(|next| next.inputs != snapshot.policy.inputs);
             if let Some((next, delivered)) = views {
                 snapshot.views = next;
                 snapshot.delivered = delivered;
@@ -1504,6 +1510,15 @@ impl BrowserCore {
                     policy.targets = std::mem::take(&mut snapshot.policy.targets);
                 }
                 snapshot.policy = policy;
+            }
+            if refresh_lists {
+                let plan = self.plans[&snapshot.request.plan].verified();
+                snapshot.held_lists = views::held_lists(
+                    plan.executable(),
+                    &snapshot.policy,
+                    snapshot.request.view,
+                    &snapshot.views,
+                );
             }
             if let Some(id) = request_id {
                 snapshot.latest_request_id = id;
@@ -2173,9 +2188,13 @@ impl BrowserCore {
                 prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
             }
         }
-        // A different clock can select a branch that reads another draft.
+        // The clock or list can change which draft the server reads.
         // Send the public inputs as they stood at the press (CLIENT-53).
-        if capture_declared || observed.time {
+        if capture_declared
+            || observed.time
+            || !observed.scans.is_empty()
+            || !observed.ranges.is_empty()
+        {
             for (row, field) in world.inputs.values() {
                 if session_fields.contains(&FieldUse {
                     relation: row.relation,
@@ -2808,6 +2827,7 @@ impl BrowserCore {
             &mut self.labels,
             &snapshot.classes,
         )?;
+        world.prediction_lists = Some(snapshot.held_lists.clone());
         apply_session(
             &mut world,
             &self.session_local,
