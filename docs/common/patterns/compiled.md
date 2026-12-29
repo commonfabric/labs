@@ -1930,8 +1930,9 @@ the live space.
 
 Use an ordinary `handler<Event, State>` for filters, selections and shared
 edits. A reader can run it, read a stored list, change the tab's `PerSession`
-values and write their own `PerUser` values. The server allows up to 1 MiB of
-personal rows per person below `writer` in each instance. A reader's act starts
+values and write their own `PerUser` values. In each instance, a person below
+`writer` has 1 MiB of personal storage. Personal rows, saved rule results and
+`PerUser` fields on shared rows count toward that limit. A reader's act starts
 no paid request. Test the control with a second person and a second tab.
 
 By default, writing shared state or creating an instance needs a writer. If a reader
