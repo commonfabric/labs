@@ -14,13 +14,16 @@
  */
 
 import { USAGE_HISTORY_DAYS, USAGE_NEAR } from "./config.ts";
-import { bigQuery, BigQueryError } from "./gcp.ts";
+import { isTableName, tableRows } from "./gcp.ts";
 
 export const DAY_MS = 86_400_000;
 
 /** The names that the counter gives to totals of more than one service. */
 export const EVERYTHING = "(everything)";
-export const UNLISTED = "(unlisted)";
+const UNLISTED = "(unlisted)";
+
+/** A service whose limit is one token, for trying the alert on a passed limit. */
+export const ALERT_TEST = "alert-test";
 
 const STARTING = "starting";
 const REACHED = "AI token ceiling reached";
@@ -42,6 +45,18 @@ export interface AiTotal {
 
   /** Whether the ceiling refuses calls, or only reports. */
   refusing?: boolean;
+
+  /** When the tokens first came near the ceiling, and when they reached it. */
+  near?: AiCrossing;
+  reached?: AiCrossing;
+}
+
+/** The moment at which a total came near its ceiling, or reached it. */
+export interface AiCrossing {
+  at: number;
+  tokens: number;
+  ceiling: number;
+  refusing: boolean;
 }
 
 /** What one run of the counter logged of one day. */
@@ -58,26 +73,14 @@ export interface AiRunDay {
   /** Whether the totals are the final ones. */
   final: boolean;
 
-  /** How many of the counter's log lines were lost before the final totals. */
+  /** How many of its log lines the counter lost since the run's day before. */
   lostLines: number;
   totals: Map<string, AiTotal>;
-}
-
-/** A moment at which a total came near its ceiling, or reached it. */
-export interface AiCeiling {
-  kind: "near" | "reached";
-  at: number;
-  ends: number;
-  service: string;
-  tokens: number;
-  ceiling: number;
-  refusing: boolean;
 }
 
 export interface AiUsage {
   /** Oldest first. */
   days: AiRunDay[];
-  ceilings: AiCeiling[];
 
   /** When each run started that began after the oldest line read. */
   starts: { run: number; at: number }[];
@@ -85,8 +88,6 @@ export interface AiUsage {
   /** When each line was written that could not be read. */
   damaged: number[];
 }
-
-const TABLE = /^[A-Za-z0-9-]+(\.[A-Za-z0-9_]+){2}$/;
 
 /**
  * The query for the counter's lines. Of the totals so far it returns, for each
@@ -132,65 +133,65 @@ function serviceIn(line: Record<string, unknown>): string {
 
 /** The usage in `rows` of time written, run and line, oldest first. */
 export function readAiUsage(rows: readonly string[][]): AiUsage {
-  const usage: AiUsage = { days: [], ceilings: [], starts: [], damaged: [] };
+  const usage: AiUsage = { days: [], starts: [], damaged: [] };
   const days = new Map<string, AiRunDay>();
+  // The counter gives the lines that it lost since it started.
+  const lost = new Map<number, number>();
   for (const [at, runText, text] of rows) {
     const written = Number(at);
     const run = Number(runText);
     try {
       const line: Record<string, unknown> = JSON.parse(text);
-      if (line.message === STARTING) {
-        usage.starts.push({ run, at: written });
+      const { message } = line;
+      if (message === STARTING) {
+        // A line may be stored twice.
+        if (usage.starts.at(-1)?.at !== written) {
+          usage.starts.push({ run, at: written });
+        }
         continue;
       }
+      const service = message === WHOLE_TOTAL ? EVERYTHING : serviceIn(line);
       const tokens = numberIn(line, "tokens");
-      if (line.message === REACHED) {
-        usage.ceilings.push({
-          kind: "reached",
+      const refused = message === REACHED ? 0 : numberIn(line, "refused");
+      const limited = message === REACHED || message === SO_FAR;
+      const crossing: AiCrossing | undefined = limited
+        ? {
           at: written,
-          ends: (Math.floor(written / DAY_MS) + 1) * DAY_MS,
-          service: serviceIn(line),
           tokens,
           ceiling: numberIn(line, "ceiling"),
           refusing: line.refusing === true,
-        });
-        continue;
-      }
-      const ends = numberIn(line, "period_ends") * 1000;
-      const refused = numberIn(line, "refused");
-      const whole = line.message === WHOLE_TOTAL;
-      const service = whole ? EVERYTHING : serviceIn(line);
-      const lostLines = whole ? numberIn(line, "dropped_lines") : 0;
-      const key = `${run} ${ends}`;
-      const day = days.get(key) ??
-        { ends, run, written, final: false, lostLines, totals: new Map() };
-      const total: AiTotal = { ...day.totals.get(service), service, tokens, refused };
-      if (line.message === SO_FAR) {
-        const ceiling = numberIn(line, "ceiling");
-        const refusing = line.refusing === true;
-        Object.assign(total, { ceiling, refusing });
-        const known = usage.ceilings.some((one) =>
-          one.kind === "near" && one.ends === ends && one.service === service &&
-          one.at >= (usage.starts.at(-1)?.at ?? 0)
-        );
-        if (tokens >= USAGE_NEAR * ceiling && tokens < ceiling && !known) {
-          usage.ceilings.push({
-            kind: "near",
-            at: written,
-            ends,
-            service,
-            tokens,
-            ceiling,
-            refusing,
-          });
         }
+        : undefined;
+      const ends = message === REACHED
+        ? (Math.floor(written / DAY_MS) + 1) * DAY_MS
+        : numberIn(line, "period_ends") * 1000;
+      const dropped = message === WHOLE_TOTAL
+        ? numberIn(line, "dropped_lines")
+        : 0;
+
+      const key = `${run} ${ends}`;
+      const day: AiRunDay = days.get(key) ??
+        { ends, run, written, final: false, lostLines: 0, totals: new Map() };
+      days.set(key, day);
+      const before = day.totals.get(service);
+      const total: AiTotal = {
+        ...before,
+        service,
+        tokens: Math.max(tokens, before?.tokens ?? 0),
+        refused: Math.max(refused, before?.refused ?? 0),
+      };
+      if (crossing) {
+        const { ceiling, refusing } = crossing;
+        Object.assign(total, { ceiling, refusing });
+        if (tokens >= ceiling) total.reached ??= crossing;
+        else if (tokens >= USAGE_NEAR * ceiling) total.near ??= crossing;
       } else {
         day.final = true;
       }
       day.totals.set(service, total);
       day.written = written;
-      day.lostLines = Math.max(day.lostLines, lostLines);
-      days.set(key, day);
+      day.lostLines += Math.max(0, dropped - (lost.get(run) ?? 0));
+      lost.set(run, Math.max(dropped, lost.get(run) ?? 0));
     } catch {
       usage.damaged.push(written);
     }
@@ -203,26 +204,17 @@ export function readAiUsage(rows: readonly string[][]): AiUsage {
 export function aiUsageTable(raw: string | undefined): string | undefined {
   const table = raw?.trim();
   if (!table) return undefined;
-  if (!TABLE.test(table)) {
+  if (!isTableName(table)) {
     throw new Error("AI_USAGE_TABLE holds a name that is no table");
   }
   return table;
 }
 
 /** Reads `table`, which has no line while Cloud Logging has not made it yet. */
-export async function fetchAiUsage(
+export const fetchAiUsage = async (
   table: string,
   env: (key: string) => string | undefined,
-): Promise<AiUsage> {
-  try {
-    return readAiUsage(await bigQuery(table.split(".")[0], aiSql(table), env));
-  } catch (error) {
-    if (error instanceof BigQueryError && error.status === 404) {
-      return readAiUsage([]);
-    }
-    throw error;
-  }
-}
+): Promise<AiUsage> => readAiUsage(await tableRows(table, aiSql(table), env));
 
 /** What every run of the counter counted in one day. */
 export interface AiDay {
@@ -252,6 +244,9 @@ export function aiDays(usage: AiUsage): AiDay[] {
 export interface AiToday {
   ends: number;
 
+  /** The number of the counter's present run. */
+  run: number;
+
   /** The totals that the ceilings are compared with: those of this run. */
   totals: AiTotal[];
 
@@ -276,6 +271,7 @@ export function aiToday(usage: AiUsage, now: number): AiToday {
     .reduce((sum, day) => sum + (day.totals.get(EVERYTHING)?.tokens ?? 0), 0);
   return {
     ends,
+    run,
     totals: totals.sort((a, b) => b.tokens - a.tokens),
     written: current?.written,
     before,

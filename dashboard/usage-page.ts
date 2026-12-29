@@ -13,6 +13,7 @@ import {
   type AiToday,
   aiToday,
   type AiUsage,
+  ALERT_TEST,
   DAY_MS,
   EVERYTHING,
   serviceName,
@@ -21,14 +22,17 @@ import { USAGE_HISTORY_DAYS, USAGE_NEAR } from "./config.ts";
 import type { LivePageContent } from "./live-page.ts";
 import {
   type AllUsage,
-  blocksNow,
+  type Blocks,
   type Finding,
   FINDING_KINDS,
   FINDING_STATUS,
   findings,
+  HOUR_MS,
   humanBytes,
   limitsNow,
+  reportedLately,
   resourceName,
+  settingsHeld,
 } from "./router-usage.ts";
 import { ROUTER_USAGE_PATH, type ReadFailure } from "./router-usage-page.ts";
 import { statusDotRules } from "./status-dot.ts";
@@ -41,11 +45,14 @@ import {
 import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
 import {
+  clock,
+  dayOf,
   EVENT_KINDS,
   EVENT_LEVELS,
   type EventLevel,
   type UsageEvent,
   usageEvents,
+  utc,
 } from "./usage-events.ts";
 
 /** Where the page lives, and what the tile links to. */
@@ -53,8 +60,6 @@ export const USAGE_PATH = "/usage";
 
 /** How many events one page of the history holds. */
 const EVENTS_SHOWN = 100;
-
-const HOUR_MS = 3_600_000;
 
 const LEVELS: Record<EventLevel, { name: string; status: Status }> = {
   look: { name: "needs a look", status: "bad" },
@@ -77,37 +82,45 @@ export interface UsageRead {
   aiFailure?: ReadFailure;
 }
 
-const utc = (time: number) =>
-  new Date(time).toISOString().slice(0, 16).replace("T", " ");
-const clock = (time: number) => utc(time).slice(11);
-const dayOf = (time: number) => utc(time).slice(0, 10);
-
-/** What the AI counter's totals say is near a ceiling now, or past one. */
+/**
+ * What the AI counter's totals say is near a ceiling now, or past one. The
+ * counter compares a ceiling with its present run. A ceiling that an earlier run
+ * reached today still counts, unless the day's tokens are below the present one.
+ */
 export function aiFindings(usage: AiUsage, now: number): Finding[] {
-  const today = aiToday(usage, now);
+  const { ends, run, totals } = aiToday(usage, now);
+  const day = aiDays(usage).find((one) => one.ends === ends);
   const found: Finding[] = [];
-  const passed = new Set<string>();
-  for (const one of usage.ceilings) {
-    if (one.kind !== "reached" || one.ends !== today.ends) continue;
-    if (passed.has(one.service)) continue;
-    passed.add(one.service);
-    const effect = one.refusing
-      ? "and further calls are refused"
-      : "and calls go on, because the limit only reports";
-    const what = `AI: ${serviceName(one.service)} passed the daily limit of ${
-      groupDigits(one.ceiling)
-    } tokens at ${clock(one.at)} UTC, ${effect}. ` +
-      `The count starts again at 00:00 UTC`;
-    found.push({ kind: "past", what });
-  }
-  for (const { service, tokens, ceiling } of today.totals) {
-    if (!ceiling || passed.has(service) || tokens < USAGE_NEAR * ceiling) {
-      continue;
+  for (const [service, spent] of day?.tokens ?? []) {
+    if (service === ALERT_TEST) continue;
+    const who = `AI: ${serviceName(service)}`;
+    const again = "The count starts again at 00:00 UTC";
+    const total = totals.find((one) => one.service === service);
+    const { tokens = 0, ceiling, refusing, reached } = total ?? {};
+    const earlier = day?.runs.findLast((one) =>
+      one.run !== run && one.totals.get(service)?.reached
+    )?.totals.get(service)?.reached;
+    if (ceiling !== undefined && tokens >= ceiling) {
+      const at = reached ? ` at ${clock(reached.at)} UTC` : "";
+      const effect = refusing
+        ? "and further calls are refused"
+        : "and calls go on, because the limit only reports";
+      const what = `${who} passed the daily limit of ${
+        groupDigits(ceiling)
+      } tokens${at}, ${effect}. ${again}`;
+      found.push({ kind: "past", what });
+    } else if (earlier && spent >= (ceiling ?? earlier.ceiling)) {
+      const what = `${who} passed the daily limit of ${
+        groupDigits(earlier.ceiling)
+      } tokens at ${
+        clock(earlier.at)
+      } UTC. The counter has started again since, and counts from zero`;
+      found.push({ kind: "past", what });
+    } else if (ceiling !== undefined && tokens >= USAGE_NEAR * ceiling) {
+      const share = Math.floor(100 * tokens / ceiling);
+      const what = `${who} used ${share}% of the daily limit. ${again}`;
+      found.push({ kind: "near", what });
     }
-    const what = `AI: ${serviceName(service)} used ${
-      Math.floor(100 * tokens / ceiling)
-    }% of the daily limit. The count starts again at 00:00 UTC`;
-    found.push({ kind: "near", what });
   }
   return found;
 }
@@ -123,6 +136,25 @@ export function usageFindings(
   ].sort((a, b) =>
     FINDING_KINDS.indexOf(a.kind) - FINDING_KINDS.indexOf(b.kind)
   );
+}
+
+/**
+ * The status of what was `read`, and the finding that gives it. While a source
+ * cannot be read the status is unknown, unless the other one says that a limit
+ * is passed.
+ */
+export function usageStatus(
+  read: UsageRead,
+  now: number,
+): { status: Status; worst?: Finding } {
+  const { routers, ai, routersFailure, aiFailure } = read;
+  const [worst] = usageFindings({
+    routers: routersFailure ? undefined : routers,
+    ai: aiFailure ? undefined : ai,
+  }, now);
+  const whole = routers && !routersFailure && !aiFailure;
+  if (!whole && worst?.kind !== "past") return { status: "unknown" };
+  return { status: worst ? FINDING_STATUS[worst.kind] : "good", worst };
 }
 
 const dot = (status: Status) =>
@@ -171,7 +203,11 @@ function routerLimits(routers: AllUsage, now: number): string {
   const uses = limitsNow(routers, now)
     .sort((a, b) => b.used / b.ceiling - a.used / a.ceiling);
   if (uses.length === 0) {
-    return `<p class="note">No router reported use against an hourly limit in the last two hours. An idle router reports late.</p>`;
+    return `<p class="note">${
+      reportedLately(routers, now)
+        ? "The routers that reported in the last two hours have no hourly limit."
+        : "No router reported in the last two hours. An idle router reports late."
+    }</p>`;
   }
   const rows = uses.map((use) => {
     const show = use.resource.startsWith("bytes") ? humanBytes : groupDigits;
@@ -214,19 +250,31 @@ function nowSection(read: UsageRead, now: number): string {
 }
 
 /** How many blocks hold, and when each ends. */
+function blocksText(blocks: Blocks | undefined): string {
+  if (!blocks) return "the reports do not say how many there are";
+  const { held, ends } = blocks;
+  if (held === 0) return "none";
+  if (ends.length === 0) return `at most ${held}`;
+  const times = ends.map((end) => `${utc(end)} UTC`).join(", ");
+  return held > ends.length
+    ? `${held}, of which the first end ${times}`
+    : `${held}, until ${times}`;
+}
+
+/** The blocks that hold: one row for routers that agree, or one for each. */
 function blocks({ history }: AllUsage, now: number): string {
-  const rows = blocksNow(history, now).map(({ deployment, blocks }) => {
-    const ends = blocks?.ends.map((end) => `${utc(end)} UTC`).join(", ");
-    const held = blocks === undefined
-      ? "the reports do not say how many there are"
-      : blocks.held === 0
-      ? "none"
-      : !ends
-      ? `at most ${blocks.held}`
-      : blocks.held > blocks.ends.length
-      ? `${blocks.held}, of which the first end ${ends}`
-      : `${blocks.held}, until ${ends}`;
-    return `<tr>${cells(deployment, held)}</tr>`;
+  const rows = settingsHeld(history, now).flatMap(({ deployment, held }) => {
+    const row = (name: string, text: string) =>
+      `<tr>${cells(name, text)}</tr>`;
+    if (held.length === 0) return row(deployment, "no router is known to run");
+    const settings = new Set(
+      held.map(({ file, blocks }) => JSON.stringify([file, blocks])),
+    );
+    if (settings.size === 1) return row(deployment, blocksText(held[0].blocks));
+    return [
+      row(deployment, "its routers hold different settings"),
+      ...held.map(({ router, blocks }) => row(router, blocksText(blocks))),
+    ];
   });
   if (rows.length === 0) return "";
   return `<div class="wide"><table class="blocks"><thead><tr><th>routers</th><th>blocks in force</th></tr></thead><tbody>${
@@ -519,17 +567,11 @@ export function usagePage(
   now: number,
   params: URLSearchParams = new URLSearchParams(),
 ): LivePageContent {
-  const [worst] = usageFindings(read, now);
-  const status: Status = read.routersFailure || read.aiFailure || !read.routers
-    ? "unknown"
-    : worst
-    ? FINDING_STATUS[worst.kind]
-    : "good";
   return {
     title: "Usage and limits",
     styles: STYLES,
     head: `routers and AI · times are in UTC`,
-    status,
+    status: usageStatus(read, now).status,
     body: nowSection(read, now) + aiSection(read, now) +
       historySection(usageEvents(read.routers?.history, read.ai), params),
   };

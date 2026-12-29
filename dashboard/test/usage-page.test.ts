@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { aiDays, aiToday, DAY_MS, readAiUsage } from "../ai-usage.ts";
-import { type AllUsage, readUsage } from "../router-usage.ts";
+import { type AllUsage, limitsNow, readUsage } from "../router-usage.ts";
 import { usageEvents } from "../usage-events.ts";
 import { usagePage } from "../usage-page.ts";
 import {
@@ -93,6 +93,11 @@ describe("readAiUsage()", () => {
   });
 });
 
+/** The texts of `events`, newest first. */
+const texts = (events: { text: string }[]) => events.map(({ text }) => text);
+
+const NEW_COUNT = "Its counts of the hour begin at zero.";
+
 describe("usageEvents()", () => {
   it("lists the newest first, and orders levels by what happened", () => {
     const events = usageEvents(
@@ -148,20 +153,99 @@ describe("usageEvents()", () => {
       ceiling: 5,
       past_ceiling: 1,
     });
-    expect(eventsOf(ceilingLine(A, HOUR, HOUR + 60_000), past)).toMatchObject([
-      { at: HOUR + 60_000, level: "look" },
-    ]);
-    expect(eventsOf(past)).toMatchObject([{ level: "look" }]);
+    const passed = (span: string) =>
+      `All clients together passed the limit on requests, ${span} UTC.`;
+    const said = ceilingLine(A, HOUR, HOUR + 60_000);
+    for (const lines of [[said], [said, said], [past], [said, past]]) {
+      const events = eventsOf(...lines);
+      expect(texts(events)).toEqual([passed("from 05:00 to 06:00")]);
+      expect(events[0].level).toBe("look");
+    }
+  });
+
+  it("takes a limit passed for many hours as one event, whichever lines say it", () => {
+    const from = HOUR - 30 * HOUR_MS;
+    const hours = Array.from({ length: 31 }, (_, index) => from + index * HOUR_MS);
+    const passed = hours.map((hour) => ceilingLine(A, hour, hour + 60_000));
+    const reports = hours.map((hour) =>
+      report(A, hour, "everything", "requests", { past_ceiling: 1 })
+    );
+    const whole = [
+      "All clients together passed the limit on requests in each of 31 hours, from 2026-12-20 23:00 to 2026-12-22 06:00 UTC.",
+    ];
+    expect(texts(eventsOf(...passed))).toEqual(whole);
+    expect(texts(eventsOf(...reports))).toEqual(whole);
+    // One hour with a line of its own does not hide the others.
+    expect(texts(eventsOf(...reports, passed[3]))).toEqual(whole);
+  });
+
+  it("says when the parts of an hour are together past a limit", () => {
+    const part = (max: number, covered_secs: number) =>
+      report(A, HOUR, "everything", "requests", {
+        max,
+        ceiling: 100,
+        covered_secs,
+      });
+    expect(eventsOf(part(60, 1700), part(60, 1800))).toMatchObject([{
+      level: "look",
+      text:
+        "All clients together used 120% of the limit on requests, which did not act because the router counted the hour in parts, from 05:00 to 06:00 UTC.",
+    }]);
+    expect(eventsOf(part(50, 1700), part(40, 1800))).toMatchObject([{
+      level: "notable",
+      text:
+        "All clients together used 90% of the limit on requests, from 05:00 to 06:00 UTC.",
+    }]);
+    expect(eventsOf(part(100, 3600))).toMatchObject([{ level: "notable" }]);
+  });
+
+  it("needs a look at use that was not counted", () => {
+    expect(eventsOf(report(A, HOUR, "space", "requests", { uncounted: 1 })))
+      .toMatchObject([{ kind: "router", level: "look" }]);
   });
 
   it("takes a start and the arrival of the settings as one event", () => {
     const start = settingsLine(A, "missing", HOUR);
     const arrived = settingsLine(A, "applied", HOUR + 300);
-    const texts = (...rows: string[][]) =>
+    const kinds = (...rows: string[][]) =>
       eventsOf(...rows).map(({ kind, level }) => `${kind} ${level}`);
-    expect(texts(start, arrived)).toEqual(["router notable"]);
-    expect(texts(start, settingsLine(A, "applied", HOUR + 2 * HOUR_MS)))
+    expect(kinds(start, arrived)).toEqual(["router notable"]);
+    expect(kinds(start, settingsLine(A, "applied", HOUR + 2 * HOUR_MS)))
       .toEqual(["settings notable", "router notable", "settings look"]);
+    expect(kinds(start, report(A, HOUR + HOUR_MS, "space", "requests")))
+      .toEqual(["router notable", "settings look"]);
+  });
+
+  it("shows new settings that come soon after a start", () => {
+    const connections = { per_second: 1, burst: 60, enforce: false };
+    const read = (minutes: number, sha256: string, enforce: boolean) =>
+      settingsLine(A, "applied", HOUR + minutes * 60_000, {
+        sha256,
+        connections: { ...connections, enforce },
+      });
+    const fresh =
+      "The router took new settings. Limits on connections now refuse.";
+    expect(texts(eventsOf(read(0, "a", false), read(20, "b", true))))
+      .toEqual([fresh, `The router started. ${NEW_COUNT}`]);
+    // The file changed while the router was down.
+    expect(texts(eventsOf(
+      read(0, "a", false),
+      settingsLine(A, "missing", HOUR + 20 * 60_000),
+      read(21, "b", true),
+    ))).toEqual([
+      fresh,
+      `The router started 2 times on this day, the last time at 05:20 UTC. ${NEW_COUNT}`,
+    ]);
+  });
+
+  it("gives the restarts of one day as one event with their number", () => {
+    const rows = Array.from({ length: 60 }, (_, index) => [
+      settingsLine(A, "missing", HOUR + index * 60_000),
+      settingsLine(A, "applied", HOUR + index * 60_000 + 900),
+    ]).flat();
+    expect(texts(eventsOf(...rows, ...rows))).toEqual([
+      `The router started 60 times on this day, the last time at 05:59 UTC. ${NEW_COUNT}`,
+    ]);
   });
 
   it("tells new settings from faulty ones, and is silent on the same", () => {
@@ -199,8 +283,9 @@ describe("usageEvents()", () => {
       { blocks_held: 3, blocks_until: [] },
     )).toContain("The blocks in force went from 1 to 3.");
     expect(text({}, {})).toBe("The router took new settings.");
-    // The lines before are no longer kept.
-    expect(eventsOf(read(HOUR, "b", {})).map((event) => event.text))
+    // Only a report from before shows that the router was already running.
+    const running = report(A, HOUR - 5 * HOUR_MS, "space", "requests");
+    expect(texts(eventsOf(running, read(HOUR, "b", {}))))
       .toEqual(["The router took new settings."]);
   });
 
@@ -238,6 +323,57 @@ describe("usageEvents()", () => {
     expect(eventsOf(line(A, HOUR, { event: "memory-router-usage-hour" })))
       .toMatchObject([{ kind: "router", level: "look" }]);
   });
+
+  it("gives the damaged lines of one day as one event with their number", () => {
+    const damaged = (back: number) => [String(HOUR - back * HOUR_MS), "", ""];
+    expect(eventsOf(damaged(6), damaged(2), damaged(1), damaged(0)))
+      .toMatchObject([
+        {
+          at: HOUR,
+          text:
+            "3 lines of reports arrived damaged on this day and were left out.",
+        },
+        {
+          at: HOUR - 6 * HOUR_MS,
+          text: "A line of a report arrived damaged and was left out.",
+        },
+      ]);
+  });
+
+  it("counts the lines that the counter lost once, and new ones again", () => {
+    const day = (index: number, run: number, dropped_lines: number) =>
+      finalLines(TODAY + index * DAY_MS, run, TODAY + index * DAY_MS, {
+        loom: 5,
+      }, { dropped_lines });
+    const lost = aiEventsOf(
+      ...day(0, 0, 3),
+      ...day(1, 0, 3),
+      ...day(2, 0, 5),
+      startLine(TODAY + 2 * DAY_MS + 1, 1),
+      ...day(3, 1, 1),
+    ).filter(({ level }) => level === "look");
+    expect(texts(lost)).toEqual([
+      "The counter lost 1 of its log lines.",
+      "The counter lost 2 of its log lines.",
+      "The counter lost 3 of its log lines.",
+    ]);
+  });
+
+  it("shows a service near its limit once in each run and day", () => {
+    const near = (minutes: number, run: number) =>
+      soFarLine(HOUR + minutes * 60_000, run, ENDS, "loom", 80 + minutes, 100);
+    const start = startLine(HOUR + 10 * 60_000, 1);
+    expect(
+      aiEventsOf(near(0, 0), near(5, 0), start, start, near(11, 1))
+        .filter(({ text }) => text.includes("limit")).map(({ text }) => text),
+    ).toEqual([
+      "Loom used 91% of the daily limit of 100 tokens.",
+      "Loom used 80% of the daily limit of 100 tokens.",
+    ]);
+    expect(
+      aiEventsOf(start, start).filter(({ text }) => text.includes("started")),
+    ).toHaveLength(1);
+  });
 });
 
 describe("usagePage()", () => {
@@ -270,7 +406,7 @@ describe("usagePage()", () => {
 
   it("lists no routers when none has reported", () => {
     const { body } = page([]);
-    expect(body).toContain("No router reported use");
+    expect(body).toContain("No router reported in the last two hours");
     expect(body).not.toContain("blocks in force");
   });
 
@@ -284,6 +420,103 @@ describe("usagePage()", () => {
     expect(body.match(/Loom reached the daily limit/g)).toHaveLength(2);
   });
 
+  describe("on an AI limit", () => {
+    const now = (...rows: string[][]) => {
+      const { body, status } = page([quiet], rows);
+      return { status, found: body.slice(0, body.indexOf("</ul>")) };
+    };
+    const later = (minutes: number) => HOUR + minutes * 60_000;
+
+    it("says what the present run does, not what an earlier one did", () => {
+      const again = (refusing: boolean) =>
+        now(
+          reachedLine(HOUR, 0, "loom", 600, 500, !refusing),
+          startLine(later(1), 1),
+          reachedLine(later(2), 1, "loom", 700, 500, refusing),
+        );
+      expect(again(true).found).toContain(
+        "at 05:02 UTC, and further calls are refused",
+      );
+      expect(again(false).found).toContain(
+        "at 05:02 UTC, and calls go on, because the limit only reports",
+      );
+    });
+
+    it("does not say what happens to calls when an earlier run passed it", () => {
+      const reached = reachedLine(HOUR, 0, "loom", 600, 500, true);
+      const start = startLine(later(1), 1);
+      const { status, found } = now(reached, start);
+      expect(status).toBe("bad");
+      expect(found).toContain(
+        "passed the daily limit of 500 tokens at 05:00 UTC. The counter has started again since",
+      );
+      expect(found).not.toContain("refused");
+      const soFar = (ceiling: number) =>
+        now(reached, start, soFarLine(later(2), 1, ENDS, "loom", 10, ceiling));
+      expect(soFar(500).status).toBe("bad");
+      // An operator raised the limit.
+      expect(soFar(5000)).toMatchObject({ status: "good" });
+    });
+
+    it("names it as passed also when the line that says so is lost", () => {
+      const { status, found } = now(
+        soFarLine(HOUR, 0, ENDS, "loom", 1200, 1000),
+      );
+      expect(status).toBe("bad");
+      expect(found).toContain("AI: loom passed the daily limit of 1,000 tokens,");
+      expect(found).not.toContain("near");
+      expect(found).not.toContain("120%");
+    });
+
+    it("counts a passed limit at once in the table", () => {
+      const { body } = page([quiet], [
+        soFarLine(HOUR, 0, ENDS, "loom", 600, 1000),
+        reachedLine(later(5), 0, "loom", 1001, 1000),
+      ]);
+      expect(rowsWith(body, "1,001 of 1,000")[0]).toContain("100%");
+      expect(body).not.toContain("600 of 1,000");
+    });
+
+    it("forgets it when the day ends", () => {
+      expect(now(reachedLine(TODAY - 60_000, 0, "loom", 600, 500)).status)
+        .toBe("good");
+    });
+
+    it("leaves out the service that tries the alert, but for the history", () => {
+      const rows = [reachedLine(HOUR, 0, "alert-test", 2, 1)];
+      expect(now(...rows)).toMatchObject({ status: "good" });
+      const { body } = page([quiet], rows);
+      expect(rowsWith(body, "2 of 1")).toHaveLength(1);
+      expect(body).toContain("Alert-test reached the daily limit");
+    });
+  });
+
+  it("colors a bar by how near its limit is", () => {
+    const bar = (max: number) =>
+      rowsWith(
+        page([report(A, HOUR, "everything", "requests", { max, ceiling: 100 })])
+          .body,
+        `${max} of 100`,
+      )[0].match(/<b class="(\w+)"/)?.[1];
+    expect([bar(79), bar(80), bar(100)]).toEqual(["green", "amber", "red"]);
+  });
+
+  it("tells routers without a limit from routers without a report", () => {
+    const { body } = page([report(A, HOUR, "everything", "requests")]);
+    expect(body).toContain("in the last two hours have no hourly limit");
+    const old = readUsage([
+      report(A, HOUR - 2 * HOUR_MS, "everything", "requests", { ceiling: 9 }),
+    ]);
+    expect(limitsNow(old, NOW)).toEqual([]);
+  });
+
+  it("says that an hour's count has started again only once it ended", () => {
+    const text = (hour: number, written: number) =>
+      page([ceilingLine(A, hour, written)]).body;
+    expect(text(HOUR, HOUR + 60_000)).toContain("has started again since");
+    expect(text(HOUR + HOUR_MS, NOW)).not.toContain("has started again since");
+  });
+
   it("is gray while a source cannot be read, and does not call that good", () => {
     const { body, status } = usagePage({
       routers: routersOf(quiet),
@@ -294,6 +527,29 @@ describe("usagePage()", () => {
     expect(body).toContain("since 2026-12-22 06:26 UTC: HTTP 403");
     expect(body).not.toContain("Nothing is near a limit");
     expect(usagePage({}, NOW).body).not.toContain("Nothing is near a limit");
+  });
+
+  it("is red when the source that answered says that a limit is passed", () => {
+    const failure = { since: NOW, reason: "HTTP 403" };
+    const past = report(A, HOUR, "principal", "requests", { past_ceiling: 1 });
+    const near = report(A, HOUR, "principal", "requests", {
+      max: 9,
+      ceiling: 10,
+    });
+    const status = (row: string[], which: "routersFailure" | "aiFailure") =>
+      usagePage({
+        routers: routersOf(row),
+        ai: readAiUsage([]),
+        [which]: failure,
+      }, NOW).status;
+    expect(status(past, "aiFailure")).toBe("bad");
+    expect(status(near, "aiFailure")).toBe("unknown");
+    // What was read before the fault may no longer hold.
+    expect(status(past, "routersFailure")).toBe("unknown");
+    expect(usagePage({
+      routersFailure: failure,
+      ai: readAiUsage([reachedLine(HOUR, 0, "loom", 6, 5)]),
+    }, NOW).status).toBe("bad");
   });
 
   it("says when a limit starts again", () => {
@@ -335,6 +591,63 @@ describe("usagePage()", () => {
         blocks_until: until,
       }),
     )).toContain("<td>2, until");
+  });
+
+  describe("on the blocks of several routers", () => {
+    const B = "memory-router-x-bbbb";
+    const until = HOUR / 1000 + 7 * 86_400;
+    const held = (
+      host: string,
+      at: number,
+      sha256: string,
+      blocks_held: number,
+      verdict = "applied",
+    ) =>
+      settingsLine(host, verdict, at, {
+        sha256,
+        blocks_held,
+        blocks_until: Array(blocks_held).fill(until),
+      });
+    const table = (...lines: string[][]) =>
+      page(lines).body.split('class="blocks"')[1].split("</table>")[0]
+        .replaceAll("2026-12-29 05:00 UTC", "T");
+
+    it("goes by the last line of a router that started again", () => {
+      const before = held(A, HOUR - 9 * HOUR_MS, "a", 1);
+      const refused = held(A, HOUR - 8 * HOUR_MS, "b", 1, "refused");
+      const after = held(A, HOUR, "b", 0, "refused");
+      expect(table(before, refused)).toContain("<td>1, until T</td>");
+      expect(table(before, refused, after)).toContain("<td>none</td>");
+    });
+
+    it("gives one row for routers that agree, and one each for others", () => {
+      const agree = table(held(A, HOUR, "a", 1), held(B, HOUR + 1, "a", 1));
+      expect(agree).toContain("<td>memory-router-x</td><td>1, until T</td>");
+      expect(agree).not.toContain(A);
+      for (const other of [["a", 2], ["b", 1], ["", 0]] as const) {
+        const differ = table(
+          held(A, HOUR, "a", 1),
+          held(B, HOUR + 1, other[0], other[1]),
+        );
+        expect(differ).toContain("its routers hold different settings");
+        expect(differ).toContain(`<td>${A}</td><td>1, until T</td>`);
+        expect(differ).toContain(`<td>${B}</td>`);
+      }
+    });
+
+    it("leaves out a router that stopped or was replaced", () => {
+      const old = held(A, HOUR - 9 * HOUR_MS, "a", 2);
+      const [, labels, text] = report(A, HOUR, "everything", "requests", {
+        covered_secs: 600,
+      });
+      const stopped = [String(HOUR + 600_000), labels, text];
+      expect(table(old, stopped)).toContain("no router is known to run");
+      expect(table(old, held(B, HOUR - HOUR_MS, "b", 1)))
+        .toContain("<td>memory-router-x</td><td>1, until T</td>");
+      // Both may run while one replaces the other.
+      expect(table(held(A, HOUR, "a", 2), held(B, HOUR + 1, "b", 1)))
+        .toContain(A);
+    });
   });
 
   it("leaves out a line whose blocks are faulty", () => {

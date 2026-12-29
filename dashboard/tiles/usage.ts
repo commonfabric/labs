@@ -24,7 +24,6 @@ import { compactSpan, sparkline } from "../lib.ts";
 import { livePageResponse } from "../live-page.ts";
 import {
   fetchUsage,
-  FINDING_STATUS,
   type FindingKind,
   humanBytes,
   lastHour,
@@ -41,9 +40,9 @@ import { themedChartSeries } from "../theme.ts";
 import type { Tile, TileView } from "../types.ts";
 import {
   USAGE_PATH,
-  usageFindings,
   usagePage,
   type UsageRead,
+  usageStatus,
 } from "../usage-page.ts";
 
 const BYTES_COLOR = "#6ea8fe";
@@ -56,8 +55,9 @@ const HEADLINES: Record<FindingKind, string> = {
 };
 
 /** How much of the ceiling on all AI services together is used today. */
-function aiShare({ ai }: UsageRead, now: number): string {
-  const all = ai && aiToday(ai, now).totals
+function aiShare({ ai, aiFailure }: UsageRead, now: number): string {
+  if (!ai || aiFailure) return "";
+  const all = aiToday(ai, now).totals
     .find(({ service }) => service === EVERYTHING);
   if (!all?.ceiling) return "";
   return ` · AI ${Math.floor(100 * all.tokens / all.ceiling)}%`;
@@ -79,14 +79,19 @@ export function usageView(read: UsageRead, now: number): TileView {
     undefined,
     true,
   );
-  const [worst] = usageFindings(read, now);
+  const { status, worst } = usageStatus(read, now);
+  const unread = read.routersFailure
+    ? "routers cannot be read"
+    : read.aiFailure
+    ? "AI counter cannot be read"
+    : undefined;
   if (worst && (last || worst.kind !== "silent")) {
     return {
-      status: FINDING_STATUS[worst.kind],
+      status,
       value: HEADLINES[worst.kind],
       sub: worst.kind === "silent"
         ? `${usage.silent.length} without one in ${ROUTER_USAGE_HOURS} hours`
-        : age + aiShare(read, now),
+        : (unread ?? age) + aiShare(read, now),
       extra,
       ...link,
     };
@@ -113,19 +118,22 @@ export function createUsage(clock: () => number = Date.now): Tile {
     label: "usage",
     intervalMs: 5 * 60_000,
     async collect(ctx): Promise<TileView> {
-      const tables = usageTables(ctx.env("ROUTER_USAGE_TABLES"));
-      const aiTable = aiUsageTable(ctx.env("AI_USAGE_TABLE"));
-      if (tables.length === 0) {
+      const tables = ctx.env("ROUTER_USAGE_TABLES");
+      if (!tables) {
         return {
           status: "unknown",
           value: "—",
           sub: "set ROUTER_USAGE_TABLES",
         };
       }
+      const readAi = async () => {
+        const table = aiUsageTable(ctx.env("AI_USAGE_TABLE"));
+        return table ? await fetchAiUsage(table, ctx.env) : undefined;
+      };
       // Each is shown as soon as both have answered, also when one has failed.
       const [routers, ai] = await Promise.allSettled([
-        fetchUsage(tables, ctx.env, clock()),
-        aiTable ? fetchAiUsage(aiTable, ctx.env) : undefined,
+        (async () => await fetchUsage(usageTables(tables), ctx.env, clock()))(),
+        readAi(),
       ]);
       if (routers.status === "fulfilled") {
         read.routers = routers.value;
@@ -139,8 +147,10 @@ export function createUsage(clock: () => number = Date.now): Tile {
       } else {
         read.aiFailure = failed(read.aiFailure, ai.reason);
       }
-      if (routers.status === "rejected") throw routers.reason;
-      if (ai.status === "rejected") throw ai.reason;
+      if (usageStatus(read, clock()).worst?.kind !== "past") {
+        if (routers.status === "rejected") throw routers.reason;
+        if (ai.status === "rejected") throw ai.reason;
+      }
       return usageView(read, clock());
     },
     routes: [{

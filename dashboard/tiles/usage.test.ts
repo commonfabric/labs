@@ -13,7 +13,7 @@ import {
   queryResult,
   report,
 } from "../test/router-usage-reports.ts";
-import { reachedLine, soFarLine } from "../test/ai-usage-lines.ts";
+import { finalLines, reachedLine, soFarLine } from "../test/ai-usage-lines.ts";
 import type { Ctx, Tile } from "../types.ts";
 import { createUsage } from "./usage.ts";
 
@@ -323,11 +323,60 @@ describe("usage tile", () => {
       expect(html).toContain("130 of 1,000");
     });
 
-    it("refuses a name that is no table", async () => {
-      await expect(
-        createUsage(() => NOW).collect(context(TABLES, "x; DROP")),
-      ).rejects.toThrow("AI_USAGE_TABLE");
-      expect(queries).toEqual([]);
+    it("refuses a name that is no table, and still reads the other source", async () => {
+      const tile = createUsage(() => NOW);
+      await expect(tile.collect(context(TABLES, "x; DROP")))
+        .rejects.toThrow("AI_USAGE_TABLE");
+      expect(queries.map(({ query }) => query).join()).not.toContain("DROP");
+      const { html } = await pageOf(tile, "/usage");
+      expect(html).toContain("The AI counter's lines cannot be read");
+      expect(html).toContain("have no hourly limit");
+
+      answers.ai_usage = () => queryResult([soFar(120)]);
+      const other = createUsage(() => NOW);
+      await expect(other.collect(context("x; DROP", AI)))
+        .rejects.toThrow("ROUTER_USAGE_TABLES");
+      expect((await pageOf(other, "/usage")).html).toContain("120 of 1,000");
+    });
+
+    it("is red for a passed limit also while the other source fails", async () => {
+      const fail = () => new Response("", { status: 403 });
+      const view = () => createUsage(() => NOW).collect(context(TABLES, AI));
+      answers.ai_usage = () =>
+        queryResult([reachedLine(NOW - 60_000, 0, "loom", 7, 5)]);
+      const reports = answers.x_usage;
+      answers.x_usage = fail;
+      expect(await view()).toMatchObject({
+        status: "bad",
+        value: "past a limit",
+        sub: "routers cannot be read",
+      });
+      answers.x_usage = reports;
+      answers.y_usage = () =>
+        queryResult([
+          report(HOST, HOUR, "principal", "requests", { past_ceiling: 1 }),
+        ]);
+      answers.ai_usage = fail;
+      expect(await view()).toMatchObject({
+        status: "bad",
+        sub: "AI counter cannot be read",
+      });
+    });
+
+    it("reads 90 days for the history, and 72 hours for the charts", async () => {
+      const old = report(HOST, HOUR - 80 * HOUR_MS, "principal", "requests", {
+        past_ceiling: 4,
+      });
+      const recent = report(HOST, HOUR, "principal", "requests");
+      answers.x_usage = () => queryResult([old, recent]);
+      answers.ai_usage = () =>
+        queryResult(finalLines(DAY_ENDS - 86_400_000, 0, DAY_ENDS - 86_400_000, {
+          loom: 7,
+        }));
+      const tile = createUsage(() => NOW);
+      await tile.collect(context(TABLES, AI));
+      expect((await pageOf(tile, "/usage")).html).toContain("4 clients passed");
+      expect((await pageOf(tile)).html).not.toContain("4 clients passed");
     });
   });
 });

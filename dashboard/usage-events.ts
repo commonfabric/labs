@@ -8,20 +8,22 @@
  */
 
 import {
-  type AiCeiling,
+  type AiTotal,
   type AiUsage,
   EVERYTHING,
   serviceName,
 } from "./ai-usage.ts";
 import {
   blocksAt,
-  findingsIn,
+  HOUR_MS,
   type HourFinding,
-  resourceName,
+  hourFindings,
+  lastLine,
   type Router,
   type RouterUsage,
   type SettingsRead,
 } from "./router-usage.ts";
+import { ROUTER_USAGE_PATH } from "./router-usage-page.ts";
 import { groupDigits } from "./tile-render-values.ts";
 
 /** How much an event matters, the most first. */
@@ -45,42 +47,71 @@ export interface UsageEvent {
   link?: string;
 }
 
-const HOUR_MS = 3_600_000;
-const HOURLY_CHARTS = "/router-usage";
 const WHICH_SERVICE =
   "https://github.com/commonfabric/infra/blob/main/tofu/core-budget/README.md#which-service-used-the-tokens";
 
-const clock = (time: number) => new Date(time).toISOString().slice(11, 16);
+export const utc = (time: number): string =>
+  new Date(time).toISOString().slice(0, 16).replace("T", " ");
+export const clock = (time: number): string => utc(time).slice(11);
+export const dayOf = (time: number): string => utc(time).slice(0, 10);
 
 const capital = (text: string) => text[0].toUpperCase() + text.slice(1);
+
+/** `items` by the day (UTC) of the time that `at` gives. */
+function byDay<T>(items: readonly T[], at: (item: T) => number): T[][] {
+  const days = new Map<string, T[]>();
+  for (const item of items) {
+    const day = dayOf(at(item));
+    const others = days.get(day);
+    if (others) others.push(item);
+    else days.set(day, [item]);
+  }
+  return [...days.values()];
+}
 
 /** One finding in each of several hours, one after another. */
 interface Stretch {
   first: number;
-  last: number;
-  written: number;
-  finding: HourFinding;
+  last: HourFinding;
 }
 
 /** The findings of `router`, with those of consecutive hours taken together. */
-function stretches({ hours }: Router): Stretch[] {
+function stretches(router: Router): Stretch[] {
   const found: Stretch[] = [];
   const open = new Map<string, Stretch>();
-  for (const report of hours) {
-    const { hour, written } = report;
-    for (const finding of findingsIn(report)) {
-      const key = `${finding.kind} ${finding.about}`;
-      const before = open.get(key);
-      if (before && before.last + HOUR_MS === hour) {
-        Object.assign(before, { last: hour, written, finding });
-        continue;
-      }
-      const stretch = { first: hour, last: hour, written, finding };
-      open.set(key, stretch);
-      found.push(stretch);
+  for (const finding of hourFindings(router)) {
+    const key = `${finding.kind} ${finding.about}`;
+    const before = open.get(key);
+    if (before && before.last.hour + HOUR_MS === finding.hour) {
+      before.last = finding;
+      continue;
     }
+    const stretch = { first: finding.hour, last: finding };
+    open.set(key, stretch);
+    found.push(stretch);
   }
   return found;
+}
+
+function stretchEvent({ first, last }: Stretch, where: string): UsageEvent {
+  const { kind, hour, written, what, always, number } = last;
+  const end = hour + HOUR_MS;
+  const count = (end - first) / HOUR_MS;
+  const time = dayOf(first) === dayOf(hour) ? clock : utc;
+  const when = `from ${time(first)} to ${time(end)} UTC`;
+  const text = count === 1
+    ? `${what}, ${when}`
+    : `${always} ${kind === "near" ? "for" : "in each of"} ${count} hours, ${when}${
+      number ? ` (${number} in the last hour)` : ""
+    }`;
+  return {
+    at: written,
+    kind: kind === "fault" ? "router" : "limit",
+    level: kind === "near" ? "notable" : "look",
+    text: `${capital(text)}.`,
+    where,
+    link: ROUTER_USAGE_PATH,
+  };
 }
 
 /** What a router calls the limits on connections. */
@@ -112,109 +143,117 @@ function changes(before: SettingsRead | undefined, now: SettingsRead): string {
   return said.length === 0 ? "" : ` ${capital(said.join("; "))}.`;
 }
 
-function routerEventsOf(router: Router): UsageEvent[] {
-  const where = router.name;
+/**
+ * What the lines on the settings file say: when the router started, and each
+ * change. A router says the same of its file again only after a start. One that
+ * starts says that the file is missing until it arrives.
+ */
+function settingsEvents(router: Router): UsageEvent[] {
+  const { name: where, started, settingsRead } = router;
+  const starts: number[] = [];
   const events: UsageEvent[] = [];
-  for (const { first, last, written, finding } of stretches(router)) {
-    // A line of its own says when everything together passed a ceiling.
-    const [scope, resource] = finding.about.split(" ");
-    if (
-      finding.kind === "past" && scope === "everything" &&
-      router.ceilingsPassed.some((one) =>
-        one.resource === resource && one.hour >= first && one.hour <= last
-      )
-    ) continue;
-    const count = (last - first) / HOUR_MS + 1;
-    const when = `from ${clock(first)} to ${clock(last + HOUR_MS)} UTC`;
-    const number = finding.number ? ` (${finding.number} in the last hour)` : "";
-    const text = count === 1
-      ? `${finding.what}, ${when}`
-      : `${finding.always} ${
-        finding.kind === "near" ? "for" : "in each of"
-      } ${count} hours, ${when}${number}`;
-    events.push({
-      at: written,
-      kind: finding.kind === "fault" ? "router" : "limit",
-      level: finding.kind === "near" ? "notable" : "look",
-      text: `${capital(text)}.`,
-      where,
-      link: HOURLY_CHARTS,
-    });
-  }
-  for (const { hour, written, resource } of router.ceilingsPassed) {
-    events.push({
-      at: written,
-      kind: "limit",
-      level: "look",
-      text:
-        `All clients together passed the limit on ${resourceName(resource)}. ` +
-        `The count starts again at ${clock(hour + HOUR_MS)} UTC.`,
-      where,
-      link: HOURLY_CHARTS,
-    });
-  }
-  const { started, settingsRead } = router;
-  if (started !== undefined) {
-    events.push({
-      at: started,
+  const soon = (one: SettingsRead, until: number) =>
+    until < one.written + HOUR_MS;
+  settingsRead.forEach((read, index) => {
+    const { result, written, file } = read;
+    const [before, next] = [settingsRead[index - 1], settingsRead[index + 1]] as (
+      | SettingsRead
+      | undefined
+    )[];
+    const add = (level: EventLevel, text: string) =>
+      events.push({ at: written, kind: "settings", level, text, where });
+    const again = before?.result === result && before.file === file;
+    const awaits = result === "missing" && next?.result === "applied" &&
+      soon(read, next.written);
+    if (written === started || again || awaits) starts.push(written);
+    if (again || awaits) return;
+    if (result === "missing") {
+      if (!soon(read, next?.written ?? lastLine(router))) {
+        add("look", "The settings file is missing.");
+      }
+      return;
+    }
+    if (result !== "applied") {
+      add(
+        "look",
+        result === "refused"
+          ? "The router refused its settings file, which has a fault."
+          : `The settings file is ${result}.`,
+      );
+      return;
+    }
+    if (written === started) return;
+    const arrived = before?.result === "missing" && soon(before, written);
+    const held: SettingsRead | undefined = arrived
+      ? settingsRead[index - 2]
+      : before;
+    if (arrived && (!held || held.file === file)) return;
+    add("notable", `The router took new settings.${changes(held, read)}`);
+  });
+  const days = byDay(starts, (at) => at).map((times): UsageEvent => {
+    const at = times[times.length - 1];
+    const often = times.length === 1
+      ? ""
+      : ` ${times.length} times on this day, the last time at ${clock(at)} UTC`;
+    return {
+      at,
       kind: "router",
       level: "notable",
-      text: "The router started. Its counts of the hour begin at zero.",
+      text: `The router started${often}. Its counts of the hour begin at zero.`,
       where,
-    });
-  }
-  const heard = router.hours.at(-1)?.written ?? 0;
-  settingsRead.forEach((read, index) => {
-    const { result, written } = read;
-    // A router that starts says that the file is missing until it arrives.
-    const arrival = started !== undefined && written < started + HOUR_MS;
-    const until = settingsRead[index + 1]?.written ?? heard;
-    if (arrival && result === "applied") return;
-    if (arrival && result === "missing" && until < written + HOUR_MS) return;
-    const applied = result === "applied";
-    events.push({
-      at: written,
-      kind: "settings",
-      level: applied ? "notable" : "look",
-      text: applied
-        ? `The router took new settings.${
-          changes(settingsRead[index - 1], read)
-        }`
-        : result === "refused"
-        ? "The router refused its settings file, which has a fault."
-        : `The settings file is ${result}.`,
-      where,
-    });
+    };
   });
-  return events;
+  return [...days, ...events];
 }
+
+const routerEvents = (router: Router): UsageEvent[] => [
+  ...stretches(router).map((stretch) => stretchEvent(stretch, router.name)),
+  ...settingsEvents(router),
+];
 
 const tokens = (count: number) => `${groupDigits(count)} tokens`;
 
-function ceilingEvent(one: AiCeiling): UsageEvent {
-  const who = capital(serviceName(one.service));
-  const reached = one.kind === "reached";
-  const share = Math.floor(100 * one.tokens / one.ceiling);
-  const effect = !reached
-    ? ""
-    : one.refusing
-    ? " Further calls are refused until 00:00 UTC."
-    : " The limit only reports, so calls go on.";
-  return {
-    at: one.at,
+/** When a service came near its ceiling in one run and day, and reached it. */
+function ceilingEvents({ service, near, reached }: AiTotal): UsageEvent[] {
+  const who = capital(serviceName(service));
+  const event = (at: number, level: EventLevel, text: string): UsageEvent => ({
+    at,
     kind: "ai",
-    level: reached ? "look" : "notable",
-    text: reached
-      ? `${who} reached the daily limit of ${tokens(one.ceiling)}.${effect}`
-      : `${who} used ${share}% of the daily limit of ${tokens(one.ceiling)}.`,
+    level,
+    text,
     where: "AI counter",
     link: WHICH_SERVICE,
-  };
+  });
+  return [
+    ...near
+      ? [event(
+        near.at,
+        "notable",
+        `${who} used ${
+          Math.floor(100 * near.tokens / near.ceiling)
+        }% of the daily limit of ${tokens(near.ceiling)}.`,
+      )]
+      : [],
+    ...reached
+      ? [event(
+        reached.at,
+        "look",
+        `${who} reached the daily limit of ${tokens(reached.ceiling)}. ${
+          reached.refusing
+            ? "Further calls are refused until 00:00 UTC."
+            : "The limit only reports, so calls go on."
+        }`,
+      )]
+      : [],
+  ];
 }
 
 export function aiEvents(usage: AiUsage): UsageEvent[] {
-  const events = usage.ceilings.map(ceilingEvent);
+  const events = usage.days.flatMap(({ totals }) =>
+    [...totals.values()].flatMap(ceilingEvents)
+  );
   const where = "AI counter";
+  let previous = 0;
   for (const { run, at } of usage.starts) {
     events.push({
       at,
@@ -223,7 +262,8 @@ export function aiEvents(usage: AiUsage): UsageEvent[] {
       text: "The counter started. Its totals of the day begin at zero.",
       where,
     });
-    const last = usage.days.findLast((day) => day.run === run - 1);
+    const last = usage.days.findLast((day) => day.run === previous);
+    previous = run;
     if (last && !last.final) {
       events.push({
         at,
@@ -241,7 +281,7 @@ export function aiEvents(usage: AiUsage): UsageEvent[] {
     if (all) {
       const ended = day.written >= day.ends;
       const which = ended
-        ? new Date(day.ends - 1).toISOString().slice(0, 10)
+        ? dayOf(day.ends - 1)
         : "the day so far";
       const refused = all.refused > 0
         ? ` ${groupDigits(all.refused)} calls were refused by the limit on all services.`
@@ -274,21 +314,22 @@ export function usageEvents(
   routers: RouterUsage | undefined,
   ai: AiUsage | undefined,
 ): UsageEvent[] {
-  const damaged = [
-    ...(routers?.damaged ?? []).map((at) => ({ at, where: "router reports" })),
-    ...(ai?.damaged ?? []).map((at) => ({ at, where: "AI counter" })),
-  ].map(({ at, where }): UsageEvent => ({
-    at,
-    kind: where === "AI counter" ? "ai" : "router",
-    level: "look",
-    text: "A line of a report arrived damaged and was left out.",
-    where,
-  }));
+  const damaged = (times: readonly number[], kind: string, where: string) =>
+    byDay(times, (at) => at).map((day): UsageEvent => ({
+      at: day[day.length - 1],
+      kind,
+      level: "look",
+      text: day.length === 1
+        ? "A line of a report arrived damaged and was left out."
+        : `${groupDigits(day.length)} lines of reports arrived damaged on this day and were left out.`,
+      where,
+    }));
   return [
     ...(routers?.deployments ?? []).flatMap((one) =>
-      one.routers.flatMap(routerEventsOf)
+      one.routers.flatMap(routerEvents)
     ),
     ...(ai ? aiEvents(ai) : []),
-    ...damaged,
+    ...damaged(routers?.damaged ?? [], "router", "router reports"),
+    ...damaged(ai?.damaged ?? [], "ai", "AI counter"),
   ].sort((a, b) => b.at - a.at);
 }

@@ -18,6 +18,7 @@ import {
   humanBytes,
   lastWritten,
   type RecentUsage,
+  RESOURCES,
   type Router,
   type Totals,
   totals,
@@ -218,10 +219,15 @@ const STYLES = `
   .legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}
   code{font-size:11px}`;
 
+/** The names in the journal of what this page calls otherwise. */
+const JOURNAL_NAMES = Object.entries(RESOURCES)
+  .map(([resource, name]) => `${name} are <code>${resource}</code>`)
+  .join(", ");
+
 const WHO = `<div class="note">The reports name nobody. The journal of the
   router's host does (<code>journalctl -u memory-router-link</code>). For an
   hourly limit, look for <code>memory-router-usage-ceiling</code> with the same
-  hour, scope and resource. For a limit on connections, look for
+  hour, scope and resource. There, ${JOURNAL_NAMES}. For a limit on connections, look for
   <code>memory-router-client</code> with the reason
   <code>key-connection-rate</code> or <code>key-connections-open</code>. The
   infra repository's <a href="https://github.com/commonfabric/infra/blob/main/memory-router/README.md#reading-the-usage-reports">memory-router/README.md</a>
