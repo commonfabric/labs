@@ -1606,7 +1606,10 @@ impl BrowserBindings {
                 &run,
                 (policy.instance, policy.partition),
                 dictionary,
-                peer.map_or(client::Told::Nothing, |peer| peer.told()),
+                client::ListDelivery {
+                    told: peer.map_or(client::Told::Nothing, |peer| peer.told()),
+                    bytes: commonfabric_core_abi::list_change_bytes,
+                },
             );
             if let Some(changes) = returned {
                 self.session_results.insert(
@@ -1995,11 +1998,14 @@ impl BrowserBindings {
             read.labels,
             &demand.relations,
         )?;
-        rows.extend(
-            demand
-                .holds
-                .deliver(&query, &verified, &mut projected, false, None)?,
-        );
+        rows.extend(demand.holds.deliver(
+            &query,
+            &verified,
+            &mut projected,
+            false,
+            None,
+            read.worlds,
+        )?);
         rows.extend(demand.prediction_rows(
             Release {
                 plan: &verified,
@@ -2420,6 +2426,7 @@ impl BrowserBindings {
                         &mut current,
                         reset.is_some() || unavailable,
                         Some((&peer.recipient, sub)),
+                        worlds,
                     )?;
                     mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();

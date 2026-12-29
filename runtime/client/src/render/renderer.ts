@@ -1,6 +1,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { eventPlace } from "./place.ts";
 import {
   ownsActivationPath,
   type PressRefusal,
@@ -1714,7 +1715,14 @@ export class Renderer {
     const names = event.type === "cf-selection-change"
       ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
       : payloadNames;
+    const place = !element.localName.includes("-") &&
+        names.some((name) => name === "fractionX" || name === "fractionY")
+      ? eventPlace(element, event)
+      : undefined;
     const payload = Object.fromEntries(names.flatMap((name) => {
+      if (place && (name === "fractionX" || name === "fractionY")) {
+        return [[name, place[name]] as const];
+      }
       const value = payloadValue(
         this.#options.components,
         element,
@@ -1910,10 +1918,6 @@ function payloadValue(
   name: string,
 ) {
   if (!element.localName.includes("-")) {
-    if (
-      event.type === "pointermove" && (name === "x" || name === "y") &&
-      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
-    ) return event[name];
     return enteredValue(element, event, name);
   }
   if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {

@@ -3,8 +3,8 @@
 import {
   DeploymentUnavailable,
   newestBuild,
-  reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "@commonfabric/client";
 import {
   type Bytes,
@@ -235,6 +235,7 @@ export class RowSession {
   >();
   #wake?: () => void;
   #paused = false;
+  #leaving = false;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
 
@@ -330,6 +331,14 @@ export class RowSession {
   /** Whether the session has stopped taking actions. */
   get paused() {
     return this.#paused;
+  }
+
+  /**
+   * Whether the page is being replaced, after the unconfirmed actions were
+   * stored or the person chose to go on without them.
+   */
+  get leaving() {
+    return this.#leaving;
   }
 
   /** Registers the mounted view's settlement check while receipts are pending. */
@@ -621,14 +630,24 @@ export class RowSession {
     return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
   }
 
-  /** Freezes submissions until replacement or a failed verification. */
-  async end(message: EndSession) {
+  /** Loads the page again for an end that asks for an update of the page. */
+  end(message: EndSession) {
     if (
-      this.#paused ||
-      (message.kind === "closing"
+      message.kind === "closing"
         ? message.reason !== "features"
-        : message.reason !== "update-required")
-    ) return false;
+        : message.reason !== "update-required"
+    ) return Promise.resolve(false);
+    return this.reload();
+  }
+
+  /**
+   * Stores the unconfirmed actions and loads the newest build in place of the
+   * page, which sends them again. Freezes submissions until replacement or a
+   * failed verification. Returns false if the session has stopped taking
+   * actions.
+   */
+  async reload() {
+    if (this.#paused) return false;
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -637,14 +656,18 @@ export class RowSession {
         this.#deployment,
         this.#peer.buildScope,
       );
-      return await reloadForUpdate(
-        message,
+      await storeThenReload(
         this.#store,
-        () => this.#peer.replace(build),
+        () => {
+          this.#leaving = true;
+          this.#peer.replace(build);
+        },
         (actions, proceed) => this.#peer.warn(actions, proceed),
       );
+      return true;
     } catch (error) {
       this.#paused = false;
+      this.#leaving = false;
       throw error;
     }
   }

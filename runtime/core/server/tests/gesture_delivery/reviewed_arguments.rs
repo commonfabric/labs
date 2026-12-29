@@ -104,11 +104,15 @@ impl Press {
 
     /// Signs the press for the page on which the person made it, and returns
     /// the server's answer.
-    async fn arrive(mut self, app: &mut Harness) -> Outcome {
+    async fn arrive(self, app: &mut Harness) -> Outcome {
+        self.sign(app, json!({})).await
+    }
+
+    async fn sign(mut self, app: &mut Harness, inputs: serde_json::Value) -> Outcome {
         let id = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).unwrap();
         let event = self.submission.event.as_mut().expect("an event");
         let instance = id(&event.instance);
-        let owning_row = id(event.owning_row.as_deref().expect("the pressed row"));
+        let owning_row = event.owning_row.as_deref().map(id).unwrap_or(instance);
         let template_hash = self.review["templateHash"].as_str().unwrap();
         let node = self.review["node"].as_u64().unwrap();
         let request = Review {
@@ -146,7 +150,7 @@ impl Press {
             "owning_row": hex(&owning_row),
             "positions": positions,
             "disclosed_digest": hex(&content_hash(&serde_json::to_vec(&disclosed).unwrap())),
-            "user_inputs": {},
+            "user_inputs": inputs,
             "nonce": hex(&nonce),
             "gesture_time": now.as_millis() as u64,
         })
@@ -201,6 +205,59 @@ async fn sends(app: &mut Harness, press: Press, text: &str) {
     let committed = matches!(outcome, Outcome::Committed { .. });
     assert!(committed, "{text}: {outcome:?}");
     assert_eq!(sent(app), text);
+}
+
+#[tokio::test]
+async fn a_reviewed_press_sends_exactly_the_place_the_person_signed() {
+    use commonfabric_core_store::schema::Value;
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI} from "@commonfabric/pattern-language";
+type State = { sent: TrustedActionWrite<Default<string, "">, typeof send, "Send", "Card"> };
+const send = handler<{ fractionX?: number }, State>((e, s) => {
+  s.sent = e.fractionX === undefined ? "keyboard" : `at ${e.fractionX}`;
+});
+export default pattern((s: PatternState<State>) => ({
+  sent: s.sent,
+  [UI]: <main>
+    <button data-ui-pattern="Card" data-ui-event-integrity="Card" data-ui-action="Send"
+      onClick={send(s)}>Send</button>
+    <b>{s.sent}</b>
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let press = Press::new(&mut app);
+    sends(&mut app, press, "keyboard").await;
+    let pointed = |app: &mut Harness, fraction: f64| {
+        let mut press = Press::new(app);
+        let fields = [(0, Value::Number(fraction.to_bits()))].into();
+        press.submission.event.as_mut().unwrap().arguments =
+            commonfabric_core_abi::space::arguments(&fields).unwrap();
+        press
+    };
+    let signed = json!({"fractionX":"0.25"});
+    for (pointer, inputs) in [
+        (None, signed.clone()),
+        (Some(0.25), json!({})),
+        (Some(0.25), json!({"fractionX":"0.5"})),
+        (Some(-0.0), json!({"fractionX":"0"})),
+        (Some(1.25), json!({"fractionX":"1.25"})),
+    ] {
+        let press = if let Some(value) = pointer {
+            pointed(&mut app, value)
+        } else {
+            Press::new(&mut app)
+        };
+        let outcome = press.sign(&mut app, inputs).await;
+        let Outcome::Refused { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(reason.class(), ReasonClass::Evidence);
+        assert_eq!(sent(&app), "keyboard");
+    }
+    let outcome = pointed(&mut app, 0.25).sign(&mut app, signed).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    assert_eq!(sent(&app), "at 0.25");
+    app.shutdown().await;
 }
 
 #[tokio::test]

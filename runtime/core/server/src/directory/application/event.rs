@@ -3842,7 +3842,10 @@ impl Execution<'_> {
                         &run,
                         (policy.instance, policy.partition),
                         &mut labels,
-                        peer.map_or(client::Told::Nothing, |peer| peer.verified.told()),
+                        client::ListDelivery {
+                            told: peer.map_or(client::Told::Nothing, |peer| peer.verified.told()),
+                            bytes: commonfabric_core_abi::list_change_bytes,
+                        },
                     )
                 })
                 .flatten();

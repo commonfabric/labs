@@ -539,7 +539,7 @@ fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
     let space = created["address"].as_str().unwrap();
     let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s)=>{if(s.items.length===0)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
     fs::write(s.dir.path().join("names.tsx"), source).unwrap();
     for command in ["check", "save"] {

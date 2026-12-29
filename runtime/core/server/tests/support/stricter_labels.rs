@@ -149,6 +149,29 @@ pub(super) fn holds(bytes: &[u8], text: &str) -> bool {
     holds(&units) || holds(text.as_bytes())
 }
 
+/// What a browser of person `reader` gets for `view`, if it opens.
+pub(super) async fn page(
+    server: &Server,
+    reader: u8,
+    branch: Option<u64>,
+    target: Space,
+    view: u32,
+) -> Option<Vec<u8>> {
+    let request = subscription(target.0, target.1, view);
+    let request = ClientMessage::decode(&request).unwrap();
+    let url = format!("ws://{}/ws", server.addr);
+    let mut browser = socket::authenticate_url(url, reader).await;
+    let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
+    match ServerMessage::decode(&bytes).unwrap() {
+        ServerMessage::First(_) => Some(bytes.to_vec()),
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound | Refusal::Refused,
+            ..
+        }) => None,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Installs `source` in the space with this number, as its `root` or beside it.
 /// Returns the instance, its lock, and the directory of the space.
 async fn install(
@@ -239,19 +262,7 @@ impl Shelf {
         target: Space,
         view: u32,
     ) -> Option<Vec<u8>> {
-        let request = subscription(target.0, target.1, view);
-        let request = ClientMessage::decode(&request).unwrap();
-        let url = format!("ws://{}/ws", self.server.addr);
-        let mut browser = socket::authenticate_url(url, reader).await;
-        let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
-        match ServerMessage::decode(&bytes).unwrap() {
-            ServerMessage::First(_) => Some(bytes.to_vec()),
-            ServerMessage::Refusal(RefusalMessage {
-                reason: Refusal::NotFound | Refusal::Refused,
-                ..
-            }) => None,
-            other => panic!("{other:?}"),
-        }
+        page(&self.server, reader, branch, target, view).await
     }
 
     /// Lets the other person fork branches, which only an owner of the space can.

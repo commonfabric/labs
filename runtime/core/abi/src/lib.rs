@@ -72,6 +72,7 @@ pub use browser::server::{
 pub use browser::server::{join_frame_identifiers, join_frame_policies};
 #[cfg(feature = "tooling")]
 pub use browser::source;
+pub use browser::views::list_change_bytes;
 pub use browser::{NewRows, event_arguments, view_parameters};
 #[cfg(feature = "tooling")]
 pub use flows::check_flows;

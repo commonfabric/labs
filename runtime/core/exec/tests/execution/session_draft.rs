@@ -1221,6 +1221,14 @@ fn a_lost_session_answer_is_checked_with_current_access() {
     }
 }
 
+/// Exercises the row and label checks without a limit from the wire format.
+fn delivery(told: Told) -> ListDelivery {
+    ListDelivery {
+        told,
+        bytes: |_| Some(0),
+    }
+}
+
 /// CLIENT-54: a later event carries the value without its label, so a value
 /// goes to the tab only if every read of its field adds the same clauses again.
 #[test]
@@ -1279,7 +1287,7 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
                 &run,
                 (instance, 0),
                 &mut labels,
-                told,
+                delivery(told),
             )
         };
         let values = told(Told::Nothing).and_then(|changes| changes.fields);
@@ -1383,7 +1391,7 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
             &run,
             owner,
             &mut labels,
-            Told::Places,
+            delivery(Told::Places),
         )
         .unwrap();
         let [(REL, list)] = &changes.lists.unwrap()[..] else {
@@ -1404,7 +1412,15 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
             assert_eq!((&list.label, &list.steps[..]), (&Label::default(), &[][..]));
         }
         // A session with limits does not learn on what the handler branched.
-        let limited = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, Told::Rows);
+        let limited = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            delivery(Told::Rows),
+        );
         let step = limited.unwrap().lists.unwrap()[0].1.steps.first().cloned();
         let without = Creation {
             place: None,
@@ -1423,7 +1439,7 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
             &run,
             owner,
             &mut labels,
-            Told::Nothing,
+            delivery(Told::Nothing),
         );
         assert!(older.is_none_or(|changes| changes.lists.is_none()));
     }
@@ -1489,7 +1505,15 @@ fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
     };
     let mut told = |run: &Run| {
         let owner = ([9; 32], 0);
-        let changes = tab_changes(&plan, HANDLER, &world, run, owner, &mut labels, Told::Rows);
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            run,
+            owner,
+            &mut labels,
+            delivery(Told::Rows),
+        );
         changes.unwrap().lists.unwrap()
     };
     let of = |lists: &ListChanges, id| lists.iter().find(|(of, _)| *of == id).unwrap().1.clone();
@@ -1529,6 +1553,31 @@ fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
         assert!(list.steps.is_empty() && list.label == Label::default());
     }
 
+    // The encoder counts labels, row references and positions too. If it
+    // cannot give a size, the answer stays with the browser's own run.
+    for bytes in [
+        (|_: &ListChanges| Some(262_144)) as fn(&ListChanges) -> Option<usize>,
+        |_| Some(262_145),
+        |_| None,
+    ] {
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &both,
+            ([9; 32], 0),
+            &mut labels,
+            ListDelivery {
+                told: Told::Rows,
+                bytes,
+            },
+        );
+        assert_eq!(
+            changes.is_some_and(|c| c.lists.is_some()),
+            bytes(&lists) == Some(262_144)
+        );
+    }
+
     // An answer above the limit states no lists, and the page keeps its own run.
     let long = Value::Text("x".repeat(300_000).as_str().into());
     let set = Change::Set(key(REL, 0), KEY, Datum::new(long, public.clone()));
@@ -1540,7 +1589,7 @@ fn a_private_condition_shows_neither_in_a_constant_nor_in_another_list() {
         &much,
         ([9; 32], 0),
         &mut labels,
-        Told::Rows,
+        delivery(Told::Rows),
     );
     assert!(changes.is_none_or(|changes| changes.lists.is_none()));
 }
