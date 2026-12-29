@@ -255,6 +255,56 @@ export function writeObservation(entry: ObservationLabel): Bytes {
   return w.finish();
 }
 
+/** The most names in one notice, and the most UTF-8 bytes in one of them. */
+const maxLostNames = 8;
+const maxLostNameBytes = 128;
+
+/** What an event wrote and its commit did not keep. */
+export interface NotKept {
+  /** The names of the fields, as far as this session may have them. */
+  readonly fields: readonly string[];
+
+  /** Whether the event lost a value of a field that has no name here. */
+  readonly others: boolean;
+}
+
+function readNotKept(bytes: Bytes): NotKept {
+  if (!bytes.length) return { fields: [], others: true };
+  const r = new FrameReader(bytes, "payload");
+  const others = r.bool();
+  const fields = r.list(() => {
+    const name = r.blob();
+    if (!name.length || name.length > maxLostNameBytes) {
+      throw new RangeError("Invalid name of a dropped value");
+    }
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(name);
+  }, maxLostNames);
+  r.end();
+  if (!fields.length) throw new TypeError("Missing name of a dropped value");
+  return { fields, others };
+}
+
+function writeNotKept({ fields, others }: NotKept): Bytes {
+  if (!fields.length) {
+    if (!others) throw new TypeError("Missing name of a dropped value");
+    return new Uint8Array();
+  }
+  if (fields.length > maxLostNames) {
+    throw new RangeError("Too many names of dropped values");
+  }
+  const w = new FrameWriter("payload");
+  w.bool(others);
+  w.list(fields, (field) => {
+    const name = new TextEncoder().encode(field);
+    if (!name.length || name.length > maxLostNameBytes) {
+      throw new RangeError("Invalid name of a dropped value");
+    }
+    w.blob(name);
+  });
+  return w.finish();
+}
+
 /** Caller-visible part of a settled receipt. */
 export type Disposition =
   | {
@@ -265,6 +315,11 @@ export type Disposition =
     readonly opened?: string;
     readonly resultLabel?: ObservationLabel;
     readonly minted: readonly Minted[];
+    /**
+     * The commit dropped a value that the event wrote, because the instance
+     * runs an earlier version and the installed one has no such field.
+     */
+    readonly notKept?: NotKept;
   }
   | {
     readonly kind: "refused";
@@ -604,6 +659,11 @@ export function readResponse(frame: FrameReader): Response {
         ...reply,
         opened: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       };
+    } else if (tag === 4) {
+      if (reply.kind !== "committed" || reply.notKept) {
+        throw new TypeError("Unexpected notice of a dropped value");
+      }
+      reply = { ...reply, notKept: readNotKept(bytes) };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }
@@ -654,7 +714,12 @@ export function writeResponse(
     ? reply.detailLabel
     : undefined;
   const opened = reply.kind === "committed" ? reply.opened : undefined;
-  w.u32(Number(!!entry) + Number(opened !== undefined));
+  const notKept = reply.kind === "committed" ? reply.notKept : undefined;
+  w.u32(Number(!!entry) + Number(opened !== undefined) + Number(!!notKept));
+  if (notKept) {
+    w.u8(4);
+    w.blob(writeNotKept(notKept));
+  }
   if (opened !== undefined) {
     w.u8(3);
     w.blob(new TextEncoder().encode(opened));
