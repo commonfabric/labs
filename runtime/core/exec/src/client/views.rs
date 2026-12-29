@@ -66,6 +66,15 @@ fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode>
     })
 }
 
+/// Whether a page repeats a template over the rows of this view.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_list_view(plan: &ExecutablePlan, view: ViewId) -> bool {
+    plan.templates.values().any(|template| {
+        regions_and_lists(&template.root)
+            .any(|node| matches!(node, TemplateNode::List { view: list, .. } if *list == view))
+    })
+}
+
 fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
     regions_and_lists(root).filter_map(|node| match node {
         TemplateNode::List { window, .. } => Some(window),

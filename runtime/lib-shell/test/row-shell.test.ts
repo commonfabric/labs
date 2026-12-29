@@ -1354,6 +1354,19 @@ describe("Compiled-row shell", () => {
     expect(sent).toEqual(burst.map(encodeMessage));
   });
 
+  it("leaves room to unsubscribe the page and both parts at close", async () => {
+    const { original, events, sent } = run(disk());
+    await original.boot();
+    const burst = Array.from({ length: 30 }, (_, i) => ({
+      ...events[0],
+      clientEventId: i.toString(16).padStart(2, "0"),
+    }));
+    for (const event of burst) original.submit(event, "Step");
+    expect(sent).toHaveLength(16);
+    original.close(3);
+    expect(sent).toEqual(burst.slice(0, 27).map(encodeMessage));
+  });
+
   it("reports a failure to send the waiting events of a closing tab", async () => {
     const { original, peer, events } = run(disk());
     const reported: unknown[] = [];
