@@ -16,6 +16,8 @@ import {
   type RowTransport,
   type RowTransportListener,
 } from "../../src/mod.ts";
+import { didFromDigest } from "@commonfabric/identity/peer";
+import { formatAddress } from "../../src/address/mod.ts";
 import { key, setHole, template } from "../fixtures.ts";
 
 const empty = new Uint8Array();
@@ -48,6 +50,30 @@ const templates = [{
   }, [{ kind: "ComponentProperty", property: "value" }]),
   constants: new Map(),
 }];
+
+/** The page can also show a part before the first paint. */
+const overBudget = location.pathname === "/limit";
+const withPart = location.pathname === "/part" || overBudget;
+const member = new TextEncoder().encode(
+  "\x01" + formatAddress({
+    authority: { host: "shop.example", port: null },
+    space: didFromDigest(Uint8Array.fromHex(space)),
+    entity: { kind: "row", id: new Uint8Array(32).fill(5) },
+    tokens: [],
+  }),
+);
+const board = {
+  key: key(2, planHash),
+  definition: template({
+    kind: "Fragment",
+    children: [{ kind: "MemberView", member: 0, interface: 0, view: 0 }],
+  }, [{ kind: "ComponentProperty", property: "member" }]),
+  constants: new Map(),
+};
+
+/** Subscription numbers released when the core replaces the drawing. */
+export const retired: number[] = [];
+let part: number | undefined;
 
 /** The templates whose address the page has asked for, by request. */
 export const located: (readonly InstanceRef[])[] = [];
@@ -123,10 +149,23 @@ const transport: RowTransport = {
   send(bytes) {
     const message = decodeClientMessage(bytes);
     if (message.kind === "editor") requests.push(message.action);
+    if (message.kind === "unsubscribe") retired.push(message.subId);
+    if (message.kind === "window") {
+      queueMicrotask(() =>
+        listener.receive(encodeMessage({
+          kind: "refusal",
+          subId: message.subId,
+          requestId: message.requestId,
+          seq: 3n,
+          reason: "refused",
+        }))
+      );
+    }
     if (message.kind === "subscribe") {
+      if (message.page) part = message.subId;
       const first: FirstMessage = {
         kind: "first",
-        seq: 1n,
+        seq: message.page ? 2n : 1n,
         subId: message.subId,
         requestId: message.requestId,
         positions: { space: 1n, user: 1n },
@@ -135,7 +174,20 @@ const transport: RowTransport = {
         plans: empty,
         identifiers: empty,
         labels: empty,
-        changes: payload({ templates, changes: screen(1, "Drawn") }),
+        changes: message.page ? undefined : withPart
+          ? payload({
+            templates: [board],
+            changes: [
+              {
+                kind: "Mount",
+                instance: 1,
+                templateKey: board.key,
+                parent: { kind: "root", subId: 1 },
+              },
+              setHole(1, 0, member),
+            ],
+          })
+          : payload({ templates, changes: screen(1, "Drawn") }),
       };
       queueMicrotask(() => listener.receive(encodeMessage(first)));
     }
@@ -150,7 +202,14 @@ const host = new RowClientHost({
   transport,
   sessionId: "a4".repeat(32),
   core: {
-    deliver: () => reply(),
+    deliver() {
+      if (!part || !overBudget) return reply();
+      const writer = new FrameWriter();
+      writer.u8(1);
+      writer.blob(new TextEncoder().encode("limit_exceeded"));
+      writer.blob(new TextEncoder().encode("plan-bytes 33554432"));
+      return writer.finish();
+    },
     submit: () => reply(),
     tick: () => reply(staged),
     unsubscribe: () => reply(),
@@ -168,6 +227,7 @@ const host = new RowClientHost({
       return () => clearTimeout(timer);
     },
   },
+  onSubscriptionRefused: () => reports.push("page refusal"),
   onError: (error) => reports.push(String(error)),
   onRenderIssues: (issues) => reports.push(issues),
   onUnsavedText: (notice) => reports.push(notice.textContent),
@@ -193,10 +253,35 @@ export function render(text?: string) {
       { kind: "Unmount", instance: 0 },
       ...screen(1, text),
     ];
+    if (part !== undefined) {
+      // The same paint includes the first drawing of the part being removed.
+      changes.push({
+        kind: "Mount",
+        instance: 2,
+        templateKey: editorKey,
+        parent: { kind: "root", subId: part },
+      }, setHole(2, 0, "Removed"));
+    }
     staged = { templates, changes };
   }
   paint!();
 }
 
+/** Draws the part and asks for a different window of it. */
+export function changeWindow() {
+  staged = {
+    templates,
+    changes: [{
+      kind: "Mount",
+      instance: 2,
+      templateKey: editorKey,
+      parent: { kind: "root", subId: part! },
+    }, setHole(2, 0, "Current")],
+  };
+  paint!();
+  host.window(part!, { cursor: empty, count: 5 });
+}
+
 /** Whether the page waits for the core's first frame. */
-export const waits = () => paint !== undefined;
+export const waits = () =>
+  paint !== undefined && (!withPart || part !== undefined);

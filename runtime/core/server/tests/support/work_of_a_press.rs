@@ -137,7 +137,7 @@ struct Pages {
 
 impl Pages {
     /// Installs a pattern as an instance beside the root.
-    async fn install(source: &str) -> Self {
+    async fn install(source: &str, parts: bool) -> Self {
         let (mut desk, root) = Desk::rooted(PAGE).await;
         let app = desk.install(source).await;
         let n = desk.next();
@@ -145,7 +145,19 @@ impl Pages {
         commit(&mut desk.owner, desk.space, n, everyone).await;
         let url = format!("ws://{}/ws", desk.server.addr);
         Self {
-            tab: socket::authenticate_url(url, 1).await,
+            tab: if parts {
+                socket::open_with_features(
+                    url,
+                    1,
+                    socket::browser(),
+                    None,
+                    vec!["base".into(), "parts".into(), "list-reason".into()],
+                )
+                .await
+                .0
+            } else {
+                socket::authenticate_url(url, 1).await
+            },
             desk,
             root,
             app,
@@ -231,9 +243,16 @@ async fn frame(tab: &mut Socket) -> FrameMessage {
 
 /// Counts each press on a page with `items` items that `others` have open.
 #[tokio::main]
-async fn count(log: &Path, source: &str, presses: &[&str], items: u64, others: u64) -> Vec<Counts> {
+async fn count(
+    log: &Path,
+    source: &str,
+    presses: &[&str],
+    items: u64,
+    others: u64,
+    parts: bool,
+) -> Vec<Counts> {
     fs::write(log, []).unwrap();
-    let mut pages = Pages::install(source).await;
+    let mut pages = Pages::install(source, parts).await;
     let page = pages.app.address;
     pages.fill(items).await;
     let mut events = Vec::new();
@@ -268,7 +287,7 @@ async fn count_typing(log: &Path, items: u64) -> Vec<Counts> {
         }
     });
     fs::write(log, []).unwrap();
-    let mut pages = Pages::install(typed_fields::EDITORS).await;
+    let mut pages = Pages::install(typed_fields::EDITORS, false).await;
     pages.fill(items).await;
     ROWS_LOADED.store(0, Relaxed);
     pages.open(0).await;
@@ -393,21 +412,31 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
     let titles = cards_page("entry.title");
     let page = ("a page that lists cards", "card");
     measure(&mut found, &presses, page, [10, 100], |n| {
-        count(log, &titles, &presses, n, 0)
+        count(log, &titles, &presses, n, 0, false)
     });
     let presses = ["hit", "note", "like", "add"];
     let numbers = cards_page("entry.card.likes");
     let page = ("a page that shows a number of each card", "card");
     measure(&mut found, &presses, page, [10, 100], |n| {
-        count(log, &numbers, &presses, n, 0)
+        count(log, &numbers, &presses, n, 0, false)
     });
+    let shown = cards_page("entry.card");
+    for (parts, name) in [
+        (false, "a page that draws cards"),
+        (true, "a page that opens cards"),
+    ] {
+        let presses = ["hit", "note", "add"];
+        measure(&mut found, &presses, (name, "card"), [10, 100], |n| {
+            count(log, &shown, &presses, n, 0, parts)
+        });
+    }
     let presses = ["hit", "add"];
     measure(
         &mut found,
         &presses,
         ("a page of rows", "row"),
         [10, 100],
-        |n| count(log, ROWS, &presses, n, 0),
+        |n| count(log, ROWS, &presses, n, 0, false),
     );
     measure(
         &mut found,
@@ -425,7 +454,7 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
         &["hit"],
         ("an open page", "other person"),
         [1, 4],
-        |n| count(log, ROWS, &["hit"], 10, n),
+        |n| count(log, ROWS, &["hit"], 10, n, false),
     );
 
     let accepted: BTreeMap<String, Accepted> =

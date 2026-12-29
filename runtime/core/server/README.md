@@ -246,15 +246,16 @@ booleans, arrays and objects. For example,
 `CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
 `CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
 individual lists. By default, the server requires `base` and offers `base`,
-`acts-for-write-bound`, `lock-edits`, `d52-compact`, `first-view`,
+`acts-for-write-bound`, `lock-edits`, `d52-compact`, `first-view`, `held-plans`,
 `editor-occurrence` and `event-provenance`. Include `first-view` in a custom
 offer list to let an engine request a view during the handshake, and
 `editor-occurrence` to let people type in shared editors in an instance's own
 view, including its conditions and lists, even when another page shows that
 instance. Editors in patterns that the view applies stay read-only. With
-`event-provenance`, sessions state where the values of an event are from. Use
-`CF_CREATION_FILE` to select a policy file or `CF_CREATION` to supply the policy
-as JSON.
+`event-provenance`, sessions state where the values of an event are from.
+Include `held-plans` to let a browser name the plans that it kept, so that the
+server does not send their bytes again. Use `CF_CREATION_FILE` to select a
+policy file or `CF_CREATION` to supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
@@ -312,10 +313,11 @@ space. The server appends one JSON line for each request: its kind (`subscribe`,
 `window`, `event` or `other`), its time in `micros` from acquiring the worker
 with the space turn held to its outcome (including wake and any wait for an
 engine worker, excluding waits for the turn and the lookup queue), the
-`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
-the space's projection reader while the request was served, and under `writer`
-the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection and auxiliary
+`rows_read`, `rows_decoded`, `pages_read` and `read_steps` (SQLite virtual
+machine instructions in read statements) that the store binding counted on the
+space's projection reader while the request was served, and under `writer` the
+`rows_read`, `read_steps`, `pages_read`, `bytes_read`, `bytes_written`, `syncs`
+and `transactions` it counted on the space's writer connection and auxiliary
 projection readers. `projections` is how often the server collected the rows of
 an instance of the space with `project_with()`. It includes the instances that a
 page refers to. It does not grow with the pages that other people have open. A

@@ -99,7 +99,6 @@ only a part of the change needs it.
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 4.1 | `Observed`, `computed`, `passed_on` |  |  |  |
 | 2.1 | The atom `Space` |  |  |  |
-| 2.5a | The store takes a copy of any size |  |  |  |
 | 7.5 | A dialog's approval is evidence |  |  |  |
 | 11.2 | Remove what no deployment sets |  |  |  |
 | 11.3 | Agents are named as the writer |  |  |  |
@@ -119,7 +118,7 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 5.1 | A role belongs to a write |  |  | A reader's act sends no request until 6.2a. The test of labs#11113 stays green |
+| 5.1 | A role belongs to a write |  |  | A reader's act sends no request until 6.2b. The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn |  |  |  |
 | 1.2 | A page says why it did not open |  |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
@@ -127,7 +126,7 @@ Changes 1.5, 4.6 and 13.1 edit `state.rs`. Land them in that order.
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.1b | The log states `role`, `session` and `unsupported` | a release that reads them, on every deployment |  | An event that is sent again gets `policy` in their place |
 | 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
-| 6.2a | The label decides; requests count per person |  | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
+| 6.2c | A search by meaning works on a server |  |  | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 6.7 | The agent queue is the outbox |  |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
@@ -159,8 +158,8 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 5.3 | Events that depend on earlier events | 5.2 |  |  |
 | 5.4a | Calls, on the server | 5.3, [labs#10985](https://github.com/commonfabric/labs/pull/10985) |  |  |
-| 6.2b | The role follows from where the answer is written | 6.2a, 5.1 | specs#166 |  |
-| 6.5 | The harness states services | 6.2a | specs#166 | Whoever runs a harness changes its configuration |
+| 6.2b | The role follows from where the answer is written | 5.1 | specs#166 |  |
+| 6.5 | The harness states services |  | specs#166 | Whoever runs a harness changes its configuration |
 | 8.3 | Evidence decides, not the session | 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
@@ -174,7 +173,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from |
-| 2.5 | A write keeps the label of its value | 2.3a, 2.5a, 2.5b, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
+| 2.5 | A write keeps the label of its value | 2.3a, 2.5b, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.5 | Collaborative text in the directory | 5.2 |  |  |
@@ -305,7 +304,7 @@ The plans rely on these, and nobody has verified them:
    with two servers.
 5. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
-6. 6.2a, 6.5, 6.6 and 8.6: which entries the servers of the team have under
+6. 6.2c, 6.5, 6.6 and 8.6: which entries the servers of the team have under
    `sinks`, and that a harness there still starts.
 7. 10.5: which deployed spaces have an entry `everyone: sender` or a named
    sender. Their patterns have to declare the verb `"anyone"` first, or they

@@ -106,6 +106,18 @@ jobs:
             tasks/add-topics-engine-benchmarks.ts \
             "$RUNNER_TEMP/topics-figures.jsonl" bench-results/results.json
 
+      # How the information-flow check of a write grows with the number of
+      # different labels among the rows that the write reads.
+      - name: 🏋️ Time the information-flow check
+        timeout-minutes: 15
+        run: |
+          cargo run --manifest-path runtime/core/Cargo.toml --release --locked \
+            -p commonfabric-core-workloads --example gate-a -- labels \
+            > "$RUNNER_TEMP/labels.jsonl"
+          deno run --allow-read --allow-write \
+            tasks/add-label-check-benchmarks.ts \
+            "$RUNNER_TEMP/labels.jsonl" bench-results/results.json
+
       # What a pattern's author waits for, with release builds of cf, its server
       # and the compiler. The Topics page below uses the same builds.
       - name: 🏋️ Time compiling and installing patterns
@@ -132,7 +144,7 @@ jobs:
         run: |
           deno task bench-row-demos --suite topics --only browser \
             --topics-sizes 4800 --rtt-ms 28 --mbps 15 --iterations 7 \
-            --history "$RUNNER_TEMP/topics.jsonl"
+            --shell --history "$RUNNER_TEMP/topics.jsonl"
           deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
             "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
 

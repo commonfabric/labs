@@ -234,7 +234,7 @@ The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 | Hold an action for a person's review | EFFECT-45, IDENT-15, CLIENT-65 | The tool call is stored as a proposal, the session carries no evidence, and a person's gesture in the shell commits it. |
 | Make, name, and revise an instance | LIFE-54, LIFE-59, IDENT-15, LIFE-69, ADDR-17 | A session whose scope holds the `owner` role saves a bundle, a `writer` sends `instantiate`, and `name` is refused where the name is bound. |
 | List and remove what the agent made | LIFE-68, LIFE-69 | A session whose scope holds the `owner` role reads `instances`, which states the principal that made each one, and that principal or an owner sends `remove`. |
-| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, checked against the sink's ceiling, with a key that an event delivered again reproduces. |
+| Start a task from a pattern | EFFECT-48, EFFECT-8, EFFECT-9, EFFECT-10 | A handler enqueues one request to the harness's sink, if the person may send it to that sink, with a key that an event delivered again reproduces. |
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |

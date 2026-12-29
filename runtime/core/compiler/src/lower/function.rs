@@ -1200,20 +1200,8 @@ impl<'a> Lower<'a, '_> {
                         "unsupported handler context member",
                     ));
                 }
-                let ty = self.ty(TypeDef::Time);
-                let time = f.push(
-                    ty,
-                    Operation::Context {
-                        value: ContextValue::Time,
-                    },
-                    trace,
-                );
-                let number = self.ty(TypeDef::Number);
-                let seconds = f.push(
-                    number,
-                    Operation::ContextNumber { value: time.id },
-                    time.trace,
-                );
+                let seconds = self.event_seconds(f, trace);
+                let number = seconds.ty;
                 if name == "time" {
                     return Ok(seconds);
                 }
@@ -1590,6 +1578,24 @@ impl<'a> Lower<'a, '_> {
             value: value.id,
         });
         Ok(())
+    }
+
+    /// Reads the event clock shared by all calls in one handler.
+    pub(super) fn event_seconds(&mut self, f: &mut Frame, trace: Trace) -> Value {
+        let ty = self.ty(TypeDef::Time);
+        let time = f.push(
+            ty,
+            Operation::Context {
+                value: ContextValue::Time,
+            },
+            trace,
+        );
+        let number = self.ty(TypeDef::Number);
+        f.push(
+            number,
+            Operation::ContextNumber { value: time.id },
+            time.trace,
+        )
     }
 
     pub(super) fn literal(&mut self, f: &mut Frame, t: TypeDef, v: Literal) -> Value {

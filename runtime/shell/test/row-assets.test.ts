@@ -3279,3 +3279,114 @@ it("refuses a reviewed press if a value that it sends has changed", () =>
     false,
     [ORDER],
   ));
+
+it("uses the browser clock until a timestamped row commits or is refused", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const hold = await holdGestures(page);
+    const address = await install(
+      "runtime/shell/test/event-clock.fixture.tsx",
+      "root",
+    );
+    await writer(address);
+    await open(address);
+    const click = (name: string) =>
+      page.getByRole("button", { name, exact: true }).click();
+    await click("Start");
+    await settled(page);
+    const start = Number(await page.locator("main i").innerText());
+    const marker = `Marker ${start - 1000}`;
+    const now = start - 3000;
+    await page.clock.setFixedTime(now);
+    const notes = page.getByRole("paragraph");
+    await hold(() => click("Add"), async () => {
+      await page.getByText(`Note ${now}`, { exact: true }).waitFor();
+      expect(await notes.allTextContents()).toEqual([`Note ${now}`, marker]);
+    });
+    const confirmed = await notes.allTextContents();
+    expect(confirmed).toEqual([marker, expect.stringMatching(/^Note \d+$/)]);
+    expect(Number(confirmed[1].slice(5))).toBeGreaterThanOrEqual(start);
+    await hold(() => click("Early entry"), async () => {
+      await page.getByText(`Early ${now}`, { exact: true }).waitFor();
+    });
+    expect(await page.getByRole("alert").innerText()).toBe(
+      "The pattern says: Too late",
+    );
+    expect(await notes.allTextContents()).toEqual(confirmed);
+  }));
+
+it("draws a checklist row, its editor and the counts before the reply", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const hold = await holdGestures(page);
+    const address = await install(
+      "patterns/product/primitives/check-list/main.tsx",
+      "root",
+    );
+    await writer(address);
+    await open(address);
+    const input = page.getByLabel("New item", { exact: true });
+    const title = page.getByLabel("Title of Milk", { exact: true });
+    const status = page.locator('p[role="status"]');
+    await input.waitFor();
+    await input.fill("Milk");
+    await input.blur();
+    await settled(page);
+    await hold(
+      () => page.getByRole("button", { name: "Add", exact: true }).click(),
+      async () => {
+        await title.waitFor();
+        expect(await status.innerText()).toBe("1 left, 0 done");
+        await title.evaluate((element) =>
+          element.setAttribute("data-test-same", "")
+        );
+      },
+    );
+    expect(await title.getAttribute("data-test-same")).toBe("");
+    await hold(
+      () => page.getByLabel("Toggle 1: Milk", { exact: true }).click(),
+      async () => {
+        await page.getByText("0 left, 1 done", { exact: true }).waitFor();
+        expect(
+          await page.locator("cf-checkbox").evaluate((box) =>
+            Reflect.get(box, "checked")
+          ),
+        ).toBe(true);
+        expect(await title.count()).toBe(1);
+      },
+    );
+    await hold(
+      () => page.getByRole("button", { name: "Edit 1: Milk" }).click(),
+      async () => {
+        await page.locator('input[aria-label="Title of Milk"]:enabled')
+          .waitFor();
+        expect(await title.inputValue()).toBe("Milk");
+      },
+    );
+    await hold(
+      () => page.getByRole("button", { name: "Remove 1: Milk" }).click(),
+      async () => {
+        await title.waitFor({ state: "detached" });
+        expect(await status.innerText()).toBe("0 left, 0 done");
+      },
+    );
+    expect(await title.count()).toBe(0);
+    expect(await status.innerText()).toBe("0 left, 0 done");
+  }));
+
+it("draws a parent handler passed into an embedded button before the reply", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const hold = await holdGestures(page);
+    const address = await install(
+      "runtime/shell/test/child-verb.fixture.tsx",
+      "root",
+    );
+    await writer(address);
+    await open(address);
+    const message = page.getByText("s2 done ok", { exact: true });
+    await hold(
+      () => page.getByRole("button", { name: "Done", exact: true }).click(),
+      () => message.waitFor(),
+    );
+    expect(await message.count()).toBe(1);
+    await page.reload();
+    await message.waitFor();
+  }));
