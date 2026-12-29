@@ -8,13 +8,18 @@ fn main() {
     let (plan, _) = decode_hashed_executable(&bytes).unwrap();
     let api = &plan.interface;
     let name = |n: &ExportName| String::from_utf16(&n.current.to_utf16()).unwrap();
-    let offer = api
-        .verbs
-        .values()
-        .find(|v| name(&v.name) == "offer")
-        .unwrap();
-    assert_eq!(api.sender_handlers.len(), 1);
-    assert!(api.sender_handlers.contains(&offer.handler));
+    let handler = |verb: &str| {
+        api.verbs
+            .values()
+            .find(|v| name(&v.name) == verb)
+            .unwrap_or_else(|| panic!("Missing Home verb `{verb}`"))
+            .handler
+    };
+    let offer = handler("offer");
+    assert_eq!(
+        api.sender_handlers,
+        [offer, handler("ask"), handler("withdraw")].into()
+    );
     assert!(!api.outputs.values().any(|v| name(&v.name) == "verbRoles"));
     let mut relation = || {
         let id = RelationId(args.next().unwrap().parse().unwrap());
@@ -37,11 +42,8 @@ fn main() {
         assert_eq!(&plan.policies[&floor].confidentiality, owner);
         assert_eq!(private.existence, Some(floor));
     }
-    let accept = api
-        .verbs
-        .values()
-        .find(|v| name(&v.name) == "acceptOffer")
-        .unwrap();
-    assert!(api.owner_handlers.contains(&accept.handler));
-    println!("{}", offer.handler.0);
+    for verb in ["acceptOffer", "pruneQuestions"] {
+        assert!(api.owner_handlers.contains(&handler(verb)), "{verb}");
+    }
+    println!("{}", offer.0);
 }
