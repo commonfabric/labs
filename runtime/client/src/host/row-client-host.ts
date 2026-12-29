@@ -193,7 +193,11 @@ export interface RowClientHostOptions {
   readonly hasPendingReplay?: (wake: () => void) => boolean;
 
   /** Names the event of a gesture, with the time when the person made it. */
-  readonly onInvocation?: (clientEventId: string, madeAtMs: number) => void;
+  readonly onInvocation?: (
+    clientEventId: string,
+    madeAtMs: number,
+    controlName?: string,
+  ) => void;
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
@@ -1315,7 +1319,11 @@ export class RowClientHost {
           this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
         if (entered) entered.id = invocation.clientEventId;
-        this.#options.onInvocation?.(invocation.clientEventId, madeAt);
+        this.#options.onInvocation?.(
+          invocation.clientEventId,
+          madeAt,
+          event.controlName,
+        );
         const delivery = epoch === this.#recoveryEpoch
           ? shown.get(subId)
           : undefined;

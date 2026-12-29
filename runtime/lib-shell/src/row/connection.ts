@@ -295,7 +295,9 @@ export async function exchangeGenesis(
 ) {
   const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
   let deadline = performance.now() + maxWaitMs;
-  let late: Error = new Error("Space operation refused");
+  let late: Error = new Error(
+    "The server did not answer the space creation request.",
+  );
   let current = request;
   let fallbackId = request.requestId;
   while (true) {
@@ -317,14 +319,14 @@ export async function exchangeGenesis(
           retryAfterMs = reply.result.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
       if (reply.kind === "refusal") {
         if (reply.reason === "busy") {
           retryAfterMs = reply.retryAfterMs;
           break;
         }
-        throw new Error("Space operation refused");
+        throw new Error("The server declined to create this space.");
       }
     }
     if (!(late instanceof DirectoryBusy)) {
