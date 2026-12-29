@@ -1223,6 +1223,34 @@ mod tests {
     }
 
     #[test]
+    fn a_public_input_drops_a_certificate_only_when_computing_a_new_value() {
+        let mut labels = LabelDictionary::new();
+        let certified = labels
+            .intern(Label {
+                integrity: vec![crate::IntegrityAtom::PolicyCertified {
+                    policy_id: "checked".into(),
+                    enforcer: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let public = labels.observed_public();
+        assert!(!public.is_empty());
+        assert_eq!(labels.computed(&public), labels.public());
+        let mut observed = labels.observed(&certified).unwrap();
+        labels
+            .certify_together(&mut observed, &Observed::default())
+            .unwrap();
+        assert_eq!(labels.computed(&observed), certified);
+        labels.certify_together(&mut observed, &public).unwrap();
+        assert_eq!(labels.computed(&observed), labels.public());
+        assert_eq!(
+            labels.passed_on(&[&certified], LedBy::Data(&public)),
+            Ok(certified)
+        );
+    }
+
+    #[test]
     fn a_container_keeps_the_evidence_of_what_is_added_and_none_of_its_readers() {
         use crate::IntegrityAtom::PolicyCertified;
         let mut labels = LabelDictionary::new();
@@ -1316,6 +1344,19 @@ mod tests {
             let id = unknown.class_id();
             let fault = KernelFault::UnknownLabel(id);
             assert_eq!(dictionary.get(id), Err(fault));
+            let mut observed = dictionary.observed_public();
+            let before = observed.clone();
+            assert_eq!(dictionary.observed(&unknown), Err(fault));
+            assert_eq!(dictionary.depend(&mut observed, &unknown), Err(fault));
+            assert_eq!(observed, before);
+            assert_eq!(
+                dictionary.passed_on(&[&unknown], LedBy::Data(&observed)),
+                Err(fault)
+            );
+            assert_eq!(
+                dictionary.passed_on(&[&local, &unknown], LedBy::Data(&observed)),
+                Err(fault)
+            );
             assert_eq!(dictionary.resolve(&unknown), Err(fault));
             assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));

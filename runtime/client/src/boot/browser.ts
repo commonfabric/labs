@@ -193,6 +193,8 @@ export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
+  // The relay opens its session with every feature of the browser core.
+  mountReuse: true,
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
