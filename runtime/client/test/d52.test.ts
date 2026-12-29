@@ -985,6 +985,52 @@ describe("D52 session-bound interactions", () => {
     });
   }
 
+  it("keeps an action to send again when its space is unavailable after its view closed", async () => {
+    const peer = sharedSocket();
+    const events = [peer.event, peer.event].map((wire, index) => {
+      const event = decodeClientMessage(wire);
+      if (event.kind !== "event") throw new Error("Expected event");
+      return {
+        ...event,
+        clientEventId: index ? bytes(32).fill(9).toHex() : event.clientEventId,
+      };
+    });
+    const store = new PendingEventsStore("server", "actor", "tab");
+    const engine = new EngineSession(peer.socket);
+    const live = new WebSocketRowTransport();
+    live.connect(
+      peer.socket,
+      engine.mount(undefined, (outcome) => {
+        store.settle(outcome);
+      }),
+    );
+    for (const event of events) store.track(event, "Press");
+    store.flush((wire) => live.send(wire), 0);
+    expect(store.hasUnsent).toBe(false);
+    const request = decodeResolution(peer.sent[0]);
+    if (request.kind !== "resolve") throw new Error("Expected lookup");
+
+    live.close();
+    peer.deliver(encodeResolution({
+      kind: "resolved",
+      seq: 1n,
+      requestId: request.requestId,
+      result: { kind: "unavailable", retryAfterMs: 5 },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+
+    expect(peer.sent.filter((wire) => wire[5] === 41)).toHaveLength(0);
+    expect(store.hasUnsent).toBe(true);
+    const again: string[] = [];
+    store.flush((wire) => {
+      const event = decodeClientMessage(wire);
+      if (event.kind === "event") again.push(event.clientEventId);
+      return true;
+    }, Date.now() + 1_000);
+    expect(again).toEqual(events.map((event) => event.clientEventId));
+    peer.transport.close();
+  });
+
   it("releases a shared signing lookup on cancellation and starts a fresh one", async () => {
     const peer = sharedSocket();
     const event = decodeClientMessage(peer.event);

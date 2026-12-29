@@ -1171,6 +1171,7 @@ export class WebSocketRowTransport implements RowTransport {
   async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
     const { socket } = signer;
     const { space } = writes[0].invocation;
+    const view = this.#view;
     let sent = 0;
     try {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
@@ -1188,8 +1189,19 @@ export class WebSocketRowTransport implements RowTransport {
         sent = index + 1;
       }
     } catch (error) {
+      if (!(error instanceof SpaceClosed)) throw error;
+      if (this.#closed && socket.readyState === WebSocket.OPEN) {
+        // The view is gone, and its journal sends the events again.
+        for (const { invocation } of writes.slice(sent)) {
+          if (invocation.kind !== "event") continue;
+          const { clientEventId } = invocation;
+          const { retryAfterMs } = error;
+          view?.settleDetached({ kind: "busy", clientEventId, retryAfterMs });
+        }
+        return;
+      }
       const listener = this.#listener;
-      if (!(error instanceof SpaceClosed) || !listener?.busy) throw error;
+      if (!listener?.busy) throw error;
       if (socket !== this.#socket) return;
       // The host can send a write again while it handles the report.
       this.#writes.delete(space);

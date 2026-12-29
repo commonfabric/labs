@@ -885,8 +885,10 @@ export async function mountAddress(
       sayConnected(false);
       reopen();
     };
-    if (socket.readyState === WebSocket.CLOSED) closed();
-    else socket.addEventListener("close", closed, { once: true });
+    if (socket.readyState === WebSocket.CLOSED) return closed();
+    socket.addEventListener("close", closed, { once: true });
+    // The new session of a view that moved can be the one that refuses it.
+    sayConnected(true);
   }
 
   function reopen() {

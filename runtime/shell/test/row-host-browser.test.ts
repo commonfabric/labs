@@ -36,7 +36,11 @@ import {
 } from "../../client/integration/directory.ts";
 import { newestBuild } from "../../client/src/boot/reload.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
-import { hasRoute } from "../../client/src/protocol/codec.ts";
+import {
+  decodeSettled,
+  encodeSettled,
+  hasRoute,
+} from "../../client/src/protocol/codec.ts";
 import {
   detachDelegation,
   didFromDigest,
@@ -267,6 +271,12 @@ interface Network {
    */
   unexplained?: Promise<void>;
 
+  /**
+   * Where set, the server's answer about an earlier action comes after that
+   * refusal, when this settles.
+   */
+  answered?: Promise<void>;
+
   /** Called for each action that a page sends. Its answer is lost. */
   onUnanswered?: () => void;
 
@@ -321,6 +331,7 @@ async function routeSessions(page: Page, server: string, network: Network) {
     sessions.push(session);
     let held: (string | Buffer)[] | undefined;
     let deaf = false;
+    let answer: ReturnType<typeof decodeSettled> | undefined;
     const closed = () => {
       if (!session.open) return;
       session.open = false;
@@ -363,6 +374,10 @@ async function routeSessions(page: Page, server: string, network: Network) {
       }
       if (session.chain && session.chain === network.withheld) {
         const bytes = new Uint8Array(message as Buffer);
+        if (network.answered && bytes[5] === 25) {
+          answer = decodeSettled(bytes);
+          return;
+        }
         const reply = hasRoute(bytes[5])
           ? decodeServerMessage(bytes)
           : undefined;
@@ -376,15 +391,21 @@ async function routeSessions(page: Page, server: string, network: Network) {
           else network.unavailable = 2;
           const refusal = Buffer.from(encodeMessage({
             kind: "refusal",
-            seq: reply.seq,
+            seq: answer?.seq ?? reply.seq,
             subId: asked.subId,
             requestId: asked.requestId,
             reason: "refused",
             ...(network.unexplained ? { code: "unknown" as const } : {}),
           }));
           if (network.unexplained) {
-            const waiting = held = [refusal];
-            network.unexplained.then(() => {
+            const waiting: (string | Buffer)[] = held = [];
+            if (answer) {
+              const { seq } = reply;
+              waiting.push(Buffer.from(encodeSettled({ ...answer, seq })));
+            }
+            network.unexplained.then(async () => {
+              route.send(refusal);
+              await network.answered;
               held = undefined;
               for (const bytes of waiting) route.send(bytes);
             });
@@ -888,6 +909,35 @@ async function drive(page: Page) {
         await heard(true);
         await counter("first", 9).waitFor();
         expect(engines(unexplained)).toHaveLength(2);
+
+        // A view that lost its connection can be refused before the page knows
+        // what became of an action. The host then hears at once that there is a
+        // connection again.
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        const acted = Promise.withResolvers<void>();
+        network.onUnanswered = acted.resolve;
+        await counter("first", 9).click();
+        await acted.promise;
+        network.onUnanswered = undefined;
+        const answered = Promise.withResolvers<void>();
+        network.answered = answered.promise;
+        network.withheld = detached(unexplained);
+        await engines(unexplained)[1].page.close();
+        await heard(false);
+        await page.locator("#first:empty").waitFor({ state: "attached" });
+        await heard(true);
+        answered.resolve();
+        network.answered = undefined;
+        await page.evaluate(() => host.errors.splice(0));
+        await engines(unexplained)[2].page.close();
+        await heard(false);
+        await counter("first", 10).waitFor();
+        await heard(true);
+        expect(
+          await page.evaluate(() => host.connections.map(([, now]) => now)),
+        ).toEqual([false, true, false, true]);
         network.onWithheld = network.unexplained = undefined;
 
         // A revocation ends the mount, and the host learns why.
@@ -902,7 +952,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 9).waitFor();
+        await counter("third", 10).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);

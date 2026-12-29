@@ -214,6 +214,7 @@ export class EngineSession {
           else if (attempt !== "retry") settleDetached(attempt);
         }
       },
+      (outcome) => this.#settleDetached(outcome),
     );
     this.#views.set(id, view);
     return view;
@@ -351,6 +352,9 @@ export class EngineView {
   readonly #next: () => number;
   readonly #room: () => boolean;
   readonly #release: (attempts: ReadonlyMap<string, Attempt>) => void;
+
+  /** Gives the journal an outcome of an event that a closed view sent. */
+  readonly settleDetached: (outcome: EventOutcome) => void;
   readonly #parts = new Map<number, string | undefined>();
   readonly #requests = new Set<number>();
   readonly #events = new Map<string, Attempt>();
@@ -374,12 +378,14 @@ export class EngineView {
     next: () => number,
     room: () => boolean,
     release: (attempts: ReadonlyMap<string, Attempt>) => void,
+    settleDetached: (outcome: EventOutcome) => void,
   ) {
     this.#socket = socket;
     this.#id = id;
     this.#next = next;
     this.#room = room;
     this.#release = release;
+    this.settleDetached = settleDetached;
   }
 
   /** The same subscription number appears in the core and on the wire. */

@@ -567,13 +567,15 @@ function withoutDrawing(bytes: string | Buffer) {
  * the later ones to the server. `edit` can change what the server sends. The
  * lists that this returns get the time at which each connection opened, its
  * socket, and the identifier and the target instance of each action that the
- * page sent on any of them.
+ * page sent on any of them. An action for which `arrives` returns false does not
+ * reach the server.
  */
 async function cutConnections(
   page: Page,
   cuts: Iterable<Cut> = [],
   edit: (bytes: string | Buffer) => string | Buffer | undefined = (bytes) =>
     bytes,
+  arrives: (action: { id: string; instance: string }) => boolean = () => true,
 ) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
@@ -590,10 +592,12 @@ async function cutConnections(
       if (typeof bytes !== "string" && bytes[5] === 41) {
         const event = decodeSigned(new Uint8Array(bytes));
         if (event.kind === "event") {
-          actions.push({
+          const action = {
             id: event.clientEventId.toHex(),
             instance: event.target.instance.toHex(),
-          });
+          };
+          actions.push(action);
+          if (!arrives(action)) return;
         }
       }
       server.send(bytes);
@@ -1111,15 +1115,28 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   });
 
-  for (const when of ["opens", "subscribes again"] as const) {
+  for (
+    const when of [
+      "opens",
+      "subscribes again",
+      "subscribes again without an action that it sent",
+    ] as const
+  ) {
     it(`says that the server refused a view for an unknown reason when it ${when} (T-CONN-19)`, async () => {
       await exerciseInstance(list, async (page) => {
         const input = page.locator("cf-input input");
         await input.waitFor();
-        let refusing = when === "opens";
+        const again = when !== "opens";
+        // Whether the server has saved the action when the page asks about it.
+        const saved = when === "subscribes again";
+        let refusing = !again;
         // Whether the answers on the first connection are lost.
         let losing = false;
-        let asked = 0;
+        let instance: string | undefined;
+        let press: string | undefined;
+        const lost = Promise.withResolvers<void>();
+        // What the server says about the actions that the page asks about.
+        const answers: string[] = [];
         // The answer about the earlier action, which comes before the view. It
         // changes places with the refusal, and their numbers do too.
         let answer: ReturnType<typeof decodeSettled> | undefined;
@@ -1129,9 +1146,21 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         let withheld = false;
         let refused = false;
         const connection = await cutConnections(page, [], (bytes) => {
-          if (losing && opened.length === 1) return;
-          if (bytes[5] === 25) asked++;
-          if (typeof bytes === "string" || !refusing || refused) return bytes;
+          if (typeof bytes === "string") return bytes;
+          if (losing && opened.length === 1) {
+            const reply = bytes[5] === 5
+              ? decodeServerMessage(new Uint8Array(bytes))
+              : undefined;
+            if (
+              reply?.kind === "frame" &&
+              reply.outcomes.some((o) => o.clientEventId === press)
+            ) lost.resolve();
+            return;
+          }
+          if (bytes[5] === 25) {
+            answers.push(decodeSettled(new Uint8Array(bytes)).state.kind);
+          }
+          if (!refusing || refused) return bytes;
           if (withheld) {
             held.push(bytes);
             return;
@@ -1159,8 +1188,13 @@ describe("a page without its first content", { ignore: unavailable }, () => {
             reason: "refused",
             code: "unknown",
           })));
+        }, (action) => {
+          if (!losing || press || action.instance !== instance) return true;
+          press = action.id;
+          if (!saved) lost.resolve();
+          return saved;
         });
-        const { actions, opened, sockets } = connection;
+        const { opened, sockets } = connection;
         const add = async (title: string) => {
           await input.fill(title);
           await page.locator(`span:text-is("${title}")`).waitFor();
@@ -1171,8 +1205,8 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const message = page.getByText(
           viewRefusalMessage(undefined, "unknown"),
         );
-        const sessions = when === "opens" ? 1 : 2;
-        if (when === "subscribes again") {
+        const sessions = again ? 2 : 1;
+        if (again) {
           await input.fill("Milk");
           await page.locator('span:text-is("Milk")').waitFor();
           await page.evaluate(() =>
@@ -1180,17 +1214,11 @@ describe("a page without its first content", { ignore: unavailable }, () => {
               commonfabric: { viewSettled(): Promise<void> };
             }).commonfabric.viewSettled()
           );
-          // The server gets this action, and its answer is lost.
-          const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
-          const sent = Promise.withResolvers<void>();
-          const push = actions.push.bind(actions);
-          actions.push = (action) => {
-            if (action.instance === instance) sent.resolve();
-            return push(action);
-          };
+          // This action or its answer is lost.
+          instance = new URL(page.url()).pathname.split("cfrow1:")[1];
           losing = true;
           await page.getByRole("button", { name: "Add item" }).click();
-          await sent.promise;
+          await lost.promise;
           refusing = true;
           await sockets[0].close();
           // The page keeps this action until it has a view again.
@@ -1214,19 +1242,21 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         expect(await input.count()).toBe(0);
         expect(opened).toHaveLength(sessions);
 
-        // The next session opens the address again. It does not ask about the
-        // first action, whose answer came on the session that the page kept.
-        const before = asked;
-        if (when === "subscribes again") expect(before).toBeGreaterThan(0);
+        // The next session opens the address again. It asks about the first
+        // action only if the server had not saved it.
+        const before = answers.length;
+        if (again) expect(answers).toContain(saved ? "found" : "not-recorded");
         await sockets[sessions - 1].close();
         await input.waitFor();
         expect(opened).toHaveLength(sessions + 1);
-        if (when === "subscribes again") {
+        if (again) {
           await page.locator('p:text-is("Bread")').waitFor();
           expect(await page.locator("section > p").allTextContents())
             .toEqual(["Milk", "Bread"]);
         }
-        expect(asked).toBe(before);
+        expect(answers.slice(before)).toEqual(
+          again && !saved ? ["not-recorded"] : [],
+        );
       });
     });
   }
