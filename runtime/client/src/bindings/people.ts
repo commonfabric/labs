@@ -8,7 +8,7 @@
  * passes takes part in it beyond the reference itself, so a pattern cannot
  * make a face look proved, and cannot learn the viewer's name for someone.
  *
- * A page with no provider (the labs shell) draws every face as not in the
+ * A page with no provider draws every face as not in the
  * viewer's people, by a fixed label and never by the pattern's text.
  *
  * The finder (`cf-person-input`) asks the same host who the viewer's typed
@@ -89,6 +89,9 @@ export interface SearchOptions {
 
 /** The embedding host's answers. */
 export interface PeopleProvider {
+  /** The viewer’s name for a space, or its title. */
+  space?(did: string): Promise<string | undefined>;
+
   /** Answers every reference of one batch, in order. */
   resolve(
     references: readonly PersonReference[],
@@ -177,6 +180,11 @@ const UNKNOWN: PersonAnswer = Object.freeze({ state: "unknown" });
 /** An email address or a number with its country, and nothing with a space. */
 const ADDRESS = /^(?:[^\s@\p{Cc}]+@[^\s@\p{Cc}]+|\+\d{4,20})$/u;
 
+/** Whether the finder can offer the text itself as a new address. */
+export function isPersonAddress(text: string) {
+  return text.length <= ADDRESS_LIMIT && ADDRESS.test(text);
+}
+
 /** `picture` where it names a file on `origin` itself, by an absolute path. */
 function ownPicture(picture: string | undefined, origin: string | undefined) {
   if (!picture || !origin || !picture.startsWith("/")) return;
@@ -198,9 +206,7 @@ export function checkedAnswer(
   const state = ownString(value, "state");
   if (state === "unknown") {
     const address = ownString(value, "address");
-    return address && address.length <= ADDRESS_LIMIT && ADDRESS.test(address)
-      ? { state, address }
-      : UNKNOWN;
+    return address && isPersonAddress(address) ? { state, address } : UNKNOWN;
   }
   if (state !== "proved" && state !== "yours") return UNREADABLE;
   const name = ownString(value, "name")?.slice(0, NAME_LIMIT);
@@ -470,6 +476,11 @@ export class People {
     return found === null || found === undefined
       ? undefined
       : checkedResults(found);
+  }
+
+  /** The space name the viewer knows. */
+  async space(did: string) {
+    return await this.#provider.space?.(did);
   }
 
   /** Asks the host to open its own page for a person. */

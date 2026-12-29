@@ -1,5 +1,6 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
+import { isPersonAddress, type PeopleProvider } from "@commonfabric/client";
 import { spaceDigest } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
@@ -242,6 +243,17 @@ export function personalDirectory(port: DirectoryPort) {
         payload(run.membershipId, { relation: runs, id: run.id }),
         id,
       ),
+    /** Profile names that the viewer's directory checked against their publishers. */
+    async profileNames() {
+      if (!port.description.exports.some((v) => v.name === "profileNames")) {
+        return [];
+      }
+      return (await list("profileNames")).map((row) => ({
+        isDefault: field(row, 0, "bool"),
+        name: field(row, 1, "text"),
+        principal: senderDid(row.get(2)),
+      }));
+    },
     async personas() {
       if (!port.description.exports.some((v) => v.name === "personas")) {
         return [];
@@ -277,5 +289,88 @@ export function personalDirectory(port: DirectoryPort) {
       write("updatePersonaReadsFor", payload({ principal }, readsFor)),
     removePersona: (principal: string) =>
       write("removePersona", payload({ principal })),
+  };
+}
+
+/** Answers faces and the finder from the viewer's own directory. */
+export function directoryPeople(
+  principal: string,
+  directory: () => Promise<
+    Pick<PersonalDirectory, "personas" | "profileNames">
+  >,
+  space: PeopleProvider["space"],
+): PeopleProvider {
+  /** The viewer's names take precedence over what a profile calls itself. */
+  async function peopleNames() {
+    const home = await directory();
+    const [personas, profiles] = await Promise.all([
+      home.personas(),
+      home.profileNames(),
+    ]);
+    const yours = new Map(personas.map((p) => [p.principal, p.label]));
+    yours.set(principal, "You");
+    const proved = new Map<string, string>();
+    for (const p of profiles) {
+      if (p.name.trim() && (p.isDefault || !proved.has(p.principal))) {
+        proved.set(p.principal, p.name);
+      }
+    }
+    return { yours, proved };
+  }
+
+  return {
+    space,
+    async resolve(references) {
+      const { yours, proved } = await peopleNames();
+      return references.map((reference) => {
+        if (!("principal" in reference)) {
+          return { state: "unknown", address: reference.address };
+        }
+        const id = reference.principal;
+        const yourName = yours.get(id);
+        const name = proved.get(id);
+        if (name) {
+          return {
+            state: "proved",
+            principal: id,
+            name,
+            yourName,
+            inPeople: !!yourName,
+          };
+        }
+        return yourName
+          ? { state: "yours", name: yourName }
+          : { state: "unknown" };
+      });
+    },
+    async search(text, options) {
+      const { yours, proved } = await peopleNames();
+      const names = new Map([
+        ...yours,
+        ...[...proved].filter(([id]) => !yours.has(id)),
+      ]);
+      if (!options.includeSelf) names.delete(principal);
+      for (const ref of options.exclude ?? []) {
+        if ("principal" in ref) names.delete(ref.principal);
+      }
+      const query = text.trim().toLowerCase();
+      if (!query) return;
+      const found = [...names].filter(([id, name]) =>
+        id === text.trim() || name.toLowerCase().includes(query)
+      ).map(([principal, adds]) => ({
+        reference: { principal },
+        adds,
+      }));
+      const address = text.trim();
+      if (
+        !found.length && options.allowAddress && isPersonAddress(address) &&
+        !options.exclude?.some((ref) =>
+          "address" in ref && ref.address === address
+        )
+      ) {
+        return [{ reference: { address }, adds: address }];
+      }
+      return found;
+    },
   };
 }

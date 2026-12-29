@@ -75,6 +75,8 @@ struct Projection {
     holes: Map<HoleId, Hole>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// Each act travels as the scalar holes signed by the existing review.
+    access: Vec<(ValueId, Vec<HoleId>)>,
     /// For each entry of `disclosures`, the error for a control that sends more.
     undisclosed: Vec<Error>,
 
@@ -110,6 +112,7 @@ impl Projection {
             holes: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            access: vec![],
             undisclosed: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
@@ -124,6 +127,13 @@ impl Projection {
         let field = FieldId(self.values.len() as u32);
         self.values.push((field, v));
         field
+    }
+
+    /// Marks the next column as a property whose value leaves the page.
+    fn public_property(&mut self, tag: &str, key: &str, at: Error) {
+        let field = FieldId(self.values.len() as u32);
+        self.public.push((field, format!("{tag} {key}"), at));
+        self.public_only.insert(field.0);
     }
 
     fn hole(&mut self, v: Value, sink: SinkClass) -> HoleId {
@@ -788,6 +798,25 @@ impl<'a> Lower<'a, '_> {
                             continue;
                         };
                         for value in &p.disclosures[*node as usize] {
+                            let mut acts = p.access.iter().filter(|(id, holes)| {
+                                same(*id, *value)
+                                    && children
+                                        .iter()
+                                        .any(|child| child.shown_holes().contains(&holes[0]))
+                            });
+                            if let Some((_, holes)) = acts.next() {
+                                if acts.next().is_some() {
+                                    return Err(Error::error(
+                                        "",
+                                        "LANG-122",
+                                        "show a disclosed act once in its control",
+                                    ));
+                                }
+                                for &hole in holes {
+                                    discloses.insert(hole);
+                                }
+                                continue;
+                            }
                             let (&id, hole) = p
                                 .holes
                                 .iter()
@@ -1623,6 +1652,7 @@ impl<'a> Lower<'a, '_> {
                 for id in shared.values[start..]
                     .iter()
                     .map(|(_, v)| v.id)
+                    .chain(shared.access.iter().map(|(id, _)| *id))
                     .chain(shared.disclosures.iter().flatten().copied())
                     .chain(choices.disclosed.iter().flatten().copied())
                 {
@@ -1738,6 +1768,7 @@ impl<'a> Lower<'a, '_> {
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.access.clone_from(&shared.access);
         p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1908,6 +1939,51 @@ impl<'a> Lower<'a, '_> {
                         }
                         continue;
                     }
+                    if tag == "cf-access" && key == "value" {
+                        let act = self.expr(f, e)?;
+                        let names = self
+                            .names
+                            .get(&act.ty)
+                            .cloned()
+                            .ok_or_else(|| f.fail("expected one membership act"))?;
+                        let mut holes = Vec::new();
+                        for name in names {
+                            let property = match name.as_str() {
+                                "act" => "accessAct",
+                                "space" => "accessSpace",
+                                "subject" => "accessSubject",
+                                "role" => "accessRole",
+                                "limit" => "accessLimit",
+                                "until" => "accessUntil",
+                                "members" => "accessMembers",
+                                _ => return Err(f.fail("unexpected field in a membership act")),
+                            };
+                            let field = self.member(f, act.clone(), &name, a.span)?;
+                            let shape = self.property_shape(f, tag, property, field.ty)?;
+                            let sink = SinkClass::ComponentProperty {
+                                property: property.into(),
+                            };
+                            if self.takes_public_data(tag, property, &sink, field.ty) {
+                                p.public_property(
+                                    tag,
+                                    property,
+                                    self.graph.error(&f.file, a.span, "D18", ""),
+                                );
+                            }
+                            let hole = p.hole(field, sink);
+                            holes.push(hole);
+                            let attribute = match shape {
+                                Some(shape) => Attribute::Named {
+                                    hole,
+                                    shape: shape.into(),
+                                },
+                                None => Attribute::Hole { hole },
+                            };
+                            attributes.insert(property.into(), attribute);
+                        }
+                        p.access.push((act.id, holes));
+                        continue;
+                    }
                     if tag == "cf-principal" && key == "value" {
                         p.nodes += 1;
                         let value = self.expr(f, e)?;
@@ -2059,9 +2135,7 @@ impl<'a> Lower<'a, '_> {
                         if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
                         {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
-                            let field = FieldId(p.values.len() as u32);
-                            p.public.push((field, format!("{tag} {key}"), at));
-                            p.public_only.insert(field.0);
+                            p.public_property(tag, key, at);
                         }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),

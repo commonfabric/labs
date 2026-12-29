@@ -33,9 +33,29 @@ export function describeControl(
 ) {
   let note: HTMLElement | undefined;
   return () => {
-    const values = read();
-    const others = (element.getAttribute("aria-describedby") ?? "")
+    const all = read();
+    const previous = element.getAttribute("aria-describedby");
+    const others = (previous ?? "")
       .split(/\s+/).filter((id) => id && id !== note?.id);
+    // Refer to the display itself so a host lookup or rename updates what
+    // a person hears. Each act has several holes, but only one description.
+    const values = all.filter(({ nodes }) => {
+      const act = nodes.find((node): node is Element =>
+        node instanceof Element && node.localName === "cf-access"
+      );
+      if (!act) return true;
+      if (
+        element.hasAttribute("aria-labelledby") ||
+        element.hasAttribute("aria-label") || !isSpoken(act)
+      ) {
+        act.id ||= `cf-act-${crypto.randomUUID()}`;
+        if (!others.includes(act.id)) others.push(act.id);
+      }
+      return false;
+    });
+    if (others.length && previous !== others.join(" ")) {
+      element.setAttribute("aria-describedby", others.join(" "));
+    }
     if (!values.length || isNamedByContent(element, values)) {
       if (!note) return;
       note.remove();

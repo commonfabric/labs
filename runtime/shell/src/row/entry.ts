@@ -59,7 +59,8 @@ import {
   rowLocation,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
-import { membershipTarget } from "./membership.ts";
+import { directoryPeople } from "./directory.ts";
+import { membershipTarget, rootTitle } from "./membership.ts";
 import { showMessage } from "./messages.ts";
 import {
   directoryFor,
@@ -887,6 +888,16 @@ async function browserRuntime(
                 urlParameters: sub.branch === undefined
                   ? urlParameters
                   : undefined,
+                people: directoryPeople(
+                  principal,
+                  () => directoryFor(connect, principal),
+                  async (did) => {
+                    spaceNames ??= readSpaceNames();
+                    const name = (await spaceNames).get(did);
+                    if (name) return name;
+                    return await rootTitle((await connect(did)).driver, did);
+                  },
+                ),
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 onWithdrawn() {

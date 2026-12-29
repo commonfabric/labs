@@ -168,6 +168,7 @@ pub fn language() -> Table {
         ("PerSpace", "type", &[1][..]),
         ("PerUser", "type", &[1][..]),
         ("PolicyOf", "type", &[1][..]),
+        ("Access", "type", &[0][..]),
         ("Principal", "type", &[0][..]),
         ("Projection", "type", &[1][..]),
         ("ProjectionOf", "type", &[2][..]),
@@ -521,6 +522,13 @@ pub fn language() -> Table {
                     "?readonly { role: string; subject: Principal }[]",
                 ),
             ]),
+        },
+    );
+    components.insert(
+        "cf-access",
+        Component {
+            element: "CFAccess",
+            attributes: Names::from([("value", "Access")]),
         },
     );
     components.insert(

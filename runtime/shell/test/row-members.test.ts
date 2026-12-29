@@ -9,6 +9,7 @@ import {
 import type { Bytes, ResultValue } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { directoryPeople } from "../src/row/directory.ts";
 import { membersPanel } from "../src/row/members.ts";
 import { openDirectory } from "../src/row/membership.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -161,6 +162,51 @@ async function review(
     restore();
   }
 }
+
+describe("directoryPeople()", () => {
+  it("keeps the viewer's name beside the chosen profile and excludes the viewer from a search", async () => {
+    const guest = didFromDigest(new Uint8Array(32).fill(3));
+    const people = directoryPeople(principal, () =>
+      Promise.resolve({
+        personas: () =>
+          Promise.resolve([{
+            principal: guest,
+            label: "Ben",
+            control: "",
+            profileAddress: "",
+            readsFor: "",
+          }]),
+        profileNames: () =>
+          Promise.resolve([
+            { principal: guest, name: "Benjamin", isDefault: true },
+            { principal: guest, name: "Other", isDefault: false },
+          ]),
+      }), undefined);
+    expect(await people.resolve([{ principal: guest }])).toEqual([{
+      state: "proved",
+      name: "Benjamin",
+      principal: guest,
+      yourName: "Ben",
+      inPeople: true,
+    }]);
+    expect(await people.search!("Ben", {})).toEqual([{
+      reference: { principal: guest },
+      adds: "Ben",
+    }]);
+    expect(await people.search!("You", {})).toEqual([]);
+    const address = "a@example.org";
+    expect(await people.search!(address, { allowAddress: true })).toEqual([{
+      reference: { address },
+      adds: address,
+    }]);
+    expect(
+      await people.search!(address, {
+        allowAddress: true,
+        exclude: [{ address }],
+      }),
+    ).toEqual([]);
+  });
+});
 
 describe("openDirectory()", () => {
   for (const inheritedList of [true, false]) {
