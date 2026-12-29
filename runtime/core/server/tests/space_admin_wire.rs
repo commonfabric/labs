@@ -1192,7 +1192,7 @@ export const List = pattern((s:PatternState<State>)=>({
     .unwrap();
     let d = Described::decode(&exchange(&mut owner, describe.clone()).await).unwrap();
     let export = |name: &str| d.exports.iter().find(|v| v.name == name).unwrap();
-    assert_eq!(export("edit").requirements, ["writer"]);
+    assert_eq!(export("edit").requirements, ["reader"]);
     assert_eq!(export("add").requirements, ["sender"]);
     commit(
         &mut owner,
@@ -1255,11 +1255,12 @@ export const List = pattern((s:PatternState<State>)=>({
     assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
     assert_hidden(&mut limited, app, export("count").id).await;
     // It does not learn either that the act needs another role.
-    assert!(matches!(
-        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
-        Outcome::Refused { reason } | Outcome::Rejected { reason }
-            if reason.class() == ReasonClass::NotFound
-    ));
+    let hidden = invoke(&mut limited, call(6, "edit")).await;
+    assert!(
+        matches!(&hidden.outcomes[0].kind, Outcome::Receipt(receipt)
+        if matches!(receipt.disposition, commonfabric_core_server::protocol::Disposition::Undisclosed)),
+        "{hidden:?}"
+    );
     // A bound that names the owner is sent the interface, under its own role.
     let scope = Scope {
         reads: Some(vec![key(1).did().clone()]),
@@ -1274,17 +1275,19 @@ export const List = pattern((s:PatternState<State>)=>({
         limited_desc
             .exports
             .iter()
-            .filter_map(|e| e.callable.as_ref())
-            .all(|c| *c == commonfabric_core_abi::describe::Callable::DoesNotMeet)
+            .filter(|e| e.callable.is_some())
+            .all(|e| (e.name == "manage")
+                == (e.callable == Some(commonfabric_core_abi::describe::Callable::DoesNotMeet)))
     );
     assert!(matches!(
         read(&mut limited, app, export("count").id, vec![], None).await,
         ServerMessage::First(_)
     ));
-    assert!(matches!(
-        invoke(&mut limited, call(10, "edit")).await.outcomes[0].kind,
-        Outcome::Refused { .. }
-    ));
+    let result = invoke(&mut limited, call(10, "edit")).await;
+    assert_eq!(
+        cross_space_verbs::refused(&result.outcomes[0].kind),
+        Some(ReasonClass::SCOPE)
+    );
     let refused = invoke(&mut sender, call(4, "edit")).await;
     assert!(!matches!(
         refused.outcomes[0].kind,

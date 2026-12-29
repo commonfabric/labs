@@ -3896,6 +3896,8 @@ use commonfabric_core_store::{
     space::AdminChange,
 };
 
+type PersonalColumn = (LineageId, SiteId, Id, Labeled);
+
 #[derive(Default)]
 pub(super) struct Effects {
     /// Who signed for the person, if no session takes part in the commit.
@@ -3942,7 +3944,8 @@ pub(super) struct Effects {
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     /// The former places of the stored rows that the event removes or moves.
     pub left: BTreeMap<RowKey, super::Place>,
-    flags: Vec<(LineageId, SiteId, Id, Labeled)>,
+    /// The instance that owns a list pays for its personal fields.
+    flags: BTreeMap<[u8; 32], Vec<PersonalColumn>>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -4047,7 +4050,8 @@ impl Effects {
                 _ => None,
             });
         self.flags
-            .iter()
+            .values()
+            .flatten()
             .map(|(.., value)| &value.value)
             .chain(arguments)
     }
@@ -4079,7 +4083,7 @@ impl Effects {
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
         }
-        for (lineage, site, owner, value) in &self.flags {
+        for (lineage, site, owner, value) in self.flags.values().flatten() {
             let key = StateKey {
                 lineage: *lineage,
                 site: *site,
@@ -4395,15 +4399,25 @@ use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::instances::StateKey;
 
 impl Effects {
+    /// Writes that spend the person's allowance in this instance.
+    pub(super) fn personal_columns(&self, instance: [u8; 32]) -> &[PersonalColumn] {
+        self.flags.get(&instance).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn flag(
         &mut self,
+        instance: [u8; 32],
         plan: &ExecutablePlan,
         key: &commonfabric_core_exec::RowKey,
         column: &FieldUse,
         value: Labeled,
     ) {
-        self.flags
-            .push((plan.header.lineage, flag_key(plan, column), key.id, value))
+        self.flags.entry(instance).or_default().push((
+            plan.header.lineage,
+            flag_key(plan, column),
+            key.id,
+            value,
+        ))
     }
 }
 

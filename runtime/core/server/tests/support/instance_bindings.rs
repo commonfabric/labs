@@ -1218,10 +1218,9 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     let called = connected.send(8).await;
     assert!(plan_changed(&called), "{called:?}");
     connected.shows("Ann to Bob").await;
-    // Somebody who may not call the verb does not learn that it changed.
-    let hidden = connected.press(13).await;
-    let writer = Some(ReasonClass::Role(Role::Writer));
-    assert_eq!(refused(&hidden), writer, "{hidden:?}");
+    // Readers may call the verb, so they also learn when its arguments change.
+    let changed = connected.press(13).await;
+    assert!(plan_changed(&changed), "{changed:?}");
 
     // The caller's contract of the board has another name in the lock now. It keeps
     // its number, which the connection has, without a decision of the author.
@@ -1426,10 +1425,40 @@ export const Page = pattern((s:PatternState<State>)=>({
     )
     .await;
     shows(open(&server, 1, app, &page).await, "clear");
-    invoke_unit(&mut owner, app, "select", 3).await;
-    shows(open(&server, 1, app, &page).await, "selected");
-    shows(open(&server, 2, app, &page).await, "clear");
+    let mut reader = server.connect(2).await;
+    invoke_unit(&mut reader, app, "select", 3).await;
+    shows(open(&server, 1, app, &page).await, "clear");
+    shows(open(&server, 2, app, &page).await, "selected");
     server.stop().await;
+
+    // A directory instance shares the table of a configured collection.
+    // Its personal fields spend none of that collection's allowance.
+    use commonfabric_core_ir::identity::SiteId;
+    use commonfabric_core_store::events::PrincipalId;
+    let path = database(dir.path(), target.0);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let (site, actor) = db
+        .query_row("SELECT site,partition FROM owner_state", [], |row| {
+            Ok((SiteId(row.get(0)?), PrincipalId(row.get(1)?)))
+        })
+        .unwrap();
+    drop(db);
+    let store = Store::open(path).unwrap();
+    let relation = schema::RelationKey {
+        lineage: lineage(&page),
+        relation: RelationId(page.relations.active["entry#Page.items"]),
+    };
+    let charge = |instance, configured, deletes: &[_]| {
+        store
+            .read(|s| {
+                s.personal_column_bytes(relation, site, (instance, configured), actor, &[], deletes)
+            })
+            .unwrap()
+    };
+    assert!(charge(app.1, false, &[]) > 0);
+    assert_eq!(charge([0; 32], true, &[]), 0);
+    let row = store.read(|s| s.scan_relation(relation)).unwrap().remove(0);
+    assert_eq!(charge(app.1, false, &[(relation, row.id)]), 0);
 }
 
 /// Each row has two texts: `note` belongs to a person, and `draft` to a session.
@@ -4991,7 +5020,7 @@ export const Page = pattern(({page}:PatternState<State>)=>{
         .unwrap();
     assert_eq!(
         add.callable,
-        Some(commonfabric_core_protocol::describe::Callable::DoesNotMeet)
+        Some(commonfabric_core_protocol::describe::Callable::Meets)
     );
     let denied = reader
         .call(
