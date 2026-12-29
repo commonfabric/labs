@@ -110,31 +110,42 @@ export function chartedFigures(
   });
 }
 
+/**
+ * Returns a figure that a Rust measurement printed as an entry of a bench
+ * report. `origin`, `group` and `name` identify its chart.
+ */
+export function figureBench(
+  { origin, group, name }: { origin: string; group: string; name: string },
+  figure: Record<string, unknown>,
+): Bench {
+  const { min_ms, mean_ms, p75_ms, p99_ms, max_ms } = timingSchema.parse(
+    figure,
+  );
+  const max = max_ms * 1e6;
+  return {
+    origin,
+    group,
+    name,
+    results: [{
+      // Too few samples are taken for the highest percentiles to differ.
+      ok: {
+        min: min_ms * 1e6,
+        avg: mean_ms * 1e6,
+        p75: p75_ms * 1e6,
+        p99: p99_ms * 1e6,
+        p995: max,
+        p999: max,
+        max,
+      },
+    }],
+  };
+}
+
 /** Returns the charted timings in `output` as entries of a bench report. */
 export function topicsEngineBenches(output: string): Bench[] {
-  return chartedFigures(output).map(({ name, record }) => {
-    const { min_ms, mean_ms, p75_ms, p99_ms, max_ms } = timingSchema.parse(
-      record,
-    );
-    const max = max_ms * 1e6;
-    return {
-      origin: ORIGIN,
-      group: "topics engine",
-      name,
-      results: [{
-        // Too few samples are taken for the highest percentiles to differ.
-        ok: {
-          min: min_ms * 1e6,
-          avg: mean_ms * 1e6,
-          p75: p75_ms * 1e6,
-          p99: p99_ms * 1e6,
-          p995: max,
-          p999: max,
-          max,
-        },
-      }],
-    };
-  });
+  return chartedFigures(output).map(({ name, record }) =>
+    figureBench({ origin: ORIGIN, group: "topics engine", name }, record)
+  );
 }
 
 if (import.meta.main) {

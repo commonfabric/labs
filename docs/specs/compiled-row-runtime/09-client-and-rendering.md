@@ -137,21 +137,26 @@ dedicated worker.
   the server waits. When the last of these answers is applied, the field shows
   the latest value. The core's immediate result for the last edit, or for a
   gesture after it, does not wait once the field has reported its text
-  (CLIENT-10). While an edit is unanswered, what the core received before a
-  gesture is painted before that gesture is submitted, because the reply
-  contains both. When a view waits for a new baseline, that paint is not
+  (CLIENT-10). If the answer to the last edit says that a value is not kept
+  (CALL-31), the page may have the only copy of the text. If the person is
+  still in the field and it shows that text, or what the core's immediate
+  result made of it, values from the server wait until they leave the field or
+  it reports another text. While an edit is unanswered or the field keeps
+  unsaved text, the client paints what the core received before a gesture
+  before submitting that gesture, because the
+  reply contains both. When a view waits for a new baseline, that paint is not
   possible, and the text field values in the reply wait too. A composition
-  counts as an edit when it starts and when it ends. A value that waited for
-  it is applied after the field has reported the composed text, so the value
-  cannot replace that text first. Not every browser sends an event for the
-  text that a composition leaves in an element with `onInput`, so the client
-  reports that text itself. The binding of a text field is required to do
-  three things, and where a kept component does not, the component is changed.
-  It neither submits nor replaces text while an input-method composition is in
-  progress. It shows a value that arrives from the core, a reset to the empty
-  string included, when the component's property already holds that value and
-  only the inner field differs. It delivers one event for one gesture, for a
-  component that today sends both its own event and a native one.
+  counts as an edit when it starts and when it ends. A value that waited for it
+  is applied after the field has reported the composed text, so the value cannot
+  replace that text first. Not every browser sends an event for the text that a
+  composition leaves in an element with `onInput`, so the client reports that
+  text itself. The binding of a text field is required to do three things, and
+  where a kept component does not, the component is changed. It neither submits
+  nor replaces text while an input-method composition is in progress. It shows a
+  value that arrives from the core, a reset to the empty string included, when
+  the component's property already holds that value and only the inner field
+  differs. It delivers one event for one gesture, for a component that today
+  sends both its own event and a native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,
@@ -610,7 +615,8 @@ enum Change {
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
     ListReason { list: ListRef, reason: Option<UnavailableReason> },
-    Refused { event: ClientEventId, reason: Reason },
+    Refused { event: Option<ClientEventId>, reason: Reason },
+    Ended { subscription: u32 },
     ViewRefused { subscription: u32 },
 }
 ```
@@ -622,7 +628,10 @@ enum Change {
   reason that it can be computed again. The host shows a text for a failed
   list and nothing for one that is pending or syncing. `ViewRefused` (browser
   tag 16) withholds one subscription's drawing. Its place shows the refusal
-  until the server gives it a fresh drawing.
+  until the server gives it a fresh drawing. `Ended` (tag 17) names a
+  subscription the server refused. The host shows the reason in the reply.
+  A refused window keeps the confirmed rows. Neither emits `Refused` (tag 8),
+  which carries the reason for an action and its identifier if it was sent.
 
 ### Lists and windows
 
@@ -679,7 +688,7 @@ instance of the sub-pattern's template per item.
   share its session fields.
 
   An applied sub-pattern (LANG-54, LANG-89) that cannot be drawn for this
-  viewer says "This item is not available." at its own place. A page cannot
+  viewer says "This page does not exist, or you cannot open it." at its own place. A page cannot
   draw a sub-pattern with a stored field of its own yet (DATA-36). A session
   field can appear beside the instances the page shows. The server draws its
   declared initial value when the page supplies none. A browser that
@@ -700,7 +709,7 @@ instance of the sub-pattern's template per item.
   and a mark that says whether to open it or ask first. The address carries
   the labels of the reference. A person who may read it gets it even when
   the instance is deleted or they may not read the instance. A place with
-  no readable address shows "This item is not available." An absent optional
+  no readable address shows "This page does not exist, or you cannot open it." An absent optional
   reference leaves its place empty. Sessions without `parts` receive
   same-space mounts in the enclosing view.
   If the instance's pattern shows who is present, opening it tells the readers
@@ -804,6 +813,10 @@ the only source of confirmed state.
   is sent. If the prediction read the event time before failing, the
   client sends the event and waits for the server without showing the
   failure or applying any writes. The server time can decide the result.
+  The same holds if a label refused a prediction that writes more than the
+  tab's own values. The server decides with the labels that it gives the
+  arguments. The event still names the earlier events that the prediction
+  read from (CLIENT-44).
   A local refusal has the class `handler` and carries the message if
   the clearances of the session and of the display both admit the label of
   the failure and that of the branch it is in. Otherwise it has the class
@@ -838,6 +851,15 @@ the only source of confirmed state.
   predicted. Its event is sent, and its outcome arrives in a frame. The
   compiler reports whether a handler can run from the rows on the page.
   A verb input also needs a binding to such a handler in the parent.
+  A scan or lookup by field also needs the complete list. The client
+  can use the rows that replace a finished view (CLIENT-49), including
+  a complete empty list. A window or support rows alone do not suffice.
+  If any list is missing, the client shows none of the handler's writes.
+  When a part repeated in a list receives values from its row and a verb
+  that scans or looks up rows in that list, the server sends the mounted
+  window. It can then reuse the unchanged parts in the next frame. A
+  separate button that receives a verb can still predict the press when
+  the page holds the rows it needs.
   A prediction uses the browser time at the press in whole seconds,
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a
@@ -1602,16 +1624,11 @@ collaboration were compared against the real-time targets:
   client_event_id)` returns the recorded outcome (CLIENT-17, STORE-15), and
   any other reuse of the gesture evidence is refused, across a restart and
   a restore as well.
-- **CLIENT-70.** The deployment decides whether a verified template
-  binding needs independent endorsement. With `require_plan_endorsement`
-  set, it requires an explicit binding or endorsement of the plan by hash.
-  The runtime does not yet extend endorsements to recompilations of the
-  same bundle as LABEL-126 specifies. Empty lists admit none. With the
-  flag off (the temporary
-  default), the plan may declare its own reviewed bindings. This exception
-  applies only to the verified template and grants no trust in the plan
-  for other purposes. An explicitly configured binding constrains the
-  inputs in both modes.
+- **CLIENT-70.** The verified template declares the reviewed binding.
+  The server checks the plan hash, template hash, handler, action node and
+  inputs at review and at commit. The binding grants no trust in the plan
+  for other purposes. A decision on a Home proposal needs its own press
+  (EFFECT-54).
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
@@ -2237,7 +2254,7 @@ presence.
 | A reviewed action waits on a pre-flight `review -> nonce` round trip, or ordinary discrete events carry no client signature | CLIENT-65, CLIENT-90, CLIENT-112 | T-CLIENT-24, T-CLIENT-32 | |
 | High-frequency burst edits either block collaborator views for 250 ms or stay on collaborators' screens after the writer withholds the batch signature past the seal deadline, or leak unsealed values into a trusted surface's disclosure set | CLIENT-51, CLIENT-113 to CLIENT-116 | T-CLIENT-32 | |
 | A required further proof with no configured verifier is accepted | CLIENT-71 | T-CLIENT-12 | C-165 |
-| A deployment requiring endorsement admits an unlisted plan with no approved binding | CLIENT-70 | T-CLIENT-12 | C-165 |
+| A gesture for one plan admits an action of another plan | CLIENT-70 | T-CLIENT-12 | C-165 |
 | Reviewing a gesture by replaying history from a buffer that wraps during a slow review | CLIENT-72 | T-CLIENT-12 | A-050 |
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
@@ -2338,10 +2355,9 @@ run in a native application in place of a browser.
 - **T-CLIENT-11. Revocation while subscribed.** A grant is revoked while a
   view is open. The rows leave the screen, the core's memory, and the host's
   caches.
-- **T-CLIENT-12. Trusted actions.** With no deployment endorsements, a
-  verified template action commits with a fresh signed gesture by default
-  and is refused when the deployment requires endorsement. An explicit
-  input mismatch is refused in both modes. Each of these is refused: evidence built
+- **T-CLIENT-12. Trusted actions.** A verified template action commits
+  with a fresh signed gesture. The server refuses a mismatch in the inputs,
+  evidence built
   by hand, evidence signed by a key that is not the session's signing key,
   no evidence, evidence whose arguments are bound to a row other than the
   one disclosed, positions

@@ -282,14 +282,8 @@ fn t_read_2_role_and_existence_gate_the_interface_without_consulting_data() {
             .unwrap();
         assert_eq!(verb.id, 0);
         assert_eq!(verb.name, "add");
-        assert_eq!(
-            verb.callable,
-            Some(if n == 3 {
-                Callable::DoesNotMeet
-            } else {
-                Callable::Meets
-            })
-        );
+        assert_eq!(verb.requirements, ["reader"]);
+        assert_eq!(verb.callable, Some(Callable::Meets));
         assert!(matches!(verb.event, Some(Type::Record(_))));
     }
     assert!(describe(&store, 4).unwrap().exports.is_empty());

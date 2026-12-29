@@ -138,16 +138,15 @@ enum CreateResult {
   | Role | Admits |
   | --- | --- |
   | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and, by address, individual rows whose label names it and permits the read |
-  | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
-  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
+  | `reader` | Subscriptions, reads, handler events and writes to their own personal state, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
+  | `writer` | Shared writes, decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
-  A role admits a message. A label that names a principal gives that
-  principal no role. Losing the last role closes access to a private note
-  even for its named reader. The role check adds nothing to the label of a
-  copy in another space, which has its own role check. The `sender` role is
-  proposed, behind the setting `sender_role`,
-  and is a row of [Rulings needed](#rulings-needed).
+  A role admits a message. It never decides a read or a write that labels
+  decide. A label that names a principal gives that principal no role.
+  Losing the last role closes access to a private note even for its named
+  reader. The role check adds nothing to the label of a copy in another
+  space, which has its own role check.
 - **SPACE-11.** A principal's role in a space is the greater of the role in
   its own entry and the role in the `everyone` entry. A principal with
   neither has no role, and every message it sends that names the space
@@ -568,7 +567,6 @@ built as this module proposes behind a marker that names the requirement.
 
 | Item | Proposed here | Why it needs a ruling |
 | --- | --- | --- |
-| A role below read | SPACE-10 adds `sender`, off unless `sender_role` is set | The specification orders three capabilities and has none that admits a write without a read |
 | A principal's role with an `everyone` entry | SPACE-11 takes the greater of the two | The specification says the `everyone` entry applies to every principal and does not say how it combines with a principal's own |
 | Several owners, and the last one | SPACE-12, SPACE-13 | Not stated |
 | No owner by configuration | SPACE-14 gives no role to a service principal or to the space's key | The specification gives the owner capability to service principals without defining them |

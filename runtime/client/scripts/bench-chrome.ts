@@ -33,7 +33,7 @@ declare global {
  * messages share one link, so each waits for the bytes ahead of it. A zero
  * leaves that condition out.
  */
-function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
+export function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
   document.rowBench ??= { received: [], paint: Promise.resolve(0), start: 0 };
   const { received } = document.rowBench;
   const now = () => performance.timeOrigin + performance.now();
@@ -89,7 +89,7 @@ function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
 }
 
 /** Sets HTTP latency on the actual Chrome target. */
-async function network(page: Page, rtt: number) {
+export async function network(page: Page, rtt: number) {
   if (!rtt) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
@@ -104,6 +104,7 @@ async function network(page: Page, rtt: number) {
 /**
  * Checks unmodified and shaped WebSocket exchanges before recording a run. An
  * empty message measures latency and a large one the download rate.
+ * Port 0 takes any free port.
  */
 export async function calibrate(
   browser: Browser,
@@ -128,7 +129,7 @@ export async function calibrate(
     const page = await browser.newPage();
     try {
       await network(page, rtt);
-      await page.goto("http://127.0.0.1:" + port);
+      await page.goto("http://127.0.0.1:" + server.addr.port);
       const echo = (bytes = 0) =>
         page.evaluate((bytes) =>
           new Promise<number>((resolve, reject) => {
@@ -177,7 +178,7 @@ export async function calibrate(
 export type Network = Awaited<ReturnType<typeof calibrate>>;
 
 /** Arms the observer before the gesture. Only the matching DOM can release it. */
-function arm(
+export function arm(
   {
     selector,
     expected,

@@ -262,7 +262,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Withdraw an invitation and keep its members | SHARE-7, SHARE-12 | `withdraw` stops later redemptions and removes no entry, and an issuer's invitations end when the issuer stops being an owner. |
 | Tell "joined" from "ready to show" | SHARE-9, SHARE-18 | A committed `redeem` returns the role and the root's address, and opening the root is a separate step that redeems nothing. |
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
-| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-16, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
+| Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
 | Accept offers with no client connected | SHARE-19, VIEW-63 | A rule of the home pattern lists a new offer on the server. |
 | Show a roster in a room | SPACE-21, LANG-129 | The room's pattern reads the list of members as its viewer, and keeps rows of its own for what it adds about each member. |
 | Give every guest of one meeting the same room | SHARE-2 | A pattern's verb records the first space registered for a key and returns it, as the product protocols table states. |

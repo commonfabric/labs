@@ -615,6 +615,12 @@ pattern to the other.
   | --- | --- | --- |
   | A delegation's scope that names a verb | It admits the paired verb, and no verb without a pair | [IDENT-14](22-identity-and-delegation.md#acting-for-a-principal), at each use |
 
+  The space may run a plan that its server compiled from that newest release
+  (LIFE-99). The map then takes effect in the same way, and the link still
+  starts at the release's plan. A space that has not installed the newest
+  release installs it first, also if its server's plan is the same as that
+  release's.
+
   A binding of an input, a consumer of an export, a name, and a stored
   pattern reference belong to an instance or name a plan of the
   deprecated lineage, and none passes. Evidence of a gesture never passes
@@ -868,7 +874,9 @@ claim that a follower is safe from a publisher it chose to follow.
   No instance is made or moved, no row changes, no input is bound, and
   the deprecated lineage takes a later release. A map that names another
   publisher's publication, and any map under the mode `review`, changes
-  nothing until an owner's `apply`. `deprecate` refuses a map with an
+  nothing until an owner's `apply`. A space whose server compiled the newest
+  release again takes the map too, and again after a restore from a backup.
+  `deprecate` refuses a map with an
   identifier that neither plan declares (FOLLOW-49, FOLLOW-50, FOLLOW-56
   to FOLLOW-58).
 - **T-FOLLOW-16. Surfaces.** Each verb and view of FOLLOW-51 and

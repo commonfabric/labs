@@ -281,6 +281,7 @@ async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
                         generation: 0,
                         request: None,
                         event: Some(event.client_event_id.clone()),
+                        not_kept: vec![],
                         observation: None,
                         disposition: Disposition::Committed {
                             positions: Default::default(),

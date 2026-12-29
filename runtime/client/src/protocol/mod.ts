@@ -60,11 +60,12 @@ export type {
   ViewWindow,
   WindowMessage,
 } from "./messages.ts";
-export { viewRefusalMessage } from "./limits.ts";
+export { viewRefusalMessage, withheldViewMessage } from "./limits.ts";
 export type {
   Bound,
   Disposition,
   Minted,
+  NotKept,
   ObservationLabel,
   Outcome,
   Reason,

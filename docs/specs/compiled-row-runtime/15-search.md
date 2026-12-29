@@ -251,7 +251,12 @@ CREATE TABLE search_stats (
   of any other (STORE-6).
 - **SEARCH-16.** The text index, `search_rows`, and `search_stats` are
   written in the batch's transaction (STORE-26), from the rows the batch
-  changed. The work is proportional to the tokens of the changed fields,
+  changed. When the old and new values of the changed rows total at least
+  16 MiB, or when the projected text across search sites reaches 4 MiB,
+  the sequencer writes the entry numbers in the same order and
+  unpublishes the affected text indexes (SEARCH-17). The postings are built
+  in bounded transactions, leaving room in the commit for the log and the
+  other records of the batch. The work is proportional to the tokens of the changed fields,
   and not to the size of the index. The entries of a changed or removed
   row are removed with FTS5's `delete` command, which takes the row's
   number and each field's text as it was. The store reads that text, and
