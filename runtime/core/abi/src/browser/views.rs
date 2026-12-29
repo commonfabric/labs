@@ -174,11 +174,47 @@ fn tab_value(out: &mut Writer, value: &Field, expose: &dyn Fn(&Label) -> Label) 
     Ok(())
 }
 
-/// Measures the changes before the session projects the labels for its reader.
-/// The server also keeps the evidence for values that it cannot send.
+/// Charges each visible atom at the larger of its stated and redacted sizes.
+/// A later delivery can have a different reader (CLIENT-89). This label is
+/// only for measuring the answer.
+fn budget_label(label: &Label) -> Label {
+    use commonfabric_core_kernel::{Atom, IntegrityAtom};
+    use evidence::Binary;
+
+    let widen = |atom: &mut Atom| {
+        if matches!(
+            atom,
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. }
+        ) {
+            return;
+        }
+        let mut out = Writer::payload();
+        // A redacted atom has a tag followed by a 32-byte digest.
+        if atom.write(&mut out).is_ok() && out.finish().len() < 33 {
+            *atom = Atom::Redacted { digest: [0; 32] };
+        }
+    };
+    let mut bound = label.clone();
+    for atom in bound.confidentiality.iter_mut().flatten() {
+        widen(atom);
+    }
+    for witness in &mut bound.integrity {
+        if let IntegrityAtom::PolicyCertified {
+            enforcer: Some(atom),
+            ..
+        } = witness
+        {
+            widen(atom);
+        }
+    }
+    bound
+}
+
+/// Bounds the list changes for every reader. The server also keeps the
+/// evidence for values that it cannot send.
 pub fn list_change_bytes(lists: &ListChanges) -> Option<usize> {
     let mut out = Writer::payload();
-    write_lists(&mut out, lists, &Label::clone).ok()?;
+    write_lists(&mut out, lists, &budget_label).ok()?;
     withheld_labels(&mut out, lists).ok()?;
     Some(out.finish().len())
 }
@@ -582,6 +618,68 @@ fn a_session_result_keeps_its_values_and_labels() {
         let named = commonfabric_core_protocol::resolve::released_rows(&delta, true).unwrap();
         assert_eq!(named, [[9; 32]; 2]);
     }
+}
+
+#[test]
+fn the_label_budget_keeps_deadlines_and_counts_hidden_enforcers() {
+    use commonfabric_core_kernel::{Atom, IntegrityAtom};
+    let label = |atom| Label {
+        confidentiality: vec![vec![
+            Atom::Expires(42),
+            Atom::User("a long name for a reader".into()),
+        ]],
+        integrity: vec![IntegrityAtom::PolicyCertified {
+            policy_id: "audit".into(),
+            enforcer: Some(atom),
+        }],
+    };
+    let stated = label(Atom::Service("test".into()));
+    let projected = label(Atom::Redacted { digest: [0; 32] });
+    assert_eq!(budget_label(&stated), projected);
+}
+
+/// A short principal can take more room when its identity is hidden.
+#[test]
+fn the_limit_counts_the_size_of_the_redacted_answer() {
+    use commonfabric_core_kernel::Atom;
+    let label = Label {
+        confidentiality: vec![('a'..='h').map(|c| Atom::Service(c.to_string())).collect()],
+        ..Default::default()
+    };
+    let field = ListValue::Stated(Field {
+        wrapped: false,
+        reason: None,
+        value: None,
+        labels: vec![label],
+        references: Default::default(),
+    });
+    let step = ListStep::Put {
+        id: [1; 32],
+        place: ListPlace::Kept,
+        fields: vec![(FieldId(1), field)],
+    };
+    let lists = vec![(
+        RelationId(1),
+        ListChange {
+            steps: vec![step; 1_000],
+            ..Default::default()
+        },
+    )];
+    let size = |expose: &dyn Fn(&Label) -> Label| {
+        let mut out = Writer::payload();
+        write_lists(&mut out, &lists, expose).unwrap();
+        out.finish().len()
+    };
+    let hidden = size(&|label| {
+        let mut projected = label.clone();
+        for atom in projected.confidentiality.iter_mut().flatten() {
+            *atom = Atom::Redacted { digest: [1; 32] };
+        }
+        projected
+    });
+    assert!(size(&Label::clone) < 262_144);
+    assert!(hidden > 262_144);
+    assert_eq!(list_change_bytes(&lists), Some(hidden));
 }
 
 #[test]

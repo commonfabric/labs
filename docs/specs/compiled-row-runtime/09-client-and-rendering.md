@@ -1157,9 +1157,10 @@ server's durable store (DATA-24).
   and the client keeps what its own run did. The server applies this limit
   twice. While collecting the changes it counts 36 bytes per step plus the
   memory allocated for its values. Before returning them it counts the packed
-  lists, including labels before projection, row references and positions, plus
-  the encoded labels of withheld lists and values. If it cannot pack them, it
-  states no lists.
+  lists, including labels, row references and positions, plus the encoded
+  labels of withheld lists and values. For each atom that the server can
+  redact it counts the larger of the stated and redacted sizes (CLIENT-89).
+  If it cannot pack the changes, it states no lists.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the

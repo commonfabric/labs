@@ -1245,11 +1245,8 @@ impl BrowserCore {
                     let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
                         let key = (allocation.site, allocation.ordinal);
-                        if mapped
-                            .insert(key, image::parse_id(&allocation.confirmed))
-                            .is_some()
-                            || !confirmed.insert(allocation.confirmed)
-                        {
+                        let id = image::parse_id(&allocation.confirmed);
+                        if mapped.insert(key, id).is_some() || !confirmed.insert(id) {
                             return Err(Refusal::InvalidInput);
                         }
                     }
@@ -1292,10 +1289,7 @@ impl BrowserCore {
                         }
                     }
                     if !same {
-                        differing.insert(
-                            settlement.id.clone(),
-                            mapped.values().copied().collect::<PlanSet<_>>(),
-                        );
+                        differing.insert(settlement.id.clone(), confirmed.clone());
                     }
                     let replay = replay.map(|run| run.changes);
                     if let Some(result) = returned
@@ -1313,11 +1307,19 @@ impl BrowserCore {
                             matching::forget_rows(
                                 plan.executable(),
                                 &mut edits,
-                                &mut std::mem::take(confirmed),
+                                confirmed,
                                 &self.labels.public(),
                             );
                         }
-                        let lost = self.replace_session(index, result, &allocations, &mut edits);
+                        let mut lost =
+                            self.replace_session(index, result, &allocations, &mut edits);
+                        // A later press can still name a tab row that lost
+                        // a required reference. It can choose a stored row
+                        // by its confirmed name independently of this press.
+                        if let Some(discarded) = differing.get_mut(&settlement.id) {
+                            discarded.retain(|id| !confirmed.contains(id));
+                            lost.extend(std::mem::take(discarded));
+                        }
                         recovered.insert(settlement.id.clone(), (edits, lost));
                     } else if let Some(edits) = replay {
                         recovered.insert(settlement.id.clone(), (edits, PlanSet::new()));
